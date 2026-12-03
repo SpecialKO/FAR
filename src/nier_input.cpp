@@ -31,6 +31,7 @@
 //  * Optionally no Pod fire from Left + Right mouse button
 //  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
 //      artifacts on fast flicks) with a sensitivity slider
+//  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
 //
 // All code patches are installed once at start-up. Every patch branches into
 //   a stub that checks a flag, so toggling a setting only changes data, and
@@ -153,7 +154,8 @@ struct alignas (16) cave_data_s
   volatile uint8_t sd_prev;        // Self-Destruct key held last frame
   volatile uint8_t camera_fix;     // Raw-input mouse camera
   volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
-  uint8_t  pad1        [10];       // 64 bytes total
+  volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
+  uint8_t  pad1        [9];        // 64 bytes total
 };
 
 static_assert (sizeof (cave_data_s) == 64);
@@ -176,6 +178,15 @@ patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 1
 patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
 patch_site_s site_input   { "Player input update",       "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
 
+// Mouse buttons in the game's own key bindings menu
+//
+//  * Key number -> key index table: xor r9d,r9d | lea rax,[table] | lea r11,[pressed] | lea r10,[table end]
+patch_site_s site_keytbl  { "Key code table",            "45 33 C9 48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 4C 8D 15 ?? ?? ?? ?? 0F 1F 84 00 00 00 00 00 48 63 10", 0 };
+//  * Per-frame input update (mouse, keyboard and gamepad state)
+patch_site_s site_keyupd  { "Input update",              "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 E8 ?? ?? ?? ?? 33 D2 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BD 01 00 00 00", 0 };
+//  * Message (MCD) event lookup by name hash
+patch_site_s site_msgfind { "Message lookup",            "44 8B 41 20 33 C0 4C 63 49 24 44 8B D2 45 85 C0 74 38", 0 };
+
 //////////////////////////////////////////////////////////////////////////////
 // Settings
 //////////////////////////////////////////////////////////////////////////////
@@ -185,6 +196,7 @@ struct settings_s
   bool  no_hold_taunt       = true;
   bool  no_mouse_pod_fire   = true;
   bool  camera_fix          = true;
+  bool  mouse_bindable      = true;
   float mouse_sensitivity   = 1.0f;
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
@@ -196,6 +208,7 @@ struct settings_s
     sk::ParameterBool*    no_hold_taunt       = nullptr;
     sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
+    sk::ParameterBool*    mouse_bindable      = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -213,7 +226,46 @@ bool has_dodge   = false,
      has_camera  = false,
      has_pod     = false,
      has_taunt   = false,
-     has_input   = false;
+     has_input   = false,
+     has_mouse   = false; // Mouse 3/4/5 in the game's key bindings
+
+//////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//
+//   The game identifies keys by a "key number" (what its settings store), which
+//   a table turns into a "key index": a bit in its held / pressed / repeat key
+//   arrays.  Mouse buttons already have key indices (182 = left, 183 = right,
+//   184 = middle, set by the game every frame), but no key number points at
+//   them, so the bindings menu can never capture one.
+//
+//   Three key numbers that map to no key are given to Mouse 3, 4 and 5.  Mouse
+//   4 and 5 are dropped by the game's DirectInput code, so their key indices
+//   (unused by any key) are set here after each input update.  Their icon in
+//   menus is the game's middle mouse icon, and their names are added to the
+//   message file that holds the key names (CORE_PC_KEY_###).
+//////////////////////////////////////////////////////////////////////////////
+struct mouse_button_s
+{
+  uint32_t    number;    // Key number (a value the game's settings store)
+  uint32_t    index;     // Key index (bit in the key arrays)
+  int         vkey;      // Windows virtual key, if the game does not set it itself
+  const char* name;      // Shown in menus
+};
+
+constexpr mouse_button_s mouse_buttons [] = {
+  { 67, 184, 0,           "Mouse 3" },
+  { 70, 185, VK_XBUTTON1, "Mouse 4" },
+  { 71, 187, VK_XBUTTON2, "Mouse 5" },
+};
+
+constexpr uint32_t KeyIndex_None = 186; // The table's value for "no key"
+
+uint32_t* key_table      = nullptr; // Key number -> key index
+size_t    key_table_size = 0;
+uint32_t* keys_held      = nullptr; // Key arrays, 192 bits each
+uint32_t* keys_pressed   = nullptr;
+uint32_t* keys_repeat    = nullptr;
+
 
 //////////////////////////////////////////////////////////////////////////////
 // Helpers
@@ -261,7 +313,8 @@ ParsePattern ( const char*            szPattern,
 uint8_t*
 ScanCode ( const std::vector <uint8_t>& bytes,
            const std::vector <uint8_t>& mask,
-           uint8_t*                     after = nullptr )
+           uint8_t*                     after     = nullptr,
+           bool                         code_only = true )
 {
   // Patterns are required to start with a fixed byte (checked by caller)
   const uint8_t first = bytes [0];
@@ -278,7 +331,7 @@ ScanCode ( const std::vector <uint8_t>& bytes,
 
   for ( WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec )
   {
-    if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+    if (code_only && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
       continue;
 
     uint8_t* begin = base + sec->VirtualAddress;
@@ -446,6 +499,85 @@ DecodeRipTarget (uint8_t* instr, size_t disp_offset, size_t instr_len)
   memcpy (&disp, instr + disp_offset, 4);
 
   return instr + instr_len + disp;
+}
+
+// A unique, null-terminated string anywhere in the executable's image
+uint8_t*
+FindString (const char* str)
+{
+  const size_t len = strlen (str) + 1;
+
+  std::vector <uint8_t> bytes (str, str + len),
+                        mask  (len, 0xFF);
+
+  uint8_t* match = ScanCode (bytes, mask, nullptr, false);
+
+  if (match == nullptr || ScanCode (bytes, mask, match + 1, false) != nullptr)
+  {
+    SK_LOGi0 (L"String not found or not unique: %hs", str);
+    return nullptr;
+  }
+
+  return match;
+}
+
+// The game's key arrays: bit 'index', most significant bit first
+void
+SetKeyBit (uint32_t* keys, uint32_t index, bool set)
+{
+  const uint32_t mask = 0x80000000U >> (index & 31);
+
+  if (set) keys [index >> 5] |=  mask;
+  else     keys [index >> 5] &= ~mask;
+}
+
+// Allocates RW memory above 'base', within 4 GiB of it (for 32-bit offsets from 'base')
+uint8_t*
+AllocAbove (uintptr_t base, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran = si.dwAllocationGranularity;
+  const uintptr_t high = std::min ( reinterpret_cast <uintptr_t> (si.lpMaximumApplicationAddress),
+                                    base + 0xF0000000ULL );
+
+  for (uintptr_t addr = (base & ~(gran - 1)) + gran; addr + size < high; addr += gran)
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (VirtualQuery (reinterpret_cast <void *> (addr), &mbi, sizeof (mbi)) == 0)
+      break;
+
+    if (mbi.State != MEM_FREE)
+    {
+      // Skip the whole region
+      addr = ((reinterpret_cast <uintptr_t> (mbi.BaseAddress) + mbi.RegionSize + gran - 1) & ~(gran - 1)) - gran;
+      continue;
+    }
+
+    if (auto* p = VirtualAlloc (reinterpret_cast <void *> (addr), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
+      return static_cast <uint8_t *> (p);
+  }
+
+  return nullptr;
+}
+
+// The game's message (MCD) event ids: CRC-32 of the lower-case name, top bit cleared
+uint32_t
+MessageEventId (const char* name)
+{
+  uint32_t crc = 0xFFFFFFFFU;
+
+  for (const char* c = name; *c != '\0'; ++c)
+  {
+    crc ^= static_cast <uint8_t> (tolower (static_cast <unsigned char> (*c)));
+
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1)));
+  }
+
+  return (~crc) & 0x7FFFFFFFU;
 }
 
 bool
@@ -712,6 +844,342 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Mouse buttons in the game's key bindings
+//////////////////////////////////////////////////////////////////////////////
+
+// call rel32 from 'site' to 'target', NOP-padding the remainder of 'len'
+void
+WriteCall (uint8_t* site, const void* target, size_t len)
+{
+  WriteJump (site, target, len);
+  WriteByte (site, 0xE8);
+}
+
+// Key icons: each place that builds a key's icon name does
+//   mov r9d,eax (the key number) | lea r8,["key_%03d"]   (10 bytes)
+// and calls this instead, which uses the middle mouse icon for the mouse buttons.
+uint8_t*
+BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
+{
+  auto* stub = e.p;
+
+  e.bytes ({ 0x44, 0x8B, 0xC8 });                    // mov r9d, eax
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (key_fmt);   // lea r8,  [key_fmt]
+  e.cmp_byte0 (&cave->mouse_bind);
+  auto* off = e.jcc8 (cc_e);
+
+  uint8_t* hit [std::size (mouse_buttons)] = { };
+
+  for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+  {
+    e.bytes ({ 0x3D }); e.i32 (mouse_buttons [i].number); // cmp eax, number
+    hit [i] = e.jcc8 (cc_e);
+  }
+
+  e.bind8 (off);
+  e.bytes ({ 0xC3 });                                // ret
+
+  for (auto* h : hit)
+    e.bind8 (h);
+
+  e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (mouse_icon); // lea r8, [mouse_icon]
+  e.bytes ({ 0xC3 });                                // ret
+
+  return stub;
+}
+
+// Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
+using InputUpdate_pfn = uint64_t (__fastcall *)(void*, void*, void*, void*);
+      InputUpdate_pfn
+      InputUpdate_Original = nullptr;
+
+uint64_t
+__fastcall
+InputUpdate_Detour (void* a, void* b, void* c, void* d)
+{
+  const uint64_t ret =
+    InputUpdate_Original (a, b, c, d);
+
+  if (cave != nullptr && cave->mouse_bind)
+  {
+    static bool prev [std::size (mouse_buttons)] = { };
+
+    const bool mouse =
+      SK_IsGameWindowActive () && (! SK_ImGui_WantMouseCapture ());
+
+    for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+    {
+      const auto& button = mouse_buttons [i];
+
+      if (button.vkey == 0)
+        continue;
+
+      const bool held    = mouse && (SK_GetAsyncKeyState (button.vkey) & 0x8000) != 0;
+      const bool pressed = held  && (! prev [i]);
+
+      SetKeyBit (keys_held,    button.index, held);
+      SetKeyBit (keys_pressed, button.index, pressed);
+      SetKeyBit (keys_repeat,  button.index, pressed);
+
+      prev [i] = held;
+    }
+  }
+
+  return ret;
+}
+
+// Names: the key names are messages CORE_PC_KEY_### in a message (MCD) file, found by
+//   event id.  The mouse buttons' events are added to that file the first time one is
+//   looked up, in a copy of its message and event tables (the file is in the middle of
+//   a larger buffer, and all of its offsets are 32-bit, relative to its start).
+#pragma pack (push, 4)
+struct mcd_header_s    { uint32_t message_off, message_count, symbol_off, symbol_count,
+                                  glyph_off,   glyph_count,   font_off,   font_count,
+                                  event_off,   event_count; };
+struct mcd_message_s   { uint32_t paragraph_off, paragraph_count, sequence, event_id; };
+struct mcd_paragraph_s { uint32_t line_off, line_count, vpos, hpos, font; };
+struct mcd_line_s      { uint32_t letter_off, padding, letter_count, letter_count2; float below, horiz; };
+struct mcd_event_s     { uint32_t id, message; char name [32]; };
+struct mcd_symbol_s    { uint16_t font, character; uint32_t glyph; };
+#pragma pack (pop)
+
+constexpr uint16_t Letter_Space = 0x8001; // followed by the font
+constexpr uint16_t Letter_End   = 0x8000;
+
+using MessageLookup_pfn = int32_t (__fastcall *)(uint8_t* mcd, uint32_t event_id);
+      MessageLookup_pfn
+      MessageLookup_Original = nullptr;
+
+uint32_t                mouse_event_ids [std::size (mouse_buttons)] = { };
+std::mutex              mcd_lock;
+std::vector <uint8_t *> mcd_seen; // Files already checked (and extended, if they hold key names)
+
+void
+AddMouseNames_Impl (uint8_t* mcd)
+{
+  {
+    auto* hdr = reinterpret_cast <mcd_header_s *> (mcd);
+
+    if ( hdr->message_count == 0 || hdr->message_count > 65536 ||
+         hdr->event_count   == 0 || hdr->event_count   > 65536 ||
+         hdr->symbol_count  == 0 || hdr->symbol_count  > 65536 )
+      return;
+
+    auto* messages = reinterpret_cast <mcd_message_s *> (mcd + hdr->message_off);
+    auto* events   = reinterpret_cast <mcd_event_s   *> (mcd + hdr->event_off);
+    auto* symbols  = reinterpret_cast <mcd_symbol_s  *> (mcd + hdr->symbol_off);
+
+    // Only the file with the key names; its "Space" name is the template
+    const uint32_t template_id = MessageEventId ("CORE_PC_KEY_069");
+    const mcd_event_s* tmpl    = nullptr;
+
+    for (uint32_t i = 0; i < hdr->event_count; ++i)
+    {
+      for (auto id : mouse_event_ids)
+        if (events [i].id == id)
+          return; // Already has them
+
+      if (events [i].id == template_id)
+        tmpl = &events [i];
+    }
+
+    if (tmpl == nullptr || tmpl->message >= hdr->message_count)
+      return;
+
+    const auto& tmsg  = messages [tmpl->message];
+    const auto* tpara = reinterpret_cast <mcd_paragraph_s *> (mcd + tmsg.paragraph_off);
+    const auto* tline = reinterpret_cast <mcd_line_s      *> (mcd + tpara->line_off);
+    const auto* tlets = reinterpret_cast <uint16_t        *> (mcd + tline->letter_off);
+
+    if (tlets [0] >= hdr->symbol_count)
+      return;
+
+    const uint16_t font = symbols [tlets [0]].font;
+
+    // Letters: (symbol, kerning) pairs, spaces as (Letter_Space, font), then Letter_End
+    std::vector <uint16_t> letters [std::size (mouse_buttons)];
+
+    for (size_t n = 0; n < std::size (mouse_buttons); ++n)
+    {
+      for (const char* c = mouse_buttons [n].name; *c != '\0'; ++c)
+      {
+        if (*c == ' ')
+        {
+          letters [n].push_back (Letter_Space);
+          letters [n].push_back (font);
+          continue;
+        }
+
+        uint32_t found = UINT32_MAX;
+
+        for (uint32_t s = 0; s < hdr->symbol_count; ++s)
+        {
+          if (symbols [s].character == static_cast <uint16_t> (*c))
+          {
+            found = s;
+
+            if (symbols [s].font == font)
+              break;
+          }
+        }
+
+        if (found != UINT32_MAX)
+        {
+          letters [n].push_back (static_cast <uint16_t> (found));
+          letters [n].push_back (0);
+        }
+      }
+
+      letters [n].push_back (Letter_End);
+    }
+
+    uint32_t sequence = 0;
+
+    for (uint32_t i = 0; i < hdr->message_count; ++i)
+      sequence = std::max (sequence, messages [i].sequence);
+
+    // Layout of the new block
+    constexpr size_t N = std::size (mouse_buttons);
+
+    auto Align = [](size_t x) { return (x + 15) & ~static_cast <size_t> (15); };
+
+    const size_t message_bytes   = Align ((hdr->message_count + N) * sizeof (mcd_message_s));
+    const size_t event_bytes     = Align ((hdr->event_count   + N) * sizeof (mcd_event_s));
+    const size_t paragraph_bytes = Align (N * sizeof (mcd_paragraph_s));
+    const size_t line_bytes      = Align (N * sizeof (mcd_line_s));
+          size_t letter_bytes    = 0;
+
+    for (auto& l : letters)
+      letter_bytes += Align (l.size () * sizeof (uint16_t));
+
+    const size_t total =
+      message_bytes + event_bytes + paragraph_bytes + line_bytes + letter_bytes;
+
+    uint8_t* block =
+      AllocAbove (reinterpret_cast <uintptr_t> (mcd), total);
+
+    if (block == nullptr)
+    {
+      SK_LOGi0 (L"Could not allocate memory for the mouse button names");
+      return;
+    }
+
+    auto Offset = [&](const void* p) -> uint32_t
+    {
+      return static_cast <uint32_t> (static_cast <const uint8_t *> (p) - mcd);
+    };
+
+    auto* new_messages   = reinterpret_cast <mcd_message_s   *> (block);
+    auto* new_events     = reinterpret_cast <mcd_event_s     *> (block + message_bytes);
+    auto* new_paragraphs = reinterpret_cast <mcd_paragraph_s *> (block + message_bytes + event_bytes);
+    auto* new_lines      = reinterpret_cast <mcd_line_s      *> (block + message_bytes + event_bytes + paragraph_bytes);
+    auto* new_letters    =                                       block + message_bytes + event_bytes + paragraph_bytes + line_bytes;
+
+    memcpy (new_messages, messages, hdr->message_count * sizeof (mcd_message_s));
+
+    mcd_event_s added [N] = { };
+
+    for (size_t n = 0; n < N; ++n)
+    {
+      memcpy (new_letters, letters [n].data (), letters [n].size () * sizeof (uint16_t));
+
+      new_lines [n]               = *tline;
+      new_lines [n].letter_off    = Offset (new_letters);
+      new_lines [n].letter_count  = static_cast <uint32_t> (letters [n].size ());
+      new_lines [n].letter_count2 = static_cast <uint32_t> (letters [n].size ());
+
+      new_paragraphs [n]            = *tpara;
+      new_paragraphs [n].line_off   = Offset (&new_lines [n]);
+      new_paragraphs [n].line_count = 1;
+
+      auto& msg = new_messages [hdr->message_count + n];
+
+      msg.paragraph_off   = Offset (&new_paragraphs [n]);
+      msg.paragraph_count = 1;
+      msg.sequence        = sequence + 1 + static_cast <uint32_t> (n);
+      msg.event_id        = mouse_event_ids [n];
+
+      added [n].id      = mouse_event_ids [n];
+      added [n].message = hdr->message_count + static_cast <uint32_t> (n);
+
+      snprintf (added [n].name, sizeof (added [n].name), "CORE_PC_KEY_%03u", mouse_buttons [n].number);
+
+      new_letters += Align (letters [n].size () * sizeof (uint16_t));
+    }
+
+    // Events stay sorted by id, as in the file
+    std::vector <mcd_event_s> merged (events, events + hdr->event_count);
+    merged.insert (merged.end (), added, added + N);
+
+    std::stable_sort (merged.begin (), merged.end (),
+      [](const mcd_event_s& x, const mcd_event_s& y) { return x.id < y.id; });
+
+    memcpy (new_events, merged.data (), merged.size () * sizeof (mcd_event_s));
+
+    // Offsets before counts: the new tables begin with copies of the old ones,
+    //   so any reader sees a consistent table at every step
+    hdr->message_off = Offset (new_messages);
+    hdr->event_off   = Offset (new_events);
+
+    MemoryBarrier ();
+
+    hdr->message_count += static_cast <uint32_t> (N);
+    hdr->event_count   += static_cast <uint32_t> (N);
+
+    SK_LOGi0 (L"Added the mouse button names to the key name messages @ %p", mcd);
+  }
+}
+
+bool
+AddMouseNames_Guarded (uint8_t* mcd)
+{
+  __try
+  {
+    AddMouseNames_Impl (mcd);
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+void
+AddMouseNames (uint8_t* mcd)
+{
+  std::scoped_lock lock (mcd_lock);
+
+  if (std::find (mcd_seen.begin (), mcd_seen.end (), mcd) != mcd_seen.end ())
+    return;
+
+  mcd_seen.push_back (mcd);
+
+  if (! AddMouseNames_Guarded (mcd))
+    SK_LOGi0 (L"Could not add the mouse button names to the messages @ %p", mcd);
+}
+
+int32_t
+__fastcall
+MessageLookup_Detour (uint8_t* mcd, uint32_t event_id)
+{
+  if (mcd != nullptr && cave != nullptr && cave->mouse_bind)
+  {
+    for (auto id : mouse_event_ids)
+    {
+      if ((event_id & 0x7FFFFFFFU) == id)
+      {
+        AddMouseNames (mcd);
+        break;
+      }
+    }
+  }
+
+  return
+    MessageLookup_Original (mcd, event_id);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 void
 ApplySettings (void)
 {
@@ -733,6 +1201,29 @@ ApplySettings (void)
 
   if (has_taunt)
     WriteByte (site_taunt.addr, settings.no_hold_taunt ? 0xEB : 0x77);
+
+  if (has_mouse)
+  {
+    const bool enable = settings.mouse_bindable;
+
+    cave->mouse_bind = enable ? 1 : 0;
+
+    for (const auto& button : mouse_buttons)
+    {
+      const uint32_t index = enable ? button.index : KeyIndex_None;
+
+      if (key_table [button.number] != index)
+        WriteCode (&key_table [button.number], &index, sizeof (index));
+
+      // Nothing sets the extra buttons' bits any more
+      if ((! enable) && button.vkey != 0)
+      {
+        SetKeyBit (keys_held,    button.index, false);
+        SetKeyBit (keys_pressed, button.index, false);
+        SetKeyBit (keys_repeat,  button.index, false);
+      }
+    }
+  }
 }
 
 void
@@ -788,6 +1279,7 @@ LoadSettings (void)
   settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
   settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
   settings.ini.mouse_sensitivity   = Float (L"MouseSensitivity",        L"Mouse Camera Sensitivity",   settings.mouse_sensitivity);
+  settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
   settings.ini.taunt_key           = Key   (L"TauntKey",                settings.taunt_key);
@@ -819,6 +1311,29 @@ SK_FAR_Input_Init (void)
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_input   = FindSite (site_input);
+  const bool found_keytbl  = FindSite (site_keytbl);
+  const bool found_keyupd  = FindSite (site_keyupd);
+  const bool found_msgfind = FindSite (site_msgfind);
+
+  uint8_t* key_fmt    = FindString ("key_%03d"); // Key icon names
+  uint8_t* mouse_icon = FindString ("key_a03");  // The middle mouse button's icon
+
+  // The places that build key icon names: mov r9d,eax | lea r8,[key_fmt]
+  std::vector <uint8_t *> icon_sites;
+
+  if (key_fmt != nullptr)
+  {
+    std::vector <uint8_t> bytes, mask;
+    ParsePattern ("44 8B C8 4C 8D 05", bytes, mask);
+
+    for ( uint8_t* p = ScanCode (bytes, mask);
+                   p != nullptr;
+                   p = ScanCode (bytes, mask, p + 1) )
+    {
+      if (DecodeRipTarget (p + 3, 3, 7) == key_fmt)
+        icon_sites.push_back (p);
+    }
+  }
 
   SK_LOGi0 ( L"Signature scan took %.2f ms",
                static_cast <double> (SK_QueryPerf ().QuadPart - scan_start) * 1000.0 /
@@ -891,6 +1406,69 @@ SK_FAR_Input_Init (void)
         has_camera = true;
       }
 
+      if ( found_keytbl && found_keyupd && found_msgfind &&
+           mouse_icon != nullptr && (! icon_sites.empty ()) && icon_sites.size () <= 8 )
+      {
+        uint8_t* table     = DecodeRipTarget (site_keytbl.addr +  3, 3, 7);
+        uint8_t* pressed   = DecodeRipTarget (site_keytbl.addr + 10, 3, 7);
+        uint8_t* table_end = DecodeRipTarget (site_keytbl.addr + 17, 3, 7);
+
+        key_table      = reinterpret_cast <uint32_t *> (table);
+        key_table_size = static_cast <size_t> (table_end - table) / sizeof (uint32_t);
+        keys_pressed   = reinterpret_cast <uint32_t *> (pressed);
+        keys_held      = keys_pressed - 0x30 / sizeof (uint32_t);
+        keys_repeat    = keys_pressed + 0x18 / sizeof (uint32_t);
+
+        // The key numbers must be unused (or already ours), the key indices must fit the arrays
+        bool usable = key_table_size <= 256;
+
+        for (const auto& button : mouse_buttons)
+        {
+          usable &= button.number < key_table_size && button.index < 192 &&
+                   ( key_table [button.number] == KeyIndex_None ||
+                     key_table [button.number] == button.index );
+        }
+
+        if (! usable)
+          SK_LOGi0 (L"The key table is not as expected; no mouse buttons in the game's key bindings");
+
+        else
+        {
+          for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+          {
+            char                           event_name [32] = { };
+            snprintf (event_name, sizeof (event_name), "CORE_PC_KEY_%03u", mouse_buttons [i].number);
+            mouse_event_ids [i] = MessageEventId (event_name);
+          }
+
+          const bool hooked =
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Update",
+                                           site_keyupd.addr,
+                                           InputUpdate_Detour,
+                  static_cast_p2p <void> (&InputUpdate_Original) ) &&
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Lookup",
+                                           site_msgfind.addr,
+                                           MessageLookup_Detour,
+                  static_cast_p2p <void> (&MessageLookup_Original) );
+
+          if (hooked)
+          {
+            MH_QueueEnableHook (site_keyupd.addr);
+            MH_QueueEnableHook (site_msgfind.addr);
+
+            auto* stub = BuildIconStub (e, key_fmt, mouse_icon);
+
+            for (auto* site : icon_sites)
+              WriteCall (site, stub, 10);
+
+            has_mouse = true;
+
+            SK_LOGi0 (L"Key table @ %p (%zu keys), key arrays @ %p, %zu key icon sites",
+                        key_table, key_table_size, keys_held, icon_sites.size ());
+          }
+        }
+      }
+
       SK_ReleaseAssert (e.p < mem + 4096);
 
       FlushInstructionCache (GetCurrentProcess (), mem, 4096);
@@ -901,8 +1479,8 @@ SK_FAR_Input_Init (void)
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
 
   SK_LOGi0 ( L"Dodge: %d, Self-Destruct: %d, Taunt Key: %d, "
-             L"Hold-Taunt: %d, Pod Fire: %d, Mouse Camera: %d (SSE4.1: %d)",
-               has_dodge, has_suicide, has_input, has_taunt, has_pod, has_camera, sse41 );
+             L"Hold-Taunt: %d, Pod Fire: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
+               has_dodge, has_suicide, has_input, has_taunt, has_pod, has_camera, sse41, has_mouse );
 
   ApplySettings ();
 }
@@ -1017,6 +1595,18 @@ SK_FAR_Input_ControlPanel (void)
   if (ImGui::IsItemHovered ())
     ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
   Unavailable (has_pod);
+
+  ImGui::BeginDisabled (! has_mouse);
+  if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
+  {
+    changed = true;
+    settings.ini.mouse_bindable->store (settings.mouse_bindable);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
+                        "Actions bound to them have no key while this is off (bind them again)." );
+  Unavailable (has_mouse);
 
   ImGui::Separator ();
 
