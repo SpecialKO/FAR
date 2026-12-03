@@ -2051,6 +2051,10 @@ SK_FAR_InitPlugin (void)
     far_free_look       = LoadKeybind (&far_cam.freelook_binding, L"ToggleCameraFreelook");
 
 
+    // Keyboard & Mouse fixes; queues hooks applied below
+    SK_FAR_Input_Init ();
+
+
 
     SK_CreateFuncHook (      L"SK_BeginBufferSwapEx",
                                SK_BeginBufferSwapEx,
@@ -2510,6 +2514,8 @@ SK_FAR_PlugInCfg (void)
 
       ImGui::TreePop        ();
     }
+
+    changed |= SK_FAR_Input_ControlPanel ();
 
     bool reshade =
       ImGui::CollapsingHeader ("ReShade", ImGuiTreeNodeFlags_DefaultOpen);
