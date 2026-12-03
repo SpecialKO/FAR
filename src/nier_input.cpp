@@ -30,6 +30,8 @@
 //  * Rebindable Taunt key (A2), and optionally no Hold-Light-Attack taunt
 //  * Optionally no Pod fire from Left + Right mouse button
 //  * Optionally no Reset Camera or auto-run from the middle mouse button
+//  * The mouse cursor appears in the middle of the window when menus show it
+//  * Optionally a custom mouse cursor (.cur / .ani) in place of the Windows arrow
 //  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
 //      artifacts on fast flicks) with a sensitivity slider
 //  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
@@ -147,7 +149,7 @@ struct alignas (16) cave_data_s
   uint32_t sign_mask   [4];        // 0x80000000 x4
   float    mouse_scale;            // 100 * sensitivity
   float    deadzone;               // 200 (the game's camera stick deadzone)
-  uint8_t  pad0        [8];
+  void*    client_rect_fn;         // GetClientRect, called through by the cursor lock fix
 
   volatile uint8_t dodge_held;     // Dodge key held
   volatile uint8_t no_double_tap;  // Disable double-tap dodge
@@ -184,7 +186,16 @@ patch_site_s site_mmb2    { "Middle mouse (held)",       "48 83 EC 28 83 B9 24 0
 // The player input update toggles auto-run while the middle mouse button is held:
 //   if (mouse.middle_held) autorun = ! autorun;   (starts only while moving)
 patch_site_s site_mmbrun  { "Middle mouse (auto-run)",   "48 8B 83 C0 01 00 00 44 0F 28 44 24 20 39 68 40 74 11 39 AB 78 06 00 00", 16 };
-patch_site_s site_input   { "Player input update",       "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
+// When the mouse locks (gameplay), the cursor's position is saved as fractions of the window
+//   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
+//   appears in the top-left corner; these two movss store them.
+patch_site_s site_cursor  { "Menu cursor position",      "F3 0F 5D 05 ?? ?? ?? ?? 89 45 B7 F3 0F 11 05 ?? ?? ?? ?? 0F 57 C0 F3 0F 2A 45 BB F3 0F 5E C3 F3 41 0F 59 D8 F3 0F 5F C2 F3 0F 2C C3 F3 0F 5D 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ??", 0 };
+// When the mouse locks (a menu closes), the cursor is moved to the window's center:
+//   GetWindowRect (screen coordinates) | center = right - w/2, bottom - h/2 | ClientToScreen | SetCursorPos
+//   The window's position is added twice, so the cursor lands outside the window (and is clamped
+//   to its bottom-right corner) for a frame.  Calling GetClientRect instead makes the center right.
+patch_site_s site_lockpos { "Cursor lock position",      "48 8D 54 24 20 48 8B C8 FF 15 ?? ?? ?? ?? 8B 44 24 2C 66 0F 6E C8 2B 44 24 24 0F 5B C9", 8 };
+patch_site_s site_input   { "Player input update",      "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
 
 // Mouse buttons in the game's own key bindings menu
 //
@@ -205,6 +216,11 @@ struct settings_s
   bool  no_mouse_pod_fire   = true;
   bool  no_mmb_camera_reset = true;
   bool  no_mmb_autorun      = true;
+  bool  center_cursor       = true;
+  bool  fix_lock_cursor     = true;
+  bool  custom_cursor      = false;
+  std::wstring
+        cursor_file;        // .cur or .ani; relative to the game's Special K profile
   bool  camera_fix          = true;
   bool  mouse_bindable      = true;
   float mouse_sensitivity   = 1.0f;
@@ -219,6 +235,10 @@ struct settings_s
     sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
     sk::ParameterBool*    no_mmb_camera_reset = nullptr;
     sk::ParameterBool*    no_mmb_autorun      = nullptr;
+    sk::ParameterBool*    center_cursor       = nullptr;
+    sk::ParameterBool*    fix_lock_cursor     = nullptr;
+    sk::ParameterBool*    custom_cursor       = nullptr;
+    sk::ParameterStringW* cursor_file         = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
     sk::ParameterBool*    mouse_bindable      = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
@@ -240,6 +260,8 @@ bool has_dodge   = false,
      has_taunt   = false,
      has_mmb     = false, // Middle mouse button Reset Camera
      has_mmbrun  = false, // Middle mouse button auto-run
+     has_cursor  = false, // Center the cursor when menus show it
+     has_lockpos = false, // Center the cursor in the window when the mouse locks
      has_input   = false,
      has_mouse   = false; // Mouse 3/4/5 in the game's key bindings
 
@@ -273,6 +295,15 @@ constexpr mouse_button_s mouse_buttons [] = {
 };
 
 constexpr uint32_t KeyIndex_None = 186; // The table's value for "no key"
+
+// Menu cursor position: the two stores of the saved position, and what they store into
+uint8_t* cursor_store [2]      = { };
+uint8_t  cursor_orig  [2][8]   = { };
+float*   cursor_frac  [2]      = { };
+
+// Cursor lock position: the call's displacement, to GetWindowRect (original) or GetClientRect (fixed)
+int32_t  lockpos_orig_disp     = 0;
+int32_t  lockpos_fixed_disp    = 0;
 
 uint32_t* key_table      = nullptr; // Key number -> key index
 size_t    key_table_size = 0;
@@ -902,6 +933,96 @@ BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
   return stub;
 }
 
+// Custom mouse cursor: replaces the game window's class cursor (the standard arrow), which
+//   Windows shows whenever the game shows the cursor.  Checked once per input update.
+struct {
+  HWND         hwnd           = nullptr; // Window the custom cursor is applied to
+  HCURSOR      original       = nullptr; // Its class cursor before that
+  HCURSOR      loaded         = nullptr;
+  std::wstring loaded_file;
+  std::wstring failed_file;              // Not retried every frame
+} custom_cursor_state;
+
+std::wstring
+CursorFilePath (const std::wstring& file)
+{
+  if (file.empty () || PathIsRelativeW (file.c_str ()) == FALSE)
+    return file;
+
+  std::wstring path = SK_GetConfigPath ();
+
+  if ((! path.empty ()) && path.back () != L'\\' && path.back () != L'/')
+    path += L'\\';
+
+  return path + file;
+}
+
+void
+UpdateCustomCursor (void)
+{
+  const bool want =
+    settings.custom_cursor && (! settings.cursor_file.empty ());
+
+  HWND hwnd = game_window.hWnd;
+
+  // Load (or reload) the cursor file
+  if (want && settings.cursor_file != custom_cursor_state.loaded_file && settings.cursor_file != custom_cursor_state.failed_file)
+  {
+    const std::wstring path =
+      CursorFilePath (settings.cursor_file);
+
+    if (HCURSOR loaded = LoadCursorFromFileW (path.c_str ()); loaded != nullptr)
+    {
+      if (custom_cursor_state.hwnd != nullptr)
+      {
+        SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (loaded));
+        SetCursor        (loaded);
+      }
+
+      if (custom_cursor_state.loaded != nullptr)
+        DestroyCursor (custom_cursor_state.loaded);
+
+      custom_cursor_state.loaded      = loaded;
+      custom_cursor_state.loaded_file = settings.cursor_file;
+      custom_cursor_state.failed_file.clear ();
+
+      SK_LOGi0 (L"Loaded the mouse cursor %ws", path.c_str ());
+    }
+
+    else
+    {
+      custom_cursor_state.failed_file = settings.cursor_file;
+
+      SK_LOGi0 (L"Could not load the mouse cursor %ws (error %u)", path.c_str (), GetLastError ());
+    }
+  }
+
+  const bool apply =
+    want && custom_cursor_state.loaded != nullptr && settings.cursor_file == custom_cursor_state.loaded_file && IsWindow (hwnd);
+
+  if (apply && custom_cursor_state.hwnd != hwnd)
+  {
+    // A new window: the previous one (if any) is gone or replaced
+    custom_cursor_state.original =
+      reinterpret_cast <HCURSOR> (SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.loaded)));
+    custom_cursor_state.hwnd = hwnd;
+
+    SetCursor (custom_cursor_state.loaded);
+  }
+
+  else if ((! apply) && custom_cursor_state.hwnd != nullptr)
+  {
+    if (IsWindow (custom_cursor_state.hwnd))
+    {
+      SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.original));
+      SetCursor        (custom_cursor_state.original);
+    }
+
+    custom_cursor_state.hwnd     = nullptr;
+    custom_cursor_state.original = nullptr;
+  }
+}
+
 // Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
 using InputUpdate_pfn = uint64_t (__fastcall *)(void*, void*, void*, void*);
       InputUpdate_pfn
@@ -913,6 +1034,8 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
 {
   const uint64_t ret =
     InputUpdate_Original (a, b, c, d);
+
+  UpdateCustomCursor ();
 
   if (cave != nullptr && cave->mouse_bind)
   {
@@ -1225,6 +1348,32 @@ ApplySettings (void)
   if (has_mmbrun)
     WriteByte (site_mmbrun.addr, settings.no_mmb_autorun ? 0xEB : 0x74);
 
+  if (has_cursor)
+  {
+    static constexpr uint8_t nop8 [8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const uint8_t* code = settings.center_cursor ? nop8 : cursor_orig [i];
+
+      if (memcmp (cursor_store [i], code, 8) != 0)
+        WriteCode (cursor_store [i], code, 8);
+
+      // Restored to the middle of the window (the game recomputes these once the stores run again)
+      if (settings.center_cursor)
+        *cursor_frac [i] = 0.5f;
+    }
+  }
+
+  if (has_lockpos)
+  {
+    const int32_t disp =
+      settings.fix_lock_cursor ? lockpos_fixed_disp : lockpos_orig_disp;
+
+    if (memcmp (site_lockpos.addr + 2, &disp, sizeof (disp)) != 0)
+      WriteCode (site_lockpos.addr + 2, &disp, sizeof (disp));
+  }
+
   if (has_mouse)
   {
     const bool enable = settings.mouse_bindable;
@@ -1302,6 +1451,19 @@ LoadSettings (void)
   settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
   settings.ini.no_mmb_camera_reset = Bool  (L"DisableMiddleMouseCameraReset", L"Disable Middle Mouse Reset Camera", settings.no_mmb_camera_reset);
   settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
+  settings.ini.center_cursor       = Bool  (L"CenterMenuCursor",              L"Center the Cursor in Menus",        settings.center_cursor);
+  settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
+  settings.ini.custom_cursor       = Bool  (L"CustomCursor",                 L"Use a Custom Mouse Cursor",         settings.custom_cursor);
+
+  settings.ini.cursor_file =
+    dynamic_cast <sk::ParameterStringW *> (far_factory->create_parameter <std::wstring> (L"Custom Mouse Cursor File"));
+
+  settings.ini.cursor_file->register_to_ini (far_prefs, NIER_INPUT_SECTION, L"CustomCursorFile");
+
+  if (! static_cast <sk::iParameter *> (settings.ini.cursor_file)->load ())
+    settings.ini.cursor_file->store (settings.cursor_file);
+
+  settings.cursor_file = settings.ini.cursor_file->get_value ();
   settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
   settings.ini.mouse_sensitivity   = Float (L"MouseSensitivity",        L"Mouse Camera Sensitivity",   settings.mouse_sensitivity);
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
@@ -1337,7 +1499,24 @@ SK_FAR_Input_Init (void)
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
   const bool found_mmbrun  = FindSite (site_mmbrun);
-  const bool found_input   = FindSite (site_input);
+  const bool found_cursor  = FindSite (site_cursor);
+
+  if (found_cursor)
+  {
+    cursor_store [0] = site_cursor.addr + 0x0B;
+    cursor_store [1] = site_cursor.addr + 0x34;
+
+    for (int i = 0; i < 2; ++i)
+    {
+      memcpy (cursor_orig [i], cursor_store [i], 8);
+      cursor_frac [i] = reinterpret_cast <float *> (DecodeRipTarget (cursor_store [i], 4, 8));
+    }
+
+    has_cursor = true;
+  }
+
+  const bool found_lockpos = FindSite (site_lockpos);
+  const bool found_input  = FindSite (site_input);
   const bool found_keytbl  = FindSite (site_keytbl);
   const bool found_keyupd  = FindSite (site_keyupd);
   const bool found_msgfind = FindSite (site_msgfind);
@@ -1433,6 +1612,25 @@ SK_FAR_Input_Init (void)
         has_camera = true;
       }
 
+      // call qword ptr [rip+disp] -> call through the cave's GetClientRect pointer
+      if (found_lockpos && site_lockpos.addr [0] == 0xFF && site_lockpos.addr [1] == 0x15)
+      {
+        cave->client_rect_fn =
+          reinterpret_cast <void *> (
+            GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetClientRect")
+          );
+
+        const intptr_t disp =
+          reinterpret_cast <uint8_t *> (&cave->client_rect_fn) - (site_lockpos.addr + 6);
+
+        if (cave->client_rect_fn != nullptr && disp == static_cast <int32_t> (disp))
+        {
+          memcpy (&lockpos_orig_disp, site_lockpos.addr + 2, sizeof (int32_t));
+          lockpos_fixed_disp = static_cast <int32_t> (disp);
+          has_lockpos        = true;
+        }
+      }
+
       if ( found_keytbl && found_keyupd && found_msgfind &&
            mouse_icon != nullptr && (! icon_sites.empty ()) && icon_sites.size () <= 8 )
       {
@@ -1509,9 +1707,9 @@ SK_FAR_Input_Init (void)
 
   SK_LOGi0 ( L"Dodge: %d, Self-Destruct: %d, Taunt Key: %d, "
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
-             L"Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
+             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
                has_dodge, has_suicide, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
-               has_camera, sse41, has_mouse );
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse );
 
   ApplySettings ();
 }
@@ -1651,6 +1849,76 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
                         "Auto-Run in the game's settings (R by default) still does." );
   Unavailable (has_mmbrun);
+
+  ImGui::BeginDisabled (! has_cursor);
+  if (ImGui::Checkbox ("Center the Mouse Cursor in Menus", &settings.center_cursor))
+  {
+    changed = true;
+    settings.ini.center_cursor->store (settings.center_cursor);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
+                        "in the middle of the game window instead of the top-left corner." );
+  Unavailable (has_cursor);
+
+  ImGui::BeginDisabled (! has_lockpos);
+  if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
+  {
+    changed = true;
+    settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+                        "window (shown for a moment in its bottom-right corner) instead of to its middle." );
+  Unavailable (has_lockpos);
+
+  // Needs the per-frame input update hook (installed with the mouse button support)
+  ImGui::BeginDisabled (! has_mouse);
+  if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
+  {
+    changed = true;
+    settings.ini.custom_cursor->store (settings.custom_cursor);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+                        "shows the cursor.  Only this game's window is affected." );
+  Unavailable (has_mouse);
+
+  if (settings.custom_cursor && has_mouse)
+  {
+    ImGui::TreePush ("");
+
+    static char file [MAX_PATH * 3] = { };
+    static bool init                = false;
+
+    if (! init)
+    {
+      strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
+      init = true;
+    }
+
+    if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+    {
+      changed = true;
+      settings.cursor_file = SK_UTF8ToWideChar (file);
+      settings.ini.cursor_file->store (settings.cursor_file);
+    }
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+                          "folder.  Press Enter to load it." );
+
+    if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+    {
+      ImGui::SameLine     ();
+      ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+    }
+
+    ImGui::TreePop ();
+  }
 
   ImGui::BeginDisabled (! has_mouse);
   if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
