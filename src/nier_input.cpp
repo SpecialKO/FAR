@@ -29,6 +29,7 @@
 //  * Rebindable Self-Destruct key (normally L3 + R3 on gamepads only)
 //  * Rebindable Taunt key (A2), and optionally no Hold-Light-Attack taunt
 //  * Optionally no Pod fire from Left + Right mouse button
+//  * Optionally no Reset Camera or auto-run from the middle mouse button
 //  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
 //      artifacts on fast flicks) with a sensitivity slider
 //  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
@@ -176,6 +177,13 @@ patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 9
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
 patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
+// Reset Camera's input getters check the middle mouse button before the action's
+//   keyboard binding and the gamepad:  if (mouse active) { if (middle) return 1; }
+patch_site_s site_mmb1    { "Middle mouse (pressed)",    "48 83 EC 28 83 B9 24 07 00 00 00 74 0D 48 8B 81 C0 01 00 00 83 78 3C 00 75 37", 11 };
+patch_site_s site_mmb2    { "Middle mouse (held)",       "48 83 EC 28 83 B9 24 07 00 00 00 0F 57 C0 74 0D 48 8B 81 C0 01 00 00 0F 2F 40 48 72 37", 14 };
+// The player input update toggles auto-run while the middle mouse button is held:
+//   if (mouse.middle_held) autorun = ! autorun;   (starts only while moving)
+patch_site_s site_mmbrun  { "Middle mouse (auto-run)",   "48 8B 83 C0 01 00 00 44 0F 28 44 24 20 39 68 40 74 11 39 AB 78 06 00 00", 16 };
 patch_site_s site_input   { "Player input update",       "48 89 5C 24 20 56 48 83 EC 50 0F 29 74 24 40 48 8B D9 48 8B 09 0F 28 F2 0F 29 7C 24 30 0F 28 FB 48 8B F2", 0 };
 
 // Mouse buttons in the game's own key bindings menu
@@ -195,6 +203,8 @@ struct settings_s
   bool  no_double_tap_dodge = true;
   bool  no_hold_taunt       = true;
   bool  no_mouse_pod_fire   = true;
+  bool  no_mmb_camera_reset = true;
+  bool  no_mmb_autorun      = true;
   bool  camera_fix          = true;
   bool  mouse_bindable      = true;
   float mouse_sensitivity   = 1.0f;
@@ -207,6 +217,8 @@ struct settings_s
     sk::ParameterBool*    no_double_tap_dodge = nullptr;
     sk::ParameterBool*    no_hold_taunt       = nullptr;
     sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
+    sk::ParameterBool*    no_mmb_camera_reset = nullptr;
+    sk::ParameterBool*    no_mmb_autorun      = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
     sk::ParameterBool*    mouse_bindable      = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
@@ -226,6 +238,8 @@ bool has_dodge   = false,
      has_camera  = false,
      has_pod     = false,
      has_taunt   = false,
+     has_mmb     = false, // Middle mouse button Reset Camera
+     has_mmbrun  = false, // Middle mouse button auto-run
      has_input   = false,
      has_mouse   = false; // Mouse 3/4/5 in the game's key bindings
 
@@ -1202,6 +1216,15 @@ ApplySettings (void)
   if (has_taunt)
     WriteByte (site_taunt.addr, settings.no_hold_taunt ? 0xEB : 0x77);
 
+  if (has_mmb)
+  {
+    WriteByte (site_mmb1.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+    WriteByte (site_mmb2.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+  }
+
+  if (has_mmbrun)
+    WriteByte (site_mmbrun.addr, settings.no_mmb_autorun ? 0xEB : 0x74);
+
   if (has_mouse)
   {
     const bool enable = settings.mouse_bindable;
@@ -1277,6 +1300,8 @@ LoadSettings (void)
   settings.ini.no_double_tap_dodge = Bool  (L"DisableDoubleTapDodge",   L"Disable Double-Tap Dodge",   settings.no_double_tap_dodge);
   settings.ini.no_hold_taunt       = Bool  (L"DisableHoldTaunt",        L"Disable Hold-to-Taunt",      settings.no_hold_taunt);
   settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
+  settings.ini.no_mmb_camera_reset = Bool  (L"DisableMiddleMouseCameraReset", L"Disable Middle Mouse Reset Camera", settings.no_mmb_camera_reset);
+  settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
   settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
   settings.ini.mouse_sensitivity   = Float (L"MouseSensitivity",        L"Mouse Camera Sensitivity",   settings.mouse_sensitivity);
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
@@ -1310,6 +1335,8 @@ SK_FAR_Input_Init (void)
   const bool found_camera  = FindSite (site_camera);
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
+  const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
+  const bool found_mmbrun  = FindSite (site_mmbrun);
   const bool found_input   = FindSite (site_input);
   const bool found_keytbl  = FindSite (site_keytbl);
   const bool found_keyupd  = FindSite (site_keyupd);
@@ -1477,10 +1504,14 @@ SK_FAR_Input_Init (void)
 
   has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
+  has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
+  has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
 
   SK_LOGi0 ( L"Dodge: %d, Self-Destruct: %d, Taunt Key: %d, "
-             L"Hold-Taunt: %d, Pod Fire: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
-               has_dodge, has_suicide, has_input, has_taunt, has_pod, has_camera, sse41, has_mouse );
+             L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
+             L"Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
+               has_dodge, has_suicide, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
+               has_camera, sse41, has_mouse );
 
   ApplySettings ();
 }
@@ -1595,6 +1626,31 @@ SK_FAR_Input_ControlPanel (void)
   if (ImGui::IsItemHovered ())
     ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
   Unavailable (has_pod);
+
+  ImGui::BeginDisabled (! has_mmb);
+  if (ImGui::Checkbox ("Disable Middle Mouse Reset Camera", &settings.no_mmb_camera_reset))
+  {
+    changed = true;
+    settings.ini.no_mmb_camera_reset->store (settings.no_mmb_camera_reset);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
+                        "in the game's settings (End by default) still does.\n\n"
+                        "Frees Mouse 3 for other actions in the game's key bindings." );
+  Unavailable (has_mmb);
+
+  ImGui::BeginDisabled (! has_mmbrun);
+  if (ImGui::Checkbox ("Disable Middle Mouse Auto-Run", &settings.no_mmb_autorun))
+  {
+    changed = true;
+    settings.ini.no_mmb_autorun->store (settings.no_mmb_autorun);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
+                        "Auto-Run in the game's settings (R by default) still does." );
+  Unavailable (has_mmbrun);
 
   ImGui::BeginDisabled (! has_mouse);
   if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
