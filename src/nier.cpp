@@ -34,6 +34,7 @@
 #include <SpecialK/plugin/nier.h>
 #include <SpecialK/render/dxgi/dxgi_hdr.h>
 #include <SpecialK/render/d3d11/d3d11_core.h>
+#include <SpecialK/render/d3d11/d3d11_state_tracker.h>
 
 
 
@@ -464,6 +465,12 @@ sk::ParameterBool*    far_msaa_shadows              = nullptr;
 // With MSAA, the game computes its sun shadows once per pixel, which leaves bright
 //   and dark dots along the edges of objects; FAR can compute them per sample.
 bool                  __FAR_MSAAShadows             = true;
+
+sk::ParameterInt*     far_shaft_steps               = nullptr;
+
+// The sun shafts are ray marched through the shadow cascades in only 4 to 12 steps
+//   each, which leaves them blocky; FAR can multiply the steps (1, 2, 4 or 8).
+int                   __FAR_ShaftSteps              = 4;
 
 
 static D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
@@ -1991,6 +1998,8 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
+static bool SK_FAR_DrawShaftShadowMin (ID3D11DeviceContext*, UINT, UINT, INT);
+
 __declspec (noinline)
 void
 WINAPI
@@ -2008,6 +2017,12 @@ SK_FAR_DrawIndexed (
   else if (IndexCount == 54 && __FAR_SmoothUIGrid)
   {
     if (SK_FAR_DrawSmoothUIGrid (This, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+  }
+
+  else if (IndexCount == 24 && __FAR_ShadowScaleUsed > 1 && (! game_state.isSteam ()))
+  {
+    if (SK_FAR_DrawShaftShadowMin (This, IndexCount, StartIndexLocation, BaseVertexLocation))
       return;
   }
 
@@ -2863,6 +2878,285 @@ SK_FAR_DrawMSAAShadowMask ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
+// Sun shafts (2021 release): one full-screen pass ray marches from the camera through each
+//   of the four shadow cascades, in Near_Far_Stepnum [c].z steps (4 to 12), offset per pixel
+//     by a 4x4 dither pattern, and adds up the light of every lit step. So few steps leave
+//       the shafts blocky. FAR draws it with its own copy of the game's shader (identical
+//         output with SHAFT_STEPS 1) that takes SHAFT_STEPS times the steps, and divides the
+//           light of each by as much, so the brightness stays the same.
+//
+//  The ray march tests a 1024x1024 copy of the shadow atlas, with the closest depth of
+//    each 2x2 texels of the game's 2048x2048 atlas. With a larger atlas (ShadowScale),
+//      the game's shader still reads 2x2 texels, which then covers only the top left of
+//        the atlas, and the shafts are tested against the wrong shadows (they appear in
+//          the wrong places, e.g. through walls instead of through the windows). FAR draws
+//            that copy with a shader that takes the closest depth of all texels under each.
+static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
+static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
+
+struct far_sun_shafts_s {
+  SK_ComPtr <ID3D11PixelShader> ps     [4]; // 1x, 2x, 4x, 8x steps; only 2x - 8x are used
+  bool                          failed [4] = { };
+
+  SK_ComPtr <ID3D11PixelShader> min_ps;     // the shadow atlas copy
+  bool                          min_failed = false;
+} static far_sun_shafts;
+
+// The CRC32C Special K gave the shader bound to the pixel shader stage, 0 if none
+static uint32_t
+SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader>& pPS)
+{
+  pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+  uint32_t crc  = 0;
+  UINT     size = sizeof (crc);
+
+  if ( pPS.p == nullptr ||
+       FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
+       size != sizeof (crc) )
+    return 0;
+
+  return crc;
+}
+
+static ID3D11PixelShader*
+SK_FAR_GetShaftShadowMinShader (ID3D11Device* pDev)
+{
+  auto& state = far_sun_shafts;
+
+  if (state.min_ps.p != nullptr || state.min_failed)
+    return state.min_ps.p;
+
+  state.min_failed = true;
+
+  static constexpr char hlsl [] =
+    "cbuffer HPixel_Buffer : register (b12) { float4 g_TargetUvParam; }                      \n"
+    "Texture2D g_TexShadow : register (t6);                                                  \n"
+    "                                                                                        \n"
+    "float main (float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target                \n"
+    "{                                                                                       \n"
+    "  uint w, h;                                                                            \n"
+    "  g_TexShadow.GetDimensions (w, h);                                                     \n"
+    "                                                                                        \n"
+    "  const uint2 block = max (uint2 (w, h) / (uint2)g_TargetUvParam.zw, 1);                \n"
+    "  const int2  base  = (int2)floor (uv * g_TargetUvParam.zw) * block;                    \n"
+    "                                                                                        \n"
+    "  float closest = g_TexShadow.Load (int3 (base, 0)).x;                                  \n"
+    "                                                                                        \n"
+    "  [loop] for (uint y = 0; y < block.y; ++y)                                             \n"
+    "  [loop] for (uint x = 0; x < block.x; ++x)                                             \n"
+    "    closest = min (closest, g_TexShadow.Load (int3 (base + int2 (x, y), 0)).x);         \n"
+    "                                                                                        \n"
+    "  return closest;                                                                       \n"
+    "}                                                                                       \n";
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SunShaftShadow", nullptr, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the sun shaft shadow shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.min_ps.p)))
+  {
+    SK_LOG0 ( ( L"Could not create the sun shaft shadow shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  state.min_failed = false;
+
+  return state.min_ps.p;
+}
+
+// Called at a 24-index draw; true if it was the sun shafts' shadow atlas copy and drawn here
+static bool
+SK_FAR_DrawShaftShadowMin ( ID3D11DeviceContext *pDevCtx,
+                            UINT                 IndexCount,
+                            UINT                 StartIndexLocation,
+                            INT                  BaseVertexLocation )
+{
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_SUN_SHAFT_SHADOW_PS_CRC)
+    return false;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    SK_FAR_GetShaftShadowMinShader (pDev.p);
+
+  if (pOurPS == nullptr)
+    return false;
+
+  pDevCtx->PSSetShader         (pOurPS, nullptr, 0);
+  _D3D11_DrawIndexed_Original  (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+  pDevCtx->PSSetShader         (pPS.p,  nullptr, 0);
+
+  return true;
+}
+
+static ID3D11PixelShader*
+SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
+{
+  const int idx = (steps >= 8) ? 3 : (steps >= 4) ? 2 : (steps >= 2) ? 1 : 0;
+
+  auto& state = far_sun_shafts;
+
+  if (state.ps [idx].p != nullptr || state.failed [idx])
+    return state.ps [idx].p;
+
+  state.failed [idx] = true;
+
+  static constexpr char hlsl [] =
+    "cbuffer SceneBuffer            : register (b0)  { float4 Scene [16]; }                      \n"
+    "cbuffer CB                     : register (b8)  { float4 Near_Far_Stepnum [4];              \n"
+    "                                                  float4 LightColor       [4];              \n"
+    "                                                  float4 LightDirView_Range15;              \n"
+    "                                                  float4 ScatterParam_Range7; }             \n"
+    "cbuffer ShadowView_Buffer      : register (b10) { float4 ShadowView [23]; }                 \n"
+    "cbuffer HPixel_Buffer          : register (b12) { float4 g_TargetUvParam; }                 \n"
+    "cbuffer CamParam_HPixel_Buffer : register (b13) { float4 g_CameraParam; }                   \n"
+    "                                                                                            \n"
+    "SamplerState g_Z_TexSampler        : register (s6);                                         \n"
+    "SamplerState g_Shadow_TexSampler   : register (s11);                                        \n"
+    "SamplerState g_Particle_TexSampler : register (s12);                                        \n"
+    "Texture2D    g_Z_Tex               : register (t6);                                         \n"
+    "Texture2D    g_Shadow_Tex          : register (t11);                                        \n"
+    "Texture2D    g_Particle_Tex        : register (t12);                                        \n"
+    "                                                                                            \n"
+    "static const float dither [16] = { 0.0,    0.5,    0.125,  0.625,  0.75,   0.25,   0.875,  0.375, \n"
+    "                                   0.1875, 0.6875, 0.0625, 0.5625, 0.9375, 0.4375, 0.8125, 0.3125 };\n"
+    "                                                                                            \n"
+    "// Point at view distance d along the ray: shadow map uv, its depth there, and d            \n"
+    "float4 shadow_pos (uint c, float2 ray, float d)                                             \n"
+    "{                                                                                           \n"
+    "  const float4 view  = float4 (ray * d, -d, 1.0);                                           \n"
+    "  const float4 world = float4 (dot (view, Scene [12]), dot (view, Scene [13]),              \n"
+    "                               dot (view, Scene [14]), 1.0);                                \n"
+    "  const float3 clip  = float3 (dot (world, ShadowView [c * 4 + 7]),                         \n"
+    "                               dot (world, ShadowView [c * 4 + 8]),                         \n"
+    "                               dot (world, ShadowView [c * 4 + 9]));                        \n"
+    "  return float4 (clip.xy * float2 (0.5, -0.5) + 0.5, clip.z, d);                            \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "bool outside (float2 uv) { return any (uv < 0.0) || any (uv > 1.0); }                       \n"
+    "                                                                                            \n"
+    "float particle (float d)                                                                    \n"
+    "{                                                                                           \n"
+    "  return g_Particle_Tex.SampleLevel (g_Particle_TexSampler,                                 \n"
+    "           float2 (d * LightDirView_Range15.w, 0.0), 0).x;                                  \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "float4 main (float4 pos : SV_Position, float2 uv_in : TEXCOORD0) : SV_Target                \n"
+    "{                                                                                           \n"
+    "  const float2 uv    = uv_in - (0.25 / g_TargetUvParam.zw) * Near_Far_Stepnum [0].w;        \n"
+    "  const float  depth = g_Z_Tex.Sample (g_Z_TexSampler, uv).x * g_CameraParam.y              \n"
+    "                                                              + g_CameraParam.x;            \n"
+    "  const uint   count = (uint)LightColor [0].w;                                              \n"
+    "                                                                                            \n"
+    "  const float2 ray = float2 ((uv.x * 2.0 - 1.0) / Scene [4].x,                              \n"
+    "                             (1.0 - uv.y * 2.0) / Scene [5].y);                             \n"
+    "  const int2   px  = (int2)(uv * g_TargetUvParam.zw);                                       \n"
+    "  const float  jit = dither [((px.y & 3) << 2) | (px.x & 3)];                               \n"
+    "                                                                                            \n"
+    "  const float3 dir   = normalize (float3 (ray, -1.0));                                      \n"
+    "  const float  phase = ScatterParam_Range7.x /                                              \n"
+    "    pow (abs (dot (dir, LightDirView_Range15.xyz) * ScatterParam_Range7.z                   \n"
+    "                                                  + ScatterParam_Range7.y), 1.5);           \n"
+    "                                                                                            \n"
+    "  float3 light = 0.0;                                                                       \n"
+    "                                                                                            \n"
+    "  [loop]                                                                                    \n"
+    "  for (uint c = 0; c < count; ++c)                                                          \n"
+    "  {                                                                                         \n"
+    "    const float4 a     = shadow_pos (c, ray, Near_Far_Stepnum [c].x);                       \n"
+    "    const float4 b     = shadow_pos (c, ray, Near_Far_Stepnum [c].y);                       \n"
+    "    const float4 step  = (b - a) / (Near_Far_Stepnum [c].z * SHAFT_STEPS);                  \n"
+    "    const float  limit = min (depth, Near_Far_Stepnum [c].y) - 0.1;                         \n"
+    "    const float2 tile  = float2 (c & 1, c >> 1) * 0.5;                                      \n"
+    "                                                                                            \n"
+    "    float4 p   = a + jit * step;                                                            \n"
+    "    float  sum = 0.0;                                                                       \n"
+    "                                                                                            \n"
+    "    if (p.w < limit)                                                                        \n"
+    "    {                                                                                       \n"
+    "      // Shadowed steps add nothing; past the edge of the cascade, all are lit              \n"
+    "      [loop]                                                                                \n"
+    "      while (p.w < limit && ! outside (p.xy))                                               \n"
+    "      {                                                                                     \n"
+    "        if (p.z < g_Shadow_Tex.SampleLevel (g_Shadow_TexSampler, p.xy * 0.5 + tile, 0).x)   \n"
+    "          sum += particle (p.w);                                                            \n"
+    "        p += step;                                                                          \n"
+    "      }                                                                                     \n"
+    "                                                                                            \n"
+    "      [loop]                                                                                \n"
+    "      for (float d = p.w; d < limit; d += step.w)                                           \n"
+    "        sum += particle (d);                                                                \n"
+    "    }                                                                                       \n"
+    "                                                                                            \n"
+    "    light += sum * phase * LightColor [c].xyz / SHAFT_STEPS;                                \n"
+    "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  return float4 (light, 0.0);                                                               \n"
+    "}                                                                                           \n";
+
+  const char* const        scale [4] = { "1", "2", "4", "8" };
+  const D3D_SHADER_MACRO defines [2] = { { "SHAFT_STEPS", scale [idx] }, { nullptr, nullptr } };
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SunShafts", defines, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the sun shaft shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps [idx].p)))
+  {
+    SK_LOG0 ( ( L"Could not create the sun shaft shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  state.failed [idx] = false;
+
+  return state.ps [idx].p;
+}
+
+// Called at a full-screen draw; true if it was the sun shafts and drawn here
+static bool
+SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
+                       UINT                 VertexCount,
+                       UINT                 StartVertexLocation )
+{
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_SUN_SHAFT_PS_CRC)
+    return false;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    SK_FAR_GetSunShaftShader (pDev.p, __FAR_ShaftSteps);
+
+  if (pOurPS == nullptr)
+    return false;
+
+  pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
+  _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
+  pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
+
+  return true;
+}
+
 __declspec (noinline)
 void
 WINAPI
@@ -2875,6 +3169,12 @@ SK_FAR_Draw (
 
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
+
+  if ((! cull) && __FAR_ShaftSteps > 1 && (! game_state.isSteam ()))
+  {
+    if (SK_FAR_DrawSunShafts (This, VertexCount, StartVertexLocation))
+      return;
+  }
 
   if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.isSteam ()))
   {
@@ -3410,6 +3710,29 @@ SK_FAR_InitPlugin (void)
     __FAR_MSAAShadows = far_msaa_shadows->get_value ();
 
 
+    far_shaft_steps =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Sun Shaft Ray March Step Multiplier"));
+
+    far_shaft_steps->register_to_ini ( far_prefs,
+                                         L"FAR.Lighting",
+                                           L"SunShaftSteps" );
+
+    if (! static_cast <sk::iParameter *> (far_shaft_steps)->load ())
+    {
+      far_shaft_steps->store (4);
+    }
+
+    __FAR_ShaftSteps = far_shaft_steps->get_value ();
+
+    if ( __FAR_ShaftSteps != 1 && __FAR_ShaftSteps != 2 &&
+         __FAR_ShaftSteps != 4 && __FAR_ShaftSteps != 8 )
+    {
+      __FAR_ShaftSteps = 4;
+      far_shaft_steps->store (__FAR_ShaftSteps);
+    }
+
+
     far_ao_width =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Width of AO Post-Process"));
@@ -3753,6 +4076,30 @@ SK_FAR_PlugInCfg (void)
                                "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
                                "Off: the shadows keep the game's softness, only smoother.");
         }
+      }
+
+      // Only the 2021 release has been looked at
+      if (! game_state.isSteam ())
+      {
+        int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
+                          (__FAR_ShaftSteps >= 2) ? 1 : 0;
+
+        if ( ImGui::Combo ( "Sun Shaft Quality", &shaft_steps, "Game Default\0"
+                                                               "2x Steps\0"
+                                                               "4x Steps\0"
+                                                               "8x Steps\0\0", 4 ) )
+        {
+          changed = true;
+
+          __FAR_ShaftSteps = 1 << shaft_steps;
+
+          far_shaft_steps->store (__FAR_ShaftSteps);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("The game ray marches its sun shafts in only 4 to 12 steps per shadow cascade,\n"
+                             "which makes them blocky. More steps give smoother, more detailed shafts at\n"
+                             "some GPU cost; the brightness stays the same.");
       }
 
       int quality = 0;
