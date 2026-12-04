@@ -216,6 +216,10 @@ struct far_game_state_s
 
   void initForSteam2021 (void);
 
+  // Steam 2021+: the game state addresses. Searched for at the first frame, not at startup,
+  //   where every millisecond delays hooking DXGI (see SK_FAR_PresentFirstFrame).
+  void findAddresses2021 (void);
+
   bool isSteam     (void) const { return bSteam;     }
   bool isSteam2021 (void) const { return bSteam2021; }
   bool isMicrosoft (void) const { return
@@ -1323,6 +1327,9 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
   if (0 == InterlockedCompareExchange (&__FAR_init, 1, 0))
   {
+    if (game_state.isSteam2021 ())
+        game_state.findAddresses2021 ();
+
     game_state.enforce_cap = (! far_uncap_fps->get_value ());
 
     bool busy_wait = true;// far_limiter_busy->get_value ();
@@ -2930,19 +2937,126 @@ extern SK_LazyGlobal <
 
 d3d11_shader_tracking_s::cbuffer_override_s* SK_FAR_CB_Override;
 
+// Byte patterns in the game's executable code.
+//
+//  This does not use SK_ScanAlignedEx (...), it is much too slow: it tests the whole
+//    image a byte at a time. The plug-in is initialized before DXGI is hooked, and the
+//      game would finish creating its SwapChain before that.
+struct SK_FAR_CodeScan
+{
+  // Adjacent regions are merged, a pattern may cross them.
+  std::vector <std::pair <const uint8_t*, const uint8_t*>> code;
+
+  SK_FAR_CodeScan (void)
+  {
+    const auto* const pImage    = reinterpret_cast <const uint8_t *> (SK_Debug_GetImageBaseAddr ());
+    const auto* const pNtHdr    = reinterpret_cast <const IMAGE_NT_HEADERS *> (
+      pImage + reinterpret_cast <const IMAGE_DOS_HEADER *> (pImage)->e_lfanew );
+    const auto* const pImageEnd = pImage + pNtHdr->OptionalHeader.SizeOfImage;
+
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    for ( const uint8_t* it = pImage ; it < pImageEnd && VirtualQuery (it, &mbi, sizeof (mbi)) ; )
+    {
+      const uint8_t* next =
+        std::min (static_cast <const uint8_t *> (mbi.BaseAddress) + mbi.RegionSize, pImageEnd);
+
+      if ( mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
+           (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) )
+      {
+        if ((! code.empty ()) && code.back ().second == it)
+                                 code.back ().second  = next;
+        else
+          code.emplace_back (it, next);
+      }
+
+      it = next;
+    }
+  }
+
+  // A match of a pattern (-1 bytes are wildcards) that begins at a multiple of align:
+  //   the first one, or with unique set the only one (nullptr if there are more).
+  uint8_t* find (const std::vector <int>& pattern, uintptr_t align = 1, bool unique = false) const
+  {
+    const uint8_t* match = nullptr;
+    const int*     bytes = pattern.data ();
+    const size_t   len   = pattern.size ();
+
+    // No pattern begins with a wildcard, but some end with one
+    size_t tail = len - 1;
+
+    while (bytes [tail] < 0)
+                --tail;
+
+    const auto first_byte = static_cast <uint8_t> (bytes [   0]);
+    const auto  tail_byte = static_cast <uint8_t> (bytes [tail]);
+
+    for (const auto& [begin, end] : code)
+    {
+      if (static_cast <size_t> (end - begin) < len)
+        continue;
+
+      for (const uint8_t *it = begin, *last = end - len ; it <= last ; ++it)
+      {
+        // Both at once, the first byte alone is too common to predict
+        if ((it [0] ^ first_byte) | (it [tail] ^ tail_byte))
+          continue;
+
+        if (reinterpret_cast <uintptr_t> (it) % align != 0)
+          continue;
+
+        size_t idx = 1;
+
+        while (idx < len && (bytes [idx] < 0 || bytes [idx] == it [idx]))
+             ++idx;
+
+        if (idx < len)
+          continue;
+
+        if (! unique)
+          return const_cast <uint8_t *> (it);
+
+        if (match != nullptr)
+          return nullptr;
+
+        match = it;
+      }
+    }
+
+    return const_cast <uint8_t *> (match);
+  }
+};
+
+static double
+SK_FAR_MillisecondsSince (const LARGE_INTEGER& start)
+{
+  LARGE_INTEGER now, freq;
+
+  QueryPerformanceCounter   (&now);
+  QueryPerformanceFrequency (&freq);
+
+  return 1000.0 * static_cast <double> (now.QuadPart - start.QuadPart) /
+                  static_cast <double> (freq.QuadPart);
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
-  uint8_t tstep0      [] = { 0x73, 0x1C, 0xC7, 0x05, 0x00, 0x00 };
-  uint8_t tstep0_mask [] = { 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00 };
+  LARGE_INTEGER start;
+  QueryPerformanceCounter (&start);
 
-  pmin_tstep = static_cast <uint8_t *> (SK_ScanAligned ( tstep0, sizeof tstep0, tstep0_mask, 4 ));
+  // jae +1Ch | mov [...] in the original Steam release
+  pmin_tstep =
+    SK_FAR_CodeScan { }.find ({ 0x73, 0x1C, 0xC7, 0x05 }, 4);
   pmax_tstep = pmin_tstep + 0x2c;
 
   if (pmin_tstep != nullptr)
                                             game_state.initForSteam     ();
   else if (SK_Steam_GetAppID_NoAPI () == 0) game_state.initForMicrosoft ();
   else                                      game_state.initForSteam2021 ();
+
+  dll_log->Log ( L"[ FARState ]  Release identified in %.1f ms",
+                   SK_FAR_MillisecondsSince (start) );
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
 
@@ -4127,82 +4241,20 @@ void far_game_state_s::initForSteam2021 (void)
     reinterpret_cast <uintptr_t> (
       SK_Debug_GetImageBaseAddr ()
     );
+}
 
-  // The game's code; adjacent regions are merged, a pattern may cross them.
-  std::vector <std::pair <const uint8_t*, const uint8_t*>> code;
+void far_game_state_s::findAddresses2021 (void)
+{
+  LARGE_INTEGER start;
+  QueryPerformanceCounter (&start);
 
-  const auto* const pImage    = reinterpret_cast <const uint8_t *> (uiBaseAddr);
-  const auto* const pNtHdr    = reinterpret_cast <const IMAGE_NT_HEADERS *> (
-    pImage + reinterpret_cast <const IMAGE_DOS_HEADER *> (pImage)->e_lfanew );
-  const auto* const pImageEnd = pImage + pNtHdr->OptionalHeader.SizeOfImage;
-
-  MEMORY_BASIC_INFORMATION mbi = { };
-
-  for ( const uint8_t* it = pImage ; it < pImageEnd && VirtualQuery (it, &mbi, sizeof (mbi)) ; )
-  {
-    const uint8_t* next =
-      std::min (static_cast <const uint8_t *> (mbi.BaseAddress) + mbi.RegionSize, pImageEnd);
-
-    if ( mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
-         (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) )
-    {
-      if ((! code.empty ()) && code.back ().second == it)
-                               code.back ().second  = next;
-      else
-        code.emplace_back (it, next);
-    }
-
-    it = next;
-  }
+  const SK_FAR_CodeScan scan;
 
   // The only match of a pattern (-1 bytes are wildcards) in the game's code,
   //   nullptr if there is none or more than one.
-  //
-  //  This does not use SK_ScanAlignedEx (...), because it is much too slow to call
-  //    this often: until the plug-in is initialized, DXGI is not hooked, and the
-  //      game would finish creating its SwapChain before that.
   auto findUnique = [&] (const std::vector <int>& pattern) -> uint8_t*
   {
-    const uint8_t* match = nullptr;
-    const int*     bytes = pattern.data ();
-    const size_t   len   = pattern.size ();
-
-    // No pattern begins with a wildcard, but some end with one
-    size_t tail = len - 1;
-
-    while (bytes [tail] < 0)
-                --tail;
-
-    const auto first_byte = static_cast <uint8_t> (bytes [   0]);
-    const auto  tail_byte = static_cast <uint8_t> (bytes [tail]);
-
-    for (const auto& [begin, end] : code)
-    {
-      if (static_cast <size_t> (end - begin) < len)
-        continue;
-
-      for (const uint8_t *it = begin, *last = end - len ; it <= last ; ++it)
-      {
-        // Both at once, the first byte alone is too common to predict
-        if ((it [0] ^ first_byte) | (it [tail] ^ tail_byte))
-          continue;
-
-        size_t idx = 1;
-
-        while (idx < len && (bytes [idx] < 0 || bytes [idx] == it [idx]))
-             ++idx;
-
-        if (idx < len)
-          continue;
-
-        if (match != nullptr)
-          return nullptr;
-
-        match = it;
-      }
-    }
-
-    return const_cast <uint8_t *> (match);
+    return scan.find (pattern, 1, true);
   };
 
   // Data referenced by an instruction: RIP-relative displacement at disp_offset,
@@ -4348,6 +4400,8 @@ void far_game_state_s::initForSteam2021 (void)
     return ptr != nullptr ? reinterpret_cast <uintptr_t> (ptr) - uiBaseAddr : 0;
   };
 
+  dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
+                   SK_FAR_MillisecondsSince (start) );
   dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX",
                    rva (pFrameStepMin), rva (pShadowBlurDiv) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
