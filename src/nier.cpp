@@ -431,6 +431,12 @@ sk::ParameterBool*    far_ao_fullres                = nullptr;
 //   makes the AO shimmer on fine detail; FAR can redo it at full resolution.
 bool                  __FAR_FullResAO               = true;
 
+sk::ParameterBool*    far_msaa_shadows              = nullptr;
+
+// With MSAA, the game computes its sun shadows once per pixel, which leaves bright
+//   and dark dots along the edges of objects; FAR can compute them per sample.
+bool                  __FAR_MSAAShadows             = true;
+
 
 static D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
 static D3D11Dev_CreateShaderResourceView_pfn _D3D11Dev_CreateShaderResourceView_Original  = nullptr;
@@ -2046,6 +2052,587 @@ SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
+// Sun shadows with MSAA
+//
+//  The game draws its sun shadow mask (how lit each pixel is) with one full-screen
+//    quad into a multisampled R8G8B8A8 target. The quad reads depth that was resolved
+//      by averaging, so it computes one value per pixel, which then lights the samples
+//        of an object's edge and of whatever is behind it alike, from a depth between
+//          both. Wherever one of them is lit and the other is in shadow, the edge gets
+//            bright and dark dots.
+//
+//  FAR draws the quad once with sample 0's depth for all samples, then again for
+//    each other sample at edges only (pixels whose samples are at different depths),
+//      each time with that sample's depth and writing only that sample (blend sample
+//        mask). The sample depths are copied out of the multisampled depth the game
+//          resolved. The game then resolves the mask as before.
+//
+//  The quad is only drawn where the game's stencil test passes, and increments the
+//    stencil there. Edges are marked in bit 7 of a copy of the game's depth-stencil
+//      buffer, made before the quad and only where the game's test passes, and the
+//        quads for the other samples test that copy, so the game's stencil is only
+//          changed by the first quad, as before.
+//
+//  If the game's quad tested depth, every sample is drawn at every pixel instead
+//    (much slower).
+//
+struct far_msaa_shadow_s {
+  // The game's resolves of multisampled R32_FLOAT depth: destination -> source
+  struct resolve_s {
+    SK_ComPtr <ID3D11Resource>         dst;
+    SK_ComPtr <ID3D11Resource>         src;
+  } resolves [4];
+  int next_resolve = 0;
+
+  SK_ComPtr <ID3D11Texture2D>          msaa_depth;  // source of the depth the mask reads
+  SK_ComPtr <ID3D11ShaderResourceView> msaa_srv;
+  SK_ComPtr <ID3D11Texture2D>          sample_tex;  // one sample of it
+  SK_ComPtr <ID3D11RenderTargetView>   sample_rtv;
+  SK_ComPtr <ID3D11ShaderResourceView> sample_srv;
+  SK_ComPtr <ID3D11Resource>           game_ds;     // the game's depth-stencil buffer
+  SK_ComPtr <ID3D11Texture2D>          edge_tex;    // copy of it, bit 7 of stencil: edges
+  SK_ComPtr <ID3D11DepthStencilView>   edge_dsv;
+  UINT                                 samples = 0;
+  UINT                                 width   = 0;
+  UINT                                 height  = 0;
+
+  SK_ComPtr <ID3D11VertexShader>       vs;
+  SK_ComPtr <ID3D11PixelShader>        copy_ps;     // one sample's depth
+  SK_ComPtr <ID3D11PixelShader>        edge_ps;     // discards all but edges
+  SK_ComPtr <ID3D11Buffer>             cb;          // sample index
+  SK_ComPtr <ID3D11DepthStencilState>  edge_test;   // bit 7 of stencil set
+  SK_ComPtr <ID3D11DepthStencilState>  game_dss;    // the game's state for the quad,
+  SK_ComPtr <ID3D11DepthStencilState>  edge_mark;   //   and that test setting bit 7
+
+  bool resources_failed = false;
+  bool logged_fallback  = false;
+} static far_msaa_shadow;
+
+// Slots for FAR's shaders, far above anything the game uses; saved and restored
+static constexpr UINT FAR_MSAA_SHADOW_SRV_SLOT = 120;
+static constexpr UINT FAR_MSAA_SHADOW_CB_SLOT  = 13;
+
+static D3D11_ResolveSubresource_pfn _D3D11_ResolveSubresource_Original = nullptr;
+
+__declspec (noinline)
+void
+WINAPI
+SK_FAR_ResolveSubresource (
+  _In_ ID3D11DeviceContext *This,
+  _In_ ID3D11Resource      *pDstResource,
+  _In_ UINT                 DstSubresource,
+  _In_ ID3D11Resource      *pSrcResource,
+  _In_ UINT                 SrcSubresource,
+  _In_ DXGI_FORMAT          Format )
+{
+  if ( Format == DXGI_FORMAT_R32_FLOAT && DstSubresource == 0 && SrcSubresource == 0 &&
+       pDstResource != nullptr && pSrcResource != nullptr )
+  {
+    auto& state = far_msaa_shadow;
+
+    bool known = false;
+
+    for ( auto& resolve : state.resolves )
+    {
+      if (resolve.dst.p == pDstResource)
+      {
+        if (resolve.src.p != pSrcResource)
+            resolve.src = pSrcResource;
+
+        known = true;
+        break;
+      }
+    }
+
+    if (! known)
+    {
+      auto& resolve = state.resolves [state.next_resolve];
+      state.next_resolve = (state.next_resolve + 1) % _countof (state.resolves);
+
+      resolve.dst = pDstResource;
+      resolve.src = pSrcResource;
+    }
+  }
+
+  _D3D11_ResolveSubresource_Original ( This, pDstResource, DstSubresource,
+                                             pSrcResource, SrcSubresource, Format );
+}
+
+static bool
+SK_FAR_CreateMSAAShadowShaders (ID3D11Device* pDev)
+{
+  auto& state = far_msaa_shadow;
+
+  if (state.edge_test.p != nullptr)
+    return true;
+
+  if (state.resources_failed)
+    return false;
+
+  state.resources_failed = true;
+
+  static constexpr char hlsl [] =
+    "Texture2DMS <float> depth : register (t120);                                 \n"
+    "cbuffer sample_cb         : register (b13) { uint sample_index; uint3 pad; }; \n"
+    "                                                                              \n"
+    "float4 vs (uint id : SV_VertexID) : SV_Position                               \n"
+    "{                                                                             \n"
+    "  float2 uv = float2 ((id << 1) & 2, id & 2);                                 \n"
+    "  return float4 (uv * float2 (2, -2) + float2 (-1, 1), 0, 1);                 \n"
+    "}                                                                             \n"
+    "                                                                              \n"
+    "float copy_ps (float4 pos : SV_Position) : SV_Target                          \n"
+    "{                                                                             \n"
+    "  return depth.Load (int2 (pos.xy), sample_index);                            \n"
+    "}                                                                             \n"
+    "                                                                              \n"
+    "// Samples of one surface differ a little too; 2% apart is a different one    \n"
+    "void edge_ps (float4 pos : SV_Position)                                       \n"
+    "{                                                                             \n"
+    "  uint w, h, n;                                                               \n"
+    "  depth.GetDimensions (w, h, n);                                              \n"
+    "                                                                              \n"
+    "  float lo = depth.Load (int2 (pos.xy), 0), hi = lo;                          \n"
+    "                                                                              \n"
+    "  for (uint i = 1; i < n; ++i)                                                \n"
+    "  {                                                                           \n"
+    "    float d = depth.Load (int2 (pos.xy), i);                                  \n"
+    "    lo = min (lo, d);                                                         \n"
+    "    hi = max (hi, d);                                                         \n"
+    "  }                                                                           \n"
+    "                                                                              \n"
+    "  if (hi - lo <= 0.02 * max (abs (hi), abs (lo)))                             \n"
+    "    discard;                                                                  \n"
+    "}                                                                             \n";
+
+  SK_ComPtr <ID3DBlob> vs_code, copy_code, edge_code, errors;
+
+  if ( FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_MSAAShadow", nullptr, nullptr,
+                                 "vs",      "vs_5_0", 0, 0, &vs_code.p,   &errors.p)) ||
+       FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_MSAAShadow", nullptr, nullptr,
+                                 "copy_ps", "ps_5_0", 0, 0, &copy_code.p, &errors.p)) ||
+       FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_MSAAShadow", nullptr, nullptr,
+                                 "edge_ps", "ps_5_0", 0, 0, &edge_code.p, &errors.p)) )
+  {
+    SK_LOG0 ( ( L"Could not compile the MSAA shadow shaders: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return false;
+  }
+
+  D3D11_BUFFER_DESC cb_desc = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+
+  // Edges: bit 7 of stencil set (ref 80h)
+  D3D11_DEPTH_STENCIL_DESC test_desc = { };
+  test_desc.DepthEnable                  = FALSE;
+  test_desc.DepthWriteMask               = D3D11_DEPTH_WRITE_MASK_ZERO;
+  test_desc.DepthFunc                    = D3D11_COMPARISON_ALWAYS;
+  test_desc.StencilEnable                = TRUE;
+  test_desc.StencilReadMask              = 0x80;
+  test_desc.StencilWriteMask             = 0;
+  test_desc.FrontFace.StencilFunc        = D3D11_COMPARISON_EQUAL;
+  test_desc.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_KEEP;
+  test_desc.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+  test_desc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+  test_desc.BackFace                     = test_desc.FrontFace;
+
+  if ( FAILED (pDev->CreateVertexShader     (vs_code->GetBufferPointer   (), vs_code->GetBufferSize   (), nullptr, &state.vs.p))      ||
+       FAILED (pDev->CreatePixelShader      (copy_code->GetBufferPointer (), copy_code->GetBufferSize (), nullptr, &state.copy_ps.p)) ||
+       FAILED (pDev->CreatePixelShader      (edge_code->GetBufferPointer (), edge_code->GetBufferSize (), nullptr, &state.edge_ps.p)) ||
+       FAILED (pDev->CreateBuffer           (&cb_desc,   nullptr, &state.cb.p))        ||
+       FAILED (pDev->CreateDepthStencilState (&test_desc,          &state.edge_test.p)) )
+  {
+    state.vs.Release        ();
+    state.copy_ps.Release   ();
+    state.edge_ps.Release   ();
+    state.cb.Release        ();
+    state.edge_test.Release ();
+
+    SK_LOG0 ( ( L"Could not create the MSAA shadow shaders" ), L"FAR PlugIn" );
+    return false;
+  }
+
+  state.resources_failed = false;
+
+  return true;
+}
+
+// Called at a draw that might be the shadow mask; true if it was drawn here
+static bool
+SK_FAR_DrawMSAAShadowMask ( ID3D11DeviceContext *pDevCtx,
+                            UINT                 VertexCount,
+                            UINT                 StartVertexLocation )
+{
+  auto& state = far_msaa_shadow;
+
+  if (pDevCtx->GetType () != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    return false;
+
+  ID3D11RenderTargetView* pRTVs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = { };
+  SK_ComPtr <ID3D11DepthStencilView> pDSV;
+
+  pDevCtx->OMGetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, &pDSV.p);
+
+  SK_ComPtr <ID3D11RenderTargetView> rtvs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+
+  for ( UINT i = 0 ; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ; ++i )
+    rtvs [i].Attach (pRTVs [i]);
+
+  if (rtvs [0].p == nullptr || rtvs [1].p != nullptr)
+    return false;
+
+  SK_ComPtr <ID3D11Resource> pRT;
+  rtvs [0]->GetResource (&pRT.p);
+
+  D3D11_TEXTURE2D_DESC rt_desc = { };
+
+  if ( (! SK_FAR_GetTex2DDesc (pRT.p, &rt_desc)) || rt_desc.SampleDesc.Count < 2 ||
+       ( rt_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+         rt_desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS ) )
+    return false;
+
+  // Which of the bound textures is resolved depth, from a source with as many samples?
+  ID3D11ShaderResourceView* pSRVs [16] = { };
+  pDevCtx->PSGetShaderResources (0, 16, pSRVs);
+
+  SK_ComPtr <ID3D11ShaderResourceView> srvs [16];
+
+  for ( UINT i = 0 ; i < 16 ; ++i )
+    srvs [i].Attach (pSRVs [i]);
+
+  UINT                       depth_slot = UINT_MAX;
+  SK_ComPtr <ID3D11Resource> pMSAADepth;
+
+  for ( UINT i = 0 ; i < 16 && depth_slot == UINT_MAX ; ++i )
+  {
+    if (srvs [i].p == nullptr)
+      continue;
+
+    SK_ComPtr <ID3D11Resource> pTex;
+    srvs [i]->GetResource (&pTex.p);
+
+    for ( const auto& resolve : state.resolves )
+    {
+      if (resolve.dst.p != nullptr && resolve.dst.p == pTex.p)
+      {
+        D3D11_TEXTURE2D_DESC src_desc = { };
+
+        if ( SK_FAR_GetTex2DDesc (resolve.src.p, &src_desc) &&
+             src_desc.SampleDesc.Count == rt_desc.SampleDesc.Count &&
+             src_desc.Width  == rt_desc.Width  && src_desc.Height == rt_desc.Height &&
+             (src_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 )
+        {
+          depth_slot = i;
+          pMSAADepth = resolve.src;
+        }
+
+        break;
+      }
+    }
+  }
+
+  if (depth_slot == UINT_MAX)
+    return false;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr || ! SK_FAR_CreateMSAAShadowShaders (pDev.p))
+    return false;
+
+  // (Re)create the sample copy and edge stencil when the game's depth changes
+  if (state.msaa_depth.p != pMSAADepth.p)
+  {
+    auto release = [&]
+    {
+      state.msaa_srv.Release   ();
+      state.sample_srv.Release ();
+      state.sample_rtv.Release ();
+      state.sample_tex.Release ();
+      state.msaa_depth.Release ();
+    };
+
+    release ();
+
+    D3D11_TEXTURE2D_DESC tex_desc = { };
+    tex_desc.Width            = rt_desc.Width;
+    tex_desc.Height           = rt_desc.Height;
+    tex_desc.MipLevels        = 1;
+    tex_desc.ArraySize        = 1;
+    tex_desc.Format           = DXGI_FORMAT_R32_FLOAT;
+    tex_desc.SampleDesc.Count = 1;
+    tex_desc.Usage            = D3D11_USAGE_DEFAULT;
+    tex_desc.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC msaa_srv_desc = { };
+    msaa_srv_desc.Format        = DXGI_FORMAT_R32_FLOAT;
+    msaa_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+
+    if ( FAILED (pDev->CreateShaderResourceView (pMSAADepth.p, &msaa_srv_desc, &state.msaa_srv.p))   ||
+         FAILED (pDev->CreateTexture2D          (&tex_desc,  nullptr,          &state.sample_tex.p)) ||
+         FAILED (pDev->CreateRenderTargetView   (state.sample_tex.p, nullptr,  &state.sample_rtv.p)) ||
+         FAILED (pDev->CreateShaderResourceView (state.sample_tex.p, nullptr,  &state.sample_srv.p)) )
+    {
+      release ();
+
+      return false;
+    }
+
+    state.msaa_depth = static_cast <ID3D11Texture2D *> (pMSAADepth.p);
+    state.samples    = rt_desc.SampleDesc.Count;
+    state.width      = rt_desc.Width;
+    state.height     = rt_desc.Height;
+
+    SK_LOG0 ( ( L"Per-sample sun shadows: %lux%lu, %lu samples",
+                  state.width, state.height, state.samples ), L"FAR PlugIn" );
+  }
+
+  // Save what FAR's passes change
+  SK_ComPtr <ID3D11BlendState>        pBlend;
+  FLOAT                               blend_factor [4] = { };
+  UINT                                sample_mask      = 0;
+  pDevCtx->OMGetBlendState (&pBlend.p, blend_factor, &sample_mask);
+
+  SK_ComPtr <ID3D11DepthStencilState> pDepthState;
+  UINT                                stencil_ref = 0;
+  pDevCtx->OMGetDepthStencilState (&pDepthState.p, &stencil_ref);
+
+  // Edges only if the game's quad does not test depth, and FAR can copy its stencil
+  D3D11_DEPTH_STENCIL_DESC game_ds_desc = { };
+                           game_ds_desc.DepthEnable = TRUE; // the default state
+
+  if (pDepthState.p != nullptr)
+      pDepthState->GetDesc (&game_ds_desc);
+
+  bool edges_only = (! game_ds_desc.DepthEnable);
+
+  if (edges_only && game_ds_desc.StencilEnable && pDSV.p == nullptr)
+      edges_only = false;
+
+  // A copy of the game's depth-stencil buffer for the edge bit
+  if (edges_only && pDSV.p != nullptr)
+  {
+    SK_ComPtr <ID3D11Resource> pDS;
+    pDSV->GetResource (&pDS.p);
+
+    if (state.game_ds.p != pDS.p)
+    {
+      state.edge_dsv.Release ();
+      state.edge_tex.Release ();
+      state.game_ds.Release  ();
+
+      D3D11_TEXTURE2D_DESC          ds_desc  = { };
+      D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = { };
+      pDSV->GetDesc (&dsv_desc);
+
+      if ( (! SK_FAR_GetTex2DDesc (pDS.p, &ds_desc))                             ||
+           ds_desc.SampleDesc.Count != rt_desc.SampleDesc.Count                  ||
+           FAILED (pDev->CreateTexture2D        (&ds_desc, nullptr,   &state.edge_tex.p)) ||
+           FAILED (pDev->CreateDepthStencilView (state.edge_tex.p, &dsv_desc, &state.edge_dsv.p)) )
+      {
+        state.edge_dsv.Release ();
+        state.edge_tex.Release ();
+      }
+
+      else
+        state.game_ds = pDS;
+    }
+
+    if (state.edge_dsv.p == nullptr)
+      edges_only = false;
+  }
+
+  else if (edges_only)
+  {
+    // No depth-stencil buffer of the game's: FAR's own, stencil only
+    if (state.edge_dsv.p == nullptr || state.game_ds.p != nullptr)
+    {
+      state.edge_dsv.Release ();
+      state.edge_tex.Release ();
+      state.game_ds.Release  ();
+
+      D3D11_TEXTURE2D_DESC ds_desc = { };
+      ds_desc.Width      = rt_desc.Width;
+      ds_desc.Height     = rt_desc.Height;
+      ds_desc.MipLevels  = 1;
+      ds_desc.ArraySize  = 1;
+      ds_desc.Format     = DXGI_FORMAT_D24_UNORM_S8_UINT;
+      ds_desc.SampleDesc = rt_desc.SampleDesc;
+      ds_desc.Usage      = D3D11_USAGE_DEFAULT;
+      ds_desc.BindFlags  = D3D11_BIND_DEPTH_STENCIL;
+
+      if ( FAILED (pDev->CreateTexture2D        (&ds_desc, nullptr,         &state.edge_tex.p)) ||
+           FAILED (pDev->CreateDepthStencilView (state.edge_tex.p, nullptr, &state.edge_dsv.p)) )
+      {
+        state.edge_dsv.Release ();
+        state.edge_tex.Release ();
+      }
+    }
+
+    if (state.edge_dsv.p == nullptr)
+      edges_only = false;
+  }
+
+  // The game's stencil test, setting bit 7 where it passes (at edges, the others discard)
+  if (edges_only && state.game_dss.p != pDepthState.p)
+  {
+    state.edge_mark.Release ();
+    state.game_dss.Release  ();
+
+    D3D11_DEPTH_STENCIL_DESC mark_desc = game_ds_desc;
+    mark_desc.DepthEnable      = FALSE;
+    mark_desc.DepthWriteMask   = D3D11_DEPTH_WRITE_MASK_ZERO;
+    mark_desc.StencilWriteMask = 0x80;
+
+    if (! game_ds_desc.StencilEnable)
+    {
+      mark_desc.StencilEnable          = TRUE;
+      mark_desc.StencilReadMask        = 0xFF;
+      mark_desc.FrontFace.StencilFunc  = D3D11_COMPARISON_ALWAYS;
+      mark_desc.BackFace.StencilFunc   = D3D11_COMPARISON_ALWAYS;
+    }
+
+    for ( auto* face : { &mark_desc.FrontFace, &mark_desc.BackFace } )
+    {
+      face->StencilPassOp      = D3D11_STENCIL_OP_INVERT;
+      face->StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+      face->StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+    }
+
+    if (SUCCEEDED (pDev->CreateDepthStencilState (&mark_desc, &state.edge_mark.p)))
+      state.game_dss = pDepthState;
+    else
+      edges_only = false;
+  }
+
+  if ((! edges_only) && (! state.logged_fallback))
+  {
+    state.logged_fallback = true;
+
+    SK_LOG0 ( ( L"Cannot draw the sun shadow pass at edges only (depth test: %d); drawing every sample at every pixel",
+                  game_ds_desc.DepthEnable ), L"FAR PlugIn" );
+  }
+
+  SK_ComPtr <ID3D11RasterizerState>   pRasterState;
+  pDevCtx->RSGetState (&pRasterState.p);
+
+  D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT           num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  pDevCtx->RSGetViewports (&num_viewports, viewports);
+
+  SK_ComPtr <ID3D11InputLayout>       pLayout;
+  D3D11_PRIMITIVE_TOPOLOGY            topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  pDevCtx->IAGetInputLayout       (&pLayout.p);
+  pDevCtx->IAGetPrimitiveTopology (&topology);
+
+  SK_ComPtr <ID3D11VertexShader>      pVS;
+  SK_ComPtr <ID3D11PixelShader>       pPS;
+  pDevCtx->VSGetShader (&pVS.p, nullptr, nullptr);
+  pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+  SK_ComPtr <ID3D11ShaderResourceView> pOurSlotSRV;
+  SK_ComPtr <ID3D11Buffer>             pOurSlotCB;
+  pDevCtx->PSGetShaderResources (FAR_MSAA_SHADOW_SRV_SLOT, 1, &pOurSlotSRV.p);
+  pDevCtx->PSGetConstantBuffers (FAR_MSAA_SHADOW_CB_SLOT,  1, &pOurSlotCB.p);
+
+  const D3D11_VIEWPORT full_vp = { 0.0f, 0.0f, static_cast <float> (state.width),
+                                               static_cast <float> (state.height), 0.0f, 1.0f };
+
+  ID3D11ShaderResourceView* pNoSRV = nullptr;
+
+  // Sets up one of FAR's full-screen passes
+  auto beginOurPass = [&] ( ID3D11RenderTargetView*  pOutRTV, ID3D11DepthStencilView* pOutDSV,
+                            ID3D11DepthStencilState* pDSS,    UINT                    ref,
+                            ID3D11PixelShader*       pOurPS )
+  {
+    pDevCtx->PSSetShaderResources   (depth_slot, 1, &pNoSRV);
+    pDevCtx->OMSetRenderTargets     (pOutRTV != nullptr ? 1 : 0, &pOutRTV, pOutDSV);
+    pDevCtx->OMSetBlendState        (nullptr, nullptr, 0xFFFFFFFF);
+    pDevCtx->OMSetDepthStencilState (pDSS, ref);
+    pDevCtx->RSSetState             (nullptr);
+    pDevCtx->RSSetViewports         (1, &full_vp);
+    pDevCtx->IASetInputLayout       (nullptr);
+    pDevCtx->IASetPrimitiveTopology (D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    pDevCtx->VSSetShader            (state.vs.p, nullptr, 0);
+    pDevCtx->PSSetShader            (pOurPS,     nullptr, 0);
+    pDevCtx->PSSetShaderResources   (FAR_MSAA_SHADOW_SRV_SLOT, 1, &state.msaa_srv.p);
+    pDevCtx->PSSetConstantBuffers   (FAR_MSAA_SHADOW_CB_SLOT,  1, &state.cb.p);
+  };
+
+  // Draws the game's quad for the samples in mask, from the sample depth copy
+  auto drawGamePass = [&] (UINT mask, bool at_edges)
+  {
+    pDevCtx->PSSetShaderResources   (FAR_MSAA_SHADOW_SRV_SLOT, 1, &pOurSlotSRV.p);
+    pDevCtx->PSSetConstantBuffers   (FAR_MSAA_SHADOW_CB_SLOT,  1, &pOurSlotCB.p);
+    pDevCtx->PSSetShader            (pPS.p, nullptr, 0);
+    pDevCtx->VSSetShader            (pVS.p, nullptr, 0);
+    pDevCtx->IASetPrimitiveTopology (topology);
+    pDevCtx->IASetInputLayout       (pLayout.p);
+    pDevCtx->RSSetViewports         (num_viewports, viewports);
+    pDevCtx->RSSetState             (pRasterState.p);
+
+    if (at_edges)
+      pDevCtx->OMSetDepthStencilState (state.edge_test.p, 0x80);
+    else
+      pDevCtx->OMSetDepthStencilState (pDepthState.p, stencil_ref);
+
+    pDevCtx->OMSetBlendState        (pBlend.p, blend_factor, sample_mask & mask);
+    pDevCtx->OMSetRenderTargets     (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs,
+                                       at_edges ? state.edge_dsv.p : pDSV.p);
+    pDevCtx->PSSetShaderResources   (depth_slot, 1, &state.sample_srv.p);
+
+    _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+  };
+
+  auto copySample = [&] (UINT sample)
+  {
+    const UINT cb_data [4] = { sample, 0, 0, 0 };
+    pDevCtx->UpdateSubresource (state.cb.p, 0, nullptr, cb_data, 0, 0);
+
+    beginOurPass (state.sample_rtv.p, nullptr, nullptr, 0, state.copy_ps.p);
+    _D3D11_Draw_Original (pDevCtx, 3, 0);
+  };
+
+  if (edges_only)
+  {
+    // Mark edges, in a copy of the game's stencil made before its quad changes it
+    if (state.game_ds.p != nullptr)
+      pDevCtx->CopyResource (state.edge_tex.p, state.game_ds.p);
+    else
+      pDevCtx->ClearDepthStencilView (state.edge_dsv.p, D3D11_CLEAR_STENCIL, 1.0f, 0);
+
+    beginOurPass (nullptr, state.edge_dsv.p, state.edge_mark.p, stencil_ref, state.edge_ps.p);
+    _D3D11_Draw_Original (pDevCtx, 3, 0);
+
+    // Every sample from sample 0's depth, then the other samples at edges
+    copySample   (0);
+    drawGamePass (0xFFFFFFFF, false);
+
+    for ( UINT sample = 1 ; sample < state.samples ; ++sample )
+    {
+      copySample   (sample);
+      drawGamePass (1u << sample, true);
+    }
+  }
+
+  else
+  {
+    for ( UINT sample = 0 ; sample < state.samples ; ++sample )
+    {
+      copySample   (sample);
+      drawGamePass (1u << sample, false);
+    }
+  }
+
+  // Restore the game's state
+  pDevCtx->OMSetDepthStencilState (pDepthState.p, stencil_ref);
+  pDevCtx->OMSetRenderTargets     (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, pDSV.p);
+  pDevCtx->PSSetShaderResources   (depth_slot, 1, &srvs [depth_slot].p);
+  pDevCtx->OMSetBlendState        (pBlend.p, blend_factor, sample_mask);
+
+  return true;
+}
+
 __declspec (noinline)
 void
 WINAPI
@@ -2062,6 +2649,12 @@ SK_FAR_Draw (
   if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.isSteam ()))
   {
     if (SK_FAR_DrawFullResSAO (This, VertexCount, StartVertexLocation))
+      return;
+  }
+
+  if ((! cull) && VertexCount == 4 && __FAR_MSAAShadows)
+  {
+    if (SK_FAR_DrawMSAAShadowMask (This, VertexCount, StartVertexLocation))
       return;
   }
 
@@ -2162,6 +2755,12 @@ SK_FAR_InitPlugin (void)
                               SK_FAR_DrawIndexed,
      static_cast_p2p <void> (&_D3D11_DrawIndexed_Original) );
   MH_QueueEnableHook (         D3D11_DrawIndexed_Override  );
+
+  SK_CreateFuncHook (       L"ID3D11DeviceContext::ResolveSubresource",
+                               D3D11_ResolveSubresource_Override,
+                              SK_FAR_ResolveSubresource,
+     static_cast_p2p <void> (&_D3D11_ResolveSubresource_Original) );
+  MH_QueueEnableHook (         D3D11_ResolveSubresource_Override  );
 
   LPVOID dontcare = nullptr;
 
@@ -2412,6 +3011,22 @@ SK_FAR_InitPlugin (void)
     }
 
     __FAR_FullResAO = far_ao_fullres->get_value ();
+
+
+    far_msaa_shadows =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Per-Sample Sun Shadows with MSAA"));
+
+    far_msaa_shadows->register_to_ini ( far_prefs,
+                                          L"FAR.AntiAliasing",
+                                            L"PerSampleShadows" );
+
+    if (! static_cast <sk::iParameter *> (far_msaa_shadows)->load ())
+    {
+      far_msaa_shadows->store (true);
+    }
+
+    __FAR_MSAAShadows = far_msaa_shadows->get_value ();
 
 
     far_ao_width =
@@ -2886,6 +3501,25 @@ SK_FAR_PlugInCfg (void)
         }
       }
 #endif
+
+      ImGui::TreePop ();
+    }
+
+    if (ImGui::CollapsingHeader ("Anti-Aliasing", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::Checkbox ("Fix MSAA Edge Artifacts", &__FAR_MSAAShadows))
+      {
+        changed = true;
+
+        far_msaa_shadows->store (__FAR_MSAAShadows);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Computes sun shadows for each MSAA sample instead of each pixel, which removes\n"
+                           "the bright and dark dots along the edges of objects. Costs GPU time that grows\n"
+                           "with the MSAA level. No effect without MSAA.");
 
       ImGui::TreePop ();
     }
