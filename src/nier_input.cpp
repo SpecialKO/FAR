@@ -26,8 +26,10 @@
 // NieR:Automata - Keyboard & Mouse input fixes (part of the FAR plug-in)
 //
 //  * Dedicated, rebindable Dodge key (and optionally no double-tap dodge)
-//  * Rebindable Self-Destruct key (normally L3 + R3 on gamepads only)
+//  * (Disabled) Rebindable Self-Destruct key: the game already binds it on the keyboard as
+//      "B-Mode" (B by default, rebindable in its own key bindings)
 //  * Rebindable Taunt key (A2), and optionally no Hold-Light-Attack taunt
+//  * Rebindable Next / Previous Pod program keys (the game's own need Alt)
 //  * Optionally no Pod fire from Left + Right mouse button
 //  * Optionally no Reset Camera or auto-run from the middle mouse button
 //  * The mouse cursor appears in the middle of the window when menus show it
@@ -153,12 +155,14 @@ struct alignas (16) cave_data_s
 
   volatile uint8_t dodge_held;     // Dodge key held
   volatile uint8_t no_double_tap;  // Disable double-tap dodge
-  volatile uint8_t sd_held;        // Self-Destruct key held
-  volatile uint8_t sd_prev;        // Self-Destruct key held last frame
+  volatile uint8_t sd_held;        // Self-Destruct key held            (unused: see site_suicide)
+  volatile uint8_t sd_prev;        // Self-Destruct key held last frame (unused: see site_suicide)
   volatile uint8_t camera_fix;     // Raw-input mouse camera
   volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
   volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
-  uint8_t  pad1        [9];        // 64 bytes total
+  uint8_t  pad1        [1];
+  float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
+  uint8_t  pad2        [4];        // 64 bytes total
 };
 
 static_assert (sizeof (cave_data_s) == 64);
@@ -172,9 +176,18 @@ struct patch_site_s
 };
 
 patch_site_s site_dodge   { "Dodge (double-tap)",        "41 83 7A 14 01 7F 25 41 83 7A 30 01 7F 1E 41 83 7A 4C 01 7F 17 41 83 7A 68 01 7F 10 41 83 BA 84 00 00 00 01 7F 06 8B CD 8B C5 EB 10", 0 };
+// Self-Destruct (L3 + R3 on gamepads) is already on the keyboard: the game calls it "B-Mode"
+//   in its key bindings (B by default, rebindable there).  Our own Self-Destruct key is not
+//   needed, so its code is kept but compiled out (#if 0) here and below.
+#if 0
 patch_site_s site_suicide { "Self-Destruct (L3+R3)",     "41 8B 06 25 00 90 00 00 3D 00 90 00 00 75 07 C7 04 8B 01 00 00 00 41 8B 46 04 25 00 90 00 00 3D 00 90 00 00 75 10 48 63 84 2E ?? ?? ?? ?? C7 44 83 44 01 00 00 00", 0 };
+#endif
 patch_site_s site_mouse   { "Mouse to camera stick",     "F3 0F 10 8B E8 00 00 00 F3 0F 59 0D ?? ?? ?? ?? 48 8B 8B C0 00 00 00 F3 0F 10 83 E4 00 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 5D CC F3 0F 5D C4 F3 0F 5F 0D ?? ?? ?? ?? F3 0F 5F 05 ?? ?? ?? ??", 0 };
 patch_site_s site_turn    { "Camera turn clamp",         "F3 0F 5D 35 ?? ?? ?? ?? F3 44 0F 5D 0D ?? ?? ?? ?? 48 8D 4B 60 F3 0F 5F F7 F3 44 0F 5F CF", 0 };
+// The camera turn's "lea rcx,[timer] | call frame time": the game multiplies the camera
+//   stick by this frame time factor (1.0 at 60 FPS, 0.5 at 120 FPS), so the mouse stub
+//   divides it back out to make mouse turning independent of the frame rate.
+patch_site_s site_frametime { "Camera frame time",       "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F2 E8", 0 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -206,6 +219,30 @@ patch_site_s site_keyupd  { "Input update",              "48 89 5C 24 08 48 89 6
 //  * Message (MCD) event lookup by name hash
 patch_site_s site_msgfind { "Message lookup",            "44 8B 41 20 33 C0 4C 63 49 24 44 8B D2 45 85 C0 74 38", 0 };
 
+// Pod program selection (Pod A, B, C), made to step the same way everywhere
+//
+//  * The Shortcuts wheel calls its two step handlers the wrong way round:
+//      Right selects the program to the left (A -> C -> B)
+patch_site_s site_wheel1  { "Shortcuts wheel step 1",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 18", 0 };
+patch_site_s site_wheel2  { "Shortcuts wheel step 2",    "E8 ?? ?? ?? ?? 85 C0 0F 85 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 43 8B 05 ?? ?? ?? ?? 41 23 C7 74 38 48 8B 1D ?? ?? ?? ?? 48 8D 4B 40 E8 ?? ?? ?? ?? 85 C0 75 24 8D 50 16", 0 };
+//  * The in-game selector (bottom left): the gamepad's Right sets the "previous" input bit (0x400)
+//      and Left the "next" one (0x200); the keyboard (Alt+Left / Alt+Right) is right.  The two
+//      cmp [rax+1C4h] / cmp [rax+1E0h] pick which D-Pad button sets which bit.
+patch_site_s site_padstep { "Gamepad Pod step",          "48 8B 83 E8 03 00 00 39 B8 ?? 01 00 00 74 0D 48 8B 83 70 06 00 00 F6 40 10 06 75 25 39 BB 20 07 00 00 74 27 39 3D ?? ?? ?? ?? 75 1F BA 0B 00 00 00", 9 };
+//  * The selector's HUD slides the new program in from the left on "next": je -> jne picks the
+//      other slide animation (in from the right)
+patch_site_s site_podslide{ "Pod selector slide",        "48 8B B3 A0 00 00 00 48 83 C6 40 39 3D ?? ?? ?? ?? 48 8B CE 0F ?? ?? ?? ?? ?? E8", 0x15 };
+//  * The selector HUD's update; its slide-in-from-the-left animation (7) also lights the right
+//      arrow, and the other one (8) lights none, so the arrow is taken out of animation 7
+//  * The player's input bits (rebuilt every frame from the keyboard and gamepad); "next" (0x200) and
+//      "previous" (0x400) Pod program are only on Alt + the game's Left / Right keys, Alt is hard-wired
+patch_site_s site_podbits { "Player input bits",         "48 89 5C 24 08 57 48 83 EC 60 33 C0 0F 29 74 24 50 48 89 81 38 07 00 00 33 FF 48 89 81 40 07 00 00", 0 };
+//  * While the selector is shown, a key that is neither Alt nor bound to one of its actions hides it
+//      at once; the Pod program keys are made to count as its own keys
+patch_site_s site_podhide { "Pod selector hide check",   "48 89 5C 24 10 57 48 83 EC 20 BA 0D 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BA 0C 00 00 00", 0 };
+patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 48 8B EC 48 83 EC 70 0F 29 74 24 60 0F 29 7C 24 50 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 D8 48 8B D9 E8", 0 };
+
+
 //////////////////////////////////////////////////////////////////////////////
 // Settings
 //////////////////////////////////////////////////////////////////////////////
@@ -223,11 +260,16 @@ struct settings_s
         cursor_file;        // .cur or .ani; relative to the game's Special K profile
   bool  camera_fix          = true;
   bool  mouse_bindable      = true;
+  bool  pod_order           = true;
   float mouse_sensitivity   = 1.0f;
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
+#if 0 // Self-Destruct is the game's "B-Mode" key
   SK_Keybind suicide_key { "NieR_SelfDestructKey", L"X"          };
+#endif
   SK_Keybind taunt_key   { "NieR_TauntKey",        L"Z"          };
+  SK_Keybind pod_next_key{ "NieR_PodNextKey",      L"4"          };
+  SK_Keybind pod_prev_key{ "NieR_PodPrevKey",      L"3"          };
 
   struct {
     sk::ParameterBool*    no_double_tap_dodge = nullptr;
@@ -241,10 +283,15 @@ struct settings_s
     sk::ParameterStringW* cursor_file         = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
     sk::ParameterBool*    mouse_bindable      = nullptr;
+    sk::ParameterBool*    pod_order           = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
+#if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
+#endif
     sk::ParameterStringW* taunt_key           = nullptr;
+    sk::ParameterStringW* pod_next_key        = nullptr;
+    sk::ParameterStringW* pod_prev_key        = nullptr;
   } ini;
 } settings;
 
@@ -253,8 +300,11 @@ bool         initialized = false;
 bool         sse41       = false;
 
 // Feature availability (all signatures for a feature were found and patched)
+#if 0 // Self-Destruct is the game's "B-Mode" key
+bool has_suicide = false;
+#endif
+
 bool has_dodge   = false,
-     has_suicide = false,
      has_camera  = false,
      has_pod     = false,
      has_taunt   = false,
@@ -263,7 +313,10 @@ bool has_dodge   = false,
      has_cursor  = false, // Center the cursor when menus show it
      has_lockpos = false, // Center the cursor in the window when the mouse locks
      has_input   = false,
-     has_mouse   = false; // Mouse 3/4/5 in the game's key bindings
+     has_mouse   = false, // Mouse 3/4/5 in the game's key bindings
+     has_podorder = false, // Pod program selection order
+     has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
+     has_podkeys  = false; // Next / Previous Pod program keys
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -304,6 +357,10 @@ float*   cursor_frac  [2]      = { };
 // Cursor lock position: the call's displacement, to GetWindowRect (original) or GetClientRect (fixed)
 int32_t  lockpos_orig_disp     = 0;
 int32_t  lockpos_fixed_disp    = 0;
+
+// Pod program selection: the Shortcuts wheel's two step handlers, and the gamepad's two D-Pad sources
+uint8_t* wheel_target [2]      = { };
+uint8_t  padstep_orig [2]      = { };
 
 uint32_t* key_table      = nullptr; // Key number -> key index
 size_t    key_table_size = 0;
@@ -674,6 +731,7 @@ BuildDodgeStub (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+#if 0 // Self-Destruct is the game's "B-Mode" key
 // Self-Destruct: original L3+R3 check, OR'd with the key (held, and pressed on its rising edge)
 uint8_t*
 BuildSuicideStub (emitter_s& e, uint8_t* site)
@@ -711,6 +769,7 @@ BuildSuicideStub (emitter_s& e, uint8_t* site)
 
   return stub;
 }
+#endif
 
 // Mouse -> camera stick: when fixed, (dx, dy) * scale + copysign (deadzone) for non-zero
 //   axes, with no +/-1000 clamp.  Otherwise, runs the original code.
@@ -726,8 +785,19 @@ BuildMouseStub (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x0B, 0x83, 0xE8, 0x00, 0x00, 0x00 });              // or  eax,[rbx+E8h]
   e.bytes ({ 0x0F, 0x95, 0x05 }); e.rip (&cave->mouse_moved);    // setne [mouse_moved]
 
-  e.bytes ({ 0xF2, 0x0F, 0x10, 0x83, 0xE4, 0x00, 0x00, 0x00 });  // movsd  xmm0,[rbx+E4h]
   e.bytes ({ 0xF3, 0x0F, 0x10, 0x15 }); e.rip (&cave->mouse_scale); // movss xmm2,[scale]
+
+  // The game turns the camera by stick * frame time, while mouse movement is already
+  //   per frame: divide the scale by the frame time factor (leaf function: rax, xmm0)
+  if (site_frametime.addr != nullptr)
+  {
+    e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (DecodeRipTarget (site_frametime.addr, 3, 7)); // lea rcx,[timer]
+    e.call  (DecodeRipTarget (site_frametime.addr + 7, 1, 5));    // call frame time -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_frame_time); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+  }
+
+  e.bytes ({ 0xF2, 0x0F, 0x10, 0x83, 0xE4, 0x00, 0x00, 0x00 });  // movsd  xmm0,[rbx+E4h]
   e.bytes ({ 0x0F, 0x14, 0xD2 });                                // unpcklps xmm2,xmm2
   e.bytes ({ 0x0F, 0x59, 0xC2 });                                // mulps  xmm0,xmm2
   e.bytes ({ 0x48, 0x8B, 0x8B, 0xC0, 0x00, 0x00, 0x00 });        // mov    rcx,[rbx+C0h]
@@ -834,7 +904,9 @@ UpdateKeyFlags (bool& taunt_held)
   const bool keys = CanReadKeys ();
 
   cave->dodge_held = (keys && IsKeyHeld (settings.dodge_key))   ? 1 : 0;
+#if 0 // Self-Destruct is the game's "B-Mode" key
   cave->sd_held    = (keys && IsKeyHeld (settings.suicide_key)) ? 1 : 0;
+#endif
   taunt_held       = (keys && IsKeyHeld (settings.taunt_key));
 }
 
@@ -886,6 +958,79 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
   taunt_prev = taunt_held;
 
   return ret;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Next / Previous Pod program keys
+//
+//  The game steps the Pod program on bit 0x200 (next) / 0x400 (previous) of the player's
+//    "pressed" input word, which it rebuilds every frame.  On the keyboard it sets them only for
+//    Alt + its Left / Right keys, with Alt hard-wired.  These keys set them for one frame.
+//////////////////////////////////////////////////////////////////////////////
+using PlayerInputBits_pfn = void (__fastcall *)(void* input);
+      PlayerInputBits_pfn PlayerInputBits_Original = nullptr;
+
+constexpr ptrdiff_t Input_Pressed  = 0x73C; // The "pressed" input word
+constexpr ptrdiff_t Input_Keyboard = 0x720; // The keyboard drives this player
+constexpr uint32_t  Input_PodNext  = 0x200;
+constexpr uint32_t  Input_PodPrev  = 0x400;
+
+void
+PodKeys_Apply (uint8_t* input)
+{
+  static bool next_prev = false,
+              prev_prev = false;
+
+  __try
+  {
+    if (*reinterpret_cast <uint32_t *> (input + Input_Keyboard) == 0)
+      return;
+
+    const bool keys = CanReadKeys ();
+    const bool next = keys && IsKeyHeld (settings.pod_next_key);
+    const bool prev = keys && IsKeyHeld (settings.pod_prev_key);
+
+    auto& pressed =
+      *reinterpret_cast <uint32_t *> (input + Input_Pressed);
+
+    if (next && (! next_prev)) pressed |= Input_PodNext;
+    if (prev && (! prev_prev)) pressed |= Input_PodPrev;
+
+    next_prev = next;
+    prev_prev = prev;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
+// The selector's "other input: hide now" check
+using PodSelectorHide_pfn = int (__fastcall *)(void);
+      PodSelectorHide_pfn PodSelectorHide_Original = nullptr;
+
+int
+__fastcall
+PodSelectorHide_Detour (void)
+{
+  // Like Alt + Left / Right, the Pod program keys keep the selector on screen
+  if ( CanReadKeys () && ( IsKeyHeld (settings.pod_next_key) ||
+                           IsKeyHeld (settings.pod_prev_key) ) )
+    return 0;
+
+  return
+    PodSelectorHide_Original ();
+}
+
+
+void
+__fastcall
+PlayerInputBits_Detour (void* input)
+{
+  PlayerInputBits_Original (input);
+
+  if (input != nullptr)
+    PodKeys_Apply (static_cast <uint8_t *> (input));
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1317,6 +1462,131 @@ MessageLookup_Detour (uint8_t* mcd, uint32_t event_id)
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Pod selector HUD: the arrow in its slide animation
+//
+//  HUD + 0xA0 -> widget;  widget + 0x40 = animation player;  player + 0x08 -> animation set
+//  set + 0x80 = 1 when loaded;  set + 0xC8 -> animations, set + 0xD8 = their count
+//  animation (0x58 bytes):  + 0x08 id,  + 0x20 parts it moves (0xFF-terminated),  + 0x50 part count
+//
+//  Animation 7 moves the icon (slides in from the left) and the right arrow's highlight;
+//    animation 8 moves only the icon (slides in from the right).  Animation 7 keeps only the parts
+//    that animation 8 also moves.
+//////////////////////////////////////////////////////////////////////////////
+using PodHudUpdate_pfn = void* (__fastcall *)(void* hud);
+      PodHudUpdate_pfn PodHudUpdate_Original = nullptr;
+
+constexpr size_t PodAnim_Size     = 0x58;
+constexpr size_t PodAnim_MaxParts = 0x30;
+
+struct {
+  uint8_t* set                          = nullptr; // The animation set changed below
+  uint8_t* anim                         = nullptr; // Its animation 7
+  uint8_t  parts [PodAnim_MaxParts]     = { };     // and that animation's original parts
+  uint8_t  count                        = 0;
+  bool     patched                      = false;
+} pod_arrow;
+
+void
+PodArrow_Update (uint8_t* hud)
+{
+  auto* widget = *reinterpret_cast <uint8_t **> (hud + 0xA0);
+
+  if (widget == nullptr)
+    return;
+
+  auto* set = *reinterpret_cast <uint8_t **> (widget + 0x40 + 0x08);
+
+  if (set == nullptr || *reinterpret_cast <uint32_t *> (set + 0x80) != 1)
+    return;
+
+  auto*  anims = *reinterpret_cast <uint8_t **> (set + 0xC8);
+  size_t count = *reinterpret_cast <size_t   *> (set + 0xD8);
+
+  if (anims == nullptr || count > 64)
+    return;
+
+  uint8_t *slide_left  = nullptr,
+          *slide_right = nullptr;
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    uint8_t* anim = anims + i * PodAnim_Size;
+
+    if (anim [0x08] == 7) slide_left  = anim;
+    if (anim [0x08] == 8) slide_right = anim;
+  }
+
+  if ( slide_left            == nullptr || slide_right           == nullptr ||
+       slide_left  [0x50] > PodAnim_MaxParts || slide_right [0x50] > PodAnim_MaxParts )
+    return;
+
+  const bool want = settings.pod_order;
+
+  // A new animation set (the HUD was loaded again): nothing of ours in it
+  if (set != pod_arrow.set || slide_left != pod_arrow.anim)
+  {
+    pod_arrow.set     = set;
+    pod_arrow.anim    = slide_left;
+    pod_arrow.count   = slide_left [0x50];
+    pod_arrow.patched = false;
+
+    memcpy (pod_arrow.parts, slide_left + 0x20, PodAnim_MaxParts);
+  }
+
+  if (want == pod_arrow.patched)
+    return;
+
+  if (want)
+  {
+    uint8_t parts [PodAnim_MaxParts];
+    uint8_t kept = 0;
+
+    memset (parts, 0xFF, sizeof (parts));
+
+    for (uint8_t i = 0; i < pod_arrow.count; ++i)
+    {
+      const uint8_t part = pod_arrow.parts [i];
+
+      if (memchr (slide_right + 0x20, part, slide_right [0x50]) != nullptr)
+        parts [kept++] = part;
+    }
+
+    memcpy (slide_left + 0x20, parts, PodAnim_MaxParts);
+            slide_left  [0x50] = kept;
+  }
+
+  else
+  {
+    memcpy (slide_left + 0x20, pod_arrow.parts, PodAnim_MaxParts);
+            slide_left  [0x50] = pod_arrow.count;
+  }
+
+  pod_arrow.patched = want;
+}
+
+void
+PodArrow_UpdateSafe (void* hud)
+{
+  __try {
+    PodArrow_Update (static_cast <uint8_t *> (hud));
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) {
+  }
+}
+
+void*
+__fastcall
+PodHudUpdate_Detour (void* hud)
+{
+  if (hud != nullptr)
+    PodArrow_UpdateSafe (hud);
+
+  return
+    PodHudUpdate_Original (hud);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 void
 ApplySettings (void)
 {
@@ -1372,6 +1642,30 @@ ApplySettings (void)
 
     if (memcmp (site_lockpos.addr + 2, &disp, sizeof (disp)) != 0)
       WriteCode (site_lockpos.addr + 2, &disp, sizeof (disp));
+  }
+
+  if (has_podorder)
+  {
+    const bool swap = settings.pod_order;
+
+    // The wheel's two calls trade handlers
+    patch_site_s* wheel [2] = { &site_wheel1, &site_wheel2 };
+
+    for (int i = 0; i < 2; ++i)
+    {
+      const int32_t rel =
+        static_cast <int32_t> (wheel_target [swap ? 1 - i : i] - (wheel [i]->addr + 5));
+
+      if (memcmp (wheel [i]->addr + 1, &rel, sizeof (rel)) != 0)
+        WriteCode (wheel [i]->addr + 1, &rel, sizeof (rel));
+    }
+
+    // The D-Pad's Left and Right trade input bits
+    WriteByte (site_padstep.addr,        swap ? padstep_orig [1] : padstep_orig [0]);
+    WriteByte (site_padstep.addr + 0x53, swap ? padstep_orig [0] : padstep_orig [1]);
+
+    // je -> jne: the other slide animation
+    WriteByte (site_podslide.addr, swap ? 0x85 : 0x84);
   }
 
   if (has_mouse)
@@ -1467,9 +1761,14 @@ LoadSettings (void)
   settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
   settings.ini.mouse_sensitivity   = Float (L"MouseSensitivity",        L"Mouse Camera Sensitivity",   settings.mouse_sensitivity);
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
+  settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
+#if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
+#endif
   settings.ini.taunt_key           = Key   (L"TauntKey",                settings.taunt_key);
+  settings.ini.pod_next_key        = Key   (L"NextPodProgramKey",       settings.pod_next_key);
+  settings.ini.pod_prev_key        = Key   (L"PreviousPodProgramKey",   settings.pod_prev_key);
 }
 
 } // namespace
@@ -1491,9 +1790,12 @@ SK_FAR_Input_Init (void)
   const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
 
   const bool found_dodge   = FindSite (site_dodge);
+#if 0 // Self-Destruct is the game's "B-Mode" key
   const bool found_suicide = FindSite (site_suicide);
+#endif
   const bool found_mouse   = FindSite (site_mouse);
   const bool found_turn    = FindSite (site_turn);
+                             FindSite (site_frametime); // Optional: frame-rate independent mouse
   const bool found_camera  = FindSite (site_camera);
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
@@ -1569,6 +1871,8 @@ SK_FAR_Input_Init (void)
       cave->deadzone    = 200.0f;
       cave->mouse_scale = 100.0f;
 
+      cave->min_frame_time = 0.05f; // Never divide by zero (paused); 1.0 = 60 FPS
+
       emitter_s e;
                 e.p = mem + 256;
 
@@ -1592,12 +1896,14 @@ SK_FAR_Input_Init (void)
         has_dodge = true;
       }
 
+#if 0 // Self-Destruct is the game's "B-Mode" key
       if (found_suicide && has_input)
       {
         auto* stub = BuildSuicideStub (e, site_suicide.addr);
         WriteJump (site_suicide.addr, stub);
         has_suicide = true;
       }
+#endif
 
       if (found_mouse && found_turn && found_camera && sse41)
       {
@@ -1705,11 +2011,71 @@ SK_FAR_Input_Init (void)
   has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
   has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
 
-  SK_LOGi0 ( L"Dodge: %d, Self-Destruct: %d, Taunt Key: %d, "
+  // Pod program selection
+  {
+    const bool found_wheel   = FindSite (site_wheel1) && FindSite (site_wheel2);
+    const bool found_padstep = FindSite (site_padstep);
+    const bool found_slide   = FindSite (site_podslide);
+    const bool found_podhud  = FindSite (site_podhud);
+
+    // cmp [rax+1C4h],edi (next) ... cmp [rax+1E0h],edi (previous)
+    const bool padstep_ok =
+      found_padstep && site_padstep.addr [-2]   == 0x39 && site_padstep.addr [-1]   == 0xB8 &&
+                       site_padstep.addr [0x51] == 0x39 && site_padstep.addr [0x52] == 0xB8 &&
+                       site_padstep.addr [0]    != site_padstep.addr [0x53];
+
+    if ( found_wheel && padstep_ok && found_slide &&
+         site_podslide.addr [-1] == 0x0F && site_podslide.addr [0] == 0x84 )
+    {
+      wheel_target [0] = DecodeRipTarget (site_wheel1.addr, 1, 5);
+      wheel_target [1] = DecodeRipTarget (site_wheel2.addr, 1, 5);
+      padstep_orig [0] = site_padstep.addr [0];
+      padstep_orig [1] = site_padstep.addr [0x53];
+
+      has_podorder = true;
+
+      if (found_podhud)
+      {
+        has_podarrow =
+          MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector HUD",
+                                         site_podhud.addr,
+                                         PodHudUpdate_Detour,
+                static_cast_p2p <void> (&PodHudUpdate_Original) );
+
+        if (has_podarrow)
+          MH_QueueEnableHook (site_podhud.addr);
+      }
+    }
+
+    if (FindSite (site_podbits))
+    {
+      has_podkeys =
+        MH_OK == SK_CreateFuncHook ( L"NieR:Automata Player Input Bits",
+                                       site_podbits.addr,
+                                       PlayerInputBits_Detour,
+              static_cast_p2p <void> (&PlayerInputBits_Original) );
+
+      if (has_podkeys)
+        MH_QueueEnableHook (site_podbits.addr);
+
+      // Optional: without it, the selector restarts its fade-in on each key press
+      if (has_podkeys && FindSite (site_podhide))
+      {
+        if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Pod Selector Hide Check",
+                                            site_podhide.addr,
+                                            PodSelectorHide_Detour,
+                   static_cast_p2p <void> (&PodSelectorHide_Original) ) )
+          MH_QueueEnableHook (site_podhide.addr);
+      }
+    }
+  }
+
+  SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
-             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d",
-               has_dodge, has_suicide, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
-               has_cursor, has_lockpos, has_camera, sse41, has_mouse );
+             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
+             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d",
+               has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys );
 
   ApplySettings ();
 }
@@ -1719,9 +2085,6 @@ bool
 SK_FAR_Input_ControlPanel (void)
 {
   if (! initialized)
-    return false;
-
-  if (! ImGui::CollapsingHeader ("Keyboard & Mouse", ImGuiTreeNodeFlags_DefaultOpen))
     return false;
 
   bool changed = false;
@@ -1765,203 +2128,238 @@ SK_FAR_Input_ControlPanel (void)
     }
   };
 
-  ImGui::TreePush ("");
-
-  // Keys
-  ImGui::BeginGroup ();
-  ImGui::TextUnformatted ("Dodge");
-  ImGui::TextUnformatted ("Self-Destruct");
-  ImGui::TextUnformatted ("Taunt (A2)");
-  ImGui::EndGroup   ();
-  ImGui::SameLine   (0.0f, 30.0f);
-  ImGui::BeginGroup ();
-  ImGui::BeginDisabled (! has_dodge);
-  changed |= Keybinding (&settings.dodge_key,   settings.ini.dodge_key);
-  ImGui::EndDisabled   ();
-  ImGui::BeginDisabled (! has_suicide);
-  changed |= Keybinding (&settings.suicide_key, settings.ini.suicide_key);
-  ImGui::EndDisabled   ();
-  ImGui::BeginDisabled (! has_input);
-  changed |= Keybinding (&settings.taunt_key,   settings.ini.taunt_key);
-  ImGui::EndDisabled   ();
-  ImGui::EndGroup   ();
-
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Click a key to rebind it.  Self-Destruct is normally L3 + R3 on gamepads only.");
-
-  ImGui::Separator ();
-
-  // Default behaviors
-  ImGui::BeginDisabled (! has_dodge);
-  if (ImGui::Checkbox ("Disable Double-Tap Dodge", &settings.no_double_tap_dodge))
-  {
-    changed = true;
-    settings.ini.no_double_tap_dodge->store (settings.no_double_tap_dodge);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
-  Unavailable (has_dodge);
-
-  ImGui::BeginDisabled (! has_taunt);
-  if (ImGui::Checkbox ("Disable Hold-Light-Attack Taunt", &settings.no_hold_taunt))
-  {
-    changed = true;
-    settings.ini.no_hold_taunt->store (settings.no_hold_taunt);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
-  Unavailable (has_taunt);
-
-  ImGui::BeginDisabled (! has_pod);
-  if (ImGui::Checkbox ("Disable Left + Right Mouse Pod Fire", &settings.no_mouse_pod_fire))
-  {
-    changed = true;
-    settings.ini.no_mouse_pod_fire->store (settings.no_mouse_pod_fire);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
-  Unavailable (has_pod);
-
-  ImGui::BeginDisabled (! has_mmb);
-  if (ImGui::Checkbox ("Disable Middle Mouse Reset Camera", &settings.no_mmb_camera_reset))
-  {
-    changed = true;
-    settings.ini.no_mmb_camera_reset->store (settings.no_mmb_camera_reset);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
-                        "in the game's settings (End by default) still does.\n\n"
-                        "Frees Mouse 3 for other actions in the game's key bindings." );
-  Unavailable (has_mmb);
-
-  ImGui::BeginDisabled (! has_mmbrun);
-  if (ImGui::Checkbox ("Disable Middle Mouse Auto-Run", &settings.no_mmb_autorun))
-  {
-    changed = true;
-    settings.ini.no_mmb_autorun->store (settings.no_mmb_autorun);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
-                        "Auto-Run in the game's settings (R by default) still does." );
-  Unavailable (has_mmbrun);
-
-  ImGui::BeginDisabled (! has_cursor);
-  if (ImGui::Checkbox ("Center the Mouse Cursor in Menus", &settings.center_cursor))
-  {
-    changed = true;
-    settings.ini.center_cursor->store (settings.center_cursor);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
-                        "in the middle of the game window instead of the top-left corner." );
-  Unavailable (has_cursor);
-
-  ImGui::BeginDisabled (! has_lockpos);
-  if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
-  {
-    changed = true;
-    settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
-                        "window (shown for a moment in its bottom-right corner) instead of to its middle." );
-  Unavailable (has_lockpos);
-
-  // Needs the per-frame input update hook (installed with the mouse button support)
-  ImGui::BeginDisabled (! has_mouse);
-  if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
-  {
-    changed = true;
-    settings.ini.custom_cursor->store (settings.custom_cursor);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
-                        "shows the cursor.  Only this game's window is affected." );
-  Unavailable (has_mouse);
-
-  if (settings.custom_cursor && has_mouse)
+  // Key bindings, mouse buttons and sensitivity
+  if (ImGui::CollapsingHeader ("Keyboard & Mouse", ImGuiTreeNodeFlags_DefaultOpen))
   {
     ImGui::TreePush ("");
 
-    static char file [MAX_PATH * 3] = { };
-    static bool init                = false;
-
-    if (! init)
-    {
-      strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
-      init = true;
-    }
-
-    if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
-    {
-      changed = true;
-      settings.cursor_file = SK_UTF8ToWideChar (file);
-      settings.ini.cursor_file->store (settings.cursor_file);
-    }
+    // Keys
+    ImGui::BeginGroup ();
+    ImGui::TextUnformatted ("Dodge");
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::TextUnformatted ("Self-Destruct");
+#endif
+    ImGui::TextUnformatted ("Taunt (A2)");
+    ImGui::TextUnformatted ("Next Pod Program");
+    ImGui::TextUnformatted ("Previous Pod Program");
+    ImGui::EndGroup   ();
+    ImGui::SameLine   (0.0f, 30.0f);
+    ImGui::BeginGroup ();
+    ImGui::BeginDisabled (! has_dodge);
+    changed |= Keybinding (&settings.dodge_key,   settings.ini.dodge_key);
+    ImGui::EndDisabled   ();
+#if 0 // Self-Destruct is the game's "B-Mode" key
+    ImGui::BeginDisabled (! has_suicide);
+    changed |= Keybinding (&settings.suicide_key, settings.ini.suicide_key);
+    ImGui::EndDisabled   ();
+#endif
+    ImGui::BeginDisabled (! has_input);
+    changed |= Keybinding (&settings.taunt_key,   settings.ini.taunt_key);
+    ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_podkeys);
+    changed |= Keybinding (&settings.pod_next_key, settings.ini.pod_next_key);
+    changed |= Keybinding (&settings.pod_prev_key, settings.ini.pod_prev_key);
+    ImGui::EndDisabled   ();
+    ImGui::EndGroup   ();
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
-                          "folder.  Press Enter to load it." );
+      ImGui::SetTooltip ( "Click a key to rebind it.\n\n"
+                          "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
+                          "the game's Alt + Right / Left (whose Alt cannot be rebound)." );
 
-    if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+    ImGui::Separator ();
+
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
     {
-      ImGui::SameLine     ();
-      ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+      changed = true;
+      settings.ini.mouse_bindable->store (settings.mouse_bindable);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
+                          "Actions bound to them have no key while this is off (bind them again)." );
+    Unavailable (has_mouse);
+
+    // Mouse camera
+    ImGui::BeginDisabled (! has_camera);
+    if (ImGui::Checkbox ("Raw-Input Mouse Camera", &settings.camera_fix))
+    {
+      changed = true;
+      settings.ini.camera_fix->store (settings.camera_fix);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
+                          "and the camera diving in on fast flicks.\n\n"
+                          "Requires a CPU with SSE4.1." );
+    Unavailable (has_camera);
+
+    if (settings.camera_fix && has_camera)
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 5.0f, "%.2fx"))
+      {
+        changed = true;
+        settings.ini.mouse_sensitivity->store (settings.mouse_sensitivity);
+      }
+
+      ImGui::TreePop ();
+    }
+
+    // Needs the per-frame input update hook (installed with the mouse button support)
+    ImGui::BeginDisabled (! has_mouse);
+    if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
+    {
+      changed = true;
+      settings.ini.custom_cursor->store (settings.custom_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+                          "shows the cursor.  Only this game's window is affected." );
+    Unavailable (has_mouse);
+
+    if (settings.custom_cursor && has_mouse)
+    {
+      ImGui::TreePush ("");
+
+      static char file [MAX_PATH * 3] = { };
+      static bool init                = false;
+
+      if (! init)
+      {
+        strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
+        init = true;
+      }
+
+      if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+      {
+        changed = true;
+        settings.cursor_file = SK_UTF8ToWideChar (file);
+        settings.ini.cursor_file->store (settings.cursor_file);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+                            "folder.  Press Enter to load it." );
+
+      if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+      }
+
+      ImGui::TreePop ();
     }
 
     ImGui::TreePop ();
   }
 
-  ImGui::BeginDisabled (! has_mouse);
-  if (ImGui::Checkbox ("Mouse 3/4/5 in the Game's Key Bindings", &settings.mouse_bindable))
-  {
-    changed = true;
-    settings.ini.mouse_bindable->store (settings.mouse_bindable);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
-                        "Actions bound to them have no key while this is off (bind them again)." );
-  Unavailable (has_mouse);
-
-  ImGui::Separator ();
-
-  // Mouse camera
-  ImGui::BeginDisabled (! has_camera);
-  if (ImGui::Checkbox ("Raw-Input Mouse Camera", &settings.camera_fix))
-  {
-    changed = true;
-    settings.ini.camera_fix->store (settings.camera_fix);
-  }
-  ImGui::EndDisabled ();
-  if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
-                        "and the camera diving in on fast flicks.\n\n"
-                        "Requires a CPU with SSE4.1." );
-  Unavailable (has_camera);
-
-  if (settings.camera_fix && has_camera)
+  // Changes to how the game itself behaves
+  if (ImGui::CollapsingHeader ("Fixes"))
   {
     ImGui::TreePush ("");
 
-    if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 5.0f, "%.2fx"))
+    ImGui::BeginDisabled (! has_dodge);
+    if (ImGui::Checkbox ("Disable Double-Tap Dodge", &settings.no_double_tap_dodge))
     {
       changed = true;
-      settings.ini.mouse_sensitivity->store (settings.mouse_sensitivity);
+      settings.ini.no_double_tap_dodge->store (settings.no_double_tap_dodge);
     }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
+    Unavailable (has_dodge);
+
+    ImGui::BeginDisabled (! has_taunt);
+    if (ImGui::Checkbox ("Disable Hold-Light-Attack Taunt", &settings.no_hold_taunt))
+    {
+      changed = true;
+      settings.ini.no_hold_taunt->store (settings.no_hold_taunt);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
+    Unavailable (has_taunt);
+
+    ImGui::BeginDisabled (! has_pod);
+    if (ImGui::Checkbox ("Disable Left + Right Mouse Pod Fire", &settings.no_mouse_pod_fire))
+    {
+      changed = true;
+      settings.ini.no_mouse_pod_fire->store (settings.no_mouse_pod_fire);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
+    Unavailable (has_pod);
+
+    ImGui::BeginDisabled (! has_mmb);
+    if (ImGui::Checkbox ("Disable Middle Mouse Reset Camera", &settings.no_mmb_camera_reset))
+    {
+      changed = true;
+      settings.ini.no_mmb_camera_reset->store (settings.no_mmb_camera_reset);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
+                          "in the game's settings (End by default) still does.\n\n"
+                          "Frees Mouse 3 for other actions in the game's key bindings." );
+    Unavailable (has_mmb);
+
+    ImGui::BeginDisabled (! has_mmbrun);
+    if (ImGui::Checkbox ("Disable Middle Mouse Auto-Run", &settings.no_mmb_autorun))
+    {
+      changed = true;
+      settings.ini.no_mmb_autorun->store (settings.no_mmb_autorun);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
+                          "Auto-Run in the game's settings (R by default) still does." );
+    Unavailable (has_mmbrun);
+
+    ImGui::BeginDisabled (! has_cursor);
+    if (ImGui::Checkbox ("Center the Mouse Cursor in Menus", &settings.center_cursor))
+    {
+      changed = true;
+      settings.ini.center_cursor->store (settings.center_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
+                          "in the middle of the game window instead of the top-left corner." );
+    Unavailable (has_cursor);
+
+    ImGui::BeginDisabled (! has_lockpos);
+    if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
+    {
+      changed = true;
+      settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+                          "window (shown for a moment in its bottom-right corner) instead of to its middle." );
+    Unavailable (has_lockpos);
+
+    ImGui::BeginDisabled (! has_podorder);
+    if (ImGui::Checkbox ("Consistent Pod Program Selection", &settings.pod_order))
+    {
+      changed = true;
+      settings.ini.pod_order->store (settings.pod_order);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Right selects the next Pod program (A -> B -> C) in both the Shortcuts wheel and the "
+                          "small selector in the bottom-left corner, with the keyboard and the D-Pad alike.\n\n"
+                          "The selector's new program slides in from the side that was pressed, and its arrows "
+                          "no longer light up (the game only lit the wrong one)." );
+    Unavailable (has_podorder);
 
     ImGui::TreePop ();
   }
-
-  ImGui::TreePop ();
 
   if (changed)
     ApplySettings ();
