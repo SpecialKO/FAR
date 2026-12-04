@@ -92,6 +92,9 @@ struct far_game_state_s
   DWORD* pWorldActive   = nullptr; // Newer builds only
   BYTE*  pFrameStepMin  = nullptr; // Newer builds only: jae (73h) that keeps the per-frame step >= 1.0
   bool   step_unclamped = false;   // pFrameStepMin is patched to jmp (EBh)
+  BYTE*  pShadowBlurDiv = nullptr; // Newer builds only: mov eax,eax | xorps xmm0,xmm0 before the
+                                   //   shadow atlas size becomes the blur radius divisor
+  UINT   shadow_blur_shift = 0;    // pShadowBlurDiv is patched to shl eax,n
   void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
@@ -430,6 +433,27 @@ sk::ParameterBool*    far_ao_fullres                = nullptr;
 // Newer releases compute SAO at half resolution into R8_UNORM targets, which
 //   makes the AO shimmer on fine detail; FAR can redo it at full resolution.
 bool                  __FAR_FullResAO               = true;
+
+sk::ParameterInt*     far_shadow_scale              = nullptr;
+
+// Newer releases render sun shadows into a 2048x2048 atlas of four 1024x1024 cascades;
+//   FAR can create it 2x or 4x larger (needs a restart, it is created at startup).
+int                   __FAR_ShadowScale             = 1;
+
+// Private data of the enlarged shadow targets: their scale (UINT)
+static const GUID SKID_FAR_ShadowScale =
+  { 0x6f2b4c1e, 0x93a7, 0x4d55, { 0xb8, 0x21, 0x4e, 0x0c, 0x7a, 0x93, 0x5d, 0x16 } };
+
+static volatile LONG  __FAR_ShadowTargets           = 0;
+
+// Scale the shadow targets were actually created with (1 until one is)
+static UINT           __FAR_ShadowScaleUsed         = 1;
+
+sk::ParameterBool*    far_shadow_sharpen            = nullptr;
+
+// The game blurs its shadows by a radius in texels of a 2048x2048 atlas, so a larger
+//   atlas alone gives smoother but just as soft shadows; FAR can shrink the radius with it.
+bool                  __FAR_ShadowSharpen           = true;
 
 sk::ParameterBool*    far_msaa_shadows              = nullptr;
 
@@ -922,6 +946,52 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
         *game_state.pTimeScale = 1.0f;
 
         game_state.time_scaled = false;
+      }
+    }
+
+
+    // Newer builds: divide the shadow blur radius by the size of the enlarged atlas, not by
+    //   the 2048 the game keeps for it, so the blur stays as many texels wide as the game's.
+    if (game_state.pShadowBlurDiv != nullptr)
+    {
+      const UINT shift =
+        ( __FAR_ShadowSharpen && __FAR_ShadowScaleUsed > 1 ) ?
+          ( __FAR_ShadowScaleUsed >= 4 ? 2 : 1 )             : 0;
+
+      if (shift != game_state.shadow_blur_shift)
+      {
+        BYTE* pCode     = game_state.pShadowBlurDiv;
+        DWORD dwOldProt = 0;
+
+        if (VirtualProtect (pCode, 5, PAGE_EXECUTE_READWRITE, &dwOldProt))
+        {
+          // The game runs this code on another thread, and the five bytes cross a cache line,
+          //   so every step leaves valid code: first jmp +3 (straight to cvtsi2ss, eax is already
+          //     zero-extended), then the three bytes it skips, then the first two.
+          //
+          //  Original: 8B C0    mov eax,eax  | 0F 57 C0 xorps xmm0,xmm0
+          //  Patched:  C1 E0 0n shl eax,n    | 66 90    nop
+          static constexpr BYTE orig [5] = { 0x8B, 0xC0, 0x0F, 0x57, 0xC0 };
+                           BYTE code [5] = { 0xC1, 0xE0, static_cast <BYTE> (shift), 0x66, 0x90 };
+
+          const BYTE* pNew = (shift != 0) ? code : orig;
+
+          InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x03EB));
+          FlushInstructionCache (GetCurrentProcess (), pCode, 5);
+
+          memcpy (pCode + 2, pNew + 2, 3);
+          FlushInstructionCache (GetCurrentProcess (), pCode, 5);
+
+          SHORT first = 0;
+          memcpy (&first, pNew, sizeof (first));
+
+          InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), first);
+          FlushInstructionCache (GetCurrentProcess (), pCode, 5);
+
+          VirtualProtect (pCode, 5, dwOldProt, &dwOldProt);
+
+          game_state.shadow_blur_shift = shift;
+        }
       }
     }
 
@@ -1459,12 +1529,165 @@ SK_FAR_CreateTexture2D (
   }
 
 
+  // The sun shadow atlas (depth) and the R32_FLOAT target drawn with it
+  static const UINT shadow_scale =
+    ( (! game_state.isSteam ()) && (__FAR_ShadowScale == 2 || __FAR_ShadowScale == 4) ) ?
+                                    static_cast <UINT> (__FAR_ShadowScale) : 1;
+
+  bool shadow = false;
+
+  if ( shadow_scale > 1 && pDesc->Width == 2048 && pDesc->Height == 2048 &&
+       pDesc->MipLevels == 1 && pDesc->ArraySize == 1 && pDesc->SampleDesc.Count == 1 &&
+       pInitialData == nullptr &&
+       ( (pDesc->Format == DXGI_FORMAT_R32_TYPELESS && (pDesc->BindFlags & D3D11_BIND_DEPTH_STENCIL)) ||
+         (pDesc->Format == DXGI_FORMAT_R32_FLOAT    && (pDesc->BindFlags & D3D11_BIND_RENDER_TARGET)) ) )
+  {
+    shadow = true;
+
+    copy.Width  = pDesc->Width  * shadow_scale;
+    copy.Height = pDesc->Height * shadow_scale;
+
+    pDesc = &copy;
+  }
+
   HRESULT hr =
     _D3D11Dev_CreateTexture2D_Original ( This,
                                            pDesc, pInitialData,
                                              ppTexture2D );
 
+  if (shadow && SUCCEEDED (hr) && *ppTexture2D != nullptr)
+  {
+    (*ppTexture2D)->SetPrivateData (SKID_FAR_ShadowScale, sizeof (UINT), &shadow_scale);
+
+    InterlockedIncrement (&__FAR_ShadowTargets);
+
+    __FAR_ShadowScaleUsed = shadow_scale;
+
+    SK_LOG0 ( ( L"Sun shadow target (format %lu) created at %lux%lu",
+                  pDesc->Format, pDesc->Width, pDesc->Height ), L"FAR PlugIn" );
+  }
+
   return hr;
+}
+
+
+// Viewports in the sun shadow targets are scaled along with them. The game's own
+//   viewports are kept, and applied scaled while a scaled target is bound (it may
+//     set them before or after binding the targets).
+static D3D11_RSSetViewports_pfn     _D3D11_RSSetViewports_Original     = nullptr;
+static D3D11_OMSetRenderTargets_pfn _D3D11_OMSetRenderTargets_Original = nullptr;
+
+static struct {
+  D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT           count = 0;
+  UINT           scale = 1;   // as applied
+} far_shadow_vp;
+
+static UINT
+SK_FAR_GetTargetScale (ID3D11View* pView)
+{
+  if (pView == nullptr)
+    return 1;
+
+  SK_ComPtr <ID3D11Resource> pRes;
+  pView->GetResource (&pRes.p);
+
+  UINT scale = 1,
+       size  = sizeof (UINT);
+
+  if ( pRes.p == nullptr ||
+       FAILED (pRes->GetPrivateData (SKID_FAR_ShadowScale, &size, &scale)) || size != sizeof (UINT) )
+    return 1;
+
+  return scale;
+}
+
+static UINT
+SK_FAR_GetBoundShadowScale (ID3D11DeviceContext* pDevCtx)
+{
+  SK_ComPtr <ID3D11RenderTargetView> pRTV;
+  SK_ComPtr <ID3D11DepthStencilView> pDSV;
+
+  pDevCtx->OMGetRenderTargets (1, &pRTV.p, &pDSV.p);
+
+  const UINT scale =
+    SK_FAR_GetTargetScale (pDSV.p);
+
+  return scale > 1 ? scale : SK_FAR_GetTargetScale (pRTV.p);
+}
+
+static void
+SK_FAR_ApplyShadowViewports (ID3D11DeviceContext* pDevCtx, UINT scale)
+{
+  D3D11_VIEWPORT scaled [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+
+  for ( UINT i = 0 ; i < far_shadow_vp.count ; ++i )
+  {
+    scaled [i]           = far_shadow_vp.viewports [i];
+    scaled [i].TopLeftX *= static_cast <float> (scale);
+    scaled [i].TopLeftY *= static_cast <float> (scale);
+    scaled [i].Width    *= static_cast <float> (scale);
+    scaled [i].Height   *= static_cast <float> (scale);
+  }
+
+  _D3D11_RSSetViewports_Original (pDevCtx, far_shadow_vp.count, scaled);
+
+  far_shadow_vp.scale = scale;
+}
+
+__declspec (noinline)
+void
+WINAPI
+SK_FAR_RSSetViewports (
+        ID3D11DeviceContext* This,
+        UINT                 NumViewports,
+  const D3D11_VIEWPORT*      pViewports )
+{
+  if ( ReadAcquire (&__FAR_ShadowTargets) > 0 && pViewports != nullptr &&
+       NumViewports > 0 && NumViewports <= D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE &&
+       This->GetType () == D3D11_DEVICE_CONTEXT_IMMEDIATE )
+  {
+    memcpy (far_shadow_vp.viewports, pViewports, sizeof (D3D11_VIEWPORT) * NumViewports);
+    far_shadow_vp.count = NumViewports;
+
+    const UINT scale =
+      SK_FAR_GetBoundShadowScale (This);
+
+    if (scale > 1)
+    {
+      SK_FAR_ApplyShadowViewports (This, scale);
+      return;
+    }
+
+    far_shadow_vp.scale = 1;
+  }
+
+  _D3D11_RSSetViewports_Original (This, NumViewports, pViewports);
+}
+
+__declspec (noinline)
+void
+STDMETHODCALLTYPE
+SK_FAR_OMSetRenderTargets (
+           ID3D11DeviceContext           *This,
+  _In_     UINT                           NumViews,
+  _In_opt_ ID3D11RenderTargetView *const *ppRenderTargetViews,
+  _In_opt_ ID3D11DepthStencilView        *pDepthStencilView )
+{
+  _D3D11_OMSetRenderTargets_Original (This, NumViews, ppRenderTargetViews, pDepthStencilView);
+
+  if ( ReadAcquire (&__FAR_ShadowTargets) > 0 && far_shadow_vp.count > 0 &&
+       This->GetType () == D3D11_DEVICE_CONTEXT_IMMEDIATE )
+  {
+    UINT scale = SK_FAR_GetTargetScale (pDepthStencilView);
+
+    if (scale == 1 && NumViews > 0 && ppRenderTargetViews != nullptr)
+        scale = SK_FAR_GetTargetScale (ppRenderTargetViews [0]);
+
+    // Viewports the game set for the other kind of target
+    if (scale != far_shadow_vp.scale)
+      SK_FAR_ApplyShadowViewports (This, scale);
+  }
 }
 
 
@@ -2756,6 +2979,18 @@ SK_FAR_InitPlugin (void)
      static_cast_p2p <void> (&_D3D11_DrawIndexed_Original) );
   MH_QueueEnableHook (         D3D11_DrawIndexed_Override  );
 
+  SK_CreateFuncHook (       L"ID3D11DeviceContext::RSSetViewports",
+                               D3D11_RSSetViewports_Override,
+                              SK_FAR_RSSetViewports,
+     static_cast_p2p <void> (&_D3D11_RSSetViewports_Original) );
+  MH_QueueEnableHook (         D3D11_RSSetViewports_Override  );
+
+  SK_CreateFuncHook (       L"ID3D11DeviceContext::OMSetRenderTargets",
+                               D3D11_OMSetRenderTargets_Override,
+                              SK_FAR_OMSetRenderTargets,
+     static_cast_p2p <void> (&_D3D11_OMSetRenderTargets_Original) );
+  MH_QueueEnableHook (         D3D11_OMSetRenderTargets_Override  );
+
   SK_CreateFuncHook (       L"ID3D11DeviceContext::ResolveSubresource",
                                D3D11_ResolveSubresource_Override,
                               SK_FAR_ResolveSubresource,
@@ -3011,6 +3246,38 @@ SK_FAR_InitPlugin (void)
     }
 
     __FAR_FullResAO = far_ao_fullres->get_value ();
+
+
+    far_shadow_scale =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Sun Shadow Resolution Scale"));
+
+    far_shadow_scale->register_to_ini ( far_prefs,
+                                          L"FAR.Lighting",
+                                            L"ShadowScale" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_scale)->load ())
+    {
+      far_shadow_scale->store (1);
+    }
+
+    __FAR_ShadowScale = far_shadow_scale->get_value ();
+
+
+    far_shadow_sharpen =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Shrink Sun Shadow Blur with Resolution"));
+
+    far_shadow_sharpen->register_to_ini ( far_prefs,
+                                            L"FAR.Lighting",
+                                              L"SharpenShadows" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_sharpen)->load ())
+    {
+      far_shadow_sharpen->store (true);
+    }
+
+    __FAR_ShadowSharpen = far_shadow_sharpen->get_value ();
 
 
     far_msaa_shadows =
@@ -3339,6 +3606,39 @@ SK_FAR_PlugInCfg (void)
         if (ImGui::IsItemHovered ())
           ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
                              "which reduces shimmering on fine detail at a small GPU cost.");
+
+        int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
+
+        if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
+                                                                  "4096x4096\0"
+                                                                  "8192x8192\0\0", 3 ) )
+        {
+          changed = true;
+
+          __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
+
+          far_shadow_scale->store (__FAR_ShadowScale);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
+                             "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
+                             "Takes effect when the game is restarted.");
+
+        if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
+        {
+          if (ImGui::Checkbox ("Sharper Shadows with Higher Resolution", &__FAR_ShadowSharpen))
+          {
+            changed = true;
+
+            far_shadow_sharpen->store (__FAR_ShadowSharpen);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
+                               "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
+                               "Off: the shadows keep the game's softness, only smoother.");
+        }
       }
 
       int quality = 0;
@@ -4019,6 +4319,12 @@ void far_game_state_s::initForSteam2021 (void)
                     0x73, 0x0F, 0xC7, 0x83, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F });
 
     pFrameStepMin  = pStepMin != nullptr ? pStepMin + 27 : nullptr;
+
+    // The sun shadow constants divide the blur radius by the atlas size the game keeps (2048):
+    //   mov eax,eax | xorps xmm0,xmm0 | cvtsi2ss xmm0,rax | divss xmm11,xmm0
+    pShadowBlurDiv =
+      findUnique ({ 0x8B, 0xC0, 0x0F, 0x57, 0xC0, 0xF3, 0x48, 0x0F, 0x2A, 0xC0,
+                    0xF3, 0x44, 0x0F, 0x5E, 0xD8 });
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
@@ -4042,7 +4348,8 @@ void far_game_state_s::initForSteam2021 (void)
     return ptr != nullptr ? reinterpret_cast <uintptr_t> (ptr) - uiBaseAddr : 0;
   };
 
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX", rva (pFrameStepMin) );
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX",
+                   rva (pFrameStepMin), rva (pShadowBlurDiv) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
