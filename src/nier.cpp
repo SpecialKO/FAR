@@ -392,6 +392,13 @@ sk::ParameterStringW* far_center_lock               = nullptr;
 sk::ParameterStringW* far_focus_lock                = nullptr;
 sk::ParameterStringW* far_free_look                 = nullptr;
 sk::ParameterBool*    far_lod_fix                   = nullptr;
+sk::ParameterBool*    far_ui_smooth_grid            = nullptr;
+
+// The faint grid drawn over menus and loading screens is authored for 1600x900
+//   and drawn with a point sampler; at other resolutions its lines alternate
+//     between thinner and thicker. Drawing it with a linear sampler instead
+//       evens the lines out.
+bool                  __FAR_SmoothUIGrid            = true;
 
 
 static D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
@@ -1612,6 +1619,70 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
   return false;
 }
 
+// The UI grid is a single 54-index draw (9 quads) of a BC1 texture through a
+//   point sampler in slot 0. Returns true if it was drawn with a linear sampler.
+static bool
+SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
+                          UINT                 IndexCount,
+                          UINT                 StartIndexLocation,
+                          INT                  BaseVertexLocation )
+{
+  SK_ComPtr <ID3D11SamplerState>       pSampler;
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV;
+
+  pDevCtx->PSGetSamplers        (0, 1, &pSampler.p);
+  pDevCtx->PSGetShaderResources (0, 1, &pSRV.p);
+
+  if (pSampler.p == nullptr || pSRV.p == nullptr)
+    return false;
+
+  D3D11_SAMPLER_DESC sampler_desc = { };
+  pSampler->GetDesc (&sampler_desc);
+
+  if (sampler_desc.Filter != D3D11_FILTER_MIN_MAG_MIP_POINT)
+    return false;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
+  pSRV->GetDesc (&srv_desc);
+
+  if (srv_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+      srv_desc.Format        != DXGI_FORMAT_BC1_UNORM)
+    return false;
+
+  // The game reuses one point sampler; remember the linear twin of the last one seen
+  static SK_ComPtr <ID3D11SamplerState> pLastPoint;
+  static SK_ComPtr <ID3D11SamplerState> pLinear;
+
+  if (pLastPoint.p != pSampler.p)
+  {
+    SK_ComPtr <ID3D11Device> pDev;
+    pDevCtx->GetDevice (&pDev.p);
+
+    if (pDev.p == nullptr)
+      return false;
+
+    D3D11_SAMPLER_DESC linear_desc = sampler_desc;
+                       linear_desc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+
+    SK_ComPtr <ID3D11SamplerState> pNewLinear;
+
+    if (FAILED (pDev->CreateSamplerState (&linear_desc, &pNewLinear.p)))
+      return false;
+
+    pLinear    = pNewLinear;
+    pLastPoint = pSampler;
+  }
+
+  pDevCtx->PSSetSamplers (0, 1, &pLinear.p);
+
+  _D3D11_DrawIndexed_Original ( pDevCtx, IndexCount,
+                                  StartIndexLocation, BaseVertexLocation );
+
+  pDevCtx->PSSetSamplers (0, 1, &pSampler.p);
+
+  return true;
+}
+
 __declspec (noinline)
 void
 WINAPI
@@ -1625,6 +1696,12 @@ SK_FAR_DrawIndexed (
 
   if (IndexCount == 4 && StartIndexLocation == 0 && BaseVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
+
+  else if (IndexCount == 54 && __FAR_SmoothUIGrid)
+  {
+    if (SK_FAR_DrawSmoothUIGrid (This, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+  }
 
   if (! cull)
     _D3D11_DrawIndexed_Original ( This, IndexCount,
@@ -1959,6 +2036,22 @@ SK_FAR_InitPlugin (void)
     }
 
     far_ao.disable = far_ao_disable->get_value ();
+
+
+    far_ui_smooth_grid =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Smooth UI Grid Scaling"));
+
+    far_ui_smooth_grid->register_to_ini ( far_prefs,
+                                            L"FAR.UI",
+                                              L"SmoothGrid" );
+
+    if (! static_cast <sk::iParameter *> (far_ui_smooth_grid)->load ())
+    {
+      far_ui_smooth_grid->store (true);
+    }
+
+    __FAR_SmoothUIGrid = far_ui_smooth_grid->get_value ();
 
 
     far_ao_width =
@@ -2419,6 +2512,24 @@ SK_FAR_PlugInCfg (void)
         }
       }
 #endif
+
+      ImGui::TreePop ();
+    }
+
+    if (ImGui::CollapsingHeader ("User Interface", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::Checkbox ("Smooth Menu Grid", &__FAR_SmoothUIGrid))
+      {
+        changed = true;
+
+        far_ui_smooth_grid->store (__FAR_SmoothUIGrid);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Draws the grid behind menus and loading screens with linear filtering,\n"
+                           "so its lines are evenly spaced at resolutions other than 1600x900.");
 
       ImGui::TreePop ();
     }
