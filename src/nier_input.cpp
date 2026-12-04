@@ -242,6 +242,9 @@ patch_site_s site_podbits { "Player input bits",         "48 89 5C 24 08 57 48 8
 patch_site_s site_podhide { "Pod selector hide check",   "48 89 5C 24 10 57 48 83 EC 20 BA 0D 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BA 0C 00 00 00", 0 };
 patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 48 8B EC 48 83 EC 70 0F 29 74 24 60 0F 29 7C 24 50 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 D8 48 8B D9 E8", 0 };
 
+//  * Render target setup (rcx = render target descriptor, rdx = renderer), not an input fix but
+//      found the same way; see RenderTargetSetup_Detour
+patch_site_s site_rtsetup { "Render target setup",       "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC A0 00 00 00 33 FF C7 45 3F 01 00 00 00 4C 8B D2 48 8B D9", 0 };
 
 //////////////////////////////////////////////////////////////////////////////
 // Settings
@@ -316,7 +319,8 @@ bool has_dodge   = false,
      has_mouse   = false, // Mouse 3/4/5 in the game's key bindings
      has_podorder = false, // Pod program selection order
      has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
-     has_podkeys  = false; // Next / Previous Pod program keys
+     has_podkeys  = false, // Next / Previous Pod program keys
+     has_rtsize   = false; // Render target size repair
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -1022,6 +1026,61 @@ PodSelectorHide_Detour (void)
     PodSelectorHide_Original ();
 }
 
+// The game keeps a nominal size for each render target and rescales it in place, rounding down,
+//   when the resolution changes. A trip through a size that doesn't divide evenly (such as a
+//   Remote Desktop session) leaves the full-screen targets at 1920x1077 and their half / quarter
+//   size copies at 960x537 / 480x267 for good, while the depth buffer is always made at the real
+//   1920x1080. D3D11 refuses to bind a depth buffer whose size differs from the render targets',
+//   so the game draws without depth testing (yellow haze, far objects over near ones).
+//
+// The descriptor (rcx) holds, at negative offsets: the nominal width / height (-38h / -34h), a
+//   flag that the nominal size is relative to a reference size (-10h) and that reference width /
+//   height (-0Ch / -08h); the size used is nominal x current resolution / reference. A nominal
+//   size a few pixels short of the reference, or of half or a quarter of it, is put back.
+using RenderTargetSetup_pfn = uintptr_t (__fastcall *)(uint8_t* desc, void* renderer, void* a3, void* a4);
+      RenderTargetSetup_pfn RenderTargetSetup_Original = nullptr;
+
+uintptr_t
+__fastcall
+RenderTargetSetup_Detour (uint8_t* desc, void* renderer, void* a3, void* a4)
+{
+  auto* nominal  = reinterpret_cast <uint32_t *>       (desc - 0x38); // width, height
+  auto  relative = *reinterpret_cast <const uint32_t *> (desc - 0x10);
+  auto* ref      = reinterpret_cast <const uint32_t *> (desc - 0x0C); // width, height
+
+  constexpr uint32_t max_loss = 8; // Pixels lost to rounding that are put back
+
+  if (relative != 0 && ref [0] != 0 && ref [1] != 0)
+  {
+    for ( uint32_t shift = 0; shift <= 2; ++shift )
+    {
+      const uint32_t w = ref [0] >> shift,
+                     h = ref [1] >> shift;
+
+      // Only exact fractions of the reference size
+      if ((w << shift) != ref [0] || (h << shift) != ref [1])
+        break;
+
+      if ( nominal [0] <= w && w - nominal [0] <= max_loss &&
+           nominal [1] <= h && h - nominal [1] <= max_loss )
+      {
+        if (nominal [0] != w || nominal [1] != h)
+        {
+          SK_LOGi0 ( L"Render target size %ux%u (reference %ux%u) repaired to %ux%u",
+                       nominal [0], nominal [1], ref [0], ref [1], w, h );
+
+          nominal [0] = w;
+          nominal [1] = h;
+        }
+
+        break;
+      }
+    }
+  }
+
+  return
+    RenderTargetSetup_Original (desc, renderer, a3, a4);
+}
 
 void
 __fastcall
@@ -2070,12 +2129,25 @@ SK_FAR_Input_Init (void)
     }
   }
 
+  // Always on: repairs render target sizes left short by a resolution change
+  if (FindSite (site_rtsetup))
+  {
+    has_rtsize =
+      MH_OK == SK_CreateFuncHook ( L"NieR:Automata Render Target Setup",
+                                     site_rtsetup.addr,
+                                     RenderTargetSetup_Detour,
+            static_cast_p2p <void> (&RenderTargetSetup_Original) );
+
+    if (has_rtsize)
+      MH_QueueEnableHook (site_rtsetup.addr);
+  }
+
   SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
              L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
-             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d",
+             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d",
                has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
-               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys );
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize );
 
   ApplySettings ();
 }
