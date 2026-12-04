@@ -400,6 +400,12 @@ sk::ParameterBool*    far_ui_smooth_grid            = nullptr;
 //       evens the lines out.
 bool                  __FAR_SmoothUIGrid            = true;
 
+sk::ParameterBool*    far_ao_fullres                = nullptr;
+
+// Newer releases compute SAO at half resolution into R8_UNORM targets, which
+//   makes the AO shimmer on fine detail; FAR can redo it at full resolution.
+bool                  __FAR_FullResAO               = true;
+
 
 static D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
 static D3D11Dev_CreateShaderResourceView_pfn _D3D11Dev_CreateShaderResourceView_Original  = nullptr;
@@ -1708,6 +1714,272 @@ SK_FAR_DrawIndexed (
                                     StartIndexLocation, BaseVertexLocation );
 }
 
+// Full-resolution SAO (releases after the original Steam one)
+//
+//  Each frame the game draws, as full-screen quads:
+//
+//    1. SAO     Hi-Z depth          -> A          (half size, R8_UNORM)
+//    2. Blur    A                   -> B          (half size, R8_UNORM)
+//    3. Blur    B                   -> A
+//    4. Upscale A + full-size depth -> AO texture (full size, R8_UNORM)
+//
+//  The SAO and blur shaders write AO in .x, a 16-bit depth key in .yz and a
+//    weight in .w; the R8 targets drop the key, so the blur and upscale also
+//      blur AO across depth edges. cb12 holds (0.5/W, 0.5/H, W, H) of the
+//        target, and the game already has a full-size one for the upscale.
+//
+//  With full-resolution AO on, passes 1-3 also run at full size into RGBA8
+//    textures of our own (the game's half-size passes still run, in case
+//      anything else reads A), the SAO pass reads the full-size depth instead
+//        of Hi-Z (half-size depth there breaks its normal reconstruction), the
+//          last blur writes the AO texture directly, and the upscale is skipped.
+//
+//  The blur pixel shaders keep the game's half-size cb12: they only use it
+//    for their step, and two full-size pixels per step looked best.
+//
+struct far_sao_s {
+  SK_ComPtr <ID3D11Texture2D>          half_a;      // game's A
+  SK_ComPtr <ID3D11Texture2D>          half_b;      // game's B
+  SK_ComPtr <ID3D11Texture2D>          full_ao;     // game's full-size AO texture
+  SK_ComPtr <ID3D11RenderTargetView>   full_ao_rtv;
+  SK_ComPtr <ID3D11ShaderResourceView> full_depth;  // game's full-size depth (the upscale's t1)
+  SK_ComPtr <ID3D11Buffer>             full_cb12;   // game's full-size cb12
+  D3D11_VIEWPORT                       full_vp = { };
+
+  SK_ComPtr <ID3D11Texture2D>          twin_tex [2];
+  SK_ComPtr <ID3D11RenderTargetView>   twin_rtv [2];
+  SK_ComPtr <ID3D11ShaderResourceView> twin_srv [2];
+
+  ULONG64 sao_frame   = 0;  // frames in which each full-size pass ran
+  ULONG64 blur1_frame = 0;
+  ULONG64 blur2_frame = 0;
+
+  bool ready = false;
+
+  void reset (void)
+  {
+    *this = far_sao_s { };
+  }
+} static far_sao;
+
+static bool
+SK_FAR_GetTex2DDesc (ID3D11Resource* pRes, D3D11_TEXTURE2D_DESC* pDesc)
+{
+  if (pRes == nullptr)
+    return false;
+
+  D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  pRes->GetType (&dim);
+
+  if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+    return false;
+
+  static_cast <ID3D11Texture2D *> (pRes)->GetDesc (pDesc);
+
+  return true;
+}
+
+static bool
+SK_FAR_IsSAOTarget (const D3D11_TEXTURE2D_DESC& desc)
+{
+  return desc.Format == DXGI_FORMAT_R8_UNORM && desc.MipLevels == 1 && desc.ArraySize == 1 &&
+        (desc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)) ==
+                          (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+}
+
+// Called at the upscale; remembers what the full-size passes need
+static bool
+SK_FAR_LearnSAO ( ID3D11DeviceContext      *pDevCtx,
+                  ID3D11Texture2D          *pFullAO,
+                  ID3D11Texture2D          *pHalfA,
+                  ID3D11ShaderResourceView *pFullDepth )
+{
+  far_sao.reset ();
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  pFullAO->GetDesc (&desc);
+
+  D3D11_TEXTURE2D_DESC twin_desc = desc;
+                       twin_desc.Format         = DXGI_FORMAT_R8G8B8A8_UNORM;
+                       twin_desc.Usage          = D3D11_USAGE_DEFAULT;
+                       twin_desc.BindFlags      = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                       twin_desc.CPUAccessFlags = 0;
+                       twin_desc.MiscFlags      = 0;
+
+  if (FAILED (pDev->CreateRenderTargetView (pFullAO, nullptr, &far_sao.full_ao_rtv.p)))
+    return false;
+
+  for ( int i = 0 ; i < 2 ; ++i )
+  {
+    if ( FAILED (pDev->CreateTexture2D          (&twin_desc,              nullptr, &far_sao.twin_tex [i].p)) ||
+         FAILED (pDev->CreateRenderTargetView   (far_sao.twin_tex [i].p, nullptr, &far_sao.twin_rtv [i].p)) ||
+         FAILED (pDev->CreateShaderResourceView (far_sao.twin_tex [i].p, nullptr, &far_sao.twin_srv [i].p)) )
+    {
+      far_sao.reset ();
+      return false;
+    }
+  }
+
+  pDevCtx->PSGetConstantBuffers (12, 1, &far_sao.full_cb12.p);
+
+  UINT num_viewports = 1;
+  pDevCtx->RSGetViewports (&num_viewports, &far_sao.full_vp);
+
+  if (far_sao.full_cb12.p == nullptr || num_viewports == 0)
+  {
+    far_sao.reset ();
+    return false;
+  }
+
+  far_sao.full_ao    = pFullAO;
+  far_sao.half_a     = pHalfA;
+  far_sao.full_depth = pFullDepth;
+  far_sao.ready      = true;
+
+  SK_LOG0 ( ( L"Full-resolution SAO: %lux%lu", desc.Width, desc.Height ),
+              L"FAR PlugIn" );
+
+  return true;
+}
+
+// Returns true if the draw was handled and must not be issued again
+static bool
+SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
+                        UINT                 VertexCount,
+                        UINT                 StartVertexLocation )
+{
+  SK_ComPtr <ID3D11RenderTargetView> pRTV;
+  SK_ComPtr <ID3D11DepthStencilView> pDSV;
+
+  pDevCtx->OMGetRenderTargets (1, &pRTV.p, &pDSV.p);
+
+  if (pRTV.p == nullptr)
+    return false;
+
+  SK_ComPtr <ID3D11Resource> pRT;
+  pRTV->GetResource (&pRT.p);
+
+  D3D11_TEXTURE2D_DESC rt_desc = { };
+
+  if (! SK_FAR_GetTex2DDesc (pRT.p, &rt_desc) || ! SK_FAR_IsSAOTarget (rt_desc))
+    return false;
+
+  ID3D11ShaderResourceView* pSRVs [2] = { };
+  pDevCtx->PSGetShaderResources (0, 2, pSRVs);
+
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV0, pSRV1;
+  pSRV0.Attach (pSRVs [0]);
+  pSRV1.Attach (pSRVs [1]);
+
+  SK_ComPtr <ID3D11Resource> pT0;
+  if (pSRV0.p != nullptr)
+      pSRV0->GetResource (&pT0.p);
+
+  D3D11_TEXTURE2D_DESC t0_desc = { };
+  const bool t0_is_tex2d = SK_FAR_GetTex2DDesc (pT0.p, &t0_desc);
+
+  // The upscale: half-size SAO texture + full-size depth -> full-size AO
+  if ( t0_is_tex2d && SK_FAR_IsSAOTarget (t0_desc) &&
+       rt_desc.Width  > t0_desc.Width  && rt_desc.Width  <= t0_desc.Width  * 2 + 1 &&
+       rt_desc.Height > t0_desc.Height && rt_desc.Height <= t0_desc.Height * 2 + 1 )
+  {
+    SK_ComPtr <ID3D11Resource> pT1;
+    if (pSRV1.p != nullptr)
+        pSRV1->GetResource (&pT1.p);
+
+    D3D11_TEXTURE2D_DESC t1_desc = { };
+
+    if ( SK_FAR_GetTex2DDesc (pT1.p, &t1_desc) && t1_desc.Format == DXGI_FORMAT_R32_FLOAT &&
+         t1_desc.Width == rt_desc.Width && t1_desc.Height == rt_desc.Height )
+    {
+      if ( far_sao.full_ao.p != pRT.p || far_sao.half_a.p != pT0.p ||
+           far_sao.full_depth.p != pSRV1.p )
+      {
+        SK_FAR_LearnSAO ( pDevCtx, static_cast <ID3D11Texture2D *> (pRT.p),
+                                   static_cast <ID3D11Texture2D *> (pT0.p), pSRV1.p );
+      }
+
+      // The last full-size blur already wrote the AO texture this frame
+      return far_sao.ready && far_sao.blur2_frame == SK_GetFramesDrawn ();
+    }
+
+    return false;
+  }
+
+  if (! far_sao.ready)
+    return false;
+
+  const ULONG64 frame = SK_GetFramesDrawn ();
+
+  enum { None, SAO, Blur1, Blur2 } pass = None;
+
+  if (pRT.p == far_sao.half_a.p && ! (t0_is_tex2d && SK_FAR_IsSAOTarget (t0_desc)))
+    pass = SAO;
+
+  else if (pT0.p == far_sao.half_a.p && pRT.p != far_sao.half_a.p && far_sao.sao_frame == frame)
+  {
+    if (far_sao.half_b.p == nullptr)
+        far_sao.half_b = static_cast <ID3D11Texture2D *> (pRT.p);
+
+    if (pRT.p == far_sao.half_b.p)
+      pass = Blur1;
+  }
+
+  else if (pRT.p == far_sao.half_a.p && pT0.p != nullptr && pT0.p == far_sao.half_b.p && far_sao.blur1_frame == frame)
+    pass = Blur2;
+
+  if (pass == None)
+    return false;
+
+  // The game's own half-size pass
+  _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+
+  // Save what the full-size pass changes
+  D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT           num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  pDevCtx->RSGetViewports (&num_viewports, viewports);
+
+  SK_ComPtr <ID3D11Buffer> pVSCB12, pPSCB12;
+  pDevCtx->VSGetConstantBuffers (12, 1, &pVSCB12.p);
+  pDevCtx->PSGetConstantBuffers (12, 1, &pPSCB12.p);
+
+  ID3D11RenderTargetView*   pOutRTV = nullptr;
+  ID3D11ShaderResourceView* pInSRV  = nullptr;
+
+  switch (pass)
+  {
+    case SAO:   pOutRTV = far_sao.twin_rtv [0].p; pInSRV = far_sao.full_depth.p;  far_sao.sao_frame   = frame; break;
+    case Blur1: pOutRTV = far_sao.twin_rtv [1].p; pInSRV = far_sao.twin_srv [0].p; far_sao.blur1_frame = frame; break;
+    case Blur2: pOutRTV = far_sao.full_ao_rtv.p;  pInSRV = far_sao.twin_srv [1].p; far_sao.blur2_frame = frame; break;
+    default: break;
+  }
+
+  pDevCtx->OMSetRenderTargets   (1, &pOutRTV, pDSV.p);
+  pDevCtx->PSSetShaderResources (0, 1, &pInSRV);
+  pDevCtx->RSSetViewports       (1, &far_sao.full_vp);
+  pDevCtx->VSSetConstantBuffers (12, 1, &far_sao.full_cb12.p);
+
+  if (pass == SAO)
+    pDevCtx->PSSetConstantBuffers (12, 1, &far_sao.full_cb12.p);
+
+  _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+
+  // Restore the game's state
+  pDevCtx->PSSetConstantBuffers (12, 1, &pPSCB12.p);
+  pDevCtx->VSSetConstantBuffers (12, 1, &pVSCB12.p);
+  pDevCtx->RSSetViewports       (num_viewports, viewports);
+  pDevCtx->PSSetShaderResources (0, 1, &pSRV0.p);
+  pDevCtx->OMSetRenderTargets   (1, &pRTV.p, pDSV.p);
+
+  return true;
+}
+
 __declspec (noinline)
 void
 WINAPI
@@ -1720,6 +1992,12 @@ SK_FAR_Draw (
 
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
+
+  if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.isSteam ()))
+  {
+    if (SK_FAR_DrawFullResSAO (This, VertexCount, StartVertexLocation))
+      return;
+  }
 
   if (! cull)
     _D3D11_Draw_Original ( This, VertexCount,
@@ -2054,6 +2332,22 @@ SK_FAR_InitPlugin (void)
     __FAR_SmoothUIGrid = far_ui_smooth_grid->get_value ();
 
 
+    far_ao_fullres =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Full-Resolution Ambient Occlusion"));
+
+    far_ao_fullres->register_to_ini ( far_prefs,
+                                        L"FAR.Lighting",
+                                          L"FullResAO" );
+
+    if (! static_cast <sk::iParameter *> (far_ao_fullres)->load ())
+    {
+      far_ao_fullres->store (true);
+    }
+
+    __FAR_FullResAO = far_ao_fullres->get_value ();
+
+
     far_ao_width =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Width of AO Post-Process"));
@@ -2351,6 +2645,20 @@ SK_FAR_PlugInCfg (void)
     if (ImGui::CollapsingHeader ("Lighting", ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::TreePush ("");
+
+      if (! game_state.isSteam ())
+      {
+        if (ImGui::Checkbox ("Full-Resolution Ambient Occlusion", &__FAR_FullResAO))
+        {
+          changed = true;
+
+          far_ao_fullres->store (__FAR_FullResAO);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
+                             "which reduces shimmering on fine detail at a small GPU cost.");
+      }
 
       int quality = 0;
 
