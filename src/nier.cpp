@@ -90,6 +90,8 @@ struct far_game_state_s
   float* pTimeScale     = nullptr;
   DWORD* pCursorVisible = nullptr;
   DWORD* pWorldActive   = nullptr; // Newer builds only
+  BYTE*  pFrameStepMin  = nullptr; // Newer builds only: jae (73h) that keeps the per-frame step >= 1.0
+  bool   step_unclamped = false;   // pFrameStepMin is patched to jmp (EBh)
   void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
@@ -887,7 +889,37 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     }
 
 
-    if (game_state.isSteam2021 ())
+    // Newer builds: let the game's own per-frame step follow the framerate below 1.0. It
+    //   moves everything at the right speed, the time scale would slow the player down twice.
+    if (game_state.pFrameStepMin != nullptr)
+    {
+      const bool unclamp =
+        far_uncap_fps->get_value ();
+
+      if (unclamp != game_state.step_unclamped)
+      {
+        DWORD dwOldProt = 0;
+
+        if (VirtualProtect (game_state.pFrameStepMin, 1, PAGE_EXECUTE_READWRITE, &dwOldProt))
+        {
+          *game_state.pFrameStepMin = unclamp ? 0xEB : 0x73;
+
+          VirtualProtect           (game_state.pFrameStepMin, 1, dwOldProt, &dwOldProt);
+          FlushInstructionCache    (GetCurrentProcess (), game_state.pFrameStepMin, 1);
+
+          game_state.step_unclamped = unclamp;
+        }
+      }
+
+      if (game_state.time_scaled && game_state.pTimeScale != nullptr)
+      {
+        *game_state.pTimeScale = 1.0f;
+
+        game_state.time_scaled = false;
+      }
+    }
+
+    else if (game_state.isSteam2021 ())
     {
       if (far_uncap_fps->get_value () && game_state.pTimeScale != nullptr)
       {
@@ -1221,7 +1253,8 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
     // Removing the limiter without a working time scale would fast-forward the game
     game_state.patchable =
-      (! game_state.isSteam2021 () || game_state.pTimeScale != nullptr) &&
+      (! game_state.isSteam2021 () || game_state.pTimeScale    != nullptr
+                                   || game_state.pFrameStepMin != nullptr) &&
       SK_FAR_SetLimiterWait ( busy_wait ? SK_FAR_WaitBehavior::Busy :
                                           SK_FAR_WaitBehavior::Sleep );
 
@@ -3188,16 +3221,13 @@ void far_game_state_s::initForSteam2021 (void)
     it = next;
   }
 
-  // Data referenced by an instruction: RIP-relative displacement at disp_offset,
-  //   relative to the end of the instruction at end_offset.
-  //
-  //  Returns nullptr unless exactly one match exists in the game's code.
+  // The only match of a pattern (-1 bytes are wildcards) in the game's code,
+  //   nullptr if there is none or more than one.
   //
   //  This does not use SK_ScanAlignedEx (...), because it is much too slow to call
   //    this often: until the plug-in is initialized, DXGI is not hooked, and the
   //      game would finish creating its SwapChain before that.
-  auto resolveRef = [&] ( const std::vector <int>& pattern,
-                          size_t disp_offset, size_t end_offset ) -> uint8_t*
+  auto findUnique = [&] (const std::vector <int>& pattern) -> uint8_t*
   {
     const uint8_t* match = nullptr;
     const int*     bytes = pattern.data ();
@@ -3238,13 +3268,26 @@ void far_game_state_s::initForSteam2021 (void)
       }
     }
 
+    return const_cast <uint8_t *> (match);
+  };
+
+  // Data referenced by an instruction: RIP-relative displacement at disp_offset,
+  //   relative to the end of the instruction at end_offset.
+  //
+  //  Returns nullptr unless exactly one match exists in the game's code.
+  auto resolveRef = [&] ( const std::vector <int>& pattern,
+                          size_t disp_offset, size_t end_offset ) -> uint8_t*
+  {
+    uint8_t* match =
+      findUnique (pattern);
+
     if (match == nullptr)
       return nullptr;
 
     int32_t disp = 0;
     memcpy (&disp, match + disp_offset, sizeof (disp));
 
-    return const_cast <uint8_t *> (match) + end_offset + disp;
+    return match + end_offset + disp;
   };
 
   // Is this the build the hard-coded addresses are for?
@@ -3330,6 +3373,18 @@ void far_game_state_s::initForSteam2021 (void)
       resolveRef ({ 0x48, 0x8D, 0x0D, X, X, X, X, 0xE8, X, X, X, X, 0x8B, 0x53, 0x04,
                     0x81, 0xFA, 0x00, 0x05, 0x00, 0x00 }, 3, 7);
 
+    // The same object's per-frame step (+B0h, frame time * 60) is kept between 1.0 and 2.0,
+    //   so above 60 FPS anything that uses it (cloth physics, icons above NPCs) runs too fast.
+    //   This is the jae that skips over the 1.0 minimum.
+    //
+    //  divss xmm1,xmm0 | mulss xmm1,[rbx+B8h] | comiss xmm1,[1.0] | movss [rbx+B0h],xmm1
+    //  jae +0F | mov [rbx+B0h],3F800000h
+    uint8_t* pStepMin =
+      findUnique ({ 0xF3, 0x0F, 0x5E, 0xC8, 0xF3, 0x0F, 0x59, 0x8B, 0xB8, 0x00, 0x00, 0x00,
+                    0x0F, 0x2F, 0x0D, X, X, X, X, 0xF3, 0x0F, 0x11, 0x8B, 0xB0, 0x00, 0x00, 0x00,
+                    0x73, 0x0F, 0xC7, 0x83, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F });
+
+    pFrameStepMin  = pStepMin != nullptr ? pStepMin + 27 : nullptr;
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
@@ -3353,6 +3408,7 @@ void far_game_state_s::initForSteam2021 (void)
     return ptr != nullptr ? reinterpret_cast <uintptr_t> (ptr) - uiBaseAddr : 0;
   };
 
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX", rva (pFrameStepMin) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
