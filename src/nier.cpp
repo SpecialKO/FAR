@@ -92,6 +92,7 @@ struct far_game_state_s
   float* pTimeScale     = nullptr;
   DWORD* pCursorVisible = nullptr;
   DWORD* pWorldActive   = nullptr; // Newer builds only
+  DWORD* pNotLoading    = nullptr; // Newer builds only: 0 from the start of a load until the game runs again
   BYTE*  pFrameStepMin  = nullptr; // Newer builds only: jae (73h) that keeps the per-frame step >= 1.0
   bool   step_unclamped = false;   // pFrameStepMin is patched to jmp (EBh)
   BYTE*  pShadowBlurDiv = nullptr; // Newer builds only: mov eax,eax | xorps xmm0,xmm0 before the
@@ -133,14 +134,21 @@ struct far_game_state_s
   // Is the executable newer than the one the hard-coded 2021 addresses are for?
   bool isNewBuild (void) const { return isSteam2021 () && (! bLegacy2021); }
 
-  // Newer builds also set the loading flag while the menu is open, the first time
-  //   it is opened after a load, and that is not a loading screen.
+  // On newer builds the loading flag means resources are waiting to be processed, not a
+  //   loading screen: it stays set for seconds after a load, and the menu (the first time
+  //   it is opened after a load) and the debug menu set it too. The flag that the game
+  //   clears when it starts loading is used instead.
   //
+  //  Without that flag:
   //  * The menu also stays open while returning from the game to the main menu,
   //      but then the world is already gone, and that is a loading screen.
-  //  * The debug menu sets it too, while it is open.
-  bool isFastLoadable (void) { return isLoading () && (! (isNewBuild () && isInMenu () && (! isOutsideWorld ())))
-                                                  && (! SK_FAR_Input_DebugMenuOpen ()); }
+  bool isFastLoadable (void) {
+    if (isNewBuild () && pNotLoading != nullptr)
+      return *pNotLoading == 0;
+
+    return isLoading () && (! (isNewBuild () && isInMenu () && (! isOutsideWorld ())))
+                        && (! SK_FAR_Input_DebugMenuOpen ());
+  }
 
   // The main menu sets none of the other flags when it is opened for the first time,
   //   and menus do not tolerate an uncapped framerate.
@@ -5977,6 +5985,12 @@ void far_game_state_s::findAddresses2021 (void)
       resolveRef ({ 0x89, 0x1D, X, X, X, X, 0x89, 0x1D, X, X, X, X, 0x48, 0x89, 0x7D, 0xD0,
                     0x48, 0x85, 0xC9, 0x74 }, 2, 6);
 
+    // Cleared when the game starts loading, set again once it runs:
+    //   mov [not loading],edi | lea rbp,[...] | mov [...],edi | mov esi,2  ; Load Start
+    uint8_t* pNotLoad =
+      resolveRef ({ 0x89, 0x3D, X, X, X, X, 0x48, 0x8D, 0x2D, X, X, X, X, 0x89, 0x3D, X, X, X, X,
+                    0xBE, 0x02, 0x00, 0x00, 0x00 }, 2, 6);
+
     // call | mov [shortcuts],eax | mov ecx,[...]
     uint8_t* pShort =
       resolveRef ({ 0xE8, X, X, X, X, 0x89, 0x05, X, X, X, X, 0x8B, 0x0D, X, X, X, X }, 7, 11);
@@ -6056,6 +6070,7 @@ void far_game_state_s::findAddresses2021 (void)
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
+    pNotLoading    = reinterpret_cast <DWORD *> (pNotLoad);
     pShortcuts     = reinterpret_cast <DWORD *> (pShort);
     pCursorVisible = reinterpret_cast <DWORD *> (pCursor);
     pWorldActive   = reinterpret_cast <DWORD *> (pWorld);
@@ -6081,8 +6096,8 @@ void far_game_state_s::findAddresses2021 (void)
   dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX, LOD Distance: %08zX",
                    rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
                    rva (pShadowNoCast), rva (pLODDistance) );
-  dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
+  dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
-                     rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
+                     rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pNotLoading), rva (pShortcuts),
                      rva (pCursorVisible), rva (pWorldActive), rva (far_cam.pCamera) );
 }
