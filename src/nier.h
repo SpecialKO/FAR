@@ -325,6 +325,7 @@ D3D11_Draw_Override (
 // Keyboard & Mouse input fixes (nier_input.cpp)
 void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
+bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 
 
 #endif /* __SK__PlugIn__NieR_H__ */

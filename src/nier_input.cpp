@@ -138,8 +138,10 @@ struct emitter_s
   void clr_byte  (const volatile void* x) { bytes ({ 0xC6, 0x05 }); rip (x, 1); bytes ({ 0x00 }); }
 };
 
+constexpr uint8_t cc_b  = 0x2;
 constexpr uint8_t cc_e  = 0x4;
 constexpr uint8_t cc_ne = 0x5;
+constexpr uint8_t cc_be = 0x6;
 constexpr uint8_t cc_g  = 0xF;
 
 //////////////////////////////////////////////////////////////////////////////
@@ -160,7 +162,7 @@ struct alignas (16) cave_data_s
   volatile uint8_t camera_fix;     // Raw-input mouse camera
   volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
   volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
-  uint8_t  pad1        [1];
+  volatile uint8_t menu_repeat;    // Menu key repeat follows the game's time step
   float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
   float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by (64 bytes total)
 };
@@ -197,6 +199,13 @@ patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 2
 //     camera's 200 deadzone to a moving axis, so movements under 100 more were lost: the
 //       jae over the drop becomes a jmp while the mouse camera is fixed.
 patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F3 0F 11 8B 74 01 00 00 73 0D C7 83 74 01 00 00 00 00 00 00 0F 57 C9", 15 };
+// Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
+//   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
+//     FPS menus scrolled twice as fast; the stubs add the game's time step instead (x 256).
+//  * Keyboard: mov ecx,[count] | mov eax,[delay] | inc ecx | mov [count],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_kbrepeat  { "Keyboard key repeat",     "8B 0D ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? FF C1 89 0D ?? ?? ?? ?? 3B C8 76 ?? 8B 15 ?? ?? ?? ?? 03 C2 3B C8 72 ?? 2B CA 89 0D ?? ?? ?? ?? 41 8B 40 04", 0 };
+//  * Gamepad:  mov ecx,[rbx+30h] | mov eax,[delay] | inc ecx | mov [rbx+30h],ecx | cmp ecx,eax | jbe ...
+patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?? ?? FF C1 89 4B 30 3B C8 76 17 44 8B 05 ?? ?? ?? ?? 41 03 C0 3B C8 72 09 41 2B C8 89 53 2C 89 4B 30", 0 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -274,6 +283,7 @@ struct settings_s
   bool  mouse_bindable      = true;
   bool  pod_order           = true;
   float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
+  bool  menu_repeat         = true;
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -297,6 +307,7 @@ struct settings_s
     sk::ParameterBool*    mouse_bindable      = nullptr;
     sk::ParameterBool*    pod_order           = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
+    sk::ParameterBool*    menu_repeat         = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
 #if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -330,7 +341,8 @@ bool has_dodge   = false,
      has_podorder = false, // Pod program selection order
      has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
      has_podkeys  = false, // Next / Previous Pod program keys
-     has_rtsize   = false; // Render target size repair
+     has_rtsize   = false, // Render target size repair
+     has_repeat   = false; // Menu key repeat follows the time step
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -543,9 +555,13 @@ WriteByte (uint8_t* dst, uint8_t value)
 void
 WriteJump (uint8_t* site, const void* target, size_t len = 5)
 {
-  uint8_t code [32] = { };
+  uint8_t code [64] = { };
 
   SK_ReleaseAssert (len >= 5 && len <= sizeof (code));
+
+  // The assert only logs: never write past the buffer
+  if (len < 5 || len > sizeof (code))
+    return;
 
   const intptr_t rel =
     reinterpret_cast <intptr_t> (target) -
@@ -848,6 +864,109 @@ BuildMouseStub (emitter_s& e, uint8_t* site)
   e.bind32 (orig);
   e.bytes ({ 0xF3, 0x0F, 0x10, 0x8B, 0xE8, 0x00, 0x00, 0x00 });  // movss xmm1,[rbx+E8h] (displaced)
   e.jmp   (site + 0x08);
+
+  return stub;
+}
+
+// Menu key repeat (keyboard or gamepad): the counter goes up by the game's time step x 256
+//   (256 per frame at 60 FPS) and is compared to the delay and interval x 256, or runs the
+//     game's own code (+1, unscaled) when off.  rax, rcx and xmm0 are free at both sites
+//       (the frame time getter is a leaf using them); the gamepad's held mask (edx) is kept.
+static float repeat_consts [4] = { 0.1f, 4.0f, 256.0f, 0.0f }; // step min, step max, scale
+
+uint8_t*
+BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad)
+{
+  uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
+  uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
+
+  // The constants live in the cave (rip-relative reach)
+  auto* consts = reinterpret_cast <float *> (e.p);
+  memcpy (consts, repeat_consts, sizeof (repeat_consts));
+  e.p += sizeof (repeat_consts);
+
+  uint8_t* stub = e.p;
+
+  uint8_t *count, *delay, *interval, *no_repeat, *repeat;
+
+  if (gamepad)
+  {
+    count     = nullptr; // [rbx+30h]
+    delay     = DecodeRipTarget (site + 0x03, 2, 6);
+    interval  = DecodeRipTarget (site + 0x12, 3, 7);
+    no_repeat = site + 0x29; // also where a repeat continues
+    repeat    = no_repeat;
+  }
+
+  else
+  {
+    count     = DecodeRipTarget (site + 0x00, 2, 6);
+    delay     = DecodeRipTarget (site + 0x06, 2, 6);
+    interval  = DecodeRipTarget (site + 0x18, 2, 6);
+    no_repeat = (site + 0x18) + static_cast <int8_t> (site [0x17]);
+    repeat    = site + 0x2C;
+  }
+
+  // eax = flag ? round (clamp (step) * 256) : 1
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                    // mov eax,1
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto have_inc = e.jcc8 (cc_e);
+  e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                  // lea rcx,[timer]
+  e.call  (getter);                                               // call frame time -> xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&consts [0]);      // maxss xmm0,[min]
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x05 }); e.rip (&consts [1]);      // minss xmm0,[max]
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [2]);      // mulss xmm0,[256]
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bind8 (have_inc);
+
+  // eax = count += eax
+  if (gamepad)
+  {
+    e.bytes ({ 0x03, 0x43, 0x30 });                               // add eax,[rbx+30h]
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+  }
+  else
+  {
+    e.bytes ({ 0x03, 0x05 }); e.rip (count);                      // add eax,[count]
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+  }
+
+  // ecx = delay (x 256)
+  e.bytes ({ 0x8B, 0x0D }); e.rip (delay);                        // mov ecx,[delay]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto delay_unscaled = e.jcc8 (cc_e);
+  e.bytes ({ 0xC1, 0xE1, 0x08 });                                 // shl ecx,8
+  e.bind8 (delay_unscaled);
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_be, no_repeat);
+
+  // interval (x 256): edx (keyboard) or r8d (gamepad, edx is its held mask)
+  if (gamepad) { e.bytes ({ 0x44, 0x8B, 0x05 }); e.rip (interval); } // mov r8d,[interval]
+  else         { e.bytes ({ 0x8B, 0x15 });       e.rip (interval); } // mov edx,[interval]
+  e.cmp_byte0 (&cave->menu_repeat);
+  auto interval_unscaled = e.jcc8 (cc_e);
+  if (gamepad)   e.bytes ({ 0x41, 0xC1, 0xE0, 0x08 });           // shl r8d,8
+  else           e.bytes ({ 0xC1, 0xE2, 0x08 });                 // shl edx,8
+  e.bind8 (interval_unscaled);
+  if (gamepad)   e.bytes ({ 0x41, 0x03, 0xC8 });                 // add ecx,r8d
+  else           e.bytes ({ 0x03, 0xCA });                       // add ecx,edx
+  e.bytes ({ 0x3B, 0xC1 });                                       // cmp eax,ecx
+  e.jcc   (cc_b, no_repeat);
+
+  // Repeat: count -= interval
+  if (gamepad)
+  {
+    e.bytes ({ 0x41, 0x2B, 0xC0 });                               // sub eax,r8d
+    e.bytes ({ 0x89, 0x53, 0x2C });                               // mov [rbx+2Ch],edx (repeat = held)
+    e.bytes ({ 0x89, 0x43, 0x30 });                               // mov [rbx+30h],eax
+    e.jmp   (repeat);
+  }
+  else
+  {
+    e.bytes ({ 0x2B, 0xC2 });                                     // sub eax,edx
+    e.bytes ({ 0x89, 0x05 }); e.rip (count);                      // mov [count],eax
+    e.jmp   (repeat);
+  }
 
   return stub;
 }
@@ -1696,6 +1815,7 @@ ApplySettings (void)
   {
     cave->no_double_tap = settings.no_double_tap_dodge     ? 1 : 0;
     cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
+    cave->menu_repeat   = (settings.menu_repeat && has_repeat) ? 1 : 0;
     cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
                                  / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
   }
@@ -1887,6 +2007,7 @@ LoadSettings (void)
   settings.ini.mouse_sensitivity   = Float (L"MouseCameraSensitivity",  L"Mouse Camera Sensitivity (Source Scale)", settings.mouse_sensitivity);
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
   settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
+  settings.ini.menu_repeat         = Bool  (L"TimeBasedMenuRepeat",     L"Menu Key Repeat Independent of Frame Rate", settings.menu_repeat);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
@@ -1923,6 +2044,7 @@ SK_FAR_Input_Init (void)
                              FindSite (site_frametime); // Optional: frame-rate independent mouse
                              FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
   const bool found_camera  = FindSite (site_camera);
+  const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
@@ -2043,6 +2165,17 @@ SK_FAR_Input_Init (void)
         WriteJump (site_camera.addr, camera, 5);
 
         has_camera = true;
+      }
+
+      if (found_repeat && site_frametime.addr != nullptr)
+      {
+        auto* kb  = BuildRepeatStub (e, site_kbrepeat.addr,  false);
+        auto* pad = BuildRepeatStub (e, site_padrepeat.addr, true);
+
+        WriteJump (site_kbrepeat.addr,  kb,  0x2C);
+        WriteJump (site_padrepeat.addr, pad, 0x29);
+
+        has_repeat = true;
       }
 
       // call qword ptr [rip+disp] -> call through the cave's GetClientRect pointer
@@ -2222,6 +2355,12 @@ SK_FAR_Input_Init (void)
   ApplySettings ();
 }
 
+
+bool
+SK_FAR_Input_MenuRepeatFixed (void)
+{
+  return initialized && cave != nullptr && cave->menu_repeat != 0;
+}
 
 bool
 SK_FAR_Input_ControlPanel (void)
@@ -2505,6 +2644,18 @@ SK_FAR_Input_ControlPanel (void)
                           "The selector's new program slides in from the side that was pressed, and its arrows "
                           "no longer light up (the game only lit the wrong one)." );
     Unavailable (has_podorder);
+
+    ImGui::BeginDisabled (! has_repeat);
+    if (ImGui::Checkbox ("Menu Key Repeat Independent of Frame Rate", &settings.menu_repeat))
+    {
+      changed = true;
+      settings.ini.menu_repeat->store (settings.menu_repeat);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
+                          "so menus no longer need the 60 FPS limit." );
+    Unavailable (has_repeat);
 
     ImGui::TreePop ();
   }

@@ -48,6 +48,7 @@ volatile LONG   __FAR_init        = FALSE;
          float  __FAR_MINIMUM_EXT = 0.0F;
          bool   __FAR_Freelook    = false;
          bool   __FAR_FastLoads   = false;
+         bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
 
 extern float __target_fps;
 
@@ -156,7 +157,12 @@ struct far_game_state_s
         return false;
       }
 
-      if (isOutsideWorld ())
+      // Menus ran too fast uncapped because their key repeat counted frames; with it
+      //   following the game's time step (nier_input.cpp), they can run uncapped too.
+      const bool
+        menus_uncappable = isNewBuild () && SK_FAR_Input_MenuRepeatFixed () && (! __FAR_CapMenus);
+
+      if (isOutsideWorld () && (! menus_uncappable))
         return true;
 
       if (game_state.isSteam2021 ())
@@ -169,7 +175,7 @@ struct far_game_state_s
 
         __try
         {
-          if ((pCursorVisible != nullptr && *pCursorVisible) || isHacking ())
+          if ((pCursorVisible != nullptr && *pCursorVisible && (! menus_uncappable)) || isHacking ())
             return true;
         }
 
@@ -178,7 +184,7 @@ struct far_game_state_s
         }
       }
 
-      return
+      return (! menus_uncappable) &&
         ( isInMenu () || isShorting () );
     }
 
@@ -430,6 +436,7 @@ sk::ParameterBool*    far_ao_disable                = nullptr;
 //sk::ParameterBool*    far_limiter_busy              = nullptr;
 sk::ParameterBool*    far_uncap_fps                 = nullptr;
 sk::ParameterBool*    far_fastload                  = nullptr;
+sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -4475,6 +4482,20 @@ SK_FAR_InitPlugin (void)
       far_fastload->store (__FAR_FastLoads = true);
     }
 
+    far_cap_menus =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Cap menus to 60 FPS") );
+
+    far_cap_menus->register_to_ini ( far_prefs,
+                                       L"FAR.FrameRate",
+                                         L"CapMenus" );
+
+    if (! far_cap_menus->load (__FAR_CapMenus))
+    {
+      far_cap_menus->store (__FAR_CapMenus = false);
+    }
+
     // Force VSYNC back on in case of a crash while fast loading
     if (__FAR_FastLoads) {
       far_uncap_fps->set_value (true);
@@ -5415,6 +5436,24 @@ SK_FAR_PlugInCfg (void)
         if (ImGui::IsItemHovered ())
         {
           ImGui::SetTooltip ("Disables framerate limits during load screens to speed things the hell up.");
+        }
+      }
+
+      // Menus run uncapped once their key repeat follows the time step (nier_input.cpp)
+      if (remove_cap && game_state.isNewBuild () && SK_FAR_Input_MenuRepeatFixed ())
+      {
+        if (ImGui::Checkbox ("Cap Menus to 60 FPS", &__FAR_CapMenus))
+        {
+          changed = true;
+
+          far_cap_menus->store (__FAR_CapMenus);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Menus run uncapped, with held keys repeating at the same speed at any framerate, "
+                              "but their animations still play faster above 60 FPS, so scrolling a held list "
+                              "is somewhat faster.  This brings back the 60 FPS limit in menus." );
         }
       }
 #endif
