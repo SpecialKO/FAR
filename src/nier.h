@@ -327,6 +327,8 @@ void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
+bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
+void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 
 
 #endif /* __SK__PlugIn__NieR_H__ */

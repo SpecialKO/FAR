@@ -166,7 +166,8 @@ struct alignas (16) cave_data_s
   float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
   float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by
   volatile uint8_t debug_menu;     // Debug menu key pressed this frame (set by input, consumed by the opener)
-  uint8_t  pad2        [15];       // (80 bytes total)
+  volatile uint8_t fast_screens;   // Loading screens play their animations faster
+  uint8_t  pad2        [14];       // (80 bytes total)
 };
 
 static_assert (sizeof (cave_data_s) == 80);
@@ -284,6 +285,19 @@ patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 4
 //      found the same way; see RenderTargetSetup_Detour
 patch_site_s site_rtsetup { "Render target setup",       "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC A0 00 00 00 33 FF C7 45 3F 01 00 00 00 4C 8B D2 48 8B D9", 0 };
 
+// Loading screens (newer builds): the loading screen plays its animation to the end, however soon
+//   the load is done.  Its text types one character every few frames (most of it, at 120 FPS),
+//     and the rest is timed.  While a load runs, the stubs speed up all three:
+//  * Text typing: inc [rsi+4CCh] (frame count) | cmp eax,[rsi+4CCh] | jg | ... | inc [rsi+4D4h] (characters shown)
+patch_site_s site_loadtype  { "Loading text typing",     "FF 86 CC 04 00 00 3B 86 CC 04 00 00 7F ?? 44 89 B6 CC 04 00 00 44 39 B6 D8 04 00 00 75 ?? FF 86 D4 04 00 00", 0x1E };
+//  * After the last line: mov [rbx+9Ch],110.0 (a countdown in time steps: 1.8 s) | mov [rbx+90h],3
+patch_site_s site_loadwait  { "Loading screen countdown","C7 83 9C 00 00 00 00 00 DC 42 C7 83 90 00 00 00 03 00 00 00", 0 };
+//  * The UI's animations (the loading screen's intro and outro, 1.5 s each):
+//      movss xmm1,[UI frame time] | mov rcx,r8 | call layout update
+patch_site_s site_uitime    { "UI animation time",       "F3 0F 10 0D ?? ?? ?? ?? 49 8B C8 E8 ?? ?? ?? ?? 4C 8B 43 18 4D 85 C0", 0 };
+//  * Begin load: mov [not loading],edi (0) | lea rbp,[..] | mov [..],edi | mov esi,2
+patch_site_s site_loadflag  { "Loading flag",            "89 3D ?? ?? ?? ?? 48 8D 2D ?? ?? ?? ?? 89 3D ?? ?? ?? ?? BE 02 00 00 00", 0 };
+
 //////////////////////////////////////////////////////////////////////////////
 // Settings
 //////////////////////////////////////////////////////////////////////////////
@@ -341,6 +355,7 @@ struct settings_s
 } settings;
 
 cave_data_s* cave        = nullptr;
+bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
 bool         sse41       = false;
 
@@ -366,6 +381,7 @@ bool has_dodge   = false,
      has_rtsize   = false, // Render target size repair
      has_repeat   = false, // Menu key repeat follows the time step
      has_debugmenu = false, // Keyboard key for the game's debug menu
+     has_fastscreens = false, // Faster loading screen animations
      has_debugflags = false; // Hidden flags added to the debug menu's FLAG TOOLS
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1014,6 +1030,88 @@ BuildDebugMenuStub (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x00, 0x02, 0x00, 0x10 });
   e.jcc   (cc_e, skip);
   e.jmp   (site + 0x0C);                                         // held test
+
+  return stub;
+}
+
+// Loading screens: each stub runs the game's own instruction, and while FAR's setting is on and
+//   a load runs ([not loading] == 0), its faster version instead.
+constexpr int   LoadTypeChars = 8;     // Characters typed per step, not 1
+constexpr float LoadWaitSteps = 20.0f; // Countdown after the last line, not 110 (0.33 s, not 1.8 s)
+constexpr float LoadUISpeed   = 4.0f;  // UI animation speed (intro and outro: 0.4 s, not 1.5 s)
+
+// cmp byte [fast_screens],0 | je orig | cmp dword [not loading],0 | jne orig; returns the two jumps
+std::pair <uint8_t *, uint8_t *>
+EmitLoadCheck (emitter_s& e, uint8_t* not_loading)
+{
+  e.cmp_byte0 (&cave->fast_screens);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x83, 0x3D }); e.rip (not_loading, 1); e.bytes ({ 0x00 }); // cmp dword [not loading],0
+  auto run = e.jcc8 (cc_ne);
+
+  return { off, run };
+}
+
+uint8_t*
+BuildLoadTypeStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* stub = e.p;
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0x83, 0x86, 0xD4, 0x04, 0x00, 0x00,                 // add dword [rsi+4D4h],8
+             static_cast <uint8_t> (LoadTypeChars) });
+  e.jmp   (site + 6);
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.bytes ({ 0xFF, 0x86, 0xD4, 0x04, 0x00, 0x00 });              // inc dword [rsi+4D4h]
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+uint8_t*
+BuildLoadWaitStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* stub = e.p;
+
+  uint32_t steps;
+  memcpy (&steps, &LoadWaitSteps, 4);
+
+  e.bytes ({ 0xC7, 0x83, 0x9C, 0x00, 0x00, 0x00 });              // mov dword [rbx+9Ch],110.0
+  e.bytes ({ site [6], site [7], site [8], site [9] });
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0xC7, 0x83, 0x9C, 0x00, 0x00, 0x00 });              // mov dword [rbx+9Ch],20.0
+  e.i32   (steps);
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.jmp   (site + 10);
+
+  return stub;
+}
+
+uint8_t*
+BuildUITimeStub (emitter_s& e, uint8_t* site, uint8_t* not_loading)
+{
+  uint8_t* ui_time = DecodeRipTarget (site, 4, 8);
+
+  // The constant lives in the cave (rip-relative reach)
+  auto* speed = reinterpret_cast <float *> (e.p);
+       *speed = LoadUISpeed;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x0D }); e.rip (ui_time);          // movss xmm1,[UI frame time]
+
+  auto [off, run] = EmitLoadCheck (e, not_loading);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x0D }); e.rip (speed);            // mulss xmm1,[speed]
+
+  e.bind8 (off);
+  e.bind8 (run);
+  e.jmp   (site + 8);
 
   return stub;
 }
@@ -2121,6 +2219,7 @@ ApplySettings (void)
     cave->no_double_tap = settings.no_double_tap_dodge     ? 1 : 0;
     cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
     cave->menu_repeat   = (settings.menu_repeat && has_repeat) ? 1 : 0;
+    cave->fast_screens  = (fast_screens && has_fastscreens) ? 1 : 0;
     cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
                                  / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
   }
@@ -2569,6 +2668,8 @@ SK_FAR_Input_Init (void)
   const bool found_camera  = FindSite (site_camera);
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_debug   = FindSite (site_debugmenu);
+  const bool found_loading = FindSite (site_loadtype) && FindSite (site_loadwait) &&
+                             FindSite (site_uitime)   && FindSite (site_loadflag);
 
   if (FindSite (site_toolmode))
   {
@@ -2818,6 +2919,21 @@ SK_FAR_Input_Init (void)
         }
       }
 
+      if (found_loading)
+      {
+        uint8_t* not_loading = DecodeRipTarget (site_loadflag.addr, 2, 6);
+
+        auto* type = BuildLoadTypeStub (e, site_loadtype.addr, not_loading);
+        auto* wait = BuildLoadWaitStub (e, site_loadwait.addr, not_loading);
+        auto* ui   = BuildUITimeStub   (e, site_uitime.addr,   not_loading);
+
+        WriteJump (site_loadtype.addr, type,  6);
+        WriteJump (site_loadwait.addr, wait, 10);
+        WriteJump (site_uitime.addr,   ui,    8);
+
+        has_fastscreens = true;
+      }
+
       SK_ReleaseAssert (e.p < mem + 4096);
 
       FlushInstructionCache (GetCurrentProcess (), mem, 4096);
@@ -2908,9 +3024,11 @@ SK_FAR_Input_Init (void)
   SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
              L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
-             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d",
+             L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d, "
+             L"Faster Loading Screens: %d",
                has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
-               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize );
+               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize,
+               has_fastscreens );
 
   ApplySettings ();
 }
@@ -2920,6 +3038,21 @@ bool
 SK_FAR_Input_MenuRepeatFixed (void)
 {
   return initialized && cave != nullptr && cave->menu_repeat != 0;
+}
+
+bool
+SK_FAR_Input_FastLoadScreensAvailable (void)
+{
+  return initialized && has_fastscreens;
+}
+
+void
+SK_FAR_Input_SetFastLoadScreens (bool enable)
+{
+  fast_screens = enable;
+
+  if (initialized && cave != nullptr)
+    cave->fast_screens = (fast_screens && has_fastscreens) ? 1 : 0;
 }
 
 bool

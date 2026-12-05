@@ -49,6 +49,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_Freelook    = false;
          bool   __FAR_FastLoads   = false;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
+         bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
 
 extern float __target_fps;
 
@@ -150,6 +151,12 @@ struct far_game_state_s
                         && (! SK_FAR_Input_DebugMenuOpen ());
   }
 
+  // Newer builds speed up the loading screen itself (Faster Loading Screens, nier_input.cpp),
+  //   which keeps the framerate limit: Fast Load Mode (no limit while loading) is not used there.
+  bool useFastLoads (void) {
+    return __FAR_FastLoads && (! (isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ()));
+  }
+
   // The main menu sets none of the other flags when it is opened for the first time,
   //   and menus do not tolerate an uncapped framerate.
   bool isOutsideWorld (void) { return isNewBuild () && pWorldActive != nullptr && *pWorldActive == 0; }
@@ -162,7 +169,7 @@ struct far_game_state_s
       return true;
 
     __try {
-      if (__FAR_FastLoads && isFastLoadable ())
+      if (useFastLoads () && isFastLoadable ())
       {
         return false;
       }
@@ -447,6 +454,7 @@ sk::ParameterBool*    far_ao_disable                = nullptr;
 sk::ParameterBool*    far_uncap_fps                 = nullptr;
 sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
+sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -1600,12 +1608,13 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     }
 
 
-    if (__FAR_FastLoads)
+    // Also puts the limiter back if Fast Load Mode was turned off during a load
+    if (game_state.useFastLoads () || game_state.fast_loading)
     {
       auto pLimiter =
         SK::Framerate::GetLimiter (SK_GetCurrentRenderBackend ().swapchain.p);
 
-      if (game_state.isFastLoadable ())
+      if (game_state.useFastLoads () && game_state.isFastLoadable ())
       {
         if (! game_state.fast_loading)
         {
@@ -1886,6 +1895,16 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
   {
     if (game_state.isSteam2021 ())
         game_state.findAddresses2021 ();
+
+    // Force VSYNC back on in case of a crash while fast loading; only where Fast Load Mode is
+    //   used (newer builds speed up the loading screen instead, and keep the user's settings)
+    if (game_state.useFastLoads ())
+    {
+#ifdef WORKING_FPS_UNCAP
+      far_uncap_fps->set_value (true);
+#endif
+      config.render.framerate.present_interval = 1;
+    }
 
     game_state.enforce_cap = (! far_uncap_fps->get_value ());
 
@@ -4506,11 +4525,23 @@ SK_FAR_InitPlugin (void)
       far_cap_menus->store (__FAR_CapMenus = false);
     }
 
-    // Force VSYNC back on in case of a crash while fast loading
-    if (__FAR_FastLoads) {
-      far_uncap_fps->set_value (true);
-      config.render.framerate.present_interval = 1;
+    far_fast_screens =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Faster loading screen animations") );
+
+    far_fast_screens->register_to_ini ( far_prefs,
+                                          L"FAR.FrameRate",
+                                            L"FastLoadScreens" );
+
+    if (! far_fast_screens->load (__FAR_FastScreens))
+    {
+      far_fast_screens->store (__FAR_FastScreens = true);
     }
+
+    SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
+
+    // VSYNC is forced back on for Fast Load Mode in SK_FAR_PresentFirstFrame, once the build is known
 
 #ifndef WORKING_FPS_UNCAP
     // FORCE OFF UNTIL I CAN FIX
@@ -5426,7 +5457,9 @@ SK_FAR_PlugInCfg (void)
         ImGui::EndTooltip    ();
       }
 
-      if (remove_cap && (! game_state.isSteam ()))
+      // Not on newer builds with Faster Loading Screens (see useFastLoads)
+      if (remove_cap && (! game_state.isSteam ()) &&
+          (! (game_state.isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ())))
       {
         ImGui::SameLine ();
 
@@ -5467,6 +5500,25 @@ SK_FAR_PlugInCfg (void)
         }
       }
 #endif
+
+      // Loading screens wait for their animations, not only for the load (nier_input.cpp)
+      if (game_state.isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ())
+      {
+        if (ImGui::Checkbox ("Faster Loading Screens", &__FAR_FastScreens))
+        {
+          changed = true;
+
+          far_fast_screens->store         (__FAR_FastScreens);
+          SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Loading screens play their whole animation however soon the load is done; "
+                              "its text types one character every few frames.  This plays it faster while "
+                              "loading, so loads are quick without lifting the framerate limit." );
+        }
+      }
 
       ImGui::TreePop ();
     }
