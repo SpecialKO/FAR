@@ -96,6 +96,13 @@ struct far_game_state_s
   BYTE*  pShadowBlurDiv = nullptr; // Newer builds only: mov eax,eax | xorps xmm0,xmm0 before the
                                    //   shadow atlas size becomes the blur radius divisor
   UINT   shadow_blur_shift = 0;    // pShadowBlurDiv is patched to shl eax,n
+  BYTE*  pShadowFitDiag = nullptr; // Newer builds only: displacement (700h) of the lea that picks
+                                   //   the near corner each cascade's size is measured to
+  bool   shadow_fit_fixed = false; // pShadowFitDiag is patched to 6C0h (the far corner)
+  BYTE*  pShadowFarSplit = nullptr;// Newer builds only: movss xmm1,[rcx+18h] that loads how far
+                                   //   the last sun shadow cascade reaches, then the two stores
+                                   //     of the 3rd and 4th cascades' far distances
+  int    shadow_far_stage = 0;     // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
   void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
@@ -459,6 +466,24 @@ sk::ParameterBool*    far_shadow_sharpen            = nullptr;
 // The game blurs its shadows by a radius in texels of a 2048x2048 atlas, so a larger
 //   atlas alone gives smoother but just as soft shadows; FAR can shrink the radius with it.
 bool                  __FAR_ShadowSharpen           = true;
+
+sk::ParameterBool*    far_shadow_fit                = nullptr;
+
+// Each sun shadow cascade is a square as wide as the distance from a far corner of its slice
+//   of the view to the opposite near corner; the far plane's own diagonal is longer, so the
+//     sides of the view fall outside it, and shadows there end along its edge. FAR measures
+//       the far plane's diagonal instead.
+bool                  __FAR_ShadowFit               = true;
+
+sk::ParameterInt*     far_shadow_dist               = nullptr;
+
+// The last sun shadow cascade ends a set distance ahead of the camera (160 m in most of the
+//   city), so the shadows of distant buildings come and go as the camera turns; FAR can
+//     make it reach further (percent), without changing the nearer cascades.
+int                   __FAR_ShadowDistance          = 250;
+
+// Read by FAR's copy of the game's code that sets the cascades' distances
+static float          __FAR_ShadowDistanceScale     = 1.0f;
 
 sk::ParameterBool*    far_msaa_shadows              = nullptr;
 
@@ -838,6 +863,112 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
 
 static SK_EndFrameEx_pfn SK_EndFrameEx_Original = nullptr;
 
+// Newer builds: the last sun shadow cascade reaches as far as the distance at +18h of the
+//   shadow settings, and the 3rd cascade halfway there. FAR jumps from the game's code to a
+//     copy of it that multiplies only the last cascade's distance (__FAR_ShadowDistanceScale).
+//
+//  A 2-byte jmp over the code goes in first (written atomically), then, a frame later when no
+//    thread can still be in the middle of it, the 14-byte jump to the copy, then a nop in place
+//      of the 2-byte jmp. Called from SK_FAR_EndFrameEx until it is done (stage 2).
+static void
+SK_FAR_InstallShadowDistance (void)
+{
+  BYTE* pCode = game_state.pShadowFarSplit;
+
+  // movss [3rd's far],xmm0 at +21, movss [4th's far],xmm1 at +29; the code ends at +37
+  static constexpr size_t code_len = 37;
+
+  static BYTE* pCopy = nullptr;
+
+  if (game_state.shadow_far_stage == 0)
+  {
+    auto target = [&](size_t disp_offset, size_t end_offset) -> uint64_t
+    {
+      int32_t disp = 0;
+      memcpy (&disp, pCode + disp_offset, sizeof (disp));
+
+      return reinterpret_cast <uint64_t> (pCode + end_offset + disp);
+    };
+
+    const uint64_t pThird = target (25, 29);
+    const uint64_t pFourth = target (33, 37);
+    const uint64_t pScale = reinterpret_cast <uint64_t> (&__FAR_ShadowDistanceScale);
+    const uint64_t pBack  = reinterpret_cast <uint64_t> (pCode + code_len);
+
+    pCopy =
+      static_cast <BYTE *> (VirtualAlloc (nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+
+    if (pCopy == nullptr)
+    {
+      game_state.pShadowFarSplit = nullptr;
+      return;
+    }
+
+    BYTE* p = pCopy;
+
+    auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+    auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
+
+    // The game's code up to the 3rd cascade's store: xmm1 = last cascade's distance,
+    //   xmm0 = halfway between it and the 2nd's (xmm2)
+    memcpy (p, pCode, 21); p += 21;
+
+    emit ({ 0x48, 0xB8 }); emit64 (pThird);  // mov   rax,3rd's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x00 });       // movss [rax],xmm0
+    emit ({ 0x48, 0xB8 }); emit64 (pScale);  // mov   rax,&__FAR_ShadowDistanceScale
+    emit ({ 0xF3, 0x0F, 0x59, 0x08 });       // mulss xmm1,[rax]
+    emit ({ 0x48, 0xB8 }); emit64 (pFourth); // mov   rax,4th's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x08 });       // movss [rax],xmm1
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 });       // jmp   [back]  (rax is overwritten there before use)
+    emit64 (pBack);
+
+    DWORD dwOldProt = 0;
+
+    VirtualProtect (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+    FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      game_state.pShadowFarSplit = nullptr;
+      return;
+    }
+
+    // jmp +35 (to the end of the code): the distances keep last frame's values meanwhile
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x23EB));
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_far_stage = 1;
+  }
+
+  else if (game_state.shadow_far_stage == 1)
+  {
+    DWORD dwOldProt = 0;
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+      return;
+
+    BYTE jump [14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    const uint64_t dest = reinterpret_cast <uint64_t> (pCopy);
+    memcpy (jump + 6, &dest, 8);
+
+    memcpy (pCode + 2, jump, sizeof (jump));
+    FlushInstructionCache (GetCurrentProcess (), pCode, code_len);
+
+    // 2-byte nop, then the jump
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x9066));
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_far_stage = 2;
+
+    dll_log->Log ( L"[ FARState ]  Sun shadow distance code at %08zX now jumps to %p",
+                     reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+  }
+}
+
 void
 STDMETHODCALLTYPE
 SK_FAR_EndFrameEx (BOOL bWaitOnFail)
@@ -960,6 +1091,37 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       }
     }
 
+
+    // Newer builds: size each sun shadow cascade by the diagonal of the far plane of its slice
+    //   of the view, which is longer than the far-to-near diagonal the game measures.
+    if (game_state.pShadowFitDiag != nullptr && __FAR_ShadowFit != game_state.shadow_fit_fixed)
+    {
+      BYTE* pDisp     = game_state.pShadowFitDiag;
+      DWORD dwOldProt = 0;
+
+      if (VirtualProtect (pDisp, 2, PAGE_EXECUTE_READWRITE, &dwOldProt))
+      {
+        // lea rdx,[rsi+700h] (near corner 2) <-> lea rdx,[rsi+6C0h] (far corner 2); only the
+        //   low two bytes of the displacement differ, and both are valid while it runs.
+        InterlockedExchange16 ( reinterpret_cast <SHORT *> (pDisp),
+                                  static_cast <SHORT> (__FAR_ShadowFit ? 0x06C0 : 0x0700) );
+        FlushInstructionCache (GetCurrentProcess (), pDisp, 2);
+
+        VirtualProtect (pDisp, 2, dwOldProt, &dwOldProt);
+
+        game_state.shadow_fit_fixed = __FAR_ShadowFit;
+      }
+    }
+
+    // Newer builds: make the last sun shadow cascade reach further than the game's distance.
+    __FAR_ShadowDistanceScale =
+      static_cast <float> (__FAR_ShadowDistance) / 100.0f;
+
+    if (game_state.pShadowFarSplit != nullptr && game_state.shadow_far_stage < 2 &&
+        __FAR_ShadowDistance != 100)
+    {
+      SK_FAR_InstallShadowDistance ();
+    }
 
     // Newer builds: divide the shadow blur radius by the size of the enlarged atlas, not by
     //   the 2048 the game keeps for it, so the blur stays as many texels wide as the game's.
@@ -3694,6 +3856,44 @@ SK_FAR_InitPlugin (void)
     __FAR_ShadowSharpen = far_shadow_sharpen->get_value ();
 
 
+    far_shadow_fit =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Fit Sun Shadow Cascades to the Whole View"));
+
+    far_shadow_fit->register_to_ini ( far_prefs,
+                                        L"FAR.Lighting",
+                                          L"FixDistantShadows" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_fit)->load ())
+    {
+      far_shadow_fit->store (true);
+    }
+
+    __FAR_ShadowFit = far_shadow_fit->get_value ();
+
+
+    far_shadow_dist =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Sun Shadow Distance (Percent of the Game's)"));
+
+    far_shadow_dist->register_to_ini ( far_prefs,
+                                         L"FAR.Lighting",
+                                           L"SunShadowDistance" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_dist)->load ())
+    {
+      far_shadow_dist->store (250);
+    }
+
+    __FAR_ShadowDistance = far_shadow_dist->get_value ();
+
+    if (__FAR_ShadowDistance < 100 || __FAR_ShadowDistance > 400)
+    {
+      __FAR_ShadowDistance = 250;
+      far_shadow_dist->store (__FAR_ShadowDistance);
+    }
+
+
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
         (far_factory->create_parameter <bool> (L"Per-Sample Sun Shadows with MSAA"));
@@ -4075,6 +4275,47 @@ SK_FAR_PlugInCfg (void)
             ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
                                "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
                                "Off: the shadows keep the game's softness, only smoother.");
+        }
+
+        if (game_state.pShadowFitDiag != nullptr)
+        {
+          if (ImGui::Checkbox ("Fix Distant Shadows Cut Off at an Angle", &__FAR_ShadowFit))
+          {
+            changed = true;
+
+            far_shadow_fit->store (__FAR_ShadowFit);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game makes each shadow cascade too narrow for the part of the view it\n"
+                               "covers, so shadows at the sides of the screen end along a straight line.\n"
+                               "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
+                               "softer shadows; a higher Sun Shadow Resolution makes up for it).");
+        }
+
+        if (game_state.pShadowFarSplit != nullptr)
+        {
+          int dist = (__FAR_ShadowDistance >= 300) ? 4 : (__FAR_ShadowDistance >= 250) ? 3 :
+                     (__FAR_ShadowDistance >= 200) ? 2 : (__FAR_ShadowDistance >= 150) ? 1 : 0;
+
+          if ( ImGui::Combo ( "Sun Shadow Distance", &dist, "1x (Game Default)\0"
+                                                             "1.5x\0"
+                                                             "2x\0"
+                                                             "2.5x\0"
+                                                             "3x\0\0", 5 ) )
+          {
+            changed = true;
+
+            __FAR_ShadowDistance = 100 + 50 * dist;
+
+            far_shadow_dist->store (__FAR_ShadowDistance);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city).\n"
+                               "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
+                               "Only the farthest of the four shadow cascades grows, so its shadows\n"
+                               "get softer; a higher Sun Shadow Resolution makes up for it.");
         }
       }
 
@@ -4724,6 +4965,24 @@ void far_game_state_s::findAddresses2021 (void)
     pShadowBlurDiv =
       findUnique ({ 0x8B, 0xC0, 0x0F, 0x57, 0xC0, 0xF3, 0x48, 0x0F, 0x2A, 0xC0,
                     0xF3, 0x44, 0x0F, 0x5E, 0xD8 });
+
+    // Each sun shadow cascade's size is the distance between two corners of its slice of the
+    //   view, the 1st (far) and the 7th (near), copied from the corners at +6A0h + 0A0h * n:
+    //   lea rbx,[r14+r14*4] | shl rbx,5 | lea rdx,[rsi+700h] | add rdx,rbx
+    uint8_t* pFitDiag =
+      findUnique ({ 0x4B, 0x8D, 0x1C, 0xB6, 0x48, 0xC1, 0xE3, 0x05, 0x48, 0x8D, 0x96,
+                    0x00, 0x07, 0x00, 0x00, 0x48, 0x03, 0xD3 });
+
+    pShadowFitDiag = pFitDiag != nullptr ? pFitDiag + 11 : nullptr;
+
+    // How far each sun shadow cascade reaches, from the distances at +14h and +18h:
+    //   movss xmm1,[rcx+18h] | movaps xmm0,xmm1 | subss xmm0,xmm2 | mulss xmm0,xmm13 (0.5)
+    //   addss xmm0,xmm2 | movss [3rd's far],xmm0 | movss [4th's far],xmm1
+    pShadowFarSplit =
+      findUnique ({ 0xF3, 0x0F, 0x10, 0x49, 0x18, 0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x5C, 0xC2,
+                    0xF3, 0x41, 0x0F, 0x59, 0xC5, 0xF3, 0x0F, 0x58, 0xC2,
+                    0xF3, 0x0F, 0x11, 0x05, X, X, X, X, 0xF3, 0x0F, 0x11, 0x0D, X, X, X, X });
+
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
@@ -4749,8 +5008,8 @@ void far_game_state_s::findAddresses2021 (void)
 
   dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
                    SK_FAR_MillisecondsSince (start) );
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX",
-                   rva (pFrameStepMin), rva (pShadowBlurDiv) );
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX",
+                   rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
