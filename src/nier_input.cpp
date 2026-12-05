@@ -2665,10 +2665,12 @@ struct alignas (16) rate_data_s
            step_min,        // Never divide by zero, or step a whole second at once
            step_max;
   volatile uint8_t enabled; // Set by nier.cpp (FAR.FrameRate/FixAnimations)
-  uint8_t  pad [11];        // (48 bytes total)
+  uint8_t  pad [3];
+  float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
+  uint8_t  pad2 [12];       // (64 bytes total: the stubs start at +64)
 };
 
-static_assert (sizeof (rate_data_s) == 48);
+static_assert (sizeof (rate_data_s) == 64);
 
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
@@ -2690,7 +2692,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_route     { "Shoot 'em up flyer routes" },
              rate_laser     { "Shoot 'em up laser (ShootingLaserAction)" },
              rate_beam      { "Shoot 'em up laser (owner state machine)" },
-             rate_sway      { "Shoot 'em up camera sway" };
+             rate_sway      { "Shoot 'em up camera sway" },
+             rate_stop      { "Position jump input stop (stopFrame)" },
+             rate_chase     { "Scripted camera chase" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -3009,6 +3013,118 @@ BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
   return stub;
 }
 
+// Replaces calls of the game's int (step + 0.99): 1 per frame at any rate above 60 FPS, so
+//   a countdown of n frames was over in n frames.  Returns the whole frames that have
+//     passed since this call site's last call instead, carrying the rest over.  The game
+//       may clobber eax, xmm0 and flags across the call; this keeps the rest.
+uint8_t*
+BuildRateWholeFrames (emitter_s& e, float* acc)
+{
+  uint8_t* fn = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  SseRip  (e, sse_movss, 0, acc);
+  SseRip  (e, sse_addss, 0, &rate->step);                         // xmm0 = acc + step
+  e.bytes ({ 0xF3, 0x0F, 0x2C, 0xC0 });                           // cvttss2si eax,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x2A, 0xC8 });                           // cvtsi2ss xmm1,eax
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
+  SseRip  (e, sse_store, 0, acc);                                 // acc = the fraction left
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0xC3 });                                             // ret
+
+  return fn;
+}
+
+// A chase factor t, applied as cur += (target - cur) x t once per frame, made frame-rate
+//   independent: xmm0 = 1 - (1 - xmm0)^step.  Left alone outside 0 < t < 1 and at step 1.0
+//     (the setting off, or 60 FPS).  Keeps every other register and the flags.
+//       2^(step x log2 (1 - t)) in x87: fyl2x, then 2^x = 2^int x (2^frac - 1 + 1).
+uint8_t*
+BuildRateChase (emitter_s& e)
+{
+  uint8_t* fn = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2E, 0x0D }); e.rip (&rate->one);            // ucomiss xmm1,[one]
+  auto at_one = e.jcc8 (cc_e);
+  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0xC1 });                                 // comiss xmm0,xmm1
+  auto low  = e.jcc8 (cc_be);
+  e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (&rate->one);            // comiss xmm0,[one]
+  auto high = e.jcc8 (cc_ae);
+  SseRip  (e, sse_movss, 1, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                           // subss xmm1,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x0C, 0x24 });                     // movss [rsp],xmm1      (1 - t)
+  e.bytes ({ 0xD9, 0x05 }); e.rip (&rate->step);                  // fld [step]
+  e.bytes ({ 0xD9, 0x04, 0x24 });                                 // fld [rsp]
+  e.bytes ({ 0xD9, 0xF1 });                                       // fyl2x                 x = step log2 (1 - t)
+  e.bytes ({ 0xD9, 0xC0, 0xD9, 0xFC });                           // fld st0 | frndint
+  e.bytes ({ 0xDC, 0xE9 });                                       // fsub st1,st0          frac, int
+  e.bytes ({ 0xD9, 0xC9, 0xD9, 0xF0 });                           // fxch st1 | f2xm1
+  e.bytes ({ 0xD9, 0xE8, 0xDE, 0xC1 });                           // fld1 | faddp st1,st0
+  e.bytes ({ 0xD9, 0xFD, 0xDD, 0xD9 });                           // fscale | fstp st1
+  e.bytes ({ 0xD9, 0x1C, 0x24 });                                 // fstp [rsp]            (1 - t)^step
+  SseRip  (e, sse_movss, 0, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0x04, 0x24 });                     // subss xmm0,[rsp]
+  e.bind8 (at_one);
+  e.bind8 (low);
+  e.bind8 (high);
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x9D, 0xC3 });                                       // popfq | ret
+
+  return fn;
+}
+
+// movaps xmm0,xmmN | call chase | movaps xmmN,xmm0, keeping xmm0
+void
+EmitRateChase (emitter_s& e, uint8_t* chase, int xmm)
+{
+  const uint8_t n = static_cast <uint8_t> (xmm & 7);
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  if (xmm >= 8) e.bytes ({ 0x41 });
+  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | n) });     // movaps xmm0,xmmN
+  e.call  (chase);
+  if (xmm >= 8) e.bytes ({ 0x44 });
+  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | (n << 3)) }); // movaps xmmN,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+}
+
+// <len bytes of the original> | chase-correct each register in xmms
+uint8_t*
+BuildRateChaseAfter (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, std::initializer_list <int> xmms)
+{
+  uint8_t* stub = e.p;
+  CopyCode (e, site, len);
+  for (int x : xmms)
+    EmitRateChase (e, chase, x);
+  e.jmp   (site + len);
+
+  return stub;
+}
+
+// mulss xmmN,[rip+c] (re-emitted, since it is rip-relative) | chase-correct xmmN
+uint8_t*
+BuildRateChaseMul (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+  SseRip  (e, sse_mulss, xmm, DecodeRipTarget (site, len - 4, len));
+  EmitRateChase (e, chase, xmm);
+  e.jmp   (site + len);
+
+  return stub;
+}
+
 float
 ReadRipFloat (uint8_t* instr, size_t disp_offset, size_t instr_len)
 {
@@ -3281,6 +3397,81 @@ InstallRateFixes (void)
       jumps.push_back ({ sway [0], BuildRateLoadScale (e, sway [0], 8, 0), 8 });
 
     finish (rate_sway, ok);
+  }
+
+  // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
+  //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
+  //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
+  {
+    auto jump  = FindAll ("stopFrame countdown (jump, press area)", "E8 ?? ?? ?? ?? 29 83 14 01 00 00", 0, 2);
+    auto tele  = FindAll ("stopFrame countdown (teleport)",         "E8 ?? ?? ?? ?? 44 8B 87 B4 00 00 00 44 2B C0", 0);
+
+    bool ok = all ({ &jump, &tele });
+
+    if (ok)
+    {
+      // All three must call the same int (step + 0.99) routine
+      uint8_t* frames = DecodeRipTarget (tele [0], 1, 5);
+
+      for (auto* s : jump)
+        ok &= DecodeRipTarget (s, 1, 5) == frames;
+
+      ok &= memcmp (frames + 0x10, "\xF3\x0F\x58\x05", 4) == 0 && ReadRipFloat (frames + 0x10, 4, 8) == 0.99f;
+
+      if (! ok)
+        SK_LOGi0 (L"Signature stopFrame countdown: unexpected call target");
+    }
+
+    if (ok)
+    {
+      int i = 0;
+
+      for (auto* s : { jump [0], jump [1], tele [0] })
+      {
+        uint8_t* fn   = BuildRateWholeFrames (e, &rate->stop_acc [i++]);
+        int32_t  rel  = static_cast <int32_t> (fn - (s + 5));
+        WriteCode (s + 1, &rel, 4);
+      }
+    }
+
+    finish (rate_stop, ok);
+  }
+
+  // Scripted camera blends (exe+73b9a0): the eye, target, fov and roll move
+  //   cur += (target - cur) x t every frame, t a constant chase factor (0.05, the
+  //     camera's own, or hap normalInterRate) clamped where its paths meet, or
+  //       (1 - remaining / total) x 0.1 during a timed blend (four copies).  Each t is
+  //         made 1 - (1 - t)^step, which moves as far per second at any frame rate.
+  //   The clamp also corrects xmm9, the camera's +7F4 rate that some modes use as is.
+  {
+    auto clamp  = FindAll ("Camera chase clamp",        "4C 89 B4 24 D8 00 00 00 F3 41 0F 5D F8 44 39 A6 40 07 00 00", 8);
+    auto blend1 = FindAll ("Camera chase blend (main)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 48 8D 96 40 01 00 00", 5);
+    auto blend2 = FindAll ("Camera chase blend (rate)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 41 0F 28 F9", 5);
+    auto blend3 = FindAll ("Camera chase blend (alt.)", "F3 0F 5C F8 F3 0F 59 3D ?? ?? ?? ?? F3 0F 10 8E 30 07 00 00", 4, 2);
+
+    bool ok = all ({ &clamp, &blend1, &blend2, &blend3 });
+
+    if (ok)
+    {
+      ok = ReadRipFloat (blend1 [0], 5, 9) == 0.1f && ReadRipFloat (blend2 [0], 5, 9) == 0.1f &&
+           ReadRipFloat (blend3 [0], 4, 8) == 0.1f && ReadRipFloat (blend3 [1], 4, 8) == 0.1f;
+
+      if (! ok)
+        SK_LOGi0 (L"Signature Camera chase blend: unexpected factor");
+    }
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      jumps.push_back ({ clamp  [0], BuildRateChaseAfter (e, chase, clamp [0], 5, { 7, 9 }), 5 });
+      jumps.push_back ({ blend1 [0], BuildRateChaseMul   (e, chase, blend1 [0], 9, 9), 9 });
+      jumps.push_back ({ blend2 [0], BuildRateChaseMul   (e, chase, blend2 [0], 9, 9), 9 });
+      for (auto* s : blend3)
+        jumps.push_back ({ s,        BuildRateChaseMul   (e, chase, s, 8, 7), 8 });
+    }
+
+    finish (rate_chase, ok);
   }
 
   SK_ReleaseAssert (e.p < mem + 8192);
@@ -3729,7 +3920,8 @@ SK_FAR_Input_RateFixesSummary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
-                        &rate_route,   &rate_laser,  &rate_beam,   &rate_sway } )
+                        &rate_route,   &rate_laser,  &rate_beam,   &rate_sway,
+                        &rate_stop,    &rate_chase } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
