@@ -488,7 +488,16 @@ sk::ParameterInt*     far_shadow_dist               = nullptr;
 //     make it reach further (percent), without changing the nearer cascades.
 int                   __FAR_ShadowDistance          = 250;
 
-// Read by FAR's copy of the game's code that sets the cascades' distances
+// Read by FAR's copy of the game's code that sets the cascades' distances (see
+//   SK_FAR_InstallShadowDistance); the game's code stores where its shadow settings are.
+struct far_shadow_splits_s {
+  float          first     = 0.5f; // The first three cascades' far distances, times the 2nd's
+  float          second    = 1.0f; //   in the game's settings
+  float          third     = 0.0f; //   (the 3rd is never closer than the game's)
+  float          last      = 1.0f; // The last cascade's, times the game's
+  volatile BYTE* pSettings = nullptr;
+} static __FAR_ShadowSplits;
+
 static float          __FAR_ShadowDistanceScale     = 1.0f;
 
 sk::ParameterInt*     far_shadow_casters            = nullptr;
@@ -891,12 +900,58 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
 static SK_EndFrameEx_pfn SK_EndFrameEx_Original = nullptr;
 
 // Newer builds: the last sun shadow cascade reaches as far as the distance at +18h of the
-//   shadow settings, and the 3rd cascade halfway there. FAR jumps from the game's code to a
-//     copy of it that multiplies only the last cascade's distance (__FAR_ShadowDistanceScale).
+//   shadow settings (+14h for the 2nd, the 1st halfway there, the 3rd halfway between the 2nd
+//     and the last). FAR jumps from the game's code to a copy of it that sets all four from
+//       factors in __FAR_ShadowSplits, which SK_FAR_SetShadowSplits works out every frame.
+//
+//  Each cascade covers several times the area of the one before it, so the shadows visibly
+//    lose detail along the line where the next one starts (thin tree shadows ending at an
+//      angle). The game's steps are uneven (15, 30, 95, 160 m in the city, 15, 30, 165, 300 m
+//        in the fields: up to 5.5x), and making only the last cascade reach further would make
+//          the last step much larger. So when it does, the 1st stays (it has the characters'
+//            shadows) and the others are spaced evenly from it: 15, 48, 151, 480 m in the city
+//              at 3x, or 15, 59, 234, 900 m in the fields, each step 3.2-3.9x. At 1x the
+//                game's distances are kept.
 //
 //  A 2-byte jmp over the code goes in first (written atomically), then, a frame later when no
 //    thread can still be in the middle of it, the 14-byte jump to the copy, then a nop in place
 //      of the 2-byte jmp. Called from SK_FAR_EndFrameEx until it is done (stage 2).
+
+// Every frame: the factors for the copy, from the distances in the game's settings as the copy
+//   last saw them (a frame late while they change, which they do over a few frames at most)
+static void
+SK_FAR_SetShadowSplits (void)
+{
+  auto& splits = __FAR_ShadowSplits;
+
+  const float scale = __FAR_ShadowDistanceScale;
+
+  float first = 0.5f, second = 1.0f, third = 0.0f;
+
+  volatile BYTE* pSettings = splits.pSettings;
+
+  if (scale > 1.0f && pSettings != nullptr)
+  {
+    const float game_second = *reinterpret_cast <volatile float *> (pSettings + 0x14);
+    const float game_last   = *reinterpret_cast <volatile float *> (pSettings + 0x18);
+
+    // The 1st stays where the game has it (half the 2nd), the others an equal step further
+    //   each, but none closer than the game has them
+    if (game_second > 0.0f && game_last * scale > game_second)
+    {
+      const float step = cbrtf (game_last * scale / (0.5f * game_second));
+
+      second = std::max (1.0f, 0.5f * step);
+      third  =                 0.5f * step * step;
+    }
+  }
+
+  splits.first  = first;
+  splits.second = second;
+  splits.third  = third;
+  splits.last   = scale;
+}
+
 static void
 SK_FAR_InstallShadowDistance (void)
 {
@@ -917,10 +972,19 @@ SK_FAR_InstallShadowDistance (void)
       return reinterpret_cast <uint64_t> (pCode + end_offset + disp);
     };
 
-    const uint64_t pThird = target (25, 29);
+    // The four distances are consecutive floats; the game stores the 1st and 2nd just before
+    const uint64_t pThird  = target (25, 29);
     const uint64_t pFourth = target (33, 37);
-    const uint64_t pScale = reinterpret_cast <uint64_t> (&__FAR_ShadowDistanceScale);
-    const uint64_t pBack  = reinterpret_cast <uint64_t> (pCode + code_len);
+    const uint64_t pFirst  = pThird - 8;
+    const uint64_t pSecond = pThird - 4;
+    const uint64_t pSplits = reinterpret_cast <uint64_t> (&__FAR_ShadowSplits);
+    const uint64_t pBack   = reinterpret_cast <uint64_t> (pCode + code_len);
+
+    if (pFourth != pThird + 4)
+    {
+      game_state.pShadowFarSplit = nullptr;
+      return;
+    }
 
     pCopy =
       static_cast <BYTE *> (VirtualAlloc (nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -936,17 +1000,30 @@ SK_FAR_InstallShadowDistance (void)
     auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
     auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
 
-    // The game's code up to the 3rd cascade's store: xmm1 = last cascade's distance,
-    //   xmm0 = halfway between it and the 2nd's (xmm2)
+    // The game's code up to the 3rd cascade's store: rcx = the shadow settings, xmm1 = last
+    //   cascade's distance, xmm0 = the game's 3rd, halfway between it and the 2nd's (xmm2)
     memcpy (p, pCode, 21); p += 21;
 
-    emit ({ 0x48, 0xB8 }); emit64 (pThird);  // mov   rax,3rd's far
-    emit ({ 0xF3, 0x0F, 0x11, 0x00 });       // movss [rax],xmm0
-    emit ({ 0x48, 0xB8 }); emit64 (pScale);  // mov   rax,&__FAR_ShadowDistanceScale
-    emit ({ 0xF3, 0x0F, 0x59, 0x08 });       // mulss xmm1,[rax]
-    emit ({ 0x48, 0xB8 }); emit64 (pFourth); // mov   rax,4th's far
-    emit ({ 0xF3, 0x0F, 0x11, 0x08 });       // movss [rax],xmm1
-    emit ({ 0xFF, 0x25, 0, 0, 0, 0 });       // jmp   [back]  (rax is overwritten there before use)
+    // xmm0, xmm1 and xmm2 are all overwritten after the code before being read, and rax is
+    emit ({ 0x48, 0xB8 }); emit64 (pSplits);       // mov    rax,&__FAR_ShadowSplits
+    emit ({ 0x48, 0x89, 0x48, 0x10 });             // mov    [rax+10h],rcx    (pSettings)
+    emit ({ 0xF3, 0x0F, 0x59, 0x48, 0x0C });       // mulss  xmm1,[rax+0Ch]   (last)
+    emit ({ 0xF3, 0x0F, 0x59, 0x50, 0x08 });       // mulss  xmm2,[rax+8]     (third)
+    emit ({ 0xF3, 0x0F, 0x5F, 0xC2 });             // maxss  xmm0,xmm2
+    emit ({ 0xF3, 0x0F, 0x10, 0x51, 0x14 });       // movss  xmm2,[rcx+14h]   (the game's 2nd)
+    emit ({ 0xF3, 0x0F, 0x59, 0x50, 0x04 });       // mulss  xmm2,[rax+4]     (second)
+    emit ({ 0x48, 0xB8 }); emit64 (pSecond);       // mov    rax,2nd's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x10 });             // movss  [rax],xmm2
+    emit ({ 0x48, 0xB8 }); emit64 (pSplits);       // mov    rax,&__FAR_ShadowSplits
+    emit ({ 0xF3, 0x0F, 0x10, 0x51, 0x14 });       // movss  xmm2,[rcx+14h]
+    emit ({ 0xF3, 0x0F, 0x59, 0x10 });             // mulss  xmm2,[rax]       (first)
+    emit ({ 0x48, 0xB8 }); emit64 (pFirst);        // mov    rax,1st's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x10 });             // movss  [rax],xmm2
+    emit ({ 0x48, 0xB8 }); emit64 (pThird);        // mov    rax,3rd's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x00 });             // movss  [rax],xmm0
+    emit ({ 0x48, 0xB8 }); emit64 (pFourth);       // mov    rax,4th's far
+    emit ({ 0xF3, 0x0F, 0x11, 0x08 });             // movss  [rax],xmm1
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 });             // jmp    [back]
     emit64 (pBack);
 
     DWORD dwOldProt = 0;
@@ -1386,6 +1463,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     // Newer builds: make the last sun shadow cascade reach further than the game's distance.
     __FAR_ShadowDistanceScale =
       static_cast <float> (__FAR_ShadowDistance) / 100.0f;
+
+    SK_FAR_SetShadowSplits ();
 
     if (game_state.pShadowFarSplit != nullptr && game_state.shadow_far_stage < 2 &&
         __FAR_ShadowDistance != 100)
@@ -4767,8 +4846,9 @@ SK_FAR_PlugInCfg (void)
           if (ImGui::IsItemHovered ())
             ImGui::SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city).\n"
                                "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
-                               "Only the farthest of the four shadow cascades grows, so its shadows\n"
-                               "get softer; a higher Sun Shadow Resolution makes up for it.");
+                               "The three farther shadow cascades grow, evenly spaced from the first,\n"
+                               "so their shadows get softer; a higher Sun Shadow Resolution makes up\n"
+                               "for it. The nearest, with the characters' shadows, stays as it is.");
         }
 
         if (game_state.pShadowNoCast != nullptr)
