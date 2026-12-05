@@ -162,7 +162,7 @@ struct alignas (16) cave_data_s
   volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
   uint8_t  pad1        [1];
   float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
-  uint8_t  pad2        [4];        // 64 bytes total
+  float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by (64 bytes total)
 };
 
 static_assert (sizeof (cave_data_s) == 64);
@@ -188,6 +188,10 @@ patch_site_s site_turn    { "Camera turn clamp",         "F3 0F 5D 35 ?? ?? ?? ?
 //   stick by this frame time factor (1.0 at 60 FPS, 0.5 at 120 FPS), so the mouse stub
 //   divides it back out to make mouse turning independent of the frame rate.
 patch_site_s site_frametime { "Camera frame time",       "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F2 E8", 0 };
+// The camera turn's calls to the game's Horizontal and Vertical camera sensitivity
+//   (settings 0-20 -> 0.1-3.0), which it multiplies the camera stick by. The mouse stub
+//     calls them to divide them back out: the mouse follows only its own sensitivity.
+patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 28 C8 48 8D 0D ?? ?? ?? ?? F3 44 0F 59 CE E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F0 E8", 0 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -264,7 +268,7 @@ struct settings_s
   bool  camera_fix          = true;
   bool  mouse_bindable      = true;
   bool  pod_order           = true;
-  float mouse_sensitivity   = 1.0f;
+  float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -801,8 +805,26 @@ BuildMouseStub (emitter_s& e, uint8_t* site)
     e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
   }
 
+  // The game multiplies the camera stick by its Horizontal and Vertical sensitivity:
+  //   divide each axis by it (leaf functions: eax, ecx, xmm0; xmm3 and xmm5 are free here).
+  //     The turn code calls the one for the stick's X (horizontal) second.
+  if (site_sens.addr != nullptr)
+  {
+    e.call  (DecodeRipTarget (site_sens.addr + 0x22, 1, 5));     // call horizontal -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0x0F, 0x28, 0xDA });                                // movaps xmm3,xmm2
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD8 });                          // divss  xmm3,xmm0
+    e.call  (DecodeRipTarget (site_sens.addr,        1, 5));     // call vertical -> xmm0
+    e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&cave->min_sensitivity); // maxss xmm0,[min]
+    e.bytes ({ 0xF3, 0x0F, 0x5E, 0xD0 });                          // divss  xmm2,xmm0
+    e.bytes ({ 0x0F, 0x14, 0xDA });                                // unpcklps xmm3,xmm2
+    e.bytes ({ 0x0F, 0x28, 0xD3 });                                // movaps xmm2,xmm3
+  }
+
+  else
+    e.bytes ({ 0x0F, 0x14, 0xD2 });                              // unpcklps xmm2,xmm2
+
   e.bytes ({ 0xF2, 0x0F, 0x10, 0x83, 0xE4, 0x00, 0x00, 0x00 });  // movsd  xmm0,[rbx+E4h]
-  e.bytes ({ 0x0F, 0x14, 0xD2 });                                // unpcklps xmm2,xmm2
   e.bytes ({ 0x0F, 0x59, 0xC2 });                                // mulps  xmm0,xmm2
   e.bytes ({ 0x48, 0x8B, 0x8B, 0xC0, 0x00, 0x00, 0x00 });        // mov    rcx,[rbx+C0h]
   e.bytes ({ 0x0F, 0x28, 0xD0 });                                // movaps xmm2,xmm0
@@ -1646,6 +1668,18 @@ PodHudUpdate_Detour (void* hud)
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Mouse sensitivity is on the scale of Source engine games: 1.0 turns the camera 0.022
+//   degrees per mouse count, at the game's usual 50 degree field of view (it turns slower
+//     when zoomed in). The camera stick turns 2.5 degrees per 60 Hz frame per 800 of it.
+constexpr float DegreesPerCount        = 0.022f;
+constexpr float MouseScalePerUnit      = DegreesPerCount * 800.0f / 2.5f; // 7.04
+
+// Without the game's sensitivity divided out, its default Horizontal one (8: 0.82) stays in
+constexpr float GameDefaultSensitivity = 0.82f;
+
+// The scale before this one: 1.0 was 100 per count with the game's default, 0.256 degrees
+constexpr float OldSensitivityToNew    = 100.0f * GameDefaultSensitivity / MouseScalePerUnit;
+
 void
 ApplySettings (void)
 {
@@ -1656,7 +1690,8 @@ ApplySettings (void)
   {
     cave->no_double_tap = settings.no_double_tap_dodge     ? 1 : 0;
     cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
-    cave->mouse_scale   = 100.0f * std::clamp (settings.mouse_sensitivity, 0.05f, 10.0f);
+    cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
+                                 / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
   }
 
   if (has_pod)
@@ -1818,7 +1853,29 @@ LoadSettings (void)
 
   settings.cursor_file = settings.ini.cursor_file->get_value ();
   settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
-  settings.ini.mouse_sensitivity   = Float (L"MouseSensitivity",        L"Mouse Camera Sensitivity",   settings.mouse_sensitivity);
+  // MouseSensitivity was on the old scale: carry it over once
+  if (far_prefs->contains_section (NIER_INPUT_SECTION))
+  {
+    auto& sec =
+      far_prefs->get_section (NIER_INPUT_SECTION);
+
+    if (sec.contains_key (L"MouseSensitivity"))
+    {
+      if (! sec.contains_key (L"MouseCameraSensitivity"))
+      {
+        const float old_value =
+          static_cast <float> (_wtof (sec.get_cvalue (L"MouseSensitivity").c_str ()));
+
+        if (old_value > 0.0f)
+          settings.mouse_sensitivity =
+            std::clamp (std::roundf (old_value * OldSensitivityToNew * 100.0f) / 100.0f, 0.1f, 100.0f);
+      }
+
+      sec.remove_key (L"MouseSensitivity");
+    }
+  }
+
+  settings.ini.mouse_sensitivity   = Float (L"MouseCameraSensitivity",  L"Mouse Camera Sensitivity (Source Scale)", settings.mouse_sensitivity);
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
   settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
@@ -1855,6 +1912,7 @@ SK_FAR_Input_Init (void)
   const bool found_mouse   = FindSite (site_mouse);
   const bool found_turn    = FindSite (site_turn);
                              FindSite (site_frametime); // Optional: frame-rate independent mouse
+                             FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
   const bool found_camera  = FindSite (site_camera);
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
@@ -1930,7 +1988,8 @@ SK_FAR_Input_Init (void)
       cave->deadzone    = 200.0f;
       cave->mouse_scale = 100.0f;
 
-      cave->min_frame_time = 0.05f; // Never divide by zero (paused); 1.0 = 60 FPS
+      cave->min_frame_time  = 0.05f; // Never divide by zero (paused); 1.0 = 60 FPS
+      cave->min_sensitivity = 0.05f; // The game's lowest is 0.1
 
       emitter_s e;
                 e.p = mem + 256;
@@ -2271,11 +2330,17 @@ SK_FAR_Input_ControlPanel (void)
     {
       ImGui::TreePush ("");
 
-      if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 5.0f, "%.2fx"))
+      if (ImGui::SliderFloat ("Mouse Sensitivity", &settings.mouse_sensitivity, 0.1f, 10.0f, "%.2f"))
       {
         changed = true;
         settings.ini.mouse_sensitivity->store (settings.mouse_sensitivity);
       }
+
+      if (ImGui::IsItemHovered () && site_sens.addr != nullptr)
+        ImGui::SetTooltip ( "The mouse ignores the game's Horizontal and Vertical camera sensitivity, "
+                            "which now only affect the gamepad.\n\n"
+                            "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees\n"
+                            "per mouse count, the same both ways. Ctrl+Click to type in a value." );
 
       ImGui::TreePop ();
     }
