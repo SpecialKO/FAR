@@ -164,10 +164,12 @@ struct alignas (16) cave_data_s
   volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
   volatile uint8_t menu_repeat;    // Menu key repeat follows the game's time step
   float    min_frame_time;         // Smallest frame time factor the mouse stub divides by
-  float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by (64 bytes total)
+  float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by
+  volatile uint8_t debug_menu;     // Debug menu key pressed this frame (set by input, consumed by the opener)
+  uint8_t  pad2        [15];       // (80 bytes total)
 };
 
-static_assert (sizeof (cave_data_s) == 64);
+static_assert (sizeof (cave_data_s) == 80);
 
 struct patch_site_s
 {
@@ -206,6 +208,10 @@ patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F
 patch_site_s site_kbrepeat  { "Keyboard key repeat",     "8B 0D ?? ?? ?? ?? 8B 05 ?? ?? ?? ?? FF C1 89 0D ?? ?? ?? ?? 3B C8 76 ?? 8B 15 ?? ?? ?? ?? 03 C2 3B C8 72 ?? 2B CA 89 0D ?? ?? ?? ?? 41 8B 40 04", 0 };
 //  * Gamepad:  mov ecx,[rbx+30h] | mov eax,[delay] | inc ecx | mov [rbx+30h],ecx | cmp ecx,eax | jbe ...
 patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?? ?? FF C1 89 4B 30 3B C8 76 17 44 8B 05 ?? ?? ?? ?? 41 03 C0 3B C8 72 09 41 2B C8 89 53 2C 89 4B 30", 0 };
+// The game's built-in debug menu opens from the main update when gamepad 1 holds Right Trigger
+//   (0x4000) and presses Back (0x200):  test [pressed],10000200h | je | test [held],4000h | je
+//     The keyboard never reaches those pad bits, so FAR's key skips both tests.
+patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 02 00 10 74 ?? F7 05 ?? ?? ?? ?? 00 40 00 00 74 ??", 0 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -292,6 +298,7 @@ struct settings_s
   SK_Keybind taunt_key   { "NieR_TauntKey",        L"Z"          };
   SK_Keybind pod_next_key{ "NieR_PodNextKey",      L"4"          };
   SK_Keybind pod_prev_key{ "NieR_PodPrevKey",      L"3"          };
+  SK_Keybind debug_menu_key{ "NieR_DebugMenuKey",  L"Ctrl+Shift+F10" };
 
   struct {
     sk::ParameterBool*    no_double_tap_dodge = nullptr;
@@ -315,6 +322,7 @@ struct settings_s
     sk::ParameterStringW* taunt_key           = nullptr;
     sk::ParameterStringW* pod_next_key        = nullptr;
     sk::ParameterStringW* pod_prev_key        = nullptr;
+    sk::ParameterStringW* debug_menu_key      = nullptr;
   } ini;
 } settings;
 
@@ -342,7 +350,8 @@ bool has_dodge   = false,
      has_podarrow = false, // Pod selector HUD arrow (needs the HUD update hook)
      has_podkeys  = false, // Next / Previous Pod program keys
      has_rtsize   = false, // Render target size repair
-     has_repeat   = false; // Menu key repeat follows the time step
+     has_repeat   = false, // Menu key repeat follows the time step
+     has_debugmenu = false; // Keyboard key for the game's debug menu
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -971,6 +980,29 @@ BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad)
   return stub;
 }
 
+// Debug menu opener: when FAR's key was pressed this frame, consumes it and goes straight to
+//   the open path (past both gamepad tests); otherwise runs the game's own tests.
+uint8_t*
+BuildDebugMenuStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub    = e.p;
+  uint8_t* pressed = DecodeRipTarget (site, 2, 10);
+  uint8_t* skip    = (site + 0x0C) + static_cast <int8_t> (site [0x0B]);
+
+  e.cmp_byte0 (&cave->debug_menu);
+  auto orig = e.jcc8 (cc_e);
+  e.clr_byte  (&cave->debug_menu);
+  e.jmp       (site + 0x18);                                     // open path
+
+  e.bind8 (orig);
+  e.bytes ({ 0xF7, 0x05 }); e.rip (pressed, 4);                  // test [pressed],10000200h
+  e.bytes ({ 0x00, 0x02, 0x00, 0x10 });
+  e.jcc   (cc_e, skip);
+  e.jmp   (site + 0x0C);                                         // held test
+
+  return stub;
+}
+
 // Camera turn: skips the 800 stick clamp when fixed
 uint8_t*
 BuildTurnStub (emitter_s& e, uint8_t* site)
@@ -1387,6 +1419,18 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
     InputUpdate_Original (a, b, c, d);
 
   UpdateCustomCursor ();
+
+  // One frame's worth of "debug menu key pressed", until the next input update
+  if (cave != nullptr && has_debugmenu)
+  {
+    static bool prev = false;
+
+    const bool held =
+      CanReadKeys () && IsKeyHeld (settings.debug_menu_key);
+
+    cave->debug_menu = (held && (! prev)) ? 1 : 0;
+    prev             =  held;
+  }
 
   if (cave != nullptr && cave->mouse_bind)
   {
@@ -2015,6 +2059,7 @@ LoadSettings (void)
   settings.ini.taunt_key           = Key   (L"TauntKey",                settings.taunt_key);
   settings.ini.pod_next_key        = Key   (L"NextPodProgramKey",       settings.pod_next_key);
   settings.ini.pod_prev_key        = Key   (L"PreviousPodProgramKey",   settings.pod_prev_key);
+  settings.ini.debug_menu_key      = Key   (L"DebugMenuKey",            settings.debug_menu_key);
 }
 
 } // namespace
@@ -2045,6 +2090,7 @@ SK_FAR_Input_Init (void)
                              FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
   const bool found_camera  = FindSite (site_camera);
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
+  const bool found_debug   = FindSite (site_debugmenu);
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
@@ -2260,6 +2306,31 @@ SK_FAR_Input_Init (void)
         }
       }
 
+      // The debug menu key is read in the input update hook (also made when mouse buttons are not)
+      if (found_debug && found_keyupd)
+      {
+        bool hooked = InputUpdate_Original != nullptr;
+
+        if (! hooked)
+        {
+          hooked =
+            MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Update",
+                                           site_keyupd.addr,
+                                           InputUpdate_Detour,
+                  static_cast_p2p <void> (&InputUpdate_Original) );
+
+          if (hooked)
+            MH_QueueEnableHook (site_keyupd.addr);
+        }
+
+        if (hooked)
+        {
+          auto* stub = BuildDebugMenuStub (e, site_debugmenu.addr);
+          WriteJump (site_debugmenu.addr, stub, 12);
+          has_debugmenu = true;
+        }
+      }
+
       SK_ReleaseAssert (e.p < mem + 4096);
 
       FlushInstructionCache (GetCurrentProcess (), mem, 4096);
@@ -2423,6 +2494,7 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::TextUnformatted ("Taunt (A2)");
     ImGui::TextUnformatted ("Next Pod Program");
     ImGui::TextUnformatted ("Previous Pod Program");
+    ImGui::TextUnformatted ("Open Debug Menu");
     ImGui::EndGroup   ();
     ImGui::SameLine   (0.0f, 30.0f);
     ImGui::BeginGroup ();
@@ -2441,12 +2513,17 @@ SK_FAR_Input_ControlPanel (void)
     changed |= Keybinding (&settings.pod_next_key, settings.ini.pod_next_key);
     changed |= Keybinding (&settings.pod_prev_key, settings.ini.pod_prev_key);
     ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_debugmenu);
+    changed |= Keybinding (&settings.debug_menu_key, settings.ini.debug_menu_key);
+    ImGui::EndDisabled   ();
     ImGui::EndGroup   ();
 
     if (ImGui::IsItemHovered ())
       ImGui::SetTooltip ( "Click a key to rebind it.\n\n"
                           "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
-                          "the game's Alt + Right / Left (whose Alt cannot be rebound)." );
+                          "the game's Alt + Right / Left (whose Alt cannot be rebound).\n\n"
+                          "Open Debug Menu opens the game's built-in debug menu (normally Right Trigger + Back on "
+                          "a gamepad); it is used with the keyboard as usual once open." );
 
     ImGui::Separator ();
 
