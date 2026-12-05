@@ -216,6 +216,12 @@ patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 0
 //   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
 patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
 const volatile uint32_t* tool_mode_flag = nullptr;
+// The debug menu's FLAG TOOLS screen reads a table of { name, description, group, bit, slot }:
+//   lookup by slot:  lea rax,[table+18h] | lea r9,[table+418h] | lea r15,[image] | cmp [rax],esi
+//   on open / reset: two loops over the table, 16 entries per pass (cmp edi / r10d,20h | jb)
+patch_site_s site_flagfind  { "Debug flag lookup",       "48 8D 05 ?? ?? ?? ?? 4C 8D 0D ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 39 30 74 0D FF C1 48 83 C0 20 49 3B C1 7C", 0 };
+patch_site_s site_flagsync  { "Debug flag display",      "48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 0F 1F 80 00 00 00 00 8B 48 E0 48 63 50 DC", 0 };
+patch_site_s site_flagclear { "Debug flag reset",        "4C 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 44 8B D3", 0 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -246,6 +252,10 @@ patch_site_s site_keytbl  { "Key code table",            "45 33 C9 48 8D 05 ?? ?
 patch_site_s site_keyupd  { "Input update",              "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 56 41 57 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 44 24 30 E8 ?? ?? ?? ?? 33 D2 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? BD 01 00 00 00", 0 };
 //  * Message (MCD) event lookup by name hash
 patch_site_s site_msgfind { "Message lookup",            "44 8B 41 20 33 C0 4C 63 49 24 44 8B D2 45 85 C0 74 38", 0 };
+// A text object (rcx) takes its message file from [[obj+30h]+10h] in both of these:
+//   set text slot edx (0-7) to message r8d, and set the message resource (rdx), which looks up its ids again
+patch_site_s site_msgset  { "Message text set",          "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 63 DA 48 8B 49 30 48 85 C9 74 ?? 83 FB 07 77 ?? 48 8B 49 10", 0 };
+patch_site_s site_msgres  { "Message resource set",      "40 57 48 83 EC 20 48 8B F9 48 39 51 30 74 ?? 48 89 51 30 48 85 D2", 0 };
 
 // Pod program selection (Pod A, B, C), made to step the same way everywhere
 //
@@ -355,7 +365,8 @@ bool has_dodge   = false,
      has_podkeys  = false, // Next / Previous Pod program keys
      has_rtsize   = false, // Render target size repair
      has_repeat   = false, // Menu key repeat follows the time step
-     has_debugmenu = false; // Keyboard key for the game's debug menu
+     has_debugmenu = false, // Keyboard key for the game's debug menu
+     has_debugflags = false; // Hidden flags added to the debug menu's FLAG TOOLS
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -1486,40 +1497,75 @@ using MessageLookup_pfn = int32_t (__fastcall *)(uint8_t* mcd, uint32_t event_id
       MessageLookup_pfn
       MessageLookup_Original = nullptr;
 
-uint32_t                mouse_event_ids [std::size (mouse_buttons)] = { };
 std::mutex              mcd_lock;
-std::vector <uint8_t *> mcd_seen; // Files already checked (and extended, if they hold key names)
+std::vector <uint8_t *> mcd_seen;       // Files already checked for the key names (and extended)
 
+// The debug menu's message file is packed in an archive, with the game's own memory all around it:
+//   there is no room within reach of its 32-bit offsets. Text objects get a copy of it instead,
+//   with the debug flag texts added.
+struct mcd_copy_s
+{
+  uint8_t*              original = nullptr;
+  uint8_t*              copy     = nullptr;
+  std::vector <uint8_t> pristine;           // The original's bytes, to tell if it was replaced since
+};
+
+std::vector <mcd_copy_s> mcd_debug_copies;
+
+// A message to add: event id, event name, text (only characters the file has glyphs for)
+struct added_message_s
+{
+  uint32_t    id;
+  char        name [32];
+  std::string text;
+};
+
+// Adds messages to the file that holds 'template_name', in its template's style:
+//   copies of the message and event tables with the new entries, then the header
+//   is pointed at the copies.  Nothing changes if the file lacks the template;
+//   events the file already has keep its own text.
 void
-AddMouseNames_Impl (uint8_t* mcd)
+AddMessages_Impl (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& wanted)
 {
   {
     auto* hdr = reinterpret_cast <mcd_header_s *> (mcd);
 
     if ( hdr->message_count == 0 || hdr->message_count > 65536 ||
          hdr->event_count   == 0 || hdr->event_count   > 65536 ||
-         hdr->symbol_count  == 0 || hdr->symbol_count  > 65536 )
+         hdr->symbol_count  == 0 || hdr->symbol_count  > 65536 || wanted.empty () )
       return;
 
     auto* messages = reinterpret_cast <mcd_message_s *> (mcd + hdr->message_off);
     auto* events   = reinterpret_cast <mcd_event_s   *> (mcd + hdr->event_off);
     auto* symbols  = reinterpret_cast <mcd_symbol_s  *> (mcd + hdr->symbol_off);
 
-    // Only the file with the key names; its "Space" name is the template
-    const uint32_t template_id = MessageEventId ("CORE_PC_KEY_069");
+    const uint32_t template_id = MessageEventId (template_name);
     const mcd_event_s* tmpl    = nullptr;
 
     for (uint32_t i = 0; i < hdr->event_count; ++i)
     {
-      for (auto id : mouse_event_ids)
-        if (events [i].id == id)
-          return; // Already has them
-
       if (events [i].id == template_id)
         tmpl = &events [i];
     }
 
     if (tmpl == nullptr || tmpl->message >= hdr->message_count)
+      return;
+
+    // Only the messages the file does not have yet
+    std::vector <added_message_s> add;
+
+    for (const auto& msg : wanted)
+    {
+      bool present = false;
+
+      for (uint32_t i = 0; i < hdr->event_count && ! present; ++i)
+        present = (events [i].id == msg.id);
+
+      if (! present)
+        add.push_back (msg);
+    }
+
+    if (add.empty ())
       return;
 
     const auto& tmsg  = messages [tmpl->message];
@@ -1531,15 +1577,16 @@ AddMouseNames_Impl (uint8_t* mcd)
       return;
 
     const uint16_t font = symbols [tlets [0]].font;
+    const size_t   N    = add.size ();
 
     // Letters: (symbol, kerning) pairs, spaces as (Letter_Space, font), then Letter_End
-    std::vector <uint16_t> letters [std::size (mouse_buttons)];
+    std::vector <std::vector <uint16_t>> letters (N);
 
-    for (size_t n = 0; n < std::size (mouse_buttons); ++n)
+    for (size_t n = 0; n < N; ++n)
     {
-      for (const char* c = mouse_buttons [n].name; *c != '\0'; ++c)
+      for (const char c : add [n].text)
       {
-        if (*c == ' ')
+        if (c == ' ')
         {
           letters [n].push_back (Letter_Space);
           letters [n].push_back (font);
@@ -1550,7 +1597,7 @@ AddMouseNames_Impl (uint8_t* mcd)
 
         for (uint32_t s = 0; s < hdr->symbol_count; ++s)
         {
-          if (symbols [s].character == static_cast <uint16_t> (*c))
+          if (symbols [s].character == static_cast <uint16_t> (static_cast <unsigned char> (c)))
           {
             found = s;
 
@@ -1575,8 +1622,6 @@ AddMouseNames_Impl (uint8_t* mcd)
       sequence = std::max (sequence, messages [i].sequence);
 
     // Layout of the new block
-    constexpr size_t N = std::size (mouse_buttons);
-
     auto Align = [](size_t x) { return (x + 15) & ~static_cast <size_t> (15); };
 
     const size_t message_bytes   = Align ((hdr->message_count + N) * sizeof (mcd_message_s));
@@ -1596,7 +1641,7 @@ AddMouseNames_Impl (uint8_t* mcd)
 
     if (block == nullptr)
     {
-      SK_LOGi0 (L"Could not allocate memory for the mouse button names");
+      SK_LOGi0 (L"Could not allocate memory for %zu messages like %hs", N, template_name);
       return;
     }
 
@@ -1613,7 +1658,7 @@ AddMouseNames_Impl (uint8_t* mcd)
 
     memcpy (new_messages, messages, hdr->message_count * sizeof (mcd_message_s));
 
-    mcd_event_s added [N] = { };
+    std::vector <mcd_event_s> added (N);
 
     for (size_t n = 0; n < N; ++n)
     {
@@ -1633,19 +1678,20 @@ AddMouseNames_Impl (uint8_t* mcd)
       msg.paragraph_off   = Offset (&new_paragraphs [n]);
       msg.paragraph_count = 1;
       msg.sequence        = sequence + 1 + static_cast <uint32_t> (n);
-      msg.event_id        = mouse_event_ids [n];
+      msg.event_id        = add [n].id;
 
-      added [n].id      = mouse_event_ids [n];
+      added [n]         = { };
+      added [n].id      = add [n].id;
       added [n].message = hdr->message_count + static_cast <uint32_t> (n);
 
-      snprintf (added [n].name, sizeof (added [n].name), "CORE_PC_KEY_%03u", mouse_buttons [n].number);
+      memcpy (added [n].name, add [n].name, sizeof (added [n].name));
 
       new_letters += Align (letters [n].size () * sizeof (uint16_t));
     }
 
     // Events stay sorted by id, as in the file
     std::vector <mcd_event_s> merged (events, events + hdr->event_count);
-    merged.insert (merged.end (), added, added + N);
+    merged.insert (merged.end (), added.begin (), added.end ());
 
     std::stable_sort (merged.begin (), merged.end (),
       [](const mcd_event_s& x, const mcd_event_s& y) { return x.id < y.id; });
@@ -1662,16 +1708,16 @@ AddMouseNames_Impl (uint8_t* mcd)
     hdr->message_count += static_cast <uint32_t> (N);
     hdr->event_count   += static_cast <uint32_t> (N);
 
-    SK_LOGi0 (L"Added the mouse button names to the key name messages @ %p", mcd);
+    SK_LOGi0 (L"Added %zu messages like %hs to the messages @ %p", N, template_name, mcd);
   }
 }
 
 bool
-AddMouseNames_Guarded (uint8_t* mcd)
+AddMessages_Guarded (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& add)
 {
   __try
   {
-    AddMouseNames_Impl (mcd);
+    AddMessages_Impl (mcd, template_name, add);
     return true;
   }
 
@@ -1680,6 +1726,17 @@ AddMouseNames_Guarded (uint8_t* mcd)
     return false;
   }
 }
+
+void
+AddMessages (uint8_t* mcd, const char* template_name, const std::vector <added_message_s>& add)
+{
+  if (! AddMessages_Guarded (mcd, template_name, add))
+    SK_LOGi0 (L"Could not add messages like %hs to the messages @ %p", template_name, mcd);
+}
+
+std::vector <added_message_s> mouse_messages;       // Key names of Mouse 3/4/5
+std::vector <added_message_s> debug_flag_names;     // FLAG TOOLS: DBG_FLAG_0x##
+std::vector <added_message_s> debug_flag_helps;     // FLAG TOOLS: DBG_FLAG_HELP_0x##
 
 void
 AddMouseNames (uint8_t* mcd)
@@ -1691,24 +1748,224 @@ AddMouseNames (uint8_t* mcd)
 
   mcd_seen.push_back (mcd);
 
-  if (! AddMouseNames_Guarded (mcd))
-    SK_LOGi0 (L"Could not add the mouse button names to the messages @ %p", mcd);
+  AddMessages (mcd, "CORE_PC_KEY_069", mouse_messages); // "Space" is the template
+}
+
+// Size of a message file if it is the debug menu's (has the template DBG_FLAG_0x80), else 0
+size_t
+DebugMessageFileSize_Impl (const uint8_t* mcd, uint32_t template_id)
+{
+  const auto* hdr = reinterpret_cast <const mcd_header_s *> (mcd);
+
+  if ( hdr->event_count   == 0 || hdr->event_count   > 65536 ||
+       hdr->message_count == 0 || hdr->message_count > 65536 ||
+       hdr->symbol_count  > 65536 || hdr->glyph_count > 65536 || hdr->font_count > 256 )
+    return 0;
+
+  const auto* events = reinterpret_cast <const mcd_event_s *> (mcd + hdr->event_off);
+
+  bool found = false;
+
+  for (uint32_t i = 0; i < hdr->event_count && ! found; ++i)
+    found = (events [i].id == template_id);
+
+  if (! found)
+    return 0;
+
+  size_t size = 0;
+
+  auto Extend = [&](size_t end) { size = std::max (size, end); };
+
+  Extend (hdr->message_off + hdr->message_count * sizeof (mcd_message_s));
+  Extend (hdr->event_off   + hdr->event_count   * sizeof (mcd_event_s));
+  Extend (hdr->symbol_off  + hdr->symbol_count  * sizeof (mcd_symbol_s));
+  Extend (hdr->glyph_off   + hdr->glyph_count   * 40);
+  Extend (hdr->font_off    + hdr->font_count    * 20);
+
+  const auto* messages = reinterpret_cast <const mcd_message_s *> (mcd + hdr->message_off);
+
+  for (uint32_t m = 0; m < hdr->message_count; ++m)
+  {
+    const auto& msg = messages [m];
+
+    if (msg.paragraph_count > 256)
+      return 0;
+
+    Extend (msg.paragraph_off + msg.paragraph_count * sizeof (mcd_paragraph_s));
+
+    for (uint32_t p = 0; p < msg.paragraph_count; ++p)
+    {
+      const auto* para = reinterpret_cast <const mcd_paragraph_s *> (mcd + msg.paragraph_off) + p;
+
+      if (para->line_count > 256)
+        return 0;
+
+      Extend (para->line_off + para->line_count * sizeof (mcd_line_s));
+
+      for (uint32_t l = 0; l < para->line_count; ++l)
+      {
+        const auto* line = reinterpret_cast <const mcd_line_s *> (mcd + para->line_off) + l;
+
+        if (line->letter_count > 4096)
+          return 0;
+
+        Extend (line->letter_off + line->letter_count * sizeof (uint16_t));
+      }
+    }
+  }
+
+  return (size <= 16 * 1024 * 1024) ? size : 0;
+}
+
+size_t
+DebugMessageFileSize (const uint8_t* mcd, uint32_t template_id)
+{
+  __try
+  {
+    return DebugMessageFileSize_Impl (mcd, template_id);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return 0;
+  }
+}
+
+bool
+ReadPointer (const uint8_t* addr, uint8_t** out)
+{
+  __try
+  {
+    *out = *reinterpret_cast <uint8_t * const *> (addr);
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// The copy with the debug flag texts for a message file, or nullptr if it is not the debug menu's
+uint8_t*
+DebugFlagFileCopy (uint8_t* mcd)
+{
+  static const uint32_t template_id =
+    MessageEventId ("DBG_FLAG_0x80"); // DBDISP_OBJ_NO_DISP; its help line is the other template
+
+  std::scoped_lock lock (mcd_lock);
+
+  for (auto it = mcd_debug_copies.begin (); it != mcd_debug_copies.end (); ++it)
+  {
+    if (it->copy == mcd)
+      return mcd;
+
+    if (it->original == mcd)
+    {
+      if (DebugMessageFileSize (mcd, template_id) == it->pristine.size () &&
+          memcmp (mcd, it->pristine.data (), it->pristine.size ()) == 0)
+        return it->copy;
+
+      // A different file was loaded there since; the old copy may still be in use
+      it->original = nullptr;
+    }
+  }
+
+  const size_t size =
+    DebugMessageFileSize (mcd, template_id);
+
+  if (size == 0)
+    return nullptr;
+
+  auto* copy = static_cast <uint8_t *> (
+    VirtualAlloc (nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+  if (copy == nullptr)
+    return nullptr;
+
+  mcd_copy_s entry;
+
+  entry.original = mcd;
+  entry.copy     = copy;
+  entry.pristine.assign (mcd, mcd + size);
+
+  memcpy (copy, mcd, size);
+
+  AddMessages (copy, "DBG_FLAG_0x80",      debug_flag_names);
+  AddMessages (copy, "DBG_FLAG_HELP_0x80", debug_flag_helps);
+
+  mcd_debug_copies.push_back (std::move (entry));
+
+  SK_LOGi0 (L"Debug menu messages @ %p (%zu bytes) copied to %p with the flag texts", mcd, size, copy);
+
+  return copy;
+}
+
+// Points a message resource at the copy of the debug menu's file
+void
+UseDebugFlagFile (uint8_t* resource)
+{
+  uint8_t* mcd = nullptr;
+
+  if (resource == nullptr || ! ReadPointer (resource + 0x10, &mcd) || mcd == nullptr)
+    return;
+
+  uint8_t* copy =
+    DebugFlagFileCopy (mcd);
+
+  if (copy != nullptr && copy != mcd)
+    *reinterpret_cast <uint8_t **> (resource + 0x10) = copy;
+}
+
+using MessageTextSet_pfn = uint32_t  (__fastcall *)(uint8_t* text, int32_t slot, uint32_t event_id);
+using MessageResSet_pfn  = uintptr_t (__fastcall *)(uint8_t* text, uint8_t* resource);
+
+MessageTextSet_pfn MessageTextSet_Original = nullptr;
+MessageResSet_pfn  MessageResSet_Original  = nullptr;
+
+uint32_t
+__fastcall
+MessageTextSet_Detour (uint8_t* text, int32_t slot, uint32_t event_id)
+{
+  uint8_t* resource = nullptr;
+
+  if (text != nullptr && ReadPointer (text + 0x30, &resource))
+    UseDebugFlagFile (resource);
+
+  return
+    MessageTextSet_Original (text, slot, event_id);
+}
+
+uintptr_t
+__fastcall
+MessageResSet_Detour (uint8_t* text, uint8_t* resource)
+{
+  UseDebugFlagFile (resource);
+
+  return
+    MessageResSet_Original (text, resource);
+}
+
+bool
+IsAddedMessage (const std::vector <added_message_s>& list, uint32_t event_id)
+{
+  for (const auto& msg : list)
+    if (msg.id == event_id)
+      return true;
+
+  return false;
 }
 
 int32_t
 __fastcall
 MessageLookup_Detour (uint8_t* mcd, uint32_t event_id)
 {
-  if (mcd != nullptr && cave != nullptr && cave->mouse_bind)
+  if (mcd != nullptr)
   {
-    for (auto id : mouse_event_ids)
-    {
-      if ((event_id & 0x7FFFFFFFU) == id)
-      {
-        AddMouseNames (mcd);
-        break;
-      }
-    }
+    const uint32_t id = event_id & 0x7FFFFFFFU;
+
+    if (cave != nullptr && cave->mouse_bind && IsAddedMessage (mouse_messages, id))
+      AddMouseNames (mcd);
   }
 
   return
@@ -2066,6 +2323,223 @@ LoadSettings (void)
   settings.ini.debug_menu_key      = Key   (L"DebugMenuKey",            settings.debug_menu_key);
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Hidden flags in the debug menu's FLAG TOOLS
+//
+//   FLAG TOOLS lists 32 debug flags, but the game still tests more than that.
+//   Their names come from a pre-release debug build, which lists every flag.
+//   The table is copied with them added, and the menu code is pointed at the
+//   copy.  The menu walks the table 16 entries per pass: the copy has 48, the
+//   last one a duplicate (the lookup by slot always finds the first).
+//
+//   Left out: TOOL_MODE and DBSTP_SCENE, which the debug menu sets itself
+//   while it is open.
+//
+struct debug_flag_s
+{
+  const char* name;
+  const char* desc;
+  int32_t     group; // Index into the game's flag groups: 0 DBG, 1 DBSTP, 2 DBDISP, 3 DBGRAPHIC
+  int32_t     bit;   // Most significant bit of the first word first
+  int32_t     slot;  // Cell on the FLAG TOOLS screen (row * 16 + column)
+  int32_t     pad;
+};
+
+static_assert (sizeof (debug_flag_s) == 32);
+
+constexpr size_t DebugFlagsRetail = 32,
+                 DebugFlagsTotal  = 48;
+
+const debug_flag_s debug_flags_extra [] = {
+  { "CAMERA_MODE",               "DEBUG CAMERA",               0,   0, 0x00, 0 },
+  { "DBG_PLAYER_INVINCIBLE",     "PLAYER IGNORES DAMAGE",      0,  49, 0x31, 0 },
+  { "DBG_PL_SLOW_MUGEN",         "UNLIMITED SLOW MOTION",      0,  50, 0x32, 0 },
+  { "DBG_PL_GAUGE_MUGEN",        "UNLIMITED GAUGE",            0,  51, 0x33, 0 },
+  { "DBG_CAM_MODE_028",          "028 DEBUG CAMERA",           0,  99, 0x63, 0 },
+  { "DBG_YASUI_HACK_AUTO_SHOOT", "HACKING GAME: AUTO FIRE",    0, 110, 0x6E, 0 },
+  { "DBDISP_UI_NO_DISP",         "DO NOT DRAW UI",        2,   6, 0x86, 0 },
+  { "DBSTP_OBJ",                 "STOP ALL MODELS",            1,   0, 0xB0, 0 },
+  { "DBSTP_PL",                  "STOP PLAYER",            1,   1, 0xB1, 0 },
+  { "DBSTP_EM",                  "STOP ENEMIES",               1,   2, 0xB2, 0 },
+  { "DBSTP_ETC",                 "STOP OTHER MODELS",          1,   3, 0xB3, 0 },
+  { "DBSTP_ESP",                 "STOP EFFECTS",               1,   4, 0xB4, 0 },
+  { "DBSTP_SCRHIT",              "STOP BACKGROUND HIT CHECKS", 1,  18, 0xB5, 0 },
+  { "DBSTP_CAMERA",              "STOP CAMERA",            1,  22, 0xB6, 0 },
+  { "DBSTP_ALLHIT",              "STOP ALL HIT CHECKS",        1,  32, 0xB7, 0 },
+};
+
+static_assert (DebugFlagsRetail + std::size (debug_flags_extra) < DebugFlagsTotal);
+
+// First 'needle' within 'len' bytes after 'from'
+uint8_t*
+FindAfter (uint8_t* from, size_t len, std::initializer_list <uint8_t> needle)
+{
+  for (uint8_t* p = from; p + needle.size () <= from + len; ++p)
+  {
+    if (std::equal (needle.begin (), needle.end (), p))
+      return p;
+  }
+
+  return nullptr;
+}
+
+// Re-targets a RIP-relative operand (disp32 at 'disp', instruction ending at 'end')
+void
+WriteRipTarget (uint8_t* disp, uint8_t* end, const void* target)
+{
+  const intptr_t rel =
+    reinterpret_cast <intptr_t> (target) - reinterpret_cast <intptr_t> (end);
+
+  SK_ReleaseAssert (rel >= INT32_MIN && rel <= INT32_MAX);
+
+  const auto rel32 = static_cast <int32_t> (rel);
+
+  WriteCode (disp, &rel32, 4);
+}
+
+bool
+InstallDebugFlags (void)
+{
+  if (! (FindSite (site_flagfind) && FindSite (site_flagsync) && FindSite (site_flagclear)))
+    return false;
+
+  auto* image = reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+  auto* find  = site_flagfind.addr;
+  auto* sync  = site_flagsync.addr;
+  auto* clear = site_flagclear.addr;
+  auto* table = DecodeRipTarget (find, 3, 7) - 0x18;
+
+  // Every operand must point where this build's table layout says
+  if ( DecodeRipTarget (find + 7, 3, 7) != table + 0x18 + DebugFlagsRetail * sizeof (debug_flag_s) ||
+       DecodeRipTarget (sync,     3, 7) != table + 0x34 ||
+       DecodeRipTarget (clear,    3, 7) != table + 0x30 )
+  {
+    SK_LOGi0 (L"Debug flag table: unexpected layout");
+    return false;
+  }
+
+  // The display and reset loops end with cmp <count>,20h | jb <loop>
+  uint8_t* sync_end  = FindAfter (sync,  0x600, { 0x83, 0xFF, 0x20, 0x0F, 0x82 });
+  uint8_t* clear_end = FindAfter (clear, 0x600, { 0x41, 0x83, 0xFA, 0x20, 0x0F, 0x82 });
+
+  auto LoopsBack = [](uint8_t* jb, uint8_t* start) -> bool
+  {
+    uint8_t* target = DecodeRipTarget (jb, 2, 6);
+    return target > start && target < jb;
+  };
+
+  if ( sync_end  == nullptr || ! LoopsBack (sync_end  + 3, sync) ||
+       clear_end == nullptr || ! LoopsBack (clear_end + 4, clear) )
+  {
+    SK_LOGi0 (L"Debug flag table: loop ends not found");
+    return false;
+  }
+
+  // The lookup reads the found entry as [image + index * 32 + table field] (field rva in disp32)
+  const auto table_rva =
+    static_cast <uint32_t> (table - image);
+
+  std::vector <uint8_t *> fields;
+
+  for (uint8_t* p = find; p < find + 0x800; ++p)
+  {
+    uint32_t value = 0;
+    memcpy (&value, p, 4);
+
+    if (value == table_rva + 0x10 || value == table_rva + 0x14 || value == table_rva + 0x18)
+      fields.push_back (p);
+  }
+
+  if (fields.size () != 7)
+  {
+    SK_LOGi0 (L"Debug flag table: %zu field reads instead of 7", fields.size ());
+    return false;
+  }
+
+  // The copy must be reachable as a positive 32-bit offset from the image
+  auto* copy =
+    reinterpret_cast <debug_flag_s *> (AllocAbove (reinterpret_cast <uintptr_t> (image), 4096));
+
+  if (copy == nullptr || reinterpret_cast <uint8_t *> (copy) + 4096 - image > INT32_MAX)
+  {
+    SK_LOGi0 (L"Debug flag table: no memory near the image");
+    return false;
+  }
+
+  memcpy (copy, table, DebugFlagsRetail * sizeof (debug_flag_s));
+
+  size_t count = DebugFlagsRetail;
+
+  for (const auto& flag : debug_flags_extra)
+    copy [count++] = flag;
+
+  while (count < DebugFlagsTotal)
+    copy [count++] = copy [0];
+
+  auto* copy_bytes = reinterpret_cast <uint8_t *> (copy);
+
+  WriteRipTarget (find  + 3,  find  + 7,  copy_bytes + 0x18);
+  WriteRipTarget (find  + 10, find  + 14, copy_bytes + 0x18 + DebugFlagsTotal * sizeof (debug_flag_s));
+  WriteRipTarget (sync  + 3,  sync  + 7,  copy_bytes + 0x34);
+  WriteRipTarget (clear + 3,  clear + 7,  copy_bytes + 0x30);
+
+  const auto copy_rva =
+    static_cast <uint32_t> (copy_bytes - image);
+
+  for (uint8_t* p : fields)
+  {
+    uint32_t value = 0;
+    memcpy (&value, p, 4);
+
+    value = value - table_rva + copy_rva;
+
+    WriteCode (p, &value, 4);
+  }
+
+  WriteByte (sync_end  + 2, DebugFlagsTotal);
+  WriteByte (clear_end + 3, DebugFlagsTotal);
+
+  SK_LOGi0 (L"Debug flag table @ %p copied to %p with %zu more flags",
+              table, copy, std::size (debug_flags_extra));
+
+  // Their names and help lines: the menu looks up messages DBG_FLAG_0x## and DBG_FLAG_HELP_0x##,
+  //   which are added to the game's message file the first time one is asked for
+  for (const auto& flag : debug_flags_extra)
+  {
+    added_message_s name = { },
+                    help = { };
+
+    snprintf (name.name, sizeof (name.name), "DBG_FLAG_0x%02x",      flag.slot);
+    snprintf (help.name, sizeof (help.name), "DBG_FLAG_HELP_0x%02x", flag.slot);
+
+    name.id   = MessageEventId (name.name);
+    name.text = flag.name;
+    help.id   = MessageEventId (help.name);
+    help.text = flag.desc;
+
+    debug_flag_names.push_back (name);
+    debug_flag_helps.push_back (help);
+  }
+
+  if (FindSite (site_msgset) && FindSite (site_msgres))
+  {
+    if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Text Set",
+                                        site_msgset.addr,
+                                        MessageTextSet_Detour,
+               static_cast_p2p <void> (&MessageTextSet_Original) ) &&
+         MH_OK == SK_CreateFuncHook ( L"NieR:Automata Message Resource Set",
+                                        site_msgres.addr,
+                                        MessageResSet_Detour,
+               static_cast_p2p <void> (&MessageResSet_Original) ) )
+    {
+      MH_QueueEnableHook (site_msgset.addr);
+      MH_QueueEnableHook (site_msgres.addr);
+    }
+  }
+
+  return true;
+}
+
 } // namespace
 
 
@@ -2282,11 +2756,13 @@ SK_FAR_Input_Init (void)
 
         else
         {
-          for (size_t i = 0; i < std::size (mouse_buttons); ++i)
+          for (const auto& button : mouse_buttons)
           {
-            char                           event_name [32] = { };
-            snprintf (event_name, sizeof (event_name), "CORE_PC_KEY_%03u", mouse_buttons [i].number);
-            mouse_event_ids [i] = MessageEventId (event_name);
+            added_message_s msg = { };
+            snprintf (msg.name, sizeof (msg.name), "CORE_PC_KEY_%03u", button.number);
+            msg.id   = MessageEventId (msg.name);
+            msg.text = button.name;
+            mouse_messages.push_back (msg);
           }
 
           const bool hooked =
@@ -2347,6 +2823,8 @@ SK_FAR_Input_Init (void)
       FlushInstructionCache (GetCurrentProcess (), mem, 4096);
     }
   }
+
+  has_debugflags = InstallDebugFlags ();
 
   has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
@@ -2540,7 +3018,12 @@ SK_FAR_Input_ControlPanel (void)
                           "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
                           "the game's Alt + Right / Left (whose Alt cannot be rebound).\n\n"
                           "Open Debug Menu opens the game's built-in debug menu (normally Right Trigger + Back on "
-                          "a gamepad); it is used with the keyboard as usual once open." );
+                          "a gamepad); it is used with the keyboard as usual once open.%s",
+                          has_debugflags ? "\n\nIts FLAG TOOLS also list 15 debug flags the game still uses but "
+                                           "does not show: debug cameras, invincibility, unlimited slow motion "
+                                           "and gauge, hacking auto fire, hiding the UI, and stopping models, "
+                                           "effects, the camera or hit checks."
+                                         : "" );
 
     ImGui::Separator ();
 
