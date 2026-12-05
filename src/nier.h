@@ -326,6 +326,7 @@ D3D11_Draw_Override (
 void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
+bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 
 
 #endif /* __SK__PlugIn__NieR_H__ */

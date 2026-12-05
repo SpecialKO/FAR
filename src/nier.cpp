@@ -138,7 +138,9 @@ struct far_game_state_s
   //
   //  * The menu also stays open while returning from the game to the main menu,
   //      but then the world is already gone, and that is a loading screen.
-  bool isFastLoadable (void) { return isLoading () && (! (isNewBuild () && isInMenu () && (! isOutsideWorld ()))); }
+  //  * The debug menu sets it too, while it is open.
+  bool isFastLoadable (void) { return isLoading () && (! (isNewBuild () && isInMenu () && (! isOutsideWorld ())))
+                                                  && (! SK_FAR_Input_DebugMenuOpen ()); }
 
   // The main menu sets none of the other flags when it is opened for the first time,
   //   and menus do not tolerate an uncapped framerate.

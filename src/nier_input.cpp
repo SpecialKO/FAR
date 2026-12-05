@@ -212,6 +212,10 @@ patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?
 //   (0x4000) and presses Back (0x200):  test [pressed],10000200h | je | test [held],4000h | je
 //     The keyboard never reaches those pad bits, so FAR's key skips both tests.
 patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 02 00 10 74 ?? F7 05 ?? ?? ?? ?? 00 40 00 00 74 ??", 0 };
+// The debug menu sets TOOL_MODE (DBG bit 7) while it is open: or [DBG flags],1000000h | mov ecx,1 |
+//   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
+patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
+const volatile uint32_t* tool_mode_flag = nullptr;
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -2091,6 +2095,13 @@ SK_FAR_Input_Init (void)
   const bool found_camera  = FindSite (site_camera);
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_debug   = FindSite (site_debugmenu);
+
+  if (FindSite (site_toolmode))
+  {
+    tool_mode_flag =
+      reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_toolmode.addr, 2, 10));
+  }
+
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
@@ -2431,6 +2442,12 @@ bool
 SK_FAR_Input_MenuRepeatFixed (void)
 {
   return initialized && cave != nullptr && cave->menu_repeat != 0;
+}
+
+bool
+SK_FAR_Input_DebugMenuOpen (void)
+{
+  return tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
 }
 
 bool
