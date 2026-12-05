@@ -103,6 +103,9 @@ struct far_game_state_s
                                    //   the last sun shadow cascade reaches, then the two stores
                                    //     of the 3rd and 4th cascades' far distances
   int    shadow_far_stage = 0;     // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
+  BYTE*  pShadowNoCast  = nullptr; // Newer builds only: cmp [rsi+80h],0 | jne that keeps objects whose
+                                   //   material says so out of the sun shadow cascades
+  int    shadow_nocast_stage = 0;  // 0: game's code, 1: check skipped while FAR writes its jump, 2: FAR's
   void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
@@ -484,6 +487,16 @@ int                   __FAR_ShadowDistance          = 250;
 
 // Read by FAR's copy of the game's code that sets the cascades' distances
 static float          __FAR_ShadowDistanceScale     = 1.0f;
+
+sk::ParameterInt*     far_shadow_casters            = nullptr;
+
+// The game keeps objects out of the sun shadows when their material says so. In the city that
+//   includes much of the map geometry, among it the low-detail buildings shown outside the 7
+//     hexagonal map cells (173 m apart) loaded in full detail around the camera, so shadows of
+//       distant buildings appear and disappear as those cells swap.
+//       0: the game's choice, 1: map geometry (MapInstance models) casts anyway, 2: everything does.
+//         Read by FAR's copy of the game's check.
+int                   __FAR_ShadowCasters           = 1;
 
 sk::ParameterBool*    far_msaa_shadows              = nullptr;
 
@@ -969,6 +982,150 @@ SK_FAR_InstallShadowDistance (void)
   }
 }
 
+// Memory within reach of a 32-bit relative jump from pNear (+/- 2 GiB)
+static BYTE*
+SK_FAR_AllocNear (BYTE* pNear, size_t size)
+{
+  SYSTEM_INFO          si = { };
+  GetSystemInfo      (&si);
+
+  const uintptr_t gran = si.dwAllocationGranularity;
+  const uintptr_t base = reinterpret_cast <uintptr_t> (pNear) & ~(gran - 1);
+
+  for (uintptr_t dist = gran; dist < 0x7FF00000; dist += gran)
+  {
+    for (const uintptr_t addr : { dist < base ? base - dist : 0, base + dist })
+    {
+      if (addr < 0x10000)
+        continue;
+
+      void* p =
+        VirtualAlloc ( reinterpret_cast <void *> (addr), size,
+                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE );
+
+      if (p != nullptr)
+        return static_cast <BYTE *> (p);
+    }
+  }
+
+  return nullptr;
+}
+
+// Newer builds: the game skips sun shadow casters whose object has +80h set, which its material
+//   decides. FAR jumps from the check to a copy of it that also reads __FAR_ShadowCasters:
+//     0: skip them (the game), 1: skip them unless their model is map geometry (MapInstance,
+//       type 90001h at [[model+20h]+5B8h], rdi = model), 2: skip none.
+//
+//  The check is 9 bytes, cmp dword [rsi+80h],0 | jne skip; FAR writes a 2-byte jmp past it first
+//    (written atomically, the casters all draw for that frame), then, a frame later when no
+//      thread can still be in the middle of it, the rest of a 5-byte jump to the copy and nops,
+//        then the jump's first 2 bytes. Called from SK_FAR_EndFrameEx until it is done (stage 2).
+static void
+SK_FAR_InstallShadowCasters (void)
+{
+  BYTE* pCode = game_state.pShadowNoCast;
+
+  static constexpr size_t code_len = 9;
+
+  static BYTE* pCopy = nullptr;
+
+  if (game_state.shadow_nocast_stage == 0)
+  {
+    const uint64_t pCont = reinterpret_cast <uint64_t> (pCode + code_len);
+    const uint64_t pSkip = reinterpret_cast <uint64_t> (pCode + code_len) +
+                             static_cast <int8_t> (pCode [8]);
+    const uint64_t pMode = reinterpret_cast <uint64_t> (&__FAR_ShadowCasters);
+
+    pCopy = SK_FAR_AllocNear (pCode, 4096);
+
+    if (pCopy == nullptr)
+    {
+      game_state.pShadowNoCast = nullptr;
+      return;
+    }
+
+    BYTE* p = pCopy;
+
+    auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+    auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
+    auto jcc8   = [&](BYTE op) -> BYTE*                   { *p++ = op; *p++ = 0; return p - 1; };
+    auto bind8  = [&](BYTE* rel)                          { *rel = static_cast <BYTE> (p - (rel + 1)); };
+
+    emit ({ 0x83, 0xBE, 0x80, 0x00, 0x00, 0x00, 0x00 });   // cmp  dword [rsi+80h],0
+    BYTE* toCont      = jcc8 (0x74);                       // je   cont
+    emit ({ 0x50 });                                       // push rax  (holds a result the
+                                                           //            game's skip returns)
+    emit ({ 0x48, 0xB8 }); emit64 (pMode);                 // mov  rax,&__FAR_ShadowCasters
+    emit ({ 0x8B, 0x00 });                                 // mov  eax,[rax]
+    emit ({ 0x83, 0xF8, 0x02 });                           // cmp  eax,2
+    BYTE* toPopCont   = jcc8 (0x74);                       // je   pop_cont
+    emit ({ 0x83, 0xF8, 0x01 });                           // cmp  eax,1
+    BYTE* toPopSkip   = jcc8 (0x75);                       // jne  pop_skip
+    emit ({ 0x48, 0x8B, 0x47, 0x20 });                     // mov  rax,[rdi+20h]
+    emit ({ 0x81, 0xB8, 0xB8, 0x05, 0x00, 0x00,
+            0x01, 0x00, 0x09, 0x00 });                     // cmp  dword [rax+5B8h],90001h
+    BYTE* toPopSkip2  = jcc8 (0x75);                       // jne  pop_skip
+    bind8 (toPopCont);                                     // pop_cont:
+    emit ({ 0x58 });                                       // pop  rax
+    bind8 (toCont);                                        // cont:
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 }); emit64 (pCont);     // jmp  [past the check]
+    bind8 (toPopSkip); bind8 (toPopSkip2);                 // pop_skip:
+    emit ({ 0x58 });                                       // pop  rax
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 }); emit64 (pSkip);     // jmp  [the game's skip]
+
+    DWORD dwOldProt = 0;
+
+    VirtualProtect (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+    FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      game_state.pShadowNoCast = nullptr;
+      return;
+    }
+
+    // jmp +7 (past the check)
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x07EB));
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_nocast_stage = 1;
+  }
+
+  else if (game_state.shadow_nocast_stage == 1)
+  {
+    DWORD dwOldProt = 0;
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+      return;
+
+    // jmp rel32 to the copy, then 4 nops
+    const int32_t rel =
+      static_cast <int32_t> (reinterpret_cast <intptr_t> (pCopy) -
+                             reinterpret_cast <intptr_t> (pCode + 5));
+
+    BYTE jump [code_len] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
+    memcpy (jump + 1, &rel, sizeof (rel));
+
+    memcpy (pCode + 2, jump + 2, code_len - 2);
+    FlushInstructionCache (GetCurrentProcess (), pCode, code_len);
+
+    SHORT head = 0;
+    memcpy (&head, jump, sizeof (head));
+
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), head);
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_nocast_stage = 2;
+
+    dll_log->Log ( L"[ FARState ]  Sun shadow caster check at %08zX now jumps to %p",
+                     reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+  }
+}
+
 void
 STDMETHODCALLTYPE
 SK_FAR_EndFrameEx (BOOL bWaitOnFail)
@@ -1121,6 +1278,13 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
         __FAR_ShadowDistance != 100)
     {
       SK_FAR_InstallShadowDistance ();
+    }
+
+    // Newer builds: let objects the game keeps out of the sun shadows cast them anyway.
+    if (game_state.pShadowNoCast != nullptr && game_state.shadow_nocast_stage < 2 &&
+        __FAR_ShadowCasters != 0)
+    {
+      SK_FAR_InstallShadowCasters ();
     }
 
     // Newer builds: divide the shadow blur radius by the size of the enlarged atlas, not by
@@ -3894,6 +4058,28 @@ SK_FAR_InitPlugin (void)
     }
 
 
+    far_shadow_casters =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Sun Shadows of Objects the Game Leaves Out"));
+
+    far_shadow_casters->register_to_ini ( far_prefs,
+                                            L"FAR.Lighting",
+                                              L"ExtraShadowCasters" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_casters)->load ())
+    {
+      far_shadow_casters->store (1);
+    }
+
+    __FAR_ShadowCasters = far_shadow_casters->get_value ();
+
+    if (__FAR_ShadowCasters < 0 || __FAR_ShadowCasters > 2)
+    {
+      __FAR_ShadowCasters = 1;
+      far_shadow_casters->store (__FAR_ShadowCasters);
+    }
+
+
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
         (far_factory->create_parameter <bool> (L"Per-Sample Sun Shadows with MSAA"));
@@ -4316,6 +4502,25 @@ SK_FAR_PlugInCfg (void)
                                "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
                                "Only the farthest of the four shadow cascades grows, so its shadows\n"
                                "get softer; a higher Sun Shadow Resolution makes up for it.");
+        }
+
+        if (game_state.pShadowNoCast != nullptr)
+        {
+          if ( ImGui::Combo ( "Extra Shadow Casters", &__FAR_ShadowCasters, "None (Game Default)\0"
+                                                                            "Map Geometry\0"
+                                                                            "All Objects\0\0", 3 ) )
+          {
+            changed = true;
+
+            far_shadow_casters->store (__FAR_ShadowCasters);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game leaves some objects out of the sun shadows, among them the low-detail\n"
+                               "buildings drawn beyond the area around the camera that is loaded in full detail.\n"
+                               "Their shadows then appear and disappear as that area moves while walking.\n\n"
+                               "Map Geometry lets the city's own geometry cast shadows; All Objects also\n"
+                               "includes the few props the game leaves out. Both add shadow drawing work.");
         }
       }
 
@@ -4983,6 +5188,16 @@ void far_game_state_s::findAddresses2021 (void)
                     0xF3, 0x41, 0x0F, 0x59, 0xC5, 0xF3, 0x0F, 0x58, 0xC2,
                     0xF3, 0x0F, 0x11, 0x05, X, X, X, X, 0xF3, 0x0F, 0x11, 0x0D, X, X, X, X });
 
+    // Sun shadow casters whose object has +80h set (from its material) are skipped:
+    //   test eax,eax | je | cmp dword [rsi+80h],0 | jne skip | mov rax,[rbp+8] | test rax,rax
+    //   je | cmp dword [rax+0E4h],1
+    uint8_t* pNoCast =
+      findUnique ({ 0x85, 0xC0, 0x74, X, 0x83, 0xBE, 0x80, 0x00, 0x00, 0x00, 0x00, 0x75, X,
+                    0x48, 0x8B, 0x45, 0x08, 0x48, 0x85, 0xC0, 0x74, X,
+                    0x83, 0xB8, 0xE4, 0x00, 0x00, 0x00, 0x01 });
+
+    pShadowNoCast = pNoCast != nullptr ? pNoCast + 4 : nullptr;
+
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
@@ -5008,8 +5223,9 @@ void far_game_state_s::findAddresses2021 (void)
 
   dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
                    SK_FAR_MillisecondsSince (start) );
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX",
-                   rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit) );
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX",
+                   rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
+                   rva (pShadowNoCast) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
