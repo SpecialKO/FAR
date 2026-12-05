@@ -51,6 +51,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (newer builds)
+         bool   __FAR_ForeignSaves = true; // Load save games written by other Steam users
 
 extern float __target_fps;
 
@@ -457,6 +458,7 @@ sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
+sk::ParameterBool*    far_foreign_saves             = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -4358,6 +4360,64 @@ SK_FAR_MillisecondsSince (const LARGE_INTEGER& start)
                   static_cast <double> (freq.QuadPart);
 }
 
+// Save games of other Steam users.
+//
+//  Each save file holds the Steam ID of the user that wrote it (at +4 in SlotData_#.dat,
+//    at +0 in GameData.dat and SystemData.dat). After reading one, the game compares it to
+//      SteamUser ()->GetSteamID () and fails the read (error 7) if they differ, so the saves
+//        of another user are not shown.  Saving again stamps the current user's ID.
+//
+//   call [rax+10h] (GetSteamID) | mov rcx,[rax] | cmp [rdi],rcx | mov rcx,rbx | je ok | mov edx,7
+//
+//  The je becomes a jmp, so the read always succeeds.
+static uint8_t* far_save_owner_je = nullptr;
+
+static void
+SK_FAR_ApplySaveOwnerPatch (void)
+{
+  uint8_t* pJcc = far_save_owner_je;
+
+  if (pJcc == nullptr)
+    return;
+
+  const uint8_t op =
+    __FAR_ForeignSaves ? 0xEB : 0x74; // jmp : je
+
+  if (*pJcc == op)
+    return;
+
+  DWORD dwOldProt = 0;
+
+  if (VirtualProtect (pJcc, 1, PAGE_EXECUTE_READWRITE, &dwOldProt))
+  {
+    *pJcc = op;
+
+    FlushInstructionCache (GetCurrentProcess (), pJcc, 1);
+    VirtualProtect        (pJcc, 1, dwOldProt, &dwOldProt);
+  }
+}
+
+static void
+SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pMatch =
+    scan.find ( { 0xFF, 0x50, 0x10,             // call [rax+10h]
+                  0x48, 0x8B, 0x08,             // mov  rcx,[rax]
+                  0x48, 0x39, 0x0F,             // cmp  [rdi],rcx
+                  0x48, 0x8B, 0xCB,             // mov  rcx,rbx
+                  0x74,   -1,                   // je   ok
+                  0xBA, 0x07, 0x00, 0x00, 0x00  // mov  edx,7
+                }, 1, true );
+
+  far_save_owner_je =
+    pMatch != nullptr ? pMatch + 12 : nullptr;
+
+  if (far_save_owner_je != nullptr)
+    dll_log->Log (L"[ FARSaves ]  Save owner check @ %p", far_save_owner_je);
+  else
+    dll_log->Log (L"[ FARSaves ]  Save owner check not found; saves of other users stay hidden");
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
@@ -4540,6 +4600,24 @@ SK_FAR_InitPlugin (void)
     {
       far_fast_screens->store (__FAR_FastScreens = true);
     }
+
+    far_foreign_saves =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Load save games of other Steam users") );
+
+    far_foreign_saves->register_to_ini ( far_prefs,
+                                           L"FAR.Saves",
+                                             L"LoadOtherUsers" );
+
+    if (! far_foreign_saves->load (__FAR_ForeignSaves))
+    {
+      far_foreign_saves->store (__FAR_ForeignSaves = true);
+    }
+
+    // Before the game reads its saves, which can be before the first frame
+    SK_FAR_FindSaveOwnerCheck  (SK_FAR_CodeScan { });
+    SK_FAR_ApplySaveOwnerPatch ();
 
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
 
@@ -5790,6 +5868,27 @@ SK_FAR_PlugInCfg (void)
                       ((float *)far_cam.pLook)[0],   ((float *)far_cam.pLook)[1],   ((float *)far_cam.pLook)[2] );
 
       ImGui::TreePop        ();
+    }
+
+    if (far_save_owner_je != nullptr && ImGui::CollapsingHeader ("Save Games"))
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::Checkbox ("Load Other Users' Saves", &__FAR_ForeignSaves))
+      {
+        changed = true;
+
+        far_foreign_saves->store   (__FAR_ForeignSaves);
+        SK_FAR_ApplySaveOwnerPatch ();
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("The game hides save games written by another Steam user, such as saves copied\n"
+                           "from a friend or from another account.  This shows and loads them anyway.\n\n"
+                           "Saving again makes them yours: the game writes your Steam ID into them.\n"
+                           "Takes effect the next time the game reads its saves (e.g. the Load menu).");
+
+      ImGui::TreePop ();
     }
 
     changed |= SK_FAR_Input_ControlPanel ();
