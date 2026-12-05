@@ -3042,8 +3042,10 @@ BuildRateWholeFrames (emitter_s& e, float* acc)
 //   independent: xmm0 = 1 - (1 - xmm0)^step.  Left alone outside 0 < t < 1 and at step 1.0
 //     (the setting off, or 60 FPS).  Keeps every other register and the flags.
 //       2^(step x log2 (1 - t)) in x87: fyl2x, then 2^x = 2^int x (2^frac - 1 + 1).
+//   'inverse' raises to 1 / step instead: the game's own factor back from a corrected one,
+//     where the game mixes it with other factors or keeps it for the next frame.
 uint8_t*
-BuildRateChase (emitter_s& e)
+BuildRateChase (emitter_s& e, bool inverse = false)
 {
   uint8_t* fn = e.p;
 
@@ -3062,7 +3064,11 @@ BuildRateChase (emitter_s& e)
   SseRip  (e, sse_movss, 1, &rate->one);
   e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                           // subss xmm1,xmm0
   e.bytes ({ 0xF3, 0x0F, 0x11, 0x0C, 0x24 });                     // movss [rsp],xmm1      (1 - t)
-  e.bytes ({ 0xD9, 0x05 }); e.rip (&rate->step);                  // fld [step]
+  if (inverse) {
+    e.bytes ({ 0xD9, 0xE8, 0xD8, 0x35 }); e.rip (&rate->step);    // fld1 | fdiv [step]
+  } else {
+    e.bytes ({ 0xD9, 0x05 }); e.rip (&rate->step);                // fld [step]
+  }
   e.bytes ({ 0xD9, 0x04, 0x24 });                                 // fld [rsp]
   e.bytes ({ 0xD9, 0xF1 });                                       // fyl2x                 x = step log2 (1 - t)
   e.bytes ({ 0xD9, 0xC0, 0xD9, 0xFC });                           // fld st0 | frndint
@@ -3109,6 +3115,82 @@ BuildRateChaseAfter (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, st
   for (int x : xmms)
     EmitRateChase (e, chase, x);
   e.jmp   (site + len);
+
+  return stub;
+}
+
+// The +694 lag filter: t = prev + (t - prev) x k every frame, k corrected the same way.
+//   mulss xmm7,[rsi+694h] -> xmm7 *= chase (k)
+uint8_t*
+BuildRateChaseLag (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x86 }); e.i32 (0x694);            // movss xmm0,[rsi+694h]
+  e.call  (chase);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xF8 });                           // mulss xmm7,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// movss [rsi+698h],xmm9 -> stores unchase (xmm9): the lag filter's previous factor stays
+//   the game's own, so it compares with this frame's uncorrected one
+uint8_t*
+BuildRateChaseKeep (emitter_s& e, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x41, 0x0F, 0x28, 0xC1 });                           // movaps xmm0,xmm9
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x86 }); e.i32 (0x698);            // movss [rsi+698h],xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 9);
+
+  return stub;
+}
+
+// mulss xmm0,xmm7 | addss xmm9,xmm0: xmm9 = p x rate + (1 - p) x chase factor, mixed
+//   from the game's own factor and corrected once; xmm0 left as the game leaves it
+uint8_t*
+BuildRateChaseMix (emitter_s& e, uint8_t* chase, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  e.bytes ({ 0x0F, 0x28, 0xC8 });                                 // movaps xmm1,xmm0      (1 - p)
+  e.bytes ({ 0x0F, 0x28, 0xC7 });                                 // movaps xmm0,xmm7
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x58, 0xC8 });                     // addss xmm9,xmm0
+  EmitRateChase (e, chase, 9);
+  e.bytes ({ 0x0F, 0x28, 0xC1 });                                 // movaps xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC7 });                           // mulss xmm0,xmm7
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 9);
+
+  return stub;
+}
+
+// mulss xmm8,xmm7 -> xmm8 *= unchase (xmm7)
+uint8_t*
+BuildRateChaseUnMul (emitter_s& e, uint8_t* unchase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x28, 0xC7 });                                 // movaps xmm0,xmm7
+  e.call  (unchase);
+  e.bytes ({ 0xF3, 0x44, 0x0F, 0x59, 0xC0 });                     // mulss xmm8,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 5);
 
   return stub;
 }
@@ -3443,13 +3525,23 @@ InstallRateFixes (void)
   //       (1 - remaining / total) x 0.1 during a timed blend (four copies).  Each t is
   //         made 1 - (1 - t)^step, which moves as far per second at any frame rate.
   //   The clamp also corrects xmm9, the camera's +7F4 rate that some modes use as is.
+  //   Where a factor is mixed with others (+210, +22C, +230 per-mode rates over a timed
+  //     blend) the game's own factor is recovered (1 / step), mixed, and the mix corrected.
+  //       A floor (+508) is corrected before the max; the +694 lag filter's own rate is a
+  //         chase factor too, and the factor it keeps for the next frame (+698) stays raw.
   {
     auto clamp  = FindAll ("Camera chase clamp",        "4C 89 B4 24 D8 00 00 00 F3 41 0F 5D F8 44 39 A6 40 07 00 00", 8);
     auto blend1 = FindAll ("Camera chase blend (main)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 48 8D 96 40 01 00 00", 5);
     auto blend2 = FindAll ("Camera chase blend (rate)", "F3 44 0F 5C C8 F3 44 0F 59 0D ?? ?? ?? ?? 41 0F 28 F9", 5);
     auto blend3 = FindAll ("Camera chase blend (alt.)", "F3 0F 5C F8 F3 0F 59 3D ?? ?? ?? ?? F3 0F 10 8E 30 07 00 00", 4, 2);
+    auto lag    = FindAll ("Camera chase lag filter",   "F3 0F 5C F8 F3 0F 59 BE 94 06 00 00 F3 0F 58 F8", 4);
+    auto keep   = FindAll ("Camera chase lag keep",     "F3 44 0F 11 8E 98 06 00 00 E9", 0);
+    auto floor  = FindAll ("Camera chase floor",        "F3 44 0F 10 8E 08 05 00 00 F3 44 0F 5F CF", 0, 2);
+    auto mix1   = FindAll ("Camera chase mix",          "F3 44 0F 59 8E 10 02 00 00 F3 0F 59 C7 F3 44 0F 58 C8", 9);
+    auto mix2   = FindAll ("Camera chase mix (3 rates)","4C 8D 86 10 01 00 00 48 8D 4D E7 F3 44 0F 59 C7 0F 28 F3", 11);
+    auto mix3   = FindAll ("Camera chase mix sums",     "F3 41 0F 58 D0 F3 41 0F 58 D8 F3 41 0F 58 F0 F3 0F 59 CA", 0);
 
-    bool ok = all ({ &clamp, &blend1, &blend2, &blend3 });
+    bool ok = all ({ &clamp, &blend1, &blend2, &blend3, &lag, &keep, &floor, &mix1, &mix2, &mix3 });
 
     if (ok)
     {
@@ -3462,13 +3554,21 @@ InstallRateFixes (void)
 
     if (ok)
     {
-      uint8_t* chase = BuildRateChase (e);
+      uint8_t* chase   = BuildRateChase (e);
+      uint8_t* unchase = BuildRateChase (e, true);
 
       jumps.push_back ({ clamp  [0], BuildRateChaseAfter (e, chase, clamp [0], 5, { 7, 9 }), 5 });
       jumps.push_back ({ blend1 [0], BuildRateChaseMul   (e, chase, blend1 [0], 9, 9), 9 });
       jumps.push_back ({ blend2 [0], BuildRateChaseMul   (e, chase, blend2 [0], 9, 9), 9 });
       for (auto* s : blend3)
         jumps.push_back ({ s,        BuildRateChaseMul   (e, chase, s, 8, 7), 8 });
+      jumps.push_back ({ lag    [0], BuildRateChaseLag   (e, chase,   lag  [0]), 8 });
+      jumps.push_back ({ keep   [0], BuildRateChaseKeep  (e, unchase, keep [0]), 9 });
+      for (auto* s : floor)
+        jumps.push_back ({ s,        BuildRateChaseAfter (e, chase, s, 9, { 9 }), 9 });
+      jumps.push_back ({ mix1   [0], BuildRateChaseMix   (e, chase, unchase, mix1 [0]), 9 });
+      jumps.push_back ({ mix2   [0], BuildRateChaseUnMul (e, unchase, mix2 [0]), 5 });
+      jumps.push_back ({ mix3   [0], BuildRateChaseAfter (e, chase, mix3 [0], 15, { 2, 3, 6 }), 15 });
     }
 
     finish (rate_chase, ok);
