@@ -106,6 +106,9 @@ struct far_game_state_s
   BYTE*  pShadowNoCast  = nullptr; // Newer builds only: cmp [rsi+80h],0 | jne that keeps objects whose
                                    //   material says so out of the sun shadow cascades
   int    shadow_nocast_stage = 0;  // 0: game's code, 1: check skipped while FAR writes its jump, 2: FAR's
+  BYTE*  pLODDistance   = nullptr; // Newer builds only: divss xmm1,xmm0 | maxss xmm1,xmm8 that computes an
+                                   //   object's size on screen (radius / distance) to pick its LOD
+  int    lod_dist_stage = 0;       // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
   void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
@@ -497,6 +500,17 @@ sk::ParameterInt*     far_shadow_casters            = nullptr;
 //       0: the game's choice, 1: map geometry (MapInstance models) casts anyway, 2: everything does.
 //         Read by FAR's copy of the game's check.
 int                   __FAR_ShadowCasters           = 1;
+
+sk::ParameterInt*     far_lod_dist                  = nullptr;
+
+// Newer builds: the game picks each object's level of detail from its size on screen (bounding
+//   sphere radius / distance to the camera), so turning the camera, which moves it around the
+//     player, swaps nearby buildings between their detailed and simple models. FAR multiplies
+//       that size by this percent, so the detailed models are kept that much further away.
+int                   __FAR_LODDistance             = 200;
+
+// Read by FAR's copy of the game's code; on a page of its own that FAR can write
+static volatile float* __FAR_LODDistanceScale       = nullptr;
 
 sk::ParameterBool*    far_msaa_shadows              = nullptr;
 
@@ -1126,6 +1140,105 @@ SK_FAR_InstallShadowCasters (void)
   }
 }
 
+// Newer builds: the game computes an object's size on screen, radius / distance, clamped to
+//   [min, 1], and picks the first LOD whose threshold that size reaches. FAR jumps from the
+//     9 bytes divss xmm1,xmm0 | maxss xmm1,xmm8 to a copy that multiplies the size by
+//       __FAR_LODDistanceScale in between, so each LOD switches that much further away.
+//
+//  Installed like the shadow caster check: a 2-byte jmp past both instructions first (the size
+//    is then the radius, clamped to 1: the most detailed LOD for that frame), then a frame later
+//      the rest of a 5-byte jump to the copy and nops, then the jump's first 2 bytes.
+static void
+SK_FAR_InstallLODDistance (void)
+{
+  BYTE* pCode = game_state.pLODDistance;
+
+  static constexpr size_t code_len = 9;
+
+  static BYTE* pCopy = nullptr;
+
+  if (game_state.lod_dist_stage == 0)
+  {
+    // Code on the first page, the multiplier on the second (writable) one
+    pCopy = SK_FAR_AllocNear (pCode, 8192);
+
+    if (pCopy == nullptr)
+    {
+      game_state.pLODDistance = nullptr;
+      return;
+    }
+
+    __FAR_LODDistanceScale  = reinterpret_cast <volatile float *> (pCopy + 4096);
+   *__FAR_LODDistanceScale  = static_cast <float> (__FAR_LODDistance) / 100.0f;
+
+    BYTE* p = pCopy;
+
+    auto emit = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+    auto rel  = [&](const volatile void* to)            { const int32_t r = static_cast <int32_t> (
+                                                            reinterpret_cast <intptr_t> (to) -
+                                                            reinterpret_cast <intptr_t> (p + 4));
+                                                          memcpy (p, &r, 4); p += 4; };
+
+    emit ({ 0xF3, 0x0F, 0x5E, 0xC8 });                     // divss xmm1,xmm0
+    emit ({ 0xF3, 0x0F, 0x59, 0x0D });                     // mulss xmm1,[__FAR_LODDistanceScale]
+    rel  (__FAR_LODDistanceScale);
+    emit ({ 0xF3, 0x41, 0x0F, 0x5F, 0xC8 });               // maxss xmm1,xmm8
+    emit ({ 0xE9 }); rel (pCode + code_len);               // jmp   past them
+
+    DWORD dwOldProt = 0;
+
+    VirtualProtect (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+    VirtualProtect (pCopy + 4096, 4096, PAGE_READWRITE, &dwOldProt);
+    FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      game_state.pLODDistance = nullptr;
+      return;
+    }
+
+    // jmp +7 (past both)
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x07EB));
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.lod_dist_stage = 1;
+  }
+
+  else if (game_state.lod_dist_stage == 1)
+  {
+    DWORD dwOldProt = 0;
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+      return;
+
+    // jmp rel32 to the copy, then 4 nops
+    const int32_t rel =
+      static_cast <int32_t> (reinterpret_cast <intptr_t> (pCopy) -
+                             reinterpret_cast <intptr_t> (pCode + 5));
+
+    BYTE jump [code_len] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
+    memcpy (jump + 1, &rel, sizeof (rel));
+
+    memcpy (pCode + 2, jump + 2, code_len - 2);
+    FlushInstructionCache (GetCurrentProcess (), pCode, code_len);
+
+    SHORT head = 0;
+    memcpy (&head, jump, sizeof (head));
+
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), head);
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.lod_dist_stage = 2;
+
+    dll_log->Log ( L"[ FARState ]  LOD size on screen at %08zX now jumps to %p",
+                     reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+  }
+}
+
 void
 STDMETHODCALLTYPE
 SK_FAR_EndFrameEx (BOOL bWaitOnFail)
@@ -1285,6 +1398,13 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
         __FAR_ShadowCasters != 0)
     {
       SK_FAR_InstallShadowCasters ();
+    }
+
+    // Newer builds: keep the detailed models of objects further away.
+    if (game_state.pLODDistance != nullptr && game_state.lod_dist_stage < 2 &&
+        __FAR_LODDistance != 100)
+    {
+      SK_FAR_InstallLODDistance ();
     }
 
     // Newer builds: divide the shadow blur radius by the size of the enlarged atlas, not by
@@ -4080,6 +4200,28 @@ SK_FAR_InitPlugin (void)
     }
 
 
+    far_lod_dist =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Distance Detailed Models Are Kept To (Percent)"));
+
+    far_lod_dist->register_to_ini ( far_prefs,
+                                      L"FAR.LOD",
+                                        L"Distance" );
+
+    if (! static_cast <sk::iParameter *> (far_lod_dist)->load ())
+    {
+      far_lod_dist->store (200);
+    }
+
+    __FAR_LODDistance = far_lod_dist->get_value ();
+
+    if (__FAR_LODDistance < 100 || __FAR_LODDistance > 400)
+    {
+      __FAR_LODDistance = 200;
+      far_lod_dist->store (__FAR_LODDistance);
+    }
+
+
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
         (far_factory->create_parameter <bool> (L"Per-Sample Sun Shadows with MSAA"));
@@ -4749,9 +4891,41 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    if (game_state.isSteam2021 () && ImGui::CollapsingHeader ("Level of Detail"))
+    if ((game_state.isSteam2021 () || game_state.pLODDistance != nullptr) &&
+        ImGui::CollapsingHeader ("Level of Detail"))
     {
       ImGui::TreePush ("");
+
+      if (game_state.pLODDistance != nullptr)
+      {
+        int dist = (__FAR_LODDistance >= 400) ? 4 : (__FAR_LODDistance >= 300) ? 3 :
+                   (__FAR_LODDistance >= 200) ? 2 : (__FAR_LODDistance >= 150) ? 1 : 0;
+
+        if ( ImGui::Combo ( "Detail Distance", &dist, "1x (Game Default)\0"
+                                                       "1.5x\0"
+                                                       "2x\0"
+                                                       "3x\0"
+                                                       "4x\0\0", 5 ) )
+        {
+          changed = true;
+
+          static constexpr int percent [] = { 100, 150, 200, 300, 400 };
+
+          __FAR_LODDistance = percent [dist];
+
+          far_lod_dist->store (__FAR_LODDistance);
+
+          // Installed: change the copy's multiplier; otherwise the next frame installs it
+          if (__FAR_LODDistanceScale != nullptr)
+             *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("How far away objects keep their detailed models. The game picks them by size\n"
+                             "on screen, so turning the camera, which moves it around the player, swaps\n"
+                             "nearby buildings between their detailed and simple models.\n\n"
+                             "Higher values draw more detailed models.");
+      }
 
       if (far_lod_patch_s::IsAOAllowed_Orig != nullptr)
       {
@@ -5198,6 +5372,12 @@ void far_game_state_s::findAddresses2021 (void)
 
     pShadowNoCast = pNoCast != nullptr ? pNoCast + 4 : nullptr;
 
+    // An object's size on screen, which picks its LOD: divss xmm1,xmm0 (radius / distance)
+    //   maxss xmm1,xmm8 | minss xmm1,xmm7 (1.0) | comiss xmm1,xmm7 | jb
+    pLODDistance =
+      findUnique ({ 0xF3, 0x0F, 0x5E, 0xC8, 0xF3, 0x41, 0x0F, 0x5F, 0xC8, 0xF3, 0x0F, 0x5D, 0xCF,
+                    0x0F, 0x2F, 0xCF, 0x72 });
+
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
@@ -5223,9 +5403,9 @@ void far_game_state_s::findAddresses2021 (void)
 
   dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
                    SK_FAR_MillisecondsSince (start) );
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX",
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX, LOD Distance: %08zX",
                    rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
-                   rva (pShadowNoCast) );
+                   rva (pShadowNoCast), rva (pLODDistance) );
   dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                    bLegacy2021 ? L"2021" : L"newer than 2021",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pShortcuts),
