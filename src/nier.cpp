@@ -2445,6 +2445,7 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
 }
 
 static bool SK_FAR_DrawShaftShadowMin (ID3D11DeviceContext*, UINT, UINT, INT);
+static bool SK_FAR_DrawLeafShadow     (ID3D11DeviceContext*, UINT, UINT, INT);
 
 __declspec (noinline)
 void
@@ -2473,8 +2474,13 @@ SK_FAR_DrawIndexed (
   }
 
   if (! cull)
+  {
+    if (SK_FAR_DrawLeafShadow (This, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+
     _D3D11_DrawIndexed_Original ( This, IndexCount,
                                     StartIndexLocation, BaseVertexLocation );
+  }
 }
 
 // Full-resolution SAO (releases after the original Steam one)
@@ -3599,6 +3605,125 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
   _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
   pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
+
+  return true;
+}
+
+// Sun shadow casters cut out of their texture (leaves, grass, fences) are drawn into the shadow
+//   atlas with a pixel shader that discards texels whose alpha is under 0.8, sampled at the mip
+//     level the shadow map's texel size picks. The larger a cascade's texels, the blurrier that
+//       mip, and the more of a tree's canopy falls under 0.8 and casts nothing. So the canopy's
+//         shadow thins out from one cascade to the next, and where the farthest one starts it
+//           can end along a line (with a larger last cascade: Sun Shadow Distance, or the Fit fix).
+//
+//  FAR draws them with a copy of the game's shader that samples the alpha 2 mip levels sharper.
+static constexpr uint32_t FAR_LEAF_SHADOW_PS_CRC   = 0x1c00599b;
+static constexpr float    FAR_LEAF_SHADOW_MIP_BIAS = -2.0f;
+
+struct far_leaf_shadow_s {
+  SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
+  SK_ComPtr <ID3D11PixelShader> ps;
+  bool                          failed = false;
+} static far_leaf_shadow;
+
+static ID3D11PixelShader*
+SK_FAR_GetLeafShadowShader (ID3D11Device* pDev)
+{
+  auto& state = far_leaf_shadow;
+
+  if (state.ps.p != nullptr || state.failed)
+    return state.ps.p;
+
+  state.failed = true;
+
+  // The game's shader, but for SampleBias
+  static constexpr char hlsl [] =
+    "cbuffer MeshBuffer1 : register (b3) { float4 g_Category; float4 g_UvOffset; }           \n"
+    "                                                                                        \n"
+    "Texture2D    g_Texture0        : register (t0);                                         \n"
+    "SamplerState g_Texture0Sampler : register (s0);                                         \n"
+    "                                                                                        \n"
+    "float4 main ( float4 pos : SV_POSITION, float2 uv : TEXCOORD0,                          \n"
+    "              float4 z   : TEXCOORD1 ) : SV_Target                                      \n"
+    "{                                                                                       \n"
+    "  if (g_Texture0.SampleBias (g_Texture0Sampler, uv + g_UvOffset.xy, MIP_BIAS).a < 0.8)  \n"
+    "    discard;                                                                            \n"
+    "                                                                                        \n"
+    "  const float slope = min (max (abs (ddy_coarse (z.z)), abs (ddx_coarse (z.z))), 1.0);  \n"
+    "                                                                                        \n"
+    "  return float4 (z.z - (slope * 0.4 + 0.0001), 0.0, 0.0, 1.0);                          \n"
+    "}                                                                                       \n";
+
+  char bias [16] = { };
+  snprintf (bias, sizeof (bias), "%.1f", FAR_LEAF_SHADOW_MIP_BIAS);
+
+  const D3D_SHADER_MACRO defines [2] = { { "MIP_BIAS", bias }, { nullptr, nullptr } };
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_LeafShadow", defines, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the leaf shadow shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps.p)))
+  {
+    SK_LOG0 ( ( L"Could not create the leaf shadow shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  state.failed = false;
+
+  return state.ps.p;
+}
+
+// Called at every indexed draw; true if it was a cut-out sun shadow caster and drawn here
+static bool
+SK_FAR_DrawLeafShadow ( ID3D11DeviceContext *pDevCtx,
+                        UINT                 IndexCount,
+                        UINT                 StartIndexLocation,
+                        INT                  BaseVertexLocation )
+{
+  auto& state = far_leaf_shadow;
+
+  if (state.failed)
+    return false;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  // Look the shader up by its CRC until it has been seen, then compare pointers
+  if (state.game_ps.p == nullptr)
+  {
+    if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_LEAF_SHADOW_PS_CRC)
+      return false;
+
+    state.game_ps = pPS;
+  }
+
+  else
+  {
+    pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+    if (pPS.p != state.game_ps.p)
+      return false;
+  }
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    SK_FAR_GetLeafShadowShader (pDev.p);
+
+  if (pOurPS == nullptr)
+    return false;
+
+  pDevCtx->PSSetShader         (pOurPS, nullptr, 0);
+  _D3D11_DrawIndexed_Original  (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+  pDevCtx->PSSetShader         (pPS.p,  nullptr, 0);
 
   return true;
 }
