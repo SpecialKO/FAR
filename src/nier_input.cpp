@@ -192,6 +192,11 @@ patch_site_s site_frametime { "Camera frame time",       "48 8D 0D ?? ?? ?? ?? E
 //   (settings 0-20 -> 0.1-3.0), which it multiplies the camera stick by. The mouse stub
 //     calls them to divide them back out: the mouse follows only its own sensitivity.
 patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 28 C8 48 8D 0D ?? ?? ?? ?? F3 44 0F 59 CE E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 59 F0 E8", 0 };
+// The mouse's camera stick update drops the stick unless its length is at least 300
+//   (x^2 + y^2 >= 90000), and the game then reads the gamepad's. The mouse stub adds the
+//     camera's 200 deadzone to a moving axis, so movements under 100 more were lost: the
+//       jae over the drop becomes a jmp while the mouse camera is fixed.
+patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F3 0F 11 8B 74 01 00 00 73 0D C7 83 74 01 00 00 00 00 00 00 0F 57 C9", 15 };
 patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
@@ -315,6 +320,7 @@ bool has_dodge   = false,
      has_camera  = false,
      has_pod     = false,
      has_taunt   = false,
+     has_threshold = false,
      has_mmb     = false, // Middle mouse button Reset Camera
      has_mmbrun  = false, // Middle mouse button auto-run
      has_cursor  = false, // Center the cursor when menus show it
@@ -1703,6 +1709,9 @@ ApplySettings (void)
   if (has_taunt)
     WriteByte (site_taunt.addr, settings.no_hold_taunt ? 0xEB : 0x77);
 
+  if (has_threshold)
+    WriteByte (site_threshold.addr, (settings.camera_fix && has_camera) ? 0xEB : 0x73);
+
   if (has_mmb)
   {
     WriteByte (site_mmb1.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
@@ -2126,6 +2135,8 @@ SK_FAR_Input_Init (void)
 
   has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
+
+  has_threshold = FindSite (site_threshold) && site_threshold.addr [0] == 0x73;
   has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
   has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
 
