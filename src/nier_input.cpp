@@ -2639,6 +2639,657 @@ InstallDebugFlags (void)
   return true;
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Frame-rate fixes
+//
+//   Places that step something by a fixed amount every frame, so it ran faster
+//     above 60 FPS.  Each stub scales the step by the game's frame time factor
+//       ("step": 1.0 at 60 FPS, 0.5 at 120 FPS), read through the camera turn's
+//         getter (site_frametime).  With the setting off the step is 1.0 and every
+//           stub does exactly what the game's own code does.
+//
+//   Every group was measured in game at 60 vs 120 FPS (and most uncapped) with
+//     the same changes made live.  A group is installed only if all of its
+//       signatures are found, with the expected number of matches.
+//
+//   Stubs keep every register and flag except the ones the replaced instructions
+//     write, so they can be entered by a jump from the middle of a function.
+//////////////////////////////////////////////////////////////////////////////
+struct alignas (16) rate_data_s
+{
+  float    step;            // Frame time factor this frame, clamped (1.0 while off)
+  int32_t  step256;         // ... x 256, rounded: fixed-point frame countdowns
+  uint32_t step_q16;        // ... x 65536, rounded: per-frame chance gates
+  uint32_t lcg;             // State of the chance gates' random numbers
+  float    one, x256, x65536,
+           step_min,        // Never divide by zero, or step a whole second at once
+           step_max;
+  volatile uint8_t enabled; // Set by nier.cpp (FAR.FrameRate/FixAnimations)
+  uint8_t  pad [11];        // (48 bytes total)
+};
+
+static_assert (sizeof (rate_data_s) == 48);
+
+rate_data_s* rate         = nullptr;
+uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
+bool         rate_wanted  = true;    // Set by nier.cpp
+int          rate_groups  = 0,       // Groups installed ...
+             rate_total   = 0;       // ... out of
+
+struct rate_group_s
+{
+  const char* name;
+  bool        installed = false;
+};
+
+rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
+             rate_water     { "Water surface scrolling" },
+             rate_flyers    { "Et0005 sky flyers" },
+             rate_crossfade { "Lighting crossfades" },
+             rate_shmup     { "Shoot 'em up flyers (Em0030)" },
+             rate_route     { "Shoot 'em up flyer routes" },
+             rate_laser     { "Shoot 'em up laser (ShootingLaserAction)" },
+             rate_beam      { "Shoot 'em up laser (owner state machine)" },
+             rate_sway      { "Shoot 'em up camera sway" };
+
+// All matches of a pattern, or none unless there are exactly 'count'
+std::vector <uint8_t *>
+FindAll (const char* name, const char* pattern, ptrdiff_t offset, size_t count = 1)
+{
+  std::vector <uint8_t> bytes, mask;
+  std::vector <uint8_t *> found;
+
+  if (! ParsePattern (pattern, bytes, mask) || mask [0] == 0x00)
+    return found;
+
+  for ( uint8_t* p = ScanCode (bytes, mask);
+                 p != nullptr;
+                 p = ScanCode (bytes, mask, p + 1) )
+  {
+    found.push_back (p + offset);
+  }
+
+  if (found.size () != count)
+  {
+    SK_LOGi0 (L"Signature %hs: %zu matches, expected %zu", name, found.size (), count);
+    found.clear ();
+  }
+
+  return found;
+}
+
+// sse op xmm, dword ptr [rip+target]  (prefix F3 = scalar single, op e.g. 59h = mulss)
+void
+SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t prefix = 0xF3)
+{
+  e.bytes ({ prefix });
+  if (xmm >= 8)
+    e.bytes ({ 0x44 });
+  e.bytes ({ 0x0F, op, static_cast <uint8_t> (0x05 | ((xmm & 7) << 3)) });
+  e.rip   (target);
+}
+
+constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
+                  sse_subss = 0x5C, sse_minss = 0x5D, sse_divss = 0x5E, sse_maxss = 0x5F;
+constexpr uint8_t cc_ae     = 0x3;
+
+void
+CopyCode (emitter_s& e, const uint8_t* src, size_t len)
+{
+  memcpy (e.p, src, len);
+  e.p += len;
+}
+
+// The shared routine: rate->step = enabled ? clamp (frame time factor) : 1.0, and its
+//   fixed-point forms.  Every thread that runs a stub writes the same values each frame.
+uint8_t*
+BuildRateStep (emitter_s& e, uint8_t* timer, uint8_t* getter)
+{
+  uint8_t* fn = e.p;
+
+  e.bytes ({ 0x9C, 0x50, 0x51 });                                 // pushfq | push rax | push rcx
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  SseRip  (e, sse_movss, 0, &rate->one);                          // xmm0 = 1.0
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                  // lea rcx,[timer]
+  e.call  (getter);                                               // xmm0 = frame time factor (leaf: rax, xmm0)
+  SseRip  (e, sse_maxss, 0, &rate->step_min);
+  SseRip  (e, sse_minss, 0, &rate->step_max);
+  e.bind8 (off);
+  SseRip  (e, sse_store, 0, &rate->step);
+  SseRip  (e, sse_mulss, 0, &rate->x256);
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step256);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  SseRip  (e, sse_mulss, 0, &rate->x65536);
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step_q16);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0x59, 0x58, 0x9D, 0xC3 });                           // pop rcx | pop rax | popfq | ret
+
+  return fn;
+}
+
+// <len bytes of the original> | xmm *= step
+uint8_t*
+BuildRateLoadScale (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, len);
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// xmm *= step | <len bytes of the original>  (an addss of the per-frame amount in xmm)
+uint8_t*
+BuildRateScaleThenAdd (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  CopyCode (e, site, len);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// <F3 0F op xmm,[rip+x]> (8 bytes, moved) | xmm *= step
+uint8_t*
+BuildRateRipScale (emitter_s& e, uint8_t* site, int xmm)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && (site [3] & 0xC7) == 0x05);
+
+  uint8_t* stub = e.p;
+
+  e.bytes  ({ 0xF3, 0x0F, site [2], site [3] });
+  e.rip    (DecodeRipTarget (site, 4, 8));
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, xmm, &rate->step);
+  e.jmp    (site + 8);
+
+  return stub;
+}
+
+// <len bytes of the original> | xmm /= step  (a period in frames)
+uint8_t*
+BuildRateLoadDivide (emitter_s& e, uint8_t* site, size_t len, int xmm)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, len);
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_divss, xmm, &rate->step);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// <keep bytes of the original> | xmm +/-= step, in place of total bytes (an add or subtract of 1.0)
+uint8_t*
+BuildRateAddStep (emitter_s& e, uint8_t* site, size_t keep, size_t total, int xmm, bool subtract)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, keep);
+  e.call   (rate_step_fn);
+  SseRip   (e, subtract ? sse_subss : sse_addss, xmm, &rate->step);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// addss xmm1,[reg+disp32] (8 bytes)  ->  xmm1 += [reg+disp32] * step
+uint8_t*
+BuildRateAddScaledMem (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 && (site [3] & 0xF8) == 0x88);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x10, static_cast <uint8_t> (site [3] & 0xC7) }); // movss xmm0,[reg+disp32]
+  CopyCode (e, site + 4, 4);
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_mulss, 0, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// addss xmm0,[rip+x] (8 bytes)  ->  xmm0 += [x] * step
+uint8_t*
+BuildRateAddScaledRip (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 && site [3] == 0x05);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  SseRip  (e, sse_movss, 1, DecodeRipTarget (site, 4, 8));
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_mulss, 1, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC1 });                           // addss xmm0,xmm1
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// call vec4 add ([rcx] = [rdx] + [r8])  ->  [rcx] = [rdx] + [r8] * step  (volatile registers are free)
+uint8_t*
+BuildRateVecAdd (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  e.bytes ({ 0x0F, 0xC6, 0xC0, 0x00 });                           // shufps xmm0,xmm0,0
+  e.bytes ({ 0x41, 0x0F, 0x10, 0x08 });                           // movups xmm1,[r8]
+  e.bytes ({ 0x0F, 0x59, 0xC8 });                                 // mulps  xmm1,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x02 });                                 // movups xmm0,[rdx]
+  e.bytes ({ 0x0F, 0x58, 0xC1 });                                 // addps  xmm0,xmm1
+  e.bytes ({ 0x0F, 0x11, 0x01 });                                 // movups [rcx],xmm0
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// CF = (random 0-65535 < step x 65536): passes with chance 'step'.  Uses only eax.
+void
+EmitRateGate (emitter_s& e)
+{
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->lcg);                   // mov eax,[lcg]
+  e.bytes ({ 0x69, 0xC0, 0x0D, 0x66, 0x19, 0x00 });               // imul eax,eax,1664525
+  e.bytes ({ 0x05, 0x5F, 0xF3, 0x6E, 0x3C });                     // add eax,1013904223
+  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->lcg);                   // mov [lcg],eax
+  e.bytes ({ 0xC1, 0xE8, 0x10 });                                 // shr eax,16
+  e.bytes ({ 0x3B, 0x05 }); e.rip (&rate->step_q16);              // cmp eax,[step_q16]
+}
+
+// cvttss2si eax,xmm0 | test eax,eax (then jne): a per-frame roll that passes when eax = 0.
+//   It is also let through only with chance 'step', so it passes as often per second.
+uint8_t*
+BuildRateGateTest (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, 6);
+  e.jcc   (cc_ne, site + 6);
+  EmitRateGate (e);
+  auto fail = e.jcc8 (cc_ae);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor eax,eax (ZF = 1: passes)
+  e.jmp   (site + 6);
+  e.bind8 (fail);
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00, 0x85, 0xC0 });         // mov eax,1 | test eax,eax
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+// call rand (then eax % 200 == 0 rolls): with chance 1 - step returns 1 instead (no roll)
+uint8_t*
+BuildRateGateCall (emitter_s& e, uint8_t* site)
+{
+  uint8_t* rand_fn = DecodeRipTarget (site, 1, 5);
+  uint8_t* stub    = e.p;
+
+  EmitRateGate (e);
+  auto fail = e.jcc8 (cc_ae);
+  e.call  (rand_fn);
+  e.jmp   (site + 5);
+  e.bind8 (fail);
+  e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                     // mov eax,1
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// mov eax,[...] (first bytes) <rest> -> the same with shl eax,8: a frame count loaded x 256
+uint8_t*
+BuildRateLoadX256 (emitter_s& e, uint8_t* site, size_t first, size_t total)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, first);
+  e.bytes  ({ 0xC1, 0xE0, 0x08 });                                // shl eax,8
+  CopyCode (e, site + first, total - first);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// dec dword ptr [mem] (FF /1, dec_len bytes) <cmp ...>  ->  sub [mem],step256 <cmp ...>
+uint8_t*
+BuildRateSubMem (emitter_s& e, uint8_t* site, size_t dec_len, size_t total)
+{
+  SK_ReleaseAssert (site [0] == 0xFF && (site [1] & 0x38) == 0x08);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x50 });                                             // push rax
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  e.bytes ({ 0x29, static_cast <uint8_t> (site [1] & 0xC7) });    // sub [mem],eax
+  CopyCode (e, site + 2, dec_len - 2);
+  e.bytes ({ 0x58 });                                             // pop rax
+  CopyCode (e, site + dec_len, total - dec_len);
+  e.jmp   (site + total);
+
+  return stub;
+}
+
+// dec eax | <mov [...],eax>  ->  sub eax,step256 | <mov [...],eax>
+uint8_t*
+BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
+{
+  SK_ReleaseAssert (site [0] == 0xFF && site [1] == 0xC8);
+
+  uint8_t* stub = e.p;
+
+  e.call   (rate_step_fn);
+  e.bytes  ({ 0x2B, 0x05 }); e.rip (&rate->step256);              // sub eax,[step256]
+  CopyCode (e, site + 2, total - 2);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+float
+ReadRipFloat (uint8_t* instr, size_t disp_offset, size_t instr_len)
+{
+  float v = 0.0f;
+  memcpy (&v, DecodeRipTarget (instr, disp_offset, instr_len), sizeof (v));
+  return v;
+}
+
+void
+InstallRateFixes (void)
+{
+  if (site_frametime.addr == nullptr)
+  {
+    SK_LOGi0 (L"Frame-rate fixes: the frame time getter was not found");
+    return;
+  }
+
+  uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
+  uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
+
+  auto* mem =
+    AllocNear (reinterpret_cast <uintptr_t> (site_frametime.addr), 8192);
+
+  if (mem == nullptr)
+  {
+    SK_LOGi0 (L"Frame-rate fixes: could not allocate memory near the executable!");
+    return;
+  }
+
+  rate = reinterpret_cast <rate_data_s *> (mem);
+  *rate = { };
+
+  rate->step     = 1.0f;
+  rate->step256  = 256;
+  rate->step_q16 = 65536;
+  rate->lcg      = static_cast <uint32_t> (SK_QueryPerf ().QuadPart);
+  rate->one      = 1.0f;
+  rate->x256     = 256.0f;
+  rate->x65536   = 65536.0f;
+  rate->step_min = 0.01f;
+  rate->step_max = 4.0f;
+  rate->enabled  = rate_wanted ? 1 : 0;
+
+  emitter_s e;
+            e.p = mem + 64;
+
+  rate_step_fn = BuildRateStep (e, timer, getter);
+
+  // A group's jumps, written once all of its stubs are built
+  struct jump_s { uint8_t* site; uint8_t* stub; size_t len; };
+  std::vector <jump_s> jumps;
+
+  auto finish = [&](rate_group_s& group, bool ok)
+  {
+    ++rate_total;
+
+    if (ok)
+    {
+      for (auto& j : jumps)
+        WriteJump (j.site, j.stub, j.len);
+
+      group.installed = true;
+      ++rate_groups;
+    }
+
+    SK_LOGi0 (L"Frame-rate fix %-44hs: %hs", group.name, ok ? "installed" : "not found");
+    jumps.clear ();
+  };
+
+  auto all = [](std::initializer_list <const std::vector <uint8_t *>*> lists)
+  {
+    for (auto* l : lists) if (l->empty ()) return false;
+    return true;
+  };
+
+  // Hacking minigame.  The ship and enemies move pos += direction x speed every frame,
+  //   speed per frame at +128D8 (ship) / +36AC (enemies, 11 copies of the move by behaviour,
+  //     plus a route follow where the new speed is still in xmm2); moving walls turn 3
+  //       degrees per frame around their center; enemy fire waits a cooldown that counts
+  //         down by 1.0 per frame (+D4C, four copies of the AI step).
+  {
+    auto ship1  = FindAll ("Hacking ship move",         "F3 0F 10 97 D8 28 01 00 48 8D 54 24 70 48 8D 4D A0", 0);
+    auto ship2  = FindAll ("Hacking ship move (alt.)",  "F3 0F 10 97 D8 28 01 00 48 8D 55 80 48 8D 4D A0", 0);
+    auto enemy1 = FindAll ("Hacking enemy move (rdi)",  "F3 0F 10 97 AC 36 00 00 48 8D", 0, 9);
+    auto enemy2 = FindAll ("Hacking enemy move (rbx)",  "F3 0F 10 93 AC 36 00 00 48 8D", 0, 2);
+    auto route  = FindAll ("Hacking enemy route",       "F3 0F 11 93 AC 36 00 00 F3 0F 10 9B E0 36 00 00", 8);
+    auto wall   = FindAll ("Hacking wall turn",         "48 8D 57 50 48 8D 4D B0 E8 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 B0 48 8D 4D B0 E8", 13);
+    auto shot   = FindAll ("Hacking enemy fire",        "F3 0F 10 83 4C 0D 00 00 0F 2F C6 76 ?? F3 0F 5C 05", 13, 4);
+
+    bool ok = all ({ &ship1, &ship2, &enemy1, &enemy2, &route, &wall, &shot });
+
+    for (auto* s : shot) ok = ok && ReadRipFloat (s, 4, 8) == 1.0f;
+
+    if (ok)
+    {
+      for (auto* s : ship1)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : ship2)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : enemy1) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : enemy2) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : route)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 }); // movss xmm3,[rbx+36E0h] | xmm2 (speed) *= step
+      for (auto* s : wall)   jumps.push_back ({ s, BuildRateRipScale  (e, s,    2), 8 });
+      for (auto* s : shot)   jumps.push_back ({ s, BuildRateAddStep   (e, s, 0, 8, 0, true), 8 });
+    }
+
+    finish (rate_hacking, ok);
+  }
+
+  // Water surfaces: UV offsets += numerator / period (in frames) every frame, 8 in one block
+  //   and 10 in another (prologue ocean); the period loads are divided by the step instead.
+  {
+    auto period = FindAll ("Water UV period", "F3 0F 10 8E ?? 01 00 00 41 0F 2E C9", 0, 18);
+
+    const bool ok = all ({ &period });
+
+    if (ok)
+      for (auto* s : period) jumps.push_back ({ s, BuildRateLoadDivide (e, s, 8, 1), 8 });
+
+    finish (rate_water, ok);
+  }
+
+  // Et0005 (flyers high in the sky): turn rate += accel, heading += turn rate, orbit rotated by
+  //   the turn rate and its center += drift every frame, and two random maneuver rolls per frame.
+  {
+    auto turn    = FindAll ("Et0005 turn accel",   "F3 0F 10 8F 60 08 00 00 F3 0F 58 8F 6C 08 00 00 0F 28 C1", 8);
+    auto drift   = FindAll ("Et0005 center drift", "48 8D 97 50 08 00 00 48 8D 8F 50 08 00 00 E8 ?? ?? ?? ?? F3 0F 10 8F 40 08 00 00", 14);
+    auto roll1   = FindAll ("Et0005 roll (trunc)", "F3 0F 5C C1 F3 0F 2C C0 85 C0 75 27 83 BF 90 05 00 00 03", 4);
+    auto roll2   = FindAll ("Et0005 roll (rand)",  "E9 08 01 00 00 E8 ?? ?? ?? ?? 44 8B C0 B8 1F 85 EB 51", 5);
+    auto heading = FindAll ("Et0005 heading",      "F3 0F 58 87 64 08 00 00 E8", 0);
+    auto orbit   = FindAll ("Et0005 orbit angle",  "F3 0F 10 97 60 08 00 00 48 8D 97 90 08 00 00", 0);
+
+    bool ok = all ({ &turn, &drift, &roll1, &roll2, &heading, &orbit });
+
+    // The drift's call must be the plain vec4 add: movups xmm0,[rdx] | addps xmm0,[r8] | movups [rcx],xmm0 | ret
+    static constexpr uint8_t vec_add [] = { 0x0F, 0x10, 0x02, 0x41, 0x0F, 0x58, 0x00, 0x0F, 0x11, 0x01, 0xC3 };
+    ok = ok && memcmp (DecodeRipTarget (drift [0], 1, 5), vec_add, sizeof (vec_add)) == 0;
+
+    if (ok)
+    {
+      jumps.push_back ({ turn    [0], BuildRateAddScaledMem (e, turn    [0]),       8 });
+      jumps.push_back ({ drift   [0], BuildRateVecAdd       (e, drift   [0]),       5 });
+      jumps.push_back ({ roll1   [0], BuildRateGateTest     (e, roll1   [0]),       6 });
+      jumps.push_back ({ roll2   [0], BuildRateGateCall     (e, roll2   [0]),       5 });
+      jumps.push_back ({ heading [0], BuildRateScaleThenAdd (e, heading [0], 8, 0), 8 });
+      jumps.push_back ({ orbit   [0], BuildRateLoadScale    (e, orbit   [0], 8, 2), 8 });
+    }
+
+    finish (rate_flyers, ok);
+  }
+
+  // Lighting / environment crossfade: a counter += 1.0 (xmm1) every frame, blend = counter / frames
+  {
+    auto fade = FindAll ("Lighting crossfade", "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 9B E8 43 00 00 F3 0F 58 C1", 8);
+
+    const bool ok = all ({ &fade }) && ReadRipFloat (fade [0] - 8, 4, 8) == 1.0f;
+
+    if (ok) // movss xmm3,[rbx+43E8h] | addss xmm0,step (was xmm1 = 1.0)
+      jumps.push_back ({ fade [0], BuildRateAddStep (e, fade [0], 8, 12, 0, false), 12 });
+
+    finish (rate_crossfade, ok);
+  }
+
+  // Em0030 (small shoot 'em up flyers): side speed eases by 0.1 (xmm12) per frame, and the
+  //   local offset += axis x speed every frame.
+  {
+    auto ease  = FindAll ("Em0030 speed ease", "F3 0F 59 8F E8 AF 02 00 F3 0F 5C C8 F3 41 0F 59 CC F3 0F 58 C8", 12, 2);
+    auto speed = FindAll ("Em0030 side move",  "E8 ?? ?? ?? ?? F3 0F 10 97 E4 AF 02 00 48 8D 54 24 30", 5);
+
+    const bool ok = all ({ &ease, &speed });
+
+    if (ok)
+    {
+      for (auto* s : ease)  jumps.push_back ({ s, BuildRateLoadScale (e, s, 5, 1), 5 }); // mulss xmm1,xmm12 | * step
+      for (auto* s : speed) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+    }
+
+    finish (rate_shmup, ok);
+  }
+
+  // Shoot 'em up flyer routes: the route speed (+275C0) eases by 0.1 per frame in three
+  //   movement modes, and the base position steps direction x speed every frame (4 places).
+  {
+    auto easeA = FindAll ("Route speed ease (B, C)", "F3 0F 5C C1 F3 41 0F 59 C2 F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C1 F3 0F 11 87 C0 75 02 00", 9, 2);
+    auto easeB = FindAll ("Route speed ease (A)",    "49 8D 4F 48 F3 41 0F 59 CE F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8", 9);
+    auto step1 = FindAll ("Route step (B, C)",       "F3 0F 11 87 C0 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00", 13, 2);
+    auto step2 = FindAll ("Route step (A, trial)",   "48 8D 4D 00 E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00 48 8D 55 00 F3 0F 10 B7", 9);
+    auto step3 = FindAll ("Route step (A)",          "F3 0F 11 B7 C8 75 02 00 F3 0F 10 97 C0 75 02 00", 8);
+
+    const bool ok = all ({ &easeA, &easeB, &step1, &step2, &step3 });
+
+    if (ok)
+    {
+      for (auto* s : easeA) jumps.push_back ({ s, BuildRateRipScale  (e, s,    0), 8 });
+      for (auto* s : easeB) jumps.push_back ({ s, BuildRateRipScale  (e, s,    1), 8 });
+      for (auto* s : step1) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : step2) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+      for (auto* s : step3) jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 2), 8 });
+    }
+
+    finish (rate_route, ok);
+  }
+
+  // hap ShootingLaserAction: beam lengths += speed every frame, and its ready / loop / interval
+  //   countdowns count frames.  The countdowns are kept x 256 and count down by step x 256.
+  //   (Not seen running in game: the prologue's laser is the state machine below.)
+  {
+    auto grow1 = FindAll ("Laser action length (thin)", "4C 8D 47 10 48 8D 4D F7 F3 0F 58 47 3C", 8);
+    auto grow2 = FindAll ("Laser action length (main)", "4C 8D 47 10 48 8D 4D F7 0F 29 B4 24 80 00 00 00 F3 0F 58 47 40", 16);
+    auto load  = FindAll ("Laser action countdowns",    "E8 ?? ?? ?? ?? 8B 47 ?? FF 47 44 89 47 50 89 77", 5, 2);
+    auto ival  = FindAll ("Laser action interval",      "41 89 7F 4C 41 8B 85 B8 00 00 00 41 FF 8D D4 00 00 00", 4);
+    auto dec1  = FindAll ("Laser action countdown 1",   "E8 ?? ?? ?? ?? FF 4F 50 83 7F 50 00 0F 8F", 5);
+    auto dec2  = FindAll ("Laser action countdown 2",   "E8 ?? ?? ?? ?? FF 4F 50 39 77 50 7F 03", 5);
+    auto dec3  = FindAll ("Laser action interval dec",  "85 C0 7E 0E FF C8 41 89 85 D0 00 00 00 E9", 4);
+
+    const bool ok = all ({ &grow1, &grow2, &load, &ival, &dec1, &dec2, &dec3 });
+
+    if (ok)
+    {
+      jumps.push_back ({ grow1 [0], BuildRateScaleThenAdd (e, grow1 [0], 5, 0), 5 });
+      jumps.push_back ({ grow2 [0], BuildRateScaleThenAdd (e, grow2 [0], 5, 0), 5 });
+      for (auto* s : load) // mov eax,[rdi+48h / 4Ch] | inc [rdi+44h] | mov [rdi+50h],eax
+        jumps.push_back ({ s,       BuildRateLoadX256     (e, s, 3, 9), 9 });
+      jumps.push_back ({ ival [0],  BuildRateLoadX256     (e, ival [0], 7, 7), 7 });
+      jumps.push_back ({ dec1 [0],  BuildRateSubMem       (e, dec1 [0], 3, 7), 7 });
+      jumps.push_back ({ dec2 [0],  BuildRateSubMem       (e, dec2 [0], 3, 6), 6 });
+      jumps.push_back ({ dec3 [0],  BuildRateSubEax       (e, dec3 [0],    9), 9 });
+    }
+
+    finish (rate_laser, ok);
+  }
+
+  // The prologue's laser (its owner's state machine, state at +674h): beam length += 10.0 every
+  //   frame (damage starts past a length), and countdowns of 90, 120 and 300 frames (+1A94h).
+  //   Same treatment: the start values x 256, counted down by step x 256.
+  {
+    auto set90  = FindAll ("Laser beam ready time", "89 B7 74 1A 00 00 C7 87 94 1A 00 00 5A 00 00 00", 12);
+    auto set120 = FindAll ("Laser beam fire time",  "89 B7 74 1A 00 00 C7 87 94 1A 00 00 78 00 00 00", 12);
+    auto set300 = FindAll ("Laser beam end time",   "FF 87 74 06 00 00 C7 87 94 1A 00 00 2C 01 00 00", 12);
+    auto dec1   = FindAll ("Laser beam countdown 1", "FF 8F 94 1A 00 00 83 BF 94 1A 00 00 00 0F 8F", 0);
+    auto dec2   = FindAll ("Laser beam countdown 2", "FF 8F 94 1A 00 00 39 B7 94 1A 00 00", 0);
+    auto grow   = FindAll ("Laser beam length",      "F3 0F 10 87 74 1A 00 00 48 8D 4D ?? F3 0F 58 05 ?? ?? ?? ?? 0F 28 DF", 12, 2);
+
+    const bool ok = all ({ &set90, &set120, &set300, &dec1, &dec2, &grow });
+
+    if (ok)
+    {
+      jumps.push_back ({ dec1 [0], BuildRateSubMem (e, dec1 [0], 6, 13), 13 });
+      jumps.push_back ({ dec2 [0], BuildRateSubMem (e, dec2 [0], 6, 12), 12 });
+      for (auto* s : grow)
+        jumps.push_back ({ s,      BuildRateAddScaledRip (e, s), 8 });
+
+      for (auto* s : { set90 [0], set120 [0], set300 [0] })
+      {
+        int32_t frames = 0;
+        memcpy (&frames, s, 4);
+        frames *= 256;
+        WriteCode (s, &frames, 4);
+      }
+    }
+
+    finish (rate_beam, ok);
+  }
+
+  // Shoot 'em up camera sway (hap CameraShooting): phase += waveXSpd every frame
+  {
+    auto sway = FindAll ("Camera sway phase", "F3 0F 10 87 9C 6B 01 00 F3 0F 58 87 B8 6B 01 00", 0);
+
+    const bool ok = all ({ &sway });
+
+    if (ok)
+      jumps.push_back ({ sway [0], BuildRateLoadScale (e, sway [0], 8, 0), 8 });
+
+    finish (rate_sway, ok);
+  }
+
+  SK_ReleaseAssert (e.p < mem + 8192);
+
+  FlushInstructionCache (GetCurrentProcess (), mem, 8192);
+
+  SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs", rate_groups, rate_total, static_cast <size_t> (e.p - mem));
+}
+
 } // namespace
 
 
@@ -2942,6 +3593,8 @@ SK_FAR_Input_Init (void)
 
   has_debugflags = InstallDebugFlags ();
 
+  InstallRateFixes ();
+
   has_pod   = found_pod   && site_pod1.addr  [0] == 0x74 && site_pod2.addr [0] == 0x74;
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
 
@@ -3053,6 +3706,37 @@ SK_FAR_Input_SetFastLoadScreens (bool enable)
 
   if (initialized && cave != nullptr)
     cave->fast_screens = (fast_screens && has_fastscreens) ? 1 : 0;
+}
+
+bool
+SK_FAR_Input_RateFixesAvailable (void)
+{
+  return initialized && rate != nullptr && rate_groups > 0;
+}
+
+void
+SK_FAR_Input_SetRateFixes (bool enable)
+{
+  rate_wanted = enable;
+
+  if (rate != nullptr)
+    rate->enabled = enable ? 1 : 0;
+}
+
+std::string
+SK_FAR_Input_RateFixesSummary (void)
+{
+  std::string summary;
+
+  for ( auto* group : { &rate_hacking, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
+                        &rate_route,   &rate_laser,  &rate_beam,   &rate_sway } )
+  {
+    summary += group->installed ? "  + " : "  - (not found) ";
+    summary += group->name;
+    summary += "\n";
+  }
+
+  return summary;
 }
 
 bool

@@ -50,6 +50,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastLoads   = false;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
+         bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (newer builds)
 
 extern float __target_fps;
 
@@ -455,6 +456,7 @@ sk::ParameterBool*    far_uncap_fps                 = nullptr;
 sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
+sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -4541,6 +4543,22 @@ SK_FAR_InitPlugin (void)
 
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
 
+    far_fix_rates =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Frame-counted animations follow the frame time") );
+
+    far_fix_rates->register_to_ini ( far_prefs,
+                                       L"FAR.FrameRate",
+                                         L"FixAnimations" );
+
+    if (! far_fix_rates->load (__FAR_FixRates))
+    {
+      far_fix_rates->store (__FAR_FixRates = true);
+    }
+
+    SK_FAR_Input_SetRateFixes (__FAR_FixRates);
+
     // VSYNC is forced back on for Fast Load Mode in SK_FAR_PresentFirstFrame, once the build is known
 
 #ifndef WORKING_FPS_UNCAP
@@ -5517,6 +5535,29 @@ SK_FAR_PlugInCfg (void)
           ImGui::SetTooltip ( "Loading screens play their whole animation however soon the load is done; "
                               "its text types one character every few frames.  This plays it faster while "
                               "loading, so loads are quick without lifting the framerate limit." );
+        }
+      }
+
+      // Animations and movement that step a fixed amount every frame (nier_input.cpp)
+      if (game_state.isNewBuild () && SK_FAR_Input_RateFixesAvailable ())
+      {
+        if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
+        {
+          changed = true;
+
+          far_fix_rates->store      (__FAR_FixRates);
+          SK_FAR_Input_SetRateFixes (__FAR_FixRates);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::BeginTooltip ();
+          ImGui::TextUnformatted ( "Some animations and movement step a fixed amount every frame, so above 60 FPS "
+                                   "they run faster.  This scales them by the frame time:" );
+          ImGui::Separator       ();
+          ImGui::TextUnformatted (SK_FAR_Input_RateFixesSummary ().c_str ());
+          ImGui::TextUnformatted ("At 60 FPS they are unchanged.");
+          ImGui::EndTooltip      ();
         }
       }
 

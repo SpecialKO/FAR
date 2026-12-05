@@ -329,6 +329,9 @@ bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time st
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
+bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes for animations that count frames
+void        SK_FAR_Input_SetRateFixes       (bool enable);
+std::string SK_FAR_Input_RateFixesSummary   (void);        // One line per fix, + installed / - not found
 
 
 #endif /* __SK__PlugIn__NieR_H__ */
