@@ -323,7 +323,7 @@ struct settings_s
   bool  mouse_bindable      = true;
   bool  pod_order           = true;
   float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
-  bool  menu_repeat         = true;
+  bool  menu_repeat         = false; // Off: menus above 60 FPS soft-lock an NPC's Achievement Store (no farewell)
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -4751,7 +4751,10 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
       ImGui::SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
-                          "so menus no longer need the 60 FPS limit." );
+                          "so menus no longer need the 60 FPS limit.\n\n"
+                          "Experimental: with menus above 60 FPS, scrolling to the end of an NPC's Achievement "
+                          "Store and closing it can leave the conversation stuck (no farewell). The Force Pause "
+                          "Menu key gets out of it." );
     Unavailable (has_repeat);
 
     ImGui::TreePop ();
