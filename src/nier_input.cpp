@@ -2752,6 +2752,8 @@ struct rate_group_s
 };
 
 rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
+             rate_plship    { "Player ship move (Pl0000, Ending E)" },
+             rate_shippush  { "Ship push (knockback, both ships)" },
              rate_water     { "Water surface scrolling" },
              rate_flyers    { "Et0005 sky flyers" },
              rate_crossfade { "Lighting crossfades" },
@@ -2766,6 +2768,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_facing    { "Shoot 'em up flyer facing sway (Em0030)" },
              rate_rumble    { "Controller rumble fades" },
              rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
+             rate_signals   { "Script signals (history)" },
+             rate_triggers  { "Script event triggers (kept signals)" },
              rate_menulist  { "Menu list scrolling" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
@@ -2918,6 +2922,35 @@ BuildRateLoadScale (emitter_s& e, uint8_t* site, size_t len, int xmm)
   e.call   (rate_step_fn);
   SseRip   (e, sse_mulss, xmm, &rate->step);
   e.jmp    (site + len);
+
+  return stub;
+}
+
+// A per-frame decay  xmm0 (double) *= k  with  mulsd xmm0,[rip+k]  (8 bytes at 'site'), xmm1 free:
+//   xmm0 *= max (0, 1 + (k - 1) x step).  With the per-frame amount scaled by step too, the sum
+//     over the whole decay stays s0 / (1 - k) at any frame rate (and is k per frame at 60 FPS).
+uint8_t*
+BuildRateDecayDouble (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF2 && site [1] == 0x0F && site [2] == 0x59 && site [3] == 0x05);
+
+  const double k = *reinterpret_cast <const double *> (DecodeRipTarget (site, 4, 8));
+
+  auto* consts = reinterpret_cast <double *> (e.p);
+  consts [0] = k - 1.0;
+  consts [1] = 1.0;
+  consts [2] = 0.0;
+  e.p += 32;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0xF3, 0x0F, 0x5A, 0x0D }); e.rip (&rate->step);     // cvtss2sd xmm1,[step]
+  e.bytes ({ 0xF2, 0x0F, 0x59, 0x0D }); e.rip (&consts [0]);     // mulsd    xmm1,[k - 1]
+  e.bytes ({ 0xF2, 0x0F, 0x58, 0x0D }); e.rip (&consts [1]);     // addsd    xmm1,[1.0]
+  e.bytes ({ 0xF2, 0x0F, 0x5F, 0x0D }); e.rip (&consts [2]);     // maxsd    xmm1,[0.0]
+  e.bytes ({ 0xF2, 0x0F, 0x59, 0xC1 });                           // mulsd    xmm0,xmm1
+  e.jmp   (site + 8);
 
   return stub;
 }
@@ -3385,12 +3418,143 @@ uint16_t ReadBE16 (const uint8_t* p) { return  static_cast <uint16_t> ((p [0] <<
 
 void WriteBE32 (uint8_t* p, uint32_t v) { p [0] = uint8_t (v >> 24); p [1] = uint8_t (v >> 16); p [2] = uint8_t (v >> 8); p [3] = uint8_t (v); }
 
+// One irep record: header, code (aligned to 4 bytes), literal pool, symbols.  Child
+//   records follow it, depth first.  Returns the end of this record, or nullptr.
+struct script_irep_s {
+  uint8_t*                       iseq = nullptr;
+  uint32_t                       ilen = 0;
+  uint16_t                       rlen = 0;
+  std::vector <std::string_view> syms;
+};
+
+uint8_t*
+ReadScriptIrep (uint8_t* p, const uint8_t* end, script_irep_s* irep)
+{
+  // size (u32), nlocals (u16), nregs (u16), rlen (u16), ilen (u32)
+  if (p + 14 > end)
+    return nullptr;
+
+  const uint16_t rlen = ReadBE16 (p + 8);
+  const uint32_t ilen = ReadBE32 (p + 10);
+                    p += 14;
+                    p += (-reinterpret_cast <intptr_t> (p)) & 3; // Code is aligned to 4 bytes
+
+  uint8_t* iseq = p;
+
+  if (ilen > size_t (end - p) / 4)
+    return nullptr;
+
+  p += size_t (ilen) * 4;
+
+  if (p + 4 > end)
+    return nullptr;
+
+  // Literal pool: type (u8), length (u16), bytes
+  const uint32_t plen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < plen; ++i)
+  {
+    if (p + 3 > end) return nullptr;
+    p += 3 + ReadBE16 (p + 1);
+  }
+
+  if (p + 4 > end)
+    return nullptr;
+
+  // Symbols: length (u16, FFFF = none), bytes, NUL
+  const uint32_t slen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < slen; ++i)
+  {
+    if (p + 2 > end) return nullptr;
+    const uint16_t len = ReadBE16 (p); p += 2;
+    if (len == 0xFFFF) { if (irep != nullptr) irep->syms.emplace_back (); continue; }
+    if (p + len + 1 > end) return nullptr;
+    if (irep != nullptr) irep->syms.emplace_back (reinterpret_cast <const char *> (p), len);
+    p += len + 1;
+  }
+
+  if (irep != nullptr)
+  {
+    irep->iseq = iseq;
+    irep->ilen = ilen;
+    irep->rlen = rlen;
+  }
+
+  return p;
+}
+
+// Skips a record and all of its children; returns the end, or nullptr
+uint8_t*
+SkipScriptIrepTree (uint8_t* p, const uint8_t* end, int depth = 0)
+{
+  script_irep_s irep;
+
+  if (depth > 64 || (p = ReadScriptIrep (p, end, &irep)) == nullptr)
+    return nullptr;
+
+  for (uint16_t i = 0; i < irep.rlen && p != nullptr; ++i)
+    p = SkipScriptIrepTree (p, end, depth + 1);
+
+  return p;
+}
+
+// wait (n = 1) in the library, 22 instructions:
+//
+//    0  ENTER  A=0 B=64 C=0         8  JMP    +8 -> 16           16  MOVE   R4 R3
+//    1  JMP    +2 -> 3  (no arg)    9  GETCONST R4 :Fiber        17  LOADI  R5 0
+//    2  JMP    +2 -> 4  (n given)  10  SEND   R4 .yield          18  GT     R4 > R5
+//    3  LOADI  R1 1                11-15  t -= delta_time        19  JMPIF  R4 -10 -> 9
+//    4-7  t = n / 60.0                                           20  LOADNIL / 21 RETURN
+//
+//   sleep is pointed at this body, but the library and the game's scripts use a bare
+//     sleep only as a poll: 'sleep until window_prompt? == 2', wait_signal's 'sleep;
+//       check?', and so on (all 400 scripts checked: 41 bare sleep calls, all polls;
+//         sleep (n) only as sleep (10) twice and sleep (1) once; every wait (n) passes a
+//           positive constant; bare wait and WaitFunc are never called).  Waiting 1/60 s
+//             by time there polls only every few frames above 60 FPS, and a state that
+//               lasts a single frame is missed: e.g. Ending E's continue prompt closed
+//                 in the 2-15 ms between state 2 and the menu hangs the script forever.
+//
+//   So a call with no argument starts at t = 0 (pc 3: LOADI R1 0), and the loop yields
+//     before its first test (pc 8: JMP +1, a do-while): a bare sleep is exactly one
+//       frame, as in the unmodified game, and sleep (n) / wait (n) with n > 0 are
+//         unchanged, since such a loop always ran its body at least once anyway.
+bool
+PatchScriptBareSleep (uint8_t* iseq, uint32_t ilen)
+{
+  constexpr uint32_t op_loadi = 0x03,
+                     op_jmp   = 0x17,
+                     op_jmpif = 0x18,
+                     sbx_bias = 0x7FFF;
+
+  auto make_asbx = [&](uint32_t op, uint32_t a, int sbx) -> uint32_t
+  {
+    return (a << 23) | ((static_cast <uint32_t> (sbx + static_cast <int> (sbx_bias)) & 0xFFFF) << 7) | op;
+  };
+
+  if (ilen != 22)
+    return false;
+
+  if (ReadBE32 (iseq +  3 * 4)         != make_asbx (op_loadi, 1,   1) ||
+      ReadBE32 (iseq +  8 * 4)         != make_asbx (op_jmp,   0,   8) ||
+     (ReadBE32 (iseq + 19 * 4) & 0x7F) != op_jmpif)
+    return false;
+
+  WriteBE32 (iseq + 3 * 4, make_asbx (op_loadi, 1, 0));
+  WriteBE32 (iseq + 8 * 4, make_asbx (op_jmp,   0, 1));
+
+  return true;
+}
+
 // Returns the number of methods redirected to wait (0 if this is not the library)
 int
-PatchScriptFrameWaits (uint8_t* bin)
+PatchScriptFrameWaits (uint8_t* bin, bool* bare_sleep)
 {
   constexpr uint8_t op_lambda = 0x40,
                     op_method = 0x46;
+
+  *bare_sleep = false;
 
   if (memcmp (bin, "RITE0003", 8) != 0 || memcmp (bin + 0x16, "IREP", 4) != 0)
     return 0;
@@ -3401,47 +3565,15 @@ PatchScriptFrameWaits (uint8_t* bin)
     return 0;
 
   const uint8_t* end = bin + size;
-  uint8_t*       p   = bin + 0x22;                                // Top-level irep record
+  script_irep_s  top;
+  uint8_t*       kids = ReadScriptIrep (bin + 0x22, end, &top); // Top-level irep record
 
-  if (p + 14 > end)
+  if (kids == nullptr || top.ilen == 0)
     return 0;
 
-  const uint32_t ilen = ReadBE32 (p + 10);
-                    p += 14;
-                    p += (-reinterpret_cast <intptr_t> (p)) & 3; // Code is aligned to 4 bytes
-
-  uint8_t* iseq = p;
-           p   += size_t (ilen) * 4;
-
-  if (ilen == 0 || p + 4 > end)
-    return 0;
-
-  // Literal pool: type (u8), length (u16), bytes
-  const uint32_t plen = ReadBE32 (p); p += 4;
-
-  for (uint32_t i = 0; i < plen; ++i)
-  {
-    if (p + 3 > end) return 0;
-    p += 3 + ReadBE16 (p + 1);
-  }
-
-  if (p + 4 > end)
-    return 0;
-
-  // Symbols: length (u16, FFFF = none), bytes, NUL
-  std::vector <std::string_view> syms;
-
-  const uint32_t slen = ReadBE32 (p); p += 4;
-
-  for (uint32_t i = 0; i < slen; ++i)
-  {
-    if (p + 2 > end) return 0;
-    const uint16_t len = ReadBE16 (p); p += 2;
-    if (len == 0xFFFF) { syms.emplace_back (); continue; }
-    if (p + len + 1 > end) return 0;
-    syms.emplace_back (reinterpret_cast <const char *> (p), len);
-    p += len + 1;
-  }
+  uint8_t*                              iseq = top.iseq;
+  const uint32_t                        ilen = top.ilen;
+  const std::vector <std::string_view>& syms = top.syms;
 
   // def <name> = LAMBDA rA irep Bz | METHOD rA' sym B
   uint8_t* lambda_sleep = nullptr,
@@ -3466,8 +3598,18 @@ PatchScriptFrameWaits (uint8_t* bin)
     else if (syms [sym] == "wait")     wait_irep    = static_cast <int> ((prev >> 9) & 0x3FFF);
   }
 
-  if (wait_irep < 0 || (lambda_sleep == nullptr && lambda_func == nullptr))
+  if (wait_irep < 0 || wait_irep >= top.rlen || (lambda_sleep == nullptr && lambda_func == nullptr))
     return 0;
+
+  // wait's own record: skip the top-level irep's children before it
+  script_irep_s wait;
+  uint8_t*      p = kids;
+
+  for (int i = 0; i < wait_irep && p != nullptr; ++i)
+    p = SkipScriptIrepTree (p, end);
+
+  const bool wait_found =
+    p != nullptr && ReadScriptIrep (p, end, &wait) != nullptr;
 
   DWORD dwOld = 0;
 
@@ -3487,6 +3629,9 @@ PatchScriptFrameWaits (uint8_t* bin)
     ++patched;
   }
 
+  if (wait_found && lambda_sleep != nullptr)
+    *bare_sleep = PatchScriptBareSleep (wait.iseq, wait.ilen);
+
   const uint16_t crc = ScriptCrc16 (bin + 0x0A, size - 0x0A);
 
   bin [8] = static_cast <uint8_t> (crc >> 8);
@@ -3504,8 +3649,11 @@ ScriptReadIrep_Detour (void* mrb, uint8_t* bin)
   {
     __try
     {
-      if (const int n = PatchScriptFrameWaits (bin); n > 0)
-        SK_LOGi0 (L"Script library: %d frame wait(s) now wait by time", n);
+      bool bare_sleep = false;
+
+      if (const int n = PatchScriptFrameWaits (bin, &bare_sleep); n > 0)
+        SK_LOGi0 (L"Script library: %d frame wait(s) now wait by time; bare sleep %s",
+                  n, bare_sleep ? L"waits one frame" : L"NOT patched (unknown wait body)");
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -3513,6 +3661,372 @@ ScriptReadIrep_Detour (void* mrb, uint8_t* bin)
   }
 
   return ScriptReadIrep_Original (mrb, bin);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script signals
+//
+//   Native code posts signals (e.g. END_ACHIEVEMENT when the Achievement Store
+//     closes) into a write list; once per frame the game swaps it with the read
+//       list and clears the old read list, so a signal can be read for one frame.
+//         wait_signal / wait_state / call_fiber poll with sleep, which waits 1/60 s
+//           by time (see PatchScriptFrameWaits), so above 60 FPS (and at ~60 FPS
+//             when a frame is a hair short) the poll skips frames and a signal
+//               that lands on a skipped frame is lost: the script waits forever.
+//
+//   * Signal history: the cleared read lists are kept in a ring of the game's own
+//       list objects for a few frames, and a script check (PuidCondition check?)
+//         of a signal that is not in the current read list also looks at the lists
+//           read after the frame the condition was made in, or after its last
+//             check.  So a script sees each signal once, as at 60 FPS.  Native
+//               readers only ever see the current read list, as before.
+//////////////////////////////////////////////////////////////////////////////
+using SignalListClear_pfn = void     (*)(uint8_t* list);
+using SignalCheck_pfn     = bool     (*)(uint8_t* cond);
+using SignalCondAlloc_pfn = uint8_t* (*)(void* mrb, size_t size);
+
+struct signal_hist_s
+{
+  uint8_t* list = nullptr;
+  uint64_t seq  = 0;        // Read-list sequence number it had (0 = never read)
+};
+
+struct
+{
+  uint8_t*             store       = nullptr; // CRITICAL_SECTION, then write list* (+28h), read list* (+30h)
+  SignalListClear_pfn  clear       = nullptr;
+  SignalCheck_pfn      check       = nullptr;
+  SignalCondAlloc_pfn  cond_alloc  = nullptr;
+
+  static constexpr int ring_size   = 8;       // 8 frames: 1/60 s at up to 480 FPS
+  signal_hist_s        ring [ring_size];      // [0] = newest
+  uint64_t             read_seq    = 1;       // Of the current read list
+
+  // Script condition -> read_seq it has seen up to (when it was made, then its
+  //   last check).  Conditions are mruby data; the memory is reused, so making
+  //     one always resets its entry.
+  std::unordered_map <uintptr_t, uint64_t>
+                       seen;
+  bool                 ready       = false;
+} signals;
+
+uint8_t*& SignalWriteList (void) { return *reinterpret_cast <uint8_t **> (signals.store + 0x28); }
+uint8_t*& SignalReadList  (void) { return *reinterpret_cast <uint8_t **> (signals.store + 0x30); }
+
+void TriggerLatchScan (uint8_t* list, uint64_t seq); // Script event triggers, below
+
+void
+SignalPruneSeen (uint64_t now)
+{
+  if (signals.seen.size () > 4096)
+  {
+    std::erase_if (signals.seen, [now](const auto& kv) { return kv.second + 600 < now; });
+  }
+}
+
+// Replaces the call that clears the old read list after the swap (store locked).
+//   'list' (the new write list) goes into the history; the oldest history list is
+//     cleared and becomes the write list instead.
+void
+SignalListRotate (uint8_t* list)
+{
+  if ( (! signals.ready) || rate == nullptr || (! rate->enabled) ||
+       list != SignalWriteList () )
+  {
+    signals.clear (list);
+
+    if (signals.ready)
+      ++signals.read_seq;
+
+    return;
+  }
+
+  // 'list' was the read list of frame read_seq
+  TriggerLatchScan (list, signals.read_seq);
+
+  auto& ring    = signals.ring;
+  auto  recycle = ring [signals.ring_size - 1];
+
+  for (int i = signals.ring_size - 1; i > 0; --i)
+    ring [i] = ring [i - 1];
+
+  ring [0] = { list, signals.read_seq };
+
+  signals.clear (recycle.list);
+  SignalWriteList () = recycle.list;
+
+  ++signals.read_seq;
+}
+
+// Replaces the allocation in the script condition constructor (PuidCondition#initialize)
+uint8_t*
+SignalCondAlloc_Detour (void* mrb, size_t size)
+{
+  uint8_t* dst = signals.cond_alloc (mrb, size);
+
+  if (signals.ready && dst != nullptr)
+  {
+    auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+    EnterCriticalSection (cs);
+
+    signals.seen [reinterpret_cast <uintptr_t> (dst)] = signals.read_seq;
+    SignalPruneSeen (signals.read_seq);
+
+    LeaveCriticalSection (cs);
+  }
+
+  return dst;
+}
+
+// Replaces check?'s call of the condition test
+bool
+SignalCheck_Detour (uint8_t* cond)
+{
+  bool hit = signals.check (cond);
+
+  if ( cond == nullptr || (! signals.ready) || rate == nullptr || (! rate->enabled) )
+    return hit;
+
+  const uint32_t kind = *reinterpret_cast <uint32_t *> (cond);
+
+  if (kind != 1 && kind != 3) // Signal and signal-once conditions
+    return hit;
+
+  auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+  EnterCriticalSection (cs);
+
+  const uint64_t now  = signals.read_seq;
+  auto           seen = signals.seen.find (reinterpret_cast <uintptr_t> (cond));
+
+  // Lists read after the one it saw last; nothing for a condition not made by a script
+  if (! hit && seen != signals.seen.end () && seen->second < now)
+  {
+    const uint64_t from = seen->second;
+    uint8_t*       read = SignalReadList ();
+
+    for (auto& h : signals.ring)
+    {
+      if (h.list == nullptr || h.seq <= from || h.seq >= now)
+        continue;
+
+      SignalReadList () = h.list;
+      hit               = signals.check (cond);
+      SignalReadList () = read;
+
+      if (hit)
+        break;
+    }
+  }
+
+  if (seen != signals.seen.end ())
+    seen->second = now;
+
+  LeaveCriticalSection (cs);
+
+  return hit;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script event triggers
+//
+//   event_trigger ('global_stg_continue/a0', 'global', 'stg_continue') makes a
+//     trigger object (0x1A8 bytes) in the script manager.  Each frame the manager
+//       tests a trigger's signal only while the trigger is idle: its own handler
+//         fiber (+190h) is not running and it is not done (+4).  The test looks at
+//           the current read list only, so a signal that is readable for its one
+//             frame while the handler is still busy, or while the scripts are not
+//               updated, is lost, and the script waits forever for it (Ending E:
+//                 no "Do you give up?" prompt after a death).
+//
+//   * Kept signals: as each frame's read list rotates out (SignalListRotate), every
+//       enabled trigger the game did not test in that frame is tested against it.
+//         A signal that newly appeared (it was not there the frame before, so a
+//           signal held over many frames does not run the handler twice) is kept
+//             until the trigger is idle again; the game's test then reports it and
+//               the handler starts as it would have.  Kept signals expire after 30 s.
+//////////////////////////////////////////////////////////////////////////////
+using TriggerSignalTest_pfn = bool  (*)(uint8_t* store, uint8_t* key, uint8_t* cond);
+
+struct trigger_state_s
+{
+  uint64_t seen_seq    = 0;     // Last scan that found the trigger
+  uint64_t checked_seq = 0;     // Last frame the game tested its signal
+  uint64_t fiber       = 0;     // Handler fiber (+190h) at the last scan
+  uint64_t kept_ms     = 0;     // When a signal was kept (0 = none)
+  bool     present     = false; // Its signal was in the last scanned list
+};
+
+struct
+{
+  TriggerSignalTest_pfn test     = nullptr;
+  uint8_t**             managers = nullptr;  // First script manager; next at +21A8h
+  std::unordered_map <uintptr_t, trigger_state_s>
+                        state;
+  bool                  ready    = false;
+} triggers;
+
+constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
+                    ScriptMgrTriggers = 0x20,    // Trigger object* array, count at +28h
+                    TriggerDone       = 0x04,
+                    TriggerKey        = 0x08,
+                    TriggerCond       = 0x18,
+                    TriggerOwner      = 0x38,    // Name (char*) at +28h
+                    TriggerFiber      = 0x190,
+                    TriggerSenders    = 0x1A0;   // Optional list: data +8h, count +10h, 18h each
+
+const char*
+TriggerName (const uint8_t* t)
+{
+  __try
+  {
+    auto* owner = *reinterpret_cast <uint8_t * const *> (t + TriggerOwner);
+    auto* name  = owner != nullptr ? *reinterpret_cast <const char **> (owner + 0x28) : nullptr;
+
+    if (name != nullptr && name [0] != '\0')
+      return name;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  return "(unnamed)";
+}
+
+// The game's test of a trigger's signal, against one list (store locked)
+bool
+TriggerTestList (uint8_t* t, uint8_t* list)
+{
+  uint8_t*  read    = SignalReadList ();
+  uint8_t*  cond    = t + TriggerCond;
+  auto*     senders = *reinterpret_cast <uint8_t **> (t + TriggerSenders);
+  bool      hit     = false;
+
+  SignalReadList () = list;
+
+  auto test = [&](uint8_t* key)
+  {
+    return *reinterpret_cast <void **> (key) != nullptr &&
+           triggers.test (signals.store, key, cond);
+  };
+
+  if (senders == nullptr)
+    hit = test (t + TriggerKey);
+  else
+  {
+    auto*        data  = *reinterpret_cast <uint8_t **> (senders + 0x08);
+    const size_t count = *reinterpret_cast <size_t   *> (senders + 0x10);
+
+    for (size_t i = 0; i < count && ! hit; ++i)
+      hit = test (data + i * 0x18);
+  }
+
+  SignalReadList () = read;
+
+  return hit;
+}
+
+// From SignalListRotate (store locked): 'list' was the read list of frame 'seq'
+void
+TriggerLatchScan (uint8_t* list, uint64_t seq)
+{
+  if ((! triggers.ready) || triggers.managers == nullptr)
+    return;
+
+  const uint64_t now_ms = GetTickCount64 ();
+  int            guard  = 0;
+
+  for ( uint8_t* mgr = *triggers.managers;
+                 mgr != nullptr && guard < 64;
+                 mgr = *reinterpret_cast <uint8_t **> (mgr + ScriptMgrNext), ++guard )
+  {
+    auto*        objs  = *reinterpret_cast <uint8_t ***> (mgr + ScriptMgrTriggers);
+    const size_t count = *reinterpret_cast <size_t    *> (mgr + ScriptMgrTriggers + 8);
+
+    for (size_t i = 0; objs != nullptr && i < count; ++i)
+    {
+      uint8_t* t = objs [i];
+
+      if (t == nullptr)
+        continue;
+
+      auto&          s     = triggers.state [reinterpret_cast <uintptr_t> (t)];
+      const bool     known = s.seen_seq != 0;
+      const uint64_t fiber = *reinterpret_cast <uint64_t *> (t + TriggerFiber);
+      const bool     busy  = fiber != 0 || *reinterpret_cast <uint32_t *> (t + TriggerFiber + 8) != 0;
+
+      s.seen_seq = seq;
+
+      // A new handler fiber: the handler started (and used any kept signal)
+      if (known && fiber != 0 && fiber != s.fiber)
+      {
+        if (s.kept_ms != 0)
+          SK_LOGi0 (L"Script event %hs: handler started (kept signal)", TriggerName (t));
+
+        s.kept_ms = 0;
+      }
+
+      s.fiber = fiber;
+
+      if (s.kept_ms != 0 && now_ms - s.kept_ms > 30000)
+      {
+        SK_LOGi0 (L"Script event %hs: kept signal expired", TriggerName (t));
+        s.kept_ms = 0;
+      }
+
+      // Signal triggers only, as in the game's test
+      if ( *reinterpret_cast <uint32_t *> (t)               == 0 ||
+           t [TriggerDone]                                  != 0 ||
+           *reinterpret_cast <uint32_t *> (t + TriggerCond) == 0x7F9000CF )
+      {
+        s.present = false;
+        continue;
+      }
+
+      const bool present = TriggerTestList (t, list);
+      const bool rising  = present && (! s.present);
+
+      s.present = present;
+
+      if (rising && known && s.checked_seq != seq && s.kept_ms == 0)
+      {
+        s.kept_ms = now_ms | 1;
+
+        SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
+                     busy ? L"its handler is still running" : L"not tested that frame" );
+      }
+    }
+  }
+
+  // Forget triggers that are gone
+  std::erase_if (triggers.state, [seq](const auto& kv) { return kv.second.seen_seq != seq; });
+}
+
+// Replaces the trigger update's call of the signal test
+bool
+TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
+{
+  bool hit = triggers.test (store, key, cond);
+
+  if ( (! triggers.ready) || rate == nullptr || (! rate->enabled) || cond == nullptr )
+    return hit;
+
+  auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
+
+  EnterCriticalSection (cs);
+
+  auto it = triggers.state.find (reinterpret_cast <uintptr_t> (cond - TriggerCond));
+
+  if (it != triggers.state.end ())
+  {
+    it->second.checked_seq = signals.read_seq;
+
+    if ((! hit) && it->second.kept_ms != 0)
+      hit = true;
+  }
+
+  LeaveCriticalSection (cs);
+
+  return hit;
 }
 
 void
@@ -3613,6 +4127,38 @@ InstallRateFixes (void)
     }
 
     finish (rate_hacking, ok);
+  }
+
+  // Player ship (Pl0000 in its flight form, the Ending E credits shooter): the same
+  //   pos += direction x speed every frame as the hacking ship, speed at +128D8, in a
+  //     function of its own (the hacking ship's signatures differ in one byte).
+  {
+    auto move = FindAll ("Player ship move", "F3 0F 10 97 D8 28 01 00 48 8D 54 24 70 48 8D 4D 80", 0);
+
+    const bool ok = all ({ &move });
+
+    if (ok)
+      jumps.push_back ({ move [0], BuildRateLoadScale (e, move [0], 8, 2), 8 });
+
+    finish (rate_plship, ok);
+  }
+
+  // Ship push (knockback; hacking ship and Ending E ship): while strength [+12A60] > 0.01,
+  //   pos += normalize (dir [+12A50]) x strength, then strength *= 0.9, both every frame.
+  //     Move by strength x step, and decay so the total push distance stays the same.
+  {
+    auto push  = FindAll ("Ship push move",  "F3 0F 10 93 60 2A 01 00 48 8D 54 24 20 48 8D 4C 24 30", 0);
+    auto decay = FindAll ("Ship push decay", "F3 0F 10 83 60 2A 01 00 0F 5A C0 F2 0F 59 05", 0xB);
+
+    const bool ok = all ({ &push, &decay });
+
+    if (ok)
+    {
+      jumps.push_back ({ push  [0], BuildRateLoadScale   (e, push  [0], 8, 2), 8 });
+      jumps.push_back ({ decay [0], BuildRateDecayDouble (e, decay [0]),       8 });
+    }
+
+    finish (rate_shippush, ok);
   }
 
   // Water surfaces: UV offsets += numerator / period (in frames) every frame, 8 in one block
@@ -3935,6 +4481,153 @@ InstallRateFixes (void)
     }
 
     finish (rate_sleep, ok);
+  }
+
+  // Script signals: signal history, see SignalListRotate
+  {
+    auto clear  = FindAll ("Signal list clear",   "48 8B 4B 28 E8 ?? ?? ?? ?? 90 48 8B CB", 4);
+    auto store  = FindAll ("Signal store",        "4C 8D 47 18 48 8D 57 08 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E9", 8);
+    auto check  = FindAll ("Script check? test",
+      "49 8B 00 48 8B D9 48 8B 48 28 48 85 C9 75 1B 33 C0 89 44 24 28 89 44 24 20 48 8B C3 0F 10 44 24 20 0F 11 03 48 83 C4 30 5B C3 E8", 0x2A, 2);
+
+    bool ok = all ({ &clear, &store, &check });
+
+    uint8_t* check_site = nullptr;
+
+    if (ok)
+    {
+      signals.store     = DecodeRipTarget (store [0], 3, 7);
+      signals.clear     = reinterpret_cast <SignalListClear_pfn> (DecodeRipTarget (clear [0], 1, 5));
+
+      // Two copies of the check? method; the PuidCondition one calls the function
+      //   that holds the signal test found above
+      for (uint8_t* site : check)
+      {
+        uint8_t* fn = DecodeRipTarget (site, 1, 5);
+
+        if (fn < store [0] && store [0] - fn < 0x400)
+        {
+          check_site    = site;
+          signals.check = reinterpret_cast <SignalCheck_pfn> (fn);
+        }
+      }
+
+      ok = check_site != nullptr;
+    }
+
+    // Script condition objects: the constructor allocates the 0x40-byte condition,
+    //   zeroes it and sets it as the object's data
+    auto make = FindAll ("Script condition alloc",
+      "BA 40 00 00 00 48 8B CE E8 ?? ?? ?? ?? 48 8B F8 33 DB 89 18 48 89 58 08 89 58 10 "
+      "89 58 18 48 89 58 20 89 58 28 89 58 30 48 89 58 38 49 8B 04 24 48 8D 0D", 8);
+
+    ok = ok && all ({ &make });
+
+    if (ok)
+      signals.cond_alloc = reinterpret_cast <SignalCondAlloc_pfn> (DecodeRipTarget (make [0], 1, 5));
+
+    // Both lists must be the game's inline list type: data at +20h, 0xC00 entries
+    if (ok)
+    {
+      for (uint8_t* list : { SignalWriteList (), SignalReadList () })
+      {
+        ok = ok && list != nullptr &&
+             *reinterpret_cast <uint8_t **> (list + 0x08) == list + 0x20 &&
+             *reinterpret_cast <uint64_t *> (list + 0x18) == 0xC00;
+      }
+    }
+
+    // The history lists: copies of an empty list
+    constexpr size_t list_size = 0x20 + 0xC00 * 0x28 + 8;
+
+    if (ok)
+    {
+      const uint8_t* model = SignalWriteList ();
+
+      for (auto& h : signals.ring)
+      {
+        auto* list =
+          static_cast <uint8_t *> (VirtualAlloc (nullptr, list_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+
+        if (list == nullptr)
+        {
+          ok = false;
+          break;
+        }
+
+        memcpy (list,                     model,                     0x20);
+        memcpy (list + list_size - 8,     model + list_size - 8,     8);
+
+        *reinterpret_cast <uint8_t **> (list + 0x08) = list + 0x20;
+        *reinterpret_cast <uint64_t *> (list + 0x10) = 0;
+
+        h = { list, 0 };
+      }
+    }
+
+    if (ok)
+    {
+      // Calls into C++ through near jumps: jmp [rip+0] | dq target
+      auto thunk = [&](const void* target)
+      {
+        uint8_t* t = e.p;
+        e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+        memcpy (e.p, &target, 8);
+        e.p += 8;
+        return t;
+      };
+
+      std::vector <std::pair <uint8_t*, const void*>> calls =
+      {
+        { clear [0],      reinterpret_cast <const void *> (SignalListRotate)      },
+        { check_site,     reinterpret_cast <const void *> (SignalCheck_Detour)    },
+        { make [0],       reinterpret_cast <const void *> (SignalCondAlloc_Detour) }
+      };
+
+      for (auto [site, target] : calls)
+      {
+        const auto rel32 = static_cast <int32_t> (thunk (target) - (site + 5));
+        WriteCode (site + 1, &rel32, 4);
+      }
+
+      signals.ready = true;
+    }
+
+    finish (rate_signals, ok);
+  }
+
+  // Script event triggers: kept signals, see TriggerLatchScan
+  {
+    auto site = FindAll ("Trigger signal test",  "4C 8B C7 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 ?? 0F 10", 0);
+    auto head = FindAll ("Script manager list",  "4C 8B 2D ?? ?? ?? ?? 48 8D 35 ?? ?? ?? ?? 4D 85 ED 0F 84",      0);
+    auto next = FindAll ("Script manager next",  "48 8B BF A8 21 00 00 E9",                                       0);
+    auto list = FindAll ("Script manager triggers", "48 8B 7B 20 4C 8B 43 28 4E 8D 0C C7",                         0);
+
+    bool ok = signals.ready && all ({ &site, &head, &next, &list });
+
+    // The test must be on the signal store found above
+    ok = ok && DecodeRipTarget (site [0] + 3, 3, 7) == signals.store;
+
+    if (ok)
+    {
+      uint8_t* call = site [0] + 10;
+
+      triggers.test     = reinterpret_cast <TriggerSignalTest_pfn> (DecodeRipTarget (call, 1, 5));
+      triggers.managers = reinterpret_cast <uint8_t **>            (DecodeRipTarget (head [0], 3, 7));
+
+      uint8_t* t = e.p;
+      e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+      const void* target = reinterpret_cast <const void *> (TriggerSignalTest_Detour);
+      memcpy (e.p, &target, 8);
+      e.p += 8;
+
+      const auto rel32 = static_cast <int32_t> (t - (call + 5));
+      WriteCode (call + 1, &rel32, 4);
+
+      triggers.ready = true;
+    }
+
+    finish (rate_triggers, ok);
   }
 
   // Menu list widgets (Items list and others): a scroll or highlight step runs while a
@@ -4421,10 +5114,11 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_plship, &rate_shippush, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_menulist } )
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
+                        &rate_menulist } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
