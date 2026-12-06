@@ -2694,7 +2694,11 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_beam      { "Shoot 'em up laser (owner state machine)" },
              rate_sway      { "Shoot 'em up camera sway" },
              rate_stop      { "Position jump input stop (stopFrame)" },
-             rate_chase     { "Scripted camera chase" };
+             rate_chase     { "Scripted camera chase" },
+             rate_routemove { "hap RouteMove (hacking moving walls)" },
+             rate_facing    { "Shoot 'em up flyer facing sway (Em0030)" },
+             rate_rumble    { "Controller rumble fades" },
+             rate_sleep     { "Script frame waits (sleep, WaitFunc)" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -3215,6 +3219,175 @@ ReadRipFloat (uint8_t* instr, size_t disp_offset, size_t instr_len)
   return v;
 }
 
+// <first bytes of the original> | edx = round (edx / step) | <rest>: a duration given in
+//   60 FPS frames, converted to frames at the current rate where it is set.  Uses xmm0.
+uint8_t*
+BuildRateFramesEdx (emitter_s& e, uint8_t* site, size_t first, size_t total)
+{
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, first);
+  e.call   (rate_step_fn);
+  e.bytes  ({ 0xF3, 0x0F, 0x2A, 0xC2 });                          // cvtsi2ss xmm0,edx
+  SseRip   (e, sse_divss, 0, &rate->step);
+  e.bytes  ({ 0xF3, 0x0F, 0x2D, 0xD0 });                          // cvtss2si edx,xmm0
+  CopyCode (e, site + first, total - first);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script frame waits
+//
+//   The script library (core/corehap.dat) defines sleep(n = 1) and WaitFunc(n) as
+//     n.times { Fiber.yield }: n frames, not n/60 s, while wait(n = 1) right next to them
+//       counts n/60 s down by delta_time.  When the library's bytecode is read (mruby
+//         read_irep), 'def sleep' and 'def WaitFunc' are given wait's body instead, and
+//           the file's CRC is updated.  Scripts read before then (none: the library is
+//             read at boot) and scripts with their own sleep are left alone.
+//////////////////////////////////////////////////////////////////////////////
+using ScriptReadIrep_pfn = void*    (*)(void* mrb, uint8_t* bin);
+using ScriptCrc16_pfn    = uint16_t (*)(const uint8_t* src, size_t len);
+
+ScriptReadIrep_pfn ScriptReadIrep_Original = nullptr;
+ScriptCrc16_pfn    ScriptCrc16             = nullptr;
+
+uint32_t ReadBE32 (const uint8_t* p) { return (uint32_t (p [0]) << 24) | (uint32_t (p [1]) << 16) | (uint32_t (p [2]) << 8) | p [3]; }
+uint16_t ReadBE16 (const uint8_t* p) { return  static_cast <uint16_t> ((p [0] << 8) | p [1]); }
+
+void WriteBE32 (uint8_t* p, uint32_t v) { p [0] = uint8_t (v >> 24); p [1] = uint8_t (v >> 16); p [2] = uint8_t (v >> 8); p [3] = uint8_t (v); }
+
+// Returns the number of methods redirected to wait (0 if this is not the library)
+int
+PatchScriptFrameWaits (uint8_t* bin)
+{
+  constexpr uint8_t op_lambda = 0x40,
+                    op_method = 0x46;
+
+  if (memcmp (bin, "RITE0003", 8) != 0 || memcmp (bin + 0x16, "IREP", 4) != 0)
+    return 0;
+
+  const size_t size = ReadBE32 (bin + 0x0A);
+
+  if (size < 0x40 || size > 16 * 1024 * 1024)
+    return 0;
+
+  const uint8_t* end = bin + size;
+  uint8_t*       p   = bin + 0x22;                                // Top-level irep record
+
+  if (p + 14 > end)
+    return 0;
+
+  const uint32_t ilen = ReadBE32 (p + 10);
+                    p += 14;
+                    p += (-reinterpret_cast <intptr_t> (p)) & 3; // Code is aligned to 4 bytes
+
+  uint8_t* iseq = p;
+           p   += size_t (ilen) * 4;
+
+  if (ilen == 0 || p + 4 > end)
+    return 0;
+
+  // Literal pool: type (u8), length (u16), bytes
+  const uint32_t plen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < plen; ++i)
+  {
+    if (p + 3 > end) return 0;
+    p += 3 + ReadBE16 (p + 1);
+  }
+
+  if (p + 4 > end)
+    return 0;
+
+  // Symbols: length (u16, FFFF = none), bytes, NUL
+  std::vector <std::string_view> syms;
+
+  const uint32_t slen = ReadBE32 (p); p += 4;
+
+  for (uint32_t i = 0; i < slen; ++i)
+  {
+    if (p + 2 > end) return 0;
+    const uint16_t len = ReadBE16 (p); p += 2;
+    if (len == 0xFFFF) { syms.emplace_back (); continue; }
+    if (p + len + 1 > end) return 0;
+    syms.emplace_back (reinterpret_cast <const char *> (p), len);
+    p += len + 1;
+  }
+
+  // def <name> = LAMBDA rA irep Bz | METHOD rA' sym B
+  uint8_t* lambda_sleep = nullptr,
+         * lambda_func  = nullptr;
+  int      wait_irep    = -1;
+
+  for (uint32_t i = 1; i < ilen; ++i)
+  {
+    const uint32_t w    = ReadBE32 (iseq + i * 4),
+                   prev = ReadBE32 (iseq + i * 4 - 4);
+
+    if ((w & 0x7F) != op_method || (prev & 0x7F) != op_lambda)
+      continue;
+
+    const uint32_t sym = (w >> 14) & 0x1FF;
+
+    if (sym >= syms.size ())
+      continue;
+
+    if      (syms [sym] == "sleep")    lambda_sleep = iseq + i * 4 - 4;
+    else if (syms [sym] == "WaitFunc") lambda_func  = iseq + i * 4 - 4;
+    else if (syms [sym] == "wait")     wait_irep    = static_cast <int> ((prev >> 9) & 0x3FFF);
+  }
+
+  if (wait_irep < 0 || (lambda_sleep == nullptr && lambda_func == nullptr))
+    return 0;
+
+  DWORD dwOld = 0;
+
+  if (! VirtualProtect (bin, size, PAGE_READWRITE, &dwOld))
+    return 0;
+
+  int patched = 0;
+
+  for (uint8_t* l : { lambda_sleep, lambda_func })
+  {
+    if (l == nullptr)
+      continue;
+
+    const uint32_t w = ReadBE32 (l);
+
+    WriteBE32 (l, (w & ~(0x3FFFu << 9)) | (static_cast <uint32_t> (wait_irep) << 9));
+    ++patched;
+  }
+
+  const uint16_t crc = ScriptCrc16 (bin + 0x0A, size - 0x0A);
+
+  bin [8] = static_cast <uint8_t> (crc >> 8);
+  bin [9] = static_cast <uint8_t> (crc);
+
+  VirtualProtect (bin, size, dwOld, &dwOld);
+
+  return patched;
+}
+
+void*
+ScriptReadIrep_Detour (void* mrb, uint8_t* bin)
+{
+  if (bin != nullptr && rate != nullptr && rate->enabled)
+  {
+    __try
+    {
+      if (const int n = PatchScriptFrameWaits (bin); n > 0)
+        SK_LOGi0 (L"Script library: %d frame wait(s) now wait by time", n);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+  }
+
+  return ScriptReadIrep_Original (mrb, bin);
+}
+
 void
 InstallRateFixes (void)
 {
@@ -3572,6 +3745,68 @@ InstallRateFixes (void)
     }
 
     finish (rate_chase, ok);
+  }
+
+  // hap RouteMove (hacking stages' moving damage walls): distance = direction x speed
+  //   per frame along the route (exe+382bf0 forward, 382d80 back)
+  {
+    auto move = FindAll ("RouteMove step", "F3 0F 10 93 D8 00 00 00 4C 8D 4B 48 F3 0F 59 93 D4 00 00 00 0F 57 C0", 12);
+
+    const bool ok = all ({ &move });
+
+    if (ok)
+      jumps.push_back ({ move [0], BuildRateLoadScale (e, move [0], 8, 2), 8 }); // mulss xmm2,[rbx+D4h] | * step
+
+    finish (rate_routemove, ok);
+  }
+
+  // Em0030 facing sway: angle (+2AF94) += rate x turn x 0.1 (xmm12) every frame.  Its
+  //   relative turn (exe+4fe750) already scales by the frame time itself.
+  {
+    auto sway = FindAll ("Em0030 facing sway", "F3 0F 59 CE F3 41 0F 59 CC F3 0F 11 8F 9C AF 02 00", 4);
+
+    const bool ok = all ({ &sway });
+
+    if (ok)
+      jumps.push_back ({ sway [0], BuildRateLoadScale (e, sway [0], 5, 1), 5 }); // mulss xmm1,xmm12 | * step
+
+    finish (rate_facing, ok);
+  }
+
+  // Rumble: each motor fades over n frames, counted down once per frame (exe+276f40).
+  //   The setter (exe+2782a0) converts n from 60 FPS frames to frames at the current rate.
+  {
+    auto set = FindAll ("Rumble duration", "8B 54 24 28 4C 8B C0 4D 03 C0 48 83 C0 04 48 03 C0 8D 4A 01", 0);
+
+    const bool ok = all ({ &set });
+
+    if (ok)
+      jumps.push_back ({ set [0], BuildRateFramesEdx (e, set [0], 4, 7), 7 }); // mov edx,[rsp+28h] | / step | mov r8,rax
+
+    finish (rate_rumble, ok);
+  }
+
+  // Script frame waits: hook mruby read_irep, see PatchScriptFrameWaits
+  {
+    auto read = FindAll ("Script read_irep", "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 81 EC 80 00 00 00 33 FF 48 8B DA", 0);
+    auto crc  = FindAll ("Script CRC",       "48 83 C2 F6 E8 ?? ?? ?? ?? 0F B6 4B 08", 4);
+
+    bool ok = all ({ &read, &crc });
+
+    if (ok)
+    {
+      ScriptCrc16 = reinterpret_cast <ScriptCrc16_pfn> (DecodeRipTarget (crc [0], 1, 5));
+
+      ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Script Read",
+                                          read [0],
+                                          ScriptReadIrep_Detour,
+                 static_cast_p2p <void> (&ScriptReadIrep_Original) );
+
+      if (ok)
+        MH_QueueEnableHook (read [0]);
+    }
+
+    finish (rate_sleep, ok);
   }
 
   SK_ReleaseAssert (e.p < mem + 8192);
@@ -4019,9 +4254,10 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
-                        &rate_route,   &rate_laser,  &rate_beam,   &rate_sway,
-                        &rate_stop,    &rate_chase } )
+  for ( auto* group : { &rate_hacking,   &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
+                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
+                        &rate_stop,      &rate_chase,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
