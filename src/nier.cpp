@@ -4418,6 +4418,69 @@ SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[ FARSaves ]  Save owner check not found; saves of other users stay hidden");
 }
 
+// Steam leaderboard range off by one (the Ending E crash at about the 21st death).
+//
+//  The game's network messages (the player messages shown in Ending E, among others) are
+//    Steam leaderboard entries. A global read of `count` entries from the 0-based `start`
+//      asks Steam for ranks start .. start + count, but Steam's ranks begin at 1 and its
+//        range includes both ends, so a full board returns count + 1 entries once start
+//          is above 0. The result handler stores every entry into an array allocated for
+//            `count` (heap corruption), and the Ending E message reader then copies all of
+//              them into a 100-entry stack buffer (stack cookie failure).
+//
+//   Ending E reads 100 messages at a time and reads again when fewer than 13 are left
+//     (5 are used per death). The first read, ranks 0-100, gets 100 (there is no rank 0);
+//       the second, ranks 100-200, gets 101 (and repeats rank 100).
+//
+//   mov ecx,[rbx+44h] | mov eax,1 | mov [rbx+0ACh],ecx | add ecx,[rbx+48h] |
+//     mov [rbx+0B0h],ecx | mov dword ptr [rbx+0A8h],0
+//
+//  The range becomes start + 1 .. start + count (1-100, 101-200, ...):
+//   lea edx,[rcx+1] | mov [rbx+0ACh],edx | add ecx,[rbx+48h] | mov [rbx+0B0h],ecx |
+//     and dword ptr [rbx+0A8h],0      (edx is free: the function returns right after)
+static void
+SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pMatch =
+    scan.find ( { 0x8B, 0x4B, 0x44,                         // mov ecx,[rbx+44h]
+                  0xB8, 0x01, 0x00, 0x00, 0x00,             // mov eax,1
+                  0x89, 0x8B, 0xAC, 0x00, 0x00, 0x00,       // mov [rbx+0ACh],ecx
+                  0x03, 0x4B, 0x48,                         // add ecx,[rbx+48h]
+                  0x89, 0x8B, 0xB0, 0x00, 0x00, 0x00,       // mov [rbx+0B0h],ecx
+                  0xC7, 0x83, 0xA8, 0x00, 0x00, 0x00,
+                              0x00, 0x00, 0x00, 0x00        // mov dword ptr [rbx+0A8h],0
+                }, 1, true );
+
+  if (pMatch == nullptr)
+  {
+    dll_log->Log (L"[ FAR Net  ]  Leaderboard range not found; not fixed");
+    return;
+  }
+
+  static constexpr uint8_t fix [] = {
+    0x8D, 0x51, 0x01,                         // lea edx,[rcx+1]
+    0x89, 0x93, 0xAC, 0x00, 0x00, 0x00,       // mov [rbx+0ACh],edx
+    0x03, 0x4B, 0x48,                         // add ecx,[rbx+48h]
+    0x89, 0x8B, 0xB0, 0x00, 0x00, 0x00,       // mov [rbx+0B0h],ecx
+    0x83, 0xA3, 0xA8, 0x00, 0x00, 0x00, 0x00  // and dword ptr [rbx+0A8h],0
+  };
+
+  static_assert (sizeof (fix) == 25, "Must replace exactly the 25 bytes after mov eax,1");
+
+  uint8_t* pPatch = pMatch + 8;
+  DWORD    dwOldProt = 0;
+
+  if (VirtualProtect (pPatch, sizeof (fix), PAGE_EXECUTE_READWRITE, &dwOldProt))
+  {
+    memcpy (pPatch, fix, sizeof (fix));
+
+    FlushInstructionCache (GetCurrentProcess (), pPatch, sizeof (fix));
+    VirtualProtect        (pPatch, sizeof (fix), dwOldProt, &dwOldProt);
+
+    dll_log->Log (L"[ FAR Net  ]  Leaderboard range fixed @ %p", pPatch);
+  }
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
@@ -4618,6 +4681,8 @@ SK_FAR_InitPlugin (void)
     // Before the game reads its saves, which can be before the first frame
     SK_FAR_FindSaveOwnerCheck  (SK_FAR_CodeScan { });
     SK_FAR_ApplySaveOwnerPatch ();
+
+    SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
 
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
 
