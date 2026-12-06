@@ -367,6 +367,9 @@ bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScre
 bool         initialized = false;
 bool         sse41       = false;
 
+// Set by the worker thread once the signatures are scanned and the patches installed
+std::atomic <bool> ready = false;
+
 // Feature availability (all signatures for a feature were found and patched)
 #if 0 // Self-Destruct is the game's "B-Mode" key
 bool has_suicide = false;
@@ -4663,6 +4666,8 @@ InstallRateFixes (void)
   SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs", rate_groups, rate_total, static_cast <size_t> (e.p - mem));
 }
 
+void InstallPatches (void);
+
 } // namespace
 
 
@@ -4674,11 +4679,33 @@ SK_FAR_Input_Init (void)
 
   initialized = true;
 
+  // Registers keys in FAR.ini, which nier.cpp writes right after this returns
   LoadSettings ();
 
   sse41 =
     IsProcessorFeaturePresent (PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
 
+  // The scans and patches take about half a second. This is called from SK_InitCore, which
+  //   only starts hooking DXGI after the plug-in is initialized, and the game does not wait:
+  //   it made its swap chain before IDXGIFactory::CreateSwapChain was hooked, so none of the
+  //   swap chain overrides (ALLOW_TEARING, flip model, buffer count...) were applied.
+  SK_Thread_CreateEx ([](LPVOID) -> DWORD
+  {
+    InstallPatches ();
+
+    SK_Thread_CloseSelf ();
+
+    return 0;
+  }, L"[SK] NieR:Automata Input Patches");
+}
+
+
+namespace
+{
+
+void
+InstallPatches (void)
+{
   const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
 
   const bool found_dodge   = FindSite (site_dodge);
@@ -5070,19 +5097,26 @@ SK_FAR_Input_Init (void)
                has_fastscreens );
 
   ApplySettings ();
+
+  ready.store (true);
+
+  // FAR's own SK_ApplyQueuedHooks has run long before this
+  SK_ApplyQueuedHooks ();
 }
+
+} // namespace
 
 
 bool
 SK_FAR_Input_MenuRepeatFixed (void)
 {
-  return initialized && cave != nullptr && cave->menu_repeat != 0;
+  return ready && cave != nullptr && cave->menu_repeat != 0;
 }
 
 bool
 SK_FAR_Input_FastLoadScreensAvailable (void)
 {
-  return initialized && has_fastscreens;
+  return ready && has_fastscreens;
 }
 
 void
@@ -5090,14 +5124,14 @@ SK_FAR_Input_SetFastLoadScreens (bool enable)
 {
   fast_screens = enable;
 
-  if (initialized && cave != nullptr)
+  if (ready && cave != nullptr)
     cave->fast_screens = (fast_screens && has_fastscreens) ? 1 : 0;
 }
 
 bool
 SK_FAR_Input_RateFixesAvailable (void)
 {
-  return initialized && rate != nullptr && rate_groups > 0;
+  return ready && rate != nullptr && rate_groups > 0;
 }
 
 void
@@ -5131,13 +5165,13 @@ SK_FAR_Input_RateFixesSummary (void)
 bool
 SK_FAR_Input_DebugMenuOpen (void)
 {
-  return tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
+  return ready && tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
 }
 
 bool
 SK_FAR_Input_ControlPanel (void)
 {
-  if (! initialized)
+  if (! ready)
     return false;
 
   bool changed = false;
