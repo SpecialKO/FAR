@@ -167,7 +167,8 @@ struct alignas (16) cave_data_s
   float    min_sensitivity;        // Smallest game sensitivity the mouse stub divides by
   volatile uint8_t debug_menu;     // Debug menu key pressed this frame (set by input, consumed by the opener)
   volatile uint8_t fast_screens;   // Loading screens play their animations faster
-  uint8_t  pad2        [14];       // (80 bytes total)
+  volatile uint8_t pause_menu;     // Pause menu key armed (set by input, consumed by the pause decision)
+  uint8_t  pad2        [13];       // (80 bytes total)
 };
 
 static_assert (sizeof (cave_data_s) == 80);
@@ -217,6 +218,11 @@ patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 0
 //   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
 patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
 const volatile uint32_t* tool_mode_flag = nullptr;
+// The pause button picks the full Pause Menu (map, items, save / load) or the Pause Screen with no
+//   options. Every reason for the Pause Screen (a script's PauseMask, as in conversations; the player
+//   jumping, falling or attacking; global event flags) ends at one `mov ecx,4` (4 = Pause Screen,
+//   0 = Pause Menu): call [rax+350h] | test eax,eax | je | xor ecx,ecx | jmp | mov ecx,4 | sub ecx,3
+patch_site_s site_pausemenu { "Pause menu decision",     "FF 90 50 03 00 00 85 C0 74 04 33 C9 EB 05 B9 04 00 00 00 83 E9 03 74 ?? C7 05 ?? ?? ?? ?? 00 00 00 00 83 F9 01 74 ?? C7 05 ?? ?? ?? ?? 02 00 00 00", 14 };
 // The debug menu's FLAG TOOLS screen reads a table of { name, description, group, bit, slot }:
 //   lookup by slot:  lea rax,[table+18h] | lea r9,[table+418h] | lea r15,[image] | cmp [rax],esi
 //   on open / reset: two loops over the table, 16 entries per pass (cmp edi / r10d,20h | jb)
@@ -327,6 +333,7 @@ struct settings_s
   SK_Keybind pod_next_key{ "NieR_PodNextKey",      L"4"          };
   SK_Keybind pod_prev_key{ "NieR_PodPrevKey",      L"3"          };
   SK_Keybind debug_menu_key{ "NieR_DebugMenuKey",  L"Ctrl+Shift+F10" };
+  SK_Keybind pause_menu_key{ "NieR_PauseMenuKey",  L"Ctrl+Shift+F9"  };
 
   struct {
     sk::ParameterBool*    no_double_tap_dodge = nullptr;
@@ -351,6 +358,7 @@ struct settings_s
     sk::ParameterStringW* pod_next_key        = nullptr;
     sk::ParameterStringW* pod_prev_key        = nullptr;
     sk::ParameterStringW* debug_menu_key      = nullptr;
+    sk::ParameterStringW* pause_menu_key      = nullptr;
   } ini;
 } settings;
 
@@ -381,6 +389,7 @@ bool has_dodge   = false,
      has_rtsize   = false, // Render target size repair
      has_repeat   = false, // Menu key repeat follows the time step
      has_debugmenu = false, // Keyboard key for the game's debug menu
+     has_pausemenu = false, // Key that forces the full Pause Menu where the game shows the Pause Screen
      has_fastscreens = false, // Faster loading screen animations
      has_debugflags = false; // Hidden flags added to the debug menu's FLAG TOOLS
 
@@ -1049,6 +1058,26 @@ BuildDebugMenuStub (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// Pause decision: when FAR's key is armed, consumes it and picks the Pause Menu (ecx = 0)
+//   instead of the Pause Screen (ecx = 4)
+uint8_t*
+BuildPauseMenuStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->pause_menu);
+  auto orig = e.jcc8 (cc_e);
+  e.clr_byte  (&cave->pause_menu);
+  e.bytes     ({ 0x33, 0xC9 });                                  // xor ecx,ecx: Pause Menu
+  e.jmp       (site + 5);
+
+  e.bind8 (orig);
+  e.bytes ({ 0xB9, 0x04, 0x00, 0x00, 0x00 });                    // mov ecx,4: Pause Screen
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
 // Loading screens: each stub runs the game's own instruction, and while FAR's setting is on and
 //   a load runs ([not loading] == 0), its faster version instead.
 constexpr int   LoadTypeChars = 8;     // Characters typed per step, not 1
@@ -1558,6 +1587,27 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
 
     cave->debug_menu = (held && (! prev)) ? 1 : 0;
     prev             =  held;
+  }
+
+  // The pause menu key arms the next pause for 5 seconds; the pause decision consumes it
+  if (cave != nullptr && has_pausemenu)
+  {
+    static bool  prev     = false;
+    static DWORD armed_at = 0;
+
+    const bool held =
+      CanReadKeys () && IsKeyHeld (settings.pause_menu_key);
+
+    if (held && (! prev))
+    {
+      armed_at         = SK_timeGetTime ();
+      cave->pause_menu = 1;
+    }
+
+    else if (cave->pause_menu != 0 && SK_timeGetTime () - armed_at > 5000)
+      cave->pause_menu = 0;
+
+    prev = held;
   }
 
   if (cave != nullptr && cave->mouse_bind)
@@ -2435,6 +2485,7 @@ LoadSettings (void)
   settings.ini.pod_next_key        = Key   (L"NextPodProgramKey",       settings.pod_next_key);
   settings.ini.pod_prev_key        = Key   (L"PreviousPodProgramKey",   settings.pod_prev_key);
   settings.ini.debug_menu_key      = Key   (L"DebugMenuKey",            settings.debug_menu_key);
+  settings.ini.pause_menu_key      = Key   (L"PauseMenuKey",            settings.pause_menu_key);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -3948,6 +3999,7 @@ SK_FAR_Input_Init (void)
   const bool found_camera  = FindSite (site_camera);
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_debug   = FindSite (site_debugmenu);
+  const bool found_pause   = FindSite (site_pausemenu);
   const bool found_loading = FindSite (site_loadtype) && FindSite (site_loadwait) &&
                              FindSite (site_uitime)   && FindSite (site_loadflag);
 
@@ -4179,8 +4231,8 @@ SK_FAR_Input_Init (void)
         }
       }
 
-      // The debug menu key is read in the input update hook (also made when mouse buttons are not)
-      if (found_debug && found_keyupd)
+      // The debug and pause menu keys are read in the input update hook (also made when mouse buttons are not)
+      if ((found_debug || found_pause) && found_keyupd)
       {
         bool hooked = InputUpdate_Original != nullptr;
 
@@ -4196,11 +4248,18 @@ SK_FAR_Input_Init (void)
             MH_QueueEnableHook (site_keyupd.addr);
         }
 
-        if (hooked)
+        if (hooked && found_debug)
         {
           auto* stub = BuildDebugMenuStub (e, site_debugmenu.addr);
           WriteJump (site_debugmenu.addr, stub, 12);
           has_debugmenu = true;
+        }
+
+        if (hooked && found_pause)
+        {
+          auto* stub = BuildPauseMenuStub (e, site_pausemenu.addr);
+          WriteJump (site_pausemenu.addr, stub, 5);
+          has_pausemenu = true;
         }
       }
 
@@ -4443,6 +4502,7 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::TextUnformatted ("Next Pod Program");
     ImGui::TextUnformatted ("Previous Pod Program");
     ImGui::TextUnformatted ("Open Debug Menu");
+    ImGui::TextUnformatted ("Force Pause Menu");
     ImGui::EndGroup   ();
     ImGui::SameLine   (0.0f, 30.0f);
     ImGui::BeginGroup ();
@@ -4464,6 +4524,9 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::BeginDisabled (! has_debugmenu);
     changed |= Keybinding (&settings.debug_menu_key, settings.ini.debug_menu_key);
     ImGui::EndDisabled   ();
+    ImGui::BeginDisabled (! has_pausemenu);
+    changed |= Keybinding (&settings.pause_menu_key, settings.ini.pause_menu_key);
+    ImGui::EndDisabled   ();
     ImGui::EndGroup   ();
 
     if (ImGui::IsItemHovered ())
@@ -4471,7 +4534,11 @@ SK_FAR_Input_ControlPanel (void)
                           "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
                           "the game's Alt + Right / Left (whose Alt cannot be rebound).\n\n"
                           "Open Debug Menu opens the game's built-in debug menu (normally Right Trigger + Back on "
-                          "a gamepad); it is used with the keyboard as usual once open.%s",
+                          "a gamepad); it is used with the keyboard as usual once open.\n\n"
+                          "Force Pause Menu: press it, then pause within 5 seconds, to get the full Pause Menu "
+                          "(map, items, save / load) where the game would only show the Pause Screen, such as "
+                          "mid-jump or in a conversation that does not end. Saving during an event may not "
+                          "restore it properly; loading a save is the safe use.%s",
                           has_debugflags ? "\n\nIts FLAG TOOLS also list 15 debug flags the game still uses but "
                                            "does not show: debug cameras, invincibility, unlimited slow motion "
                                            "and gauge, hacking auto fire, hiding the UI, and stopping models, "
