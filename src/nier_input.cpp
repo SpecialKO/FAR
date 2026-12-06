@@ -908,14 +908,21 @@ BuildMouseStub (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// Menu key repeat (keyboard or gamepad): the counter goes up by the game's time step x 256
-//   (256 per frame at 60 FPS) and is compared to the delay and interval x 256, or runs the
-//     game's own code (+1, unscaled) when off.  rax, rcx and xmm0 are free at both sites
-//       (the frame time getter is a leaf using them); the gamepad's held mask (edx) is kept.
-static float repeat_consts [4] = { 0.1f, 4.0f, 256.0f, 0.0f }; // step min, step max, scale
+// The UI frame time (seconds), found through site_uitime: unlike the world time step, it keeps
+//   running while a menu is open
+uint8_t* ui_frame_time = nullptr;
+
+// Menu key repeat (keyboard or gamepad): the counter goes up by the time step x 256 (256 per
+//   frame at 60 FPS) and is compared to the delay and interval x 256, or runs the game's own
+//     code (+1, unscaled) when off.  rax, rcx and xmm0 are free at both sites (the frame time
+//       getter is a leaf using them); the gamepad's held mask (edx) is kept.
+//  * The step is the UI frame time (seconds) x 60 when found: the world time step stays
+//      frozen while a menu is open (e.g. 0.336), so held keys repeated after 39, then every
+//        9 frames at any frame rate.  The world step is only the fallback.
+static float repeat_consts [4] = { 0.1f, 4.0f, 256.0f, 60.0f }; // step min, step max, scale, s -> step
 
 uint8_t*
-BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad)
+BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad, uint8_t* ui_time)
 {
   uint8_t* timer  = DecodeRipTarget (site_frametime.addr,     3, 7);
   uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
@@ -951,8 +958,16 @@ BuildRepeatStub (emitter_s& e, uint8_t* site, bool gamepad)
   e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                    // mov eax,1
   e.cmp_byte0 (&cave->menu_repeat);
   auto have_inc = e.jcc8 (cc_e);
-  e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                  // lea rcx,[timer]
-  e.call  (getter);                                               // call frame time -> xmm0
+  if (ui_time != nullptr)
+  {
+    e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (ui_time);        // movss xmm0,[UI frame time]
+    e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [3]);    // mulss xmm0,[60]
+  }
+  else
+  {
+    e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (timer);                // lea rcx,[timer]
+    e.call  (getter);                                             // call frame time -> xmm0
+  }
   e.bytes ({ 0xF3, 0x0F, 0x5F, 0x05 }); e.rip (&consts [0]);      // maxss xmm0,[min]
   e.bytes ({ 0xF3, 0x0F, 0x5D, 0x05 }); e.rip (&consts [1]);      // minss xmm0,[max]
   e.bytes ({ 0xF3, 0x0F, 0x59, 0x05 }); e.rip (&consts [2]);      // mulss xmm0,[256]
@@ -2667,7 +2682,8 @@ struct alignas (16) rate_data_s
   volatile uint8_t enabled; // Set by nier.cpp (FAR.FrameRate/FixAnimations)
   uint8_t  pad [3];
   float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
-  uint8_t  pad2 [12];       // (64 bytes total: the stubs start at +64)
+  float    x60;             // UI frame time (seconds) -> step
+  uint8_t  pad2 [8];        // (64 bytes total: the stubs start at +64)
 };
 
 static_assert (sizeof (rate_data_s) == 64);
@@ -2698,7 +2714,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_routemove { "hap RouteMove (hacking moving walls)" },
              rate_facing    { "Shoot 'em up flyer facing sway (Em0030)" },
              rate_rumble    { "Controller rumble fades" },
-             rate_sleep     { "Script frame waits (sleep, WaitFunc)" };
+             rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
+             rate_menulist  { "Menu list scrolling" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -2779,6 +2796,65 @@ BuildRateStep (emitter_s& e, uint8_t* timer, uint8_t* getter)
   e.bytes ({ 0x59, 0x58, 0x9D, 0xC3 });                           // pop rcx | pop rax | popfq | ret
 
   return fn;
+}
+
+// Menu list widgets: progress += xmm6 (1.0) | jmp over the clamp, at 'site' (6 bytes).  The
+//   world time step is frozen in menus, so this adds the UI frame time x 60 instead.  xmm2 is
+//     kept in a slot of its own; flags are dead here (the next instruction is an add).
+uint8_t*
+BuildRateMenuListAdd (emitter_s& e, uint8_t* site)
+{
+  auto* keep = reinterpret_cast <float *> (e.p);
+  *keep = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+  uint8_t* back = site + 6 + static_cast <int8_t> (site [5]);     // the jmp's target
+
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_store, 2, keep);                                // movss [keep],xmm2
+  SseRip  (e, sse_movss, 2, ui_frame_time);                       // xmm2 = UI frame time
+  SseRip  (e, sse_mulss, 2, &rate->x60);
+  SseRip  (e, sse_maxss, 2, &rate->step_min);
+  SseRip  (e, sse_minss, 2, &rate->step_max);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xCA });                           // addss xmm1,xmm2
+  SseRip  (e, sse_movss, 2, keep);                                // movss xmm2,[keep]
+  e.jmp   (back);
+  e.bind8 (off);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xCE });                           // addss xmm1,xmm6 (original)
+  e.jmp   (back);
+
+  return stub;
+}
+
+// Menu list widgets' end test: movss xmm0,[length] | subss xmm0,xmm6 (12 bytes at 'site'),
+//   then comiss xmm0,[progress]: the step ends once progress passes length - 1.0, one frame
+//     early.  With the progress scaled, subtract the same UI step.  Flags are dead (comiss next).
+uint8_t*
+BuildRateMenuListEnd (emitter_s& e, uint8_t* site)
+{
+  auto* keep = reinterpret_cast <float *> (e.p);
+  *keep = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_movss, 0, ui_frame_time);                       // xmm0 = UI frame time
+  SseRip  (e, sse_mulss, 0, &rate->x60);
+  SseRip  (e, sse_maxss, 0, &rate->step_min);
+  SseRip  (e, sse_minss, 0, &rate->step_max);
+  SseRip  (e, sse_store, 0, keep);                                // [keep] = step
+  CopyCode (e, site, 8);                                          // movss xmm0,[length]
+  SseRip  (e, sse_subss, 0, keep);                                // xmm0 -= step
+  e.jmp   (site + 12);
+  e.bind8 (off);
+  CopyCode (e, site, 12);                                         // original
+  e.jmp   (site + 12);
+
+  return stub;
 }
 
 // <len bytes of the original> | xmm *= step
@@ -3419,6 +3495,7 @@ InstallRateFixes (void)
   rate->one      = 1.0f;
   rate->x256     = 256.0f;
   rate->x65536   = 65536.0f;
+  rate->x60      = 60.0f;
   rate->step_min = 0.01f;
   rate->step_max = 4.0f;
   rate->enabled  = rate_wanted ? 1 : 0;
@@ -3809,6 +3886,32 @@ InstallRateFixes (void)
     finish (rate_sleep, ok);
   }
 
+  // Menu list widgets (Items list and others): a scroll or highlight step runs while a
+  //   progress value goes up by 1.0 per frame to its length (5 for the list scroll).  At 60
+  //     FPS that is 83 ms, longer than the 50 ms key repeat, so held keys scrolled slower
+  //       than at 120 FPS.  movss xmm1,[progress] | movss xmm0,[length] | comiss | jae |
+  //         addss xmm1,xmm6 | jmp | movaps xmm1,xmm0 | add eax,-4 | movss [progress],xmm1
+  //  * The step ends once progress > length - 1.0 (two tests per widget update, 10 in all)
+  {
+    auto add = FindAll ("Menu list progress",
+      "F3 0F 10 ?? ?? ?? 00 00 F3 0F 10 ?? ?? ?? 00 00 0F 2F C8 73 06 F3 0F 58 CE EB 03 0F 28 C8 83 C0 FC F3 0F 11", 21, 5);
+
+    auto end = FindAll ("Menu list step end",
+      "F3 0F 10 ?? ?? ?? 00 00 F3 0F 5C C6 0F 2F ?? ?? ?? 00 00 77 ?? C7", 0, 10);
+
+    const bool ok = ui_frame_time != nullptr && all ({ &add, &end });
+
+    if (ok)
+    {
+      for (auto* p : add)
+        jumps.push_back ({ p, BuildRateMenuListAdd (e, p), 6 });
+      for (auto* p : end)
+        jumps.push_back ({ p, BuildRateMenuListEnd (e, p), 12 });
+    }
+
+    finish (rate_menulist, ok);
+  }
+
   SK_ReleaseAssert (e.p < mem + 8192);
 
   FlushInstructionCache (GetCurrentProcess (), mem, 8192);
@@ -3976,10 +4079,15 @@ SK_FAR_Input_Init (void)
         has_camera = true;
       }
 
+      // Before the loading screen stub replaces site_uitime's instruction
+      if (site_uitime.addr != nullptr || FindSite (site_uitime))
+        ui_frame_time = DecodeRipTarget (site_uitime.addr, 4, 8);
+
       if (found_repeat && site_frametime.addr != nullptr)
       {
-        auto* kb  = BuildRepeatStub (e, site_kbrepeat.addr,  false);
-        auto* pad = BuildRepeatStub (e, site_padrepeat.addr, true);
+        // Menus freeze the world time step: prefer the UI frame time
+        auto* kb  = BuildRepeatStub (e, site_kbrepeat.addr,  false, ui_frame_time);
+        auto* pad = BuildRepeatStub (e, site_padrepeat.addr, true,  ui_frame_time);
 
         WriteJump (site_kbrepeat.addr,  kb,  0x2C);
         WriteJump (site_padrepeat.addr, pad, 0x29);
@@ -4257,7 +4365,7 @@ SK_FAR_Input_RateFixesSummary (void)
   for ( auto* group : { &rate_hacking,   &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep } )
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_menulist } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
