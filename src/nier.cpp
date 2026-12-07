@@ -122,8 +122,10 @@ struct far_game_state_s
   bool   capped       = true;  // Actual state of limiter
   bool   enforce_cap  = true;  // User's current preference
   bool   patchable    = false; // True only if the memory addresses can be validated
-  bool   bSteam       = false;
-  bool   bSteam2021   = false;
+  bool   bSteam       = false; // Original 2017 Steam release
+  bool   bSteam2021   = false; // 2021+ code: the 2021 and 2026 Steam releases, and the current
+                               //   Microsoft Store (GDK) release
+  bool   bMicrosoftStore = false; // Sold through the Microsoft Store, whatever the code
   bool   bLegacy2021  = false; // The build that the hard-coded addresses are for
 
   bool isInMenu   (void) { return ( pMenu      != nullptr && (*pMenu      & 0x1) != 0 ); }
@@ -261,10 +263,14 @@ struct far_game_state_s
 
   bool isSteam     (void) const { return bSteam;     }
   bool isSteam2021 (void) const { return bSteam2021; }
+
+  // The first (2021) Microsoft Store release (its code, not the store: see SK_FAR_InitPlugin)
   bool isMicrosoft (void) const { return
    ! ( isSteam     ()
     || isSteam2021 () );
   }
+
+  bool isMicrosoftStore (void) const { return bMicrosoftStore; }
 
   struct {
     struct {
@@ -4492,13 +4498,34 @@ SK_FAR_InitPlugin (void)
     SK_FAR_CodeScan { }.find ({ 0x73, 0x1C, 0xC7, 0x05 }, 4);
   pmax_tstep = pmin_tstep + 0x2c;
 
-  if (pmin_tstep != nullptr)
-                                            game_state.initForSteam     ();
-  else if (SK_Steam_GetAppID_NoAPI () == 0) game_state.initForMicrosoft ();
-  else                                      game_state.initForSteam2021 ();
+  // The release is told apart by its code, not by the store: the Microsoft Store has sold
+  //   more than one build. The first Microsoft Store release (2021) has its own hard-coded
+  //     addresses, but the current one (a GDK build) has the same code as the 2021 and later
+  //       Steam releases.
+  //
+  //  test ecx,ecx | jle +6 | call [Sleep] in the framerate limiter of the 2021+ code
+  const bool microsoft_store =
+    (SK_Steam_GetAppID_NoAPI () == 0);
 
-  dll_log->Log ( L"[ FARState ]  Release identified in %.1f ms",
-                   SK_FAR_MillisecondsSince (start) );
+  if (pmin_tstep != nullptr)
+    game_state.initForSteam ();
+
+  else if ( microsoft_store &&
+            SK_FAR_CodeScan { }.find ({ 0x85, 0xC9, 0x7E, 0x06, 0xFF, 0x15 }, 1, true) == nullptr )
+    game_state.initForMicrosoft ();
+
+  else
+    game_state.initForSteam2021 ();
+
+  game_state.bMicrosoftStore = microsoft_store;
+
+  dll_log->Log ( L"[ FARState ]  Release identified in %.1f ms: %s%s",
+                   SK_FAR_MillisecondsSince (start),
+                     game_state.isSteam       () ? L"original 2017 Steam release" :
+                     game_state.isSteam2021   () ? L"2021+ code"                  :
+                                                   L"first Microsoft Store release",
+                     game_state.isMicrosoftStore () && game_state.isSteam2021 () ?
+                                                   L" (Microsoft Store)"          : L"" );
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
 
@@ -5970,7 +5997,7 @@ SK_FAR_PlugInCfg (void)
            wszReShadePath [MAX_PATH + 2] = { };
       if (*wszReShadePath == L'\0')
       {
-        if (game_state.isSteam () || game_state.isSteam2021 ())
+        if (! game_state.isMicrosoftStore ())
              SK_PathCombineW (wszReShadePath, SK_GetHostPath   (), L"ReShade64.dll");
         else SK_PathCombineW (wszReShadePath, SK_GetConfigPath (), L"ReShade64.dll");
         // The Microsoft Store version runs from a read-only directory.

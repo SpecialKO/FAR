@@ -181,7 +181,9 @@ struct patch_site_s
   uint8_t*    addr     = nullptr;
 };
 
-patch_site_s site_dodge   { "Dodge (double-tap)",        "41 83 7A 14 01 7F 25 41 83 7A 30 01 7F 1E 41 83 7A 4C 01 7F 17 41 83 7A 68 01 7F 10 41 83 BA 84 00 00 00 01 7F 06 8B CD 8B C5 EB 10", 0 };
+// Five cmp [r10+n],1 | jg dodge, then the "no dodge" path. The jumps' lengths differ between
+//   builds (NieRAutomataCompat.exe keeps 0 in r14d instead of ebp), see BuildDodgeStub.
+patch_site_s site_dodge   { "Dodge (double-tap)",        "41 83 7A 14 01 7F ?? 41 83 7A 30 01 7F ?? 41 83 7A 4C 01 7F ?? 41 83 7A 68 01 7F ?? 41 83 BA 84 00 00 00 01 7F", 0 };
 // Self-Destruct (L3 + R3 on gamepads) is already on the keyboard: the game calls it "B-Mode"
 //   in its key bindings (B by default, rebindable there).  Our own Self-Destruct key is not
 //   needed, so its code is kept but compiled out (#if 0) here and below.
@@ -791,14 +793,32 @@ CanReadKeys (void)
 // Stub builders
 //////////////////////////////////////////////////////////////////////////////
 
+// The five jg of the tap-count check all go to the "dodge" path, which is past the last one
+bool
+DodgeJumpsAgree (const uint8_t* site)
+{
+  static constexpr size_t jg [] = { 5, 12, 19, 26, 36 }; // offsets of the five jg rel8
+
+  const uint8_t* dodge = site + jg [0] + 2 + static_cast <int8_t> (site [jg [0] + 1]);
+
+  for (size_t at : jg)
+  {
+    if (site [at] != 0x7F || site + at + 2 + static_cast <int8_t> (site [at + 1]) != dodge)
+      return false;
+  }
+
+  return dodge > site + 0x26;
+}
+
 // Dodge: replaces the 5x tap-count check with
 //   (dodge key held) || (! no_double_tap && original tap-count check)
 uint8_t*
 BuildDodgeStub (emitter_s& e, uint8_t* site)
 {
   uint8_t* stub    = e.p;
-  uint8_t* dodge   = site + 0x2C; // existing "dodge" path
-  uint8_t* nododge = site + 0x26; // existing "no dodge" path
+  uint8_t* dodge   = site + 7 + static_cast <int8_t> (site [6]); // existing "dodge" path (the jg's target:
+                                                                  //   +2Ch, +2Eh in NieRAutomataCompat.exe)
+  uint8_t* nododge = site + 0x26;                                 // existing "no dodge" path
 
   e.cmp_byte0 (&cave->dodge_held);    e.jcc (cc_ne, dodge);
   e.cmp_byte0 (&cave->no_double_tap); e.jcc (cc_ne, nododge);
@@ -3113,19 +3133,26 @@ BuildRateGateTest (emitter_s& e, uint8_t* site)
 }
 
 // call rand (then eax % 200 == 0 rolls): with chance 1 - step returns 1 instead (no roll)
+//
+//  Steam links rand into the executable (call rel32, 5 bytes), the Microsoft Store release
+//    imports it from the C runtime (call [rip+slot], 6 bytes): the stub calls it the same way.
 uint8_t*
 BuildRateGateCall (emitter_s& e, uint8_t* site)
 {
-  uint8_t* rand_fn = DecodeRipTarget (site, 1, 5);
-  uint8_t* stub    = e.p;
+  const bool     imported = (site [0] == 0xFF && site [1] == 0x15);
+  const size_t   len      = imported ? 6 : 5;
+  uint8_t*       rand_fn  = imported ? DecodeRipTarget (site, 2, 6)  // IAT slot
+                                     : DecodeRipTarget (site, 1, 5); // rand
+  uint8_t*       stub     = e.p;
 
   EmitRateGate (e);
   auto fail = e.jcc8 (cc_ae);
-  e.call  (rand_fn);
-  e.jmp   (site + 5);
+  if (imported) { e.bytes ({ 0xFF, 0x15 }); e.rip (rand_fn); }      // call [slot]
+  else            e.call  (rand_fn);
+  e.jmp   (site + len);
   e.bind8 (fail);
   e.bytes ({ 0xB8, 0x01, 0x00, 0x00, 0x00 });                     // mov eax,1
-  e.jmp   (site + 5);
+  e.jmp   (site + len);
 
   return stub;
 }
@@ -4183,7 +4210,10 @@ InstallRateFixes (void)
     auto turn    = FindAll ("Et0005 turn accel",   "F3 0F 10 8F 60 08 00 00 F3 0F 58 8F 6C 08 00 00 0F 28 C1", 8);
     auto drift   = FindAll ("Et0005 center drift", "48 8D 97 50 08 00 00 48 8D 8F 50 08 00 00 E8 ?? ?? ?? ?? F3 0F 10 8F 40 08 00 00", 14);
     auto roll1   = FindAll ("Et0005 roll (trunc)", "F3 0F 5C C1 F3 0F 2C C0 85 C0 75 27 83 BF 90 05 00 00 03", 4);
+    // call rand (Steam), or call [rand] imported from the C runtime (Microsoft Store)
     auto roll2   = FindAll ("Et0005 roll (rand)",  "E9 08 01 00 00 E8 ?? ?? ?? ?? 44 8B C0 B8 1F 85 EB 51", 5);
+    if (roll2.empty ())
+         roll2   = FindAll ("Et0005 roll (rand, imported)", "E9 09 01 00 00 FF 15 ?? ?? ?? ?? 44 8B C0 B8 1F 85 EB 51", 5);
     auto heading = FindAll ("Et0005 heading",      "F3 0F 58 87 64 08 00 00 E8", 0);
     auto orbit   = FindAll ("Et0005 orbit angle",  "F3 0F 10 97 60 08 00 00 48 8D 97 90 08 00 00", 0);
 
@@ -4198,7 +4228,8 @@ InstallRateFixes (void)
       jumps.push_back ({ turn    [0], BuildRateAddScaledMem (e, turn    [0]),       8 });
       jumps.push_back ({ drift   [0], BuildRateVecAdd       (e, drift   [0]),       5 });
       jumps.push_back ({ roll1   [0], BuildRateGateTest     (e, roll1   [0]),       6 });
-      jumps.push_back ({ roll2   [0], BuildRateGateCall     (e, roll2   [0]),       5 });
+      jumps.push_back ({ roll2   [0], BuildRateGateCall     (e, roll2   [0]),
+                                      roll2 [0][0] == 0xFF ? 6u : 5u });
       jumps.push_back ({ heading [0], BuildRateScaleThenAdd (e, heading [0], 8, 0), 8 });
       jumps.push_back ({ orbit   [0], BuildRateLoadScale    (e, orbit   [0], 8, 2), 8 });
     }
@@ -4241,7 +4272,8 @@ InstallRateFixes (void)
     auto easeA = FindAll ("Route speed ease (B, C)", "F3 0F 5C C1 F3 41 0F 59 C2 F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C1 F3 0F 11 87 C0 75 02 00", 9, 2);
     auto easeB = FindAll ("Route speed ease (A)",    "49 8D 4F 48 F3 41 0F 59 CE F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8", 9);
     auto step1 = FindAll ("Route step (B, C)",       "F3 0F 11 87 C0 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00", 13, 2);
-    auto step2 = FindAll ("Route step (A, trial)",   "48 8D 4D 00 E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00 48 8D 55 00 F3 0F 10 B7", 9);
+    auto step2 = FindAll ("Route step (A, trial)",   "48 8D 4D ?? E8 ?? ?? ?? ?? F3 0F 10 97 C0 75 02 00 48 8D 55 ?? F3 0F 10 B7", 9);
+                                               // (lea's stack offsets differ in NieRAutomataCompat.exe)
     auto step3 = FindAll ("Route step (A)",          "F3 0F 11 B7 C8 75 02 00 F3 0F 10 97 C0 75 02 00", 8);
 
     const bool ok = all ({ &easeA, &easeB, &step1, &step2, &step3 });
@@ -4708,7 +4740,7 @@ InstallPatches (void)
 {
   const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
 
-  const bool found_dodge   = FindSite (site_dodge);
+  const bool found_dodge   = FindSite (site_dodge) && DodgeJumpsAgree (site_dodge.addr);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   const bool found_suicide = FindSite (site_suicide);
 #endif
