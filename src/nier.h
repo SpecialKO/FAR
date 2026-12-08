@@ -327,6 +327,8 @@ void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
+void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
+float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (nier.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes for animations that count frames

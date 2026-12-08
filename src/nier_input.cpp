@@ -33,6 +33,7 @@
 //  * Optionally no Pod fire from Left + Right mouse button
 //  * Optionally no Reset Camera or auto-run from the middle mouse button
 //  * The mouse cursor appears in the middle of the window when menus show it
+//  * A software mouse cursor: the game's own dart, drawn by Special K's overlay
 //  * Optionally a custom mouse cursor (.cur / .ani) in place of the Windows arrow
 //  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
 //      artifacts on fast flicks) with a sensitivity slider
@@ -261,6 +262,9 @@ patch_site_s site_podaim   { "Pod aim (2D views)",        "48 8B CE E8 ?? ?? ?? 
 //       (+1Ch) | ...; camera plane: ... | call length (+78h) | ... | call screen angle (+B6h)
 patch_site_s site_podshot  { "Pod shot direction (2D views)", "48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 2F C6 0F 86 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 C8 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 87 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 85 ?? ?? ?? ?? E9 ?? ?? ?? ?? 41 0F 28 D9 F3 44 0F 11 4C 24 20 0F 57 D2 48 8D 4C 24 70 0F 57 C9 E8 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 2F C6 76 ?? 48 8D 55 C0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 57 DB F3 44 0F 11 4C 24 20 41 0F 28 D1 89 75 C4 0F 57 C9 48 8D 4D 90 E8 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 D8", 0 };
 patch_site_s site_hacklock { "Mouse lock decision",     "8B CB E8 ?? ?? ?? ?? 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8D 54 24 20 48 8B C8 FF 15", 0 };
+// The game's cursor visibility, kept next to its only ShowCursor call (not patched, read only):
+//   mov r14d,[shown] | cmp ebx,r14d | je | mov ecx,ebx | call [ShowCursor] | mov [shown],ebx
+patch_site_s site_cursorshow { "Cursor visibility",       "44 8B 35 ?? ?? ?? ?? 41 3B DE 74 ?? 8B CB FF 15 ?? ?? ?? ?? 89 1D", 0 };
 patch_site_s site_camerap  { "Current camera",            "48 8B 05 ?? ?? ?? ?? 48 8B D9 BA 50 00 00 00 0F 10 00 0F 11 01 0F 10 48 10", 0 };
 // Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
 //   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
@@ -378,6 +382,10 @@ struct settings_s
   bool  no_mmb_autorun      = true;
   bool  center_cursor       = true;
   bool  fix_lock_cursor     = true;
+  bool  soft_cursor         = true;  // Draw the game's own dart as the cursor (Special K's overlay)
+  float soft_cursor_size    = 1.0f;
+  bool  soft_cursor_match   = true;   // HDR: the game's own white (when it outputs HDR10)
+  float soft_cursor_nits    = 300.0f; // Its white in HDR, in nits (about the Windows cursor's SDR white)
   bool  custom_cursor      = false;
   std::wstring
         cursor_file;        // .cur or .ani; relative to the game's Special K profile
@@ -410,6 +418,10 @@ struct settings_s
     sk::ParameterBool*    no_mmb_autorun      = nullptr;
     sk::ParameterBool*    center_cursor       = nullptr;
     sk::ParameterBool*    fix_lock_cursor     = nullptr;
+    sk::ParameterBool*    soft_cursor         = nullptr;
+    sk::ParameterFloat*   soft_cursor_size    = nullptr;
+    sk::ParameterFloat*   soft_cursor_nits    = nullptr;
+    sk::ParameterBool*    soft_cursor_match   = nullptr;
     sk::ParameterBool*    custom_cursor       = nullptr;
     sk::ParameterStringW* cursor_file         = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
@@ -2095,11 +2107,510 @@ BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
   return stub;
 }
 
+// Software mouse cursor: the dart from the game's own UI atlas, drawn by Special K's overlay at
+//   the cursor while the game shows the cursor (its ShowCursor state, site_cursorshow), and the
+//     window's class cursor is a blank one meanwhile (UpdateCustomCursor).  The art is read from
+//       the player's own game files (data\data009.cpk, ui\ui_core.dtt, core.wtp: the third
+//         texture, 2048x2048 BC3) and only the dart's blocks are kept; without them a plain
+//           dart shape is drawn instead.
+namespace soft_cursor
+{
+  const volatile uint32_t* game_shown = nullptr; // 1 while the game shows the cursor
+
+  // The dart: 18 x 9 BC3 blocks from block 257,412 (pixels 1028,1648 - 1100,1684), pointing
+  //   right; its tip at 66.5,17.5 and its tail at 1,17.5 in that crop
+  constexpr UINT  atlas_size = 2048;
+  constexpr UINT  block_x    = 257,   block_y  = 412;
+  constexpr UINT  blocks_w   = 18,    blocks_h = 9;
+  constexpr float tip_x      = 66.5f, tip_y    = 17.5f;
+  constexpr float length     = 65.5f;  // Tail to tip
+
+  std::vector <uint8_t>                blocks;               // Loader thread, then read only
+  volatile LONG                        load_state = 0;       // 0 idle, 1 loading, 2 ready, 3 failed
+  SK_ComPtr <ID3D11ShaderResourceView> srv;
+  SK_ComPtr <ID3D11Device>             srv_device;
+  bool                                 tex_failed = false;
+  HCURSOR                              blank      = nullptr; // Class cursor while drawn
+
+  // CRI @UTF table (big-endian), as in CPK headers and file lists
+  struct utf_table_s
+  {
+    std::vector <uint8_t> d;
+    uint16_t rows_off = 0, ncol = 0, rowlen = 0;
+    uint32_t str_off  = 0, data_off = 0, nrows = 0;
+
+    struct column_s {
+      std::string name;
+      uint8_t     storage = 0, type = 0;
+      size_t      pos     = 0;   // Constant: its value; per row: offset in the row
+    };
+    std::vector <column_s> cols;
+
+    static uint32_t be32 (const uint8_t* p) { return (uint32_t)p [0] << 24 | (uint32_t)p [1] << 16 | (uint32_t)p [2] << 8 | p [3]; }
+    static uint16_t be16 (const uint8_t* p) { return (uint16_t)(p [0] << 8 | p [1]); }
+
+    static size_t type_size (uint8_t type)
+    {
+      switch (type)
+      {
+        case 0: case 1:           return 1;
+        case 2: case 3:           return 2;
+        case 4: case 5: case 8:   return 4;
+        case 6: case 7: case 0xB: return 8;
+        case 0xA:                 return 4;
+        default:                  return 0;
+      }
+    }
+
+    std::string string_at (uint32_t off) const
+    {
+      std::string s;
+      for (size_t i = (size_t)str_off + off; i < d.size () && d [i] != 0; ++i)
+        s += (char)d [i];
+      return s;
+    }
+
+    bool parse (const uint8_t* p, size_t n)
+    {
+      if (n < 32)
+        return false;
+
+      std::vector <uint8_t> t (p, p + n);
+
+      // Encrypted tables: the CRI XOR stream
+      if (memcmp (t.data (), "@UTF", 4) != 0)
+      {
+        uint32_t m = 0x655F;
+        for (auto& b : t) { b ^= (uint8_t)m; m = m * 0x4115; }
+      }
+
+      if (memcmp (t.data (), "@UTF", 4) != 0)
+        return false;
+
+      const uint32_t size = be32 (&t [4]);
+      if (size < 24 || (size_t)size + 8 > t.size ())
+        return false;
+
+      d.assign (t.begin () + 8, t.begin () + 8 + size);
+
+      rows_off = be16 (&d [2]);  str_off = be32 (&d [4]);  data_off = be32 (&d [8]);
+      ncol     = be16 (&d [16]); rowlen  = be16 (&d [18]); nrows    = be32 (&d [20]);
+
+      size_t at = 24, row_pos = 0;
+      for (uint16_t c = 0; c < ncol; ++c)
+      {
+        if (at + 5 > d.size ())
+          return false;
+
+        column_s col;
+        col.storage = d [at] & 0xF0;
+        col.type    = d [at] & 0x0F;
+        col.name    = string_at (be32 (&d [at + 1]));
+        at += 5;
+
+        const size_t sz = type_size (col.type);
+        if (sz == 0)
+          return false;
+
+        if (col.storage == 0x30)      { col.pos = at;      at      += sz; }
+        else if (col.storage == 0x50) { col.pos = row_pos; row_pos += sz; }
+
+        cols.push_back (col);
+      }
+
+      return (size_t)rows_off + (size_t)nrows * rowlen <= d.size () && str_off < d.size ();
+    }
+
+    const uint8_t* value (uint32_t row, const char* name, uint8_t* type) const
+    {
+      for (const auto& col : cols)
+      {
+        if (col.name != name)
+          continue;
+
+        size_t at;
+        if      (col.storage == 0x30) at = col.pos;
+        else if (col.storage == 0x50) at = rows_off + (size_t)row * rowlen + col.pos;
+        else                          return nullptr;
+
+        if (at + type_size (col.type) > d.size ())
+          return nullptr;
+
+        *type = col.type;
+        return &d [at];
+      }
+      return nullptr;
+    }
+
+    bool integer (uint32_t row, const char* name, uint64_t& v) const
+    {
+      uint8_t type = 0;
+      const uint8_t* p = value (row, name, &type);
+      if (p == nullptr || type > 7)
+        return false;
+
+      v = 0;
+      for (size_t i = 0; i < type_size (type); ++i)
+        v = (v << 8) | p [i];
+      return true;
+    }
+
+    bool string (uint32_t row, const char* name, std::string& s) const
+    {
+      uint8_t type = 0;
+      const uint8_t* p = value (row, name, &type);
+      if (p == nullptr || type != 0xA)
+        return false;
+
+      s = string_at (be32 (p));
+      return true;
+    }
+  };
+
+  bool
+  ReadAt (HANDLE file, uint64_t offset, void* out, DWORD size)
+  {
+    LARGE_INTEGER li; li.QuadPart = (LONGLONG)offset;
+    DWORD read = 0;
+    return SetFilePointerEx (file, li, nullptr, FILE_BEGIN) &&
+           ReadFile         (file, out, size, &read, nullptr) && read == size;
+  }
+
+  bool
+  LoadDart (std::vector <uint8_t>& out)
+  {
+    const std::wstring path =
+      std::wstring (SK_GetHostPath ()) + L"\\data\\data009.cpk";
+
+    HANDLE file =
+      CreateFileW (path.c_str (), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    if (file == INVALID_HANDLE_VALUE)
+    {
+      SK_LOGi0 (L"Software cursor: cannot open %ws (error %u)", path.c_str (), GetLastError ());
+      return false;
+    }
+
+    auto fail = [&](const wchar_t* why) {
+      SK_LOGi0 (L"Software cursor: %ws in %ws", why, path.c_str ());
+      CloseHandle (file);
+      return false;
+    };
+
+    // CPK header table
+    uint8_t head [0x800] = { };
+    if (! ReadAt (file, 0, head, sizeof (head)) || memcmp (head, "CPK ", 4) != 0)
+      return fail (L"no CPK header");
+
+    utf_table_s cpk;
+    uint64_t    toc_off = 0, toc_size = 0;
+    if (! cpk.parse (head + 0x10, sizeof (head) - 0x10) ||
+        ! cpk.integer (0, "TocOffset", toc_off) || ! cpk.integer (0, "TocSize", toc_size) ||
+        toc_size < 32 || toc_size > 64 * 1024 * 1024)
+      return fail (L"unexpected CPK header");
+
+    // File list
+    std::vector <uint8_t> toc ((size_t)toc_size);
+    if (! ReadAt (file, toc_off, toc.data (), (DWORD)toc.size ()) || memcmp (toc.data (), "TOC ", 4) != 0)
+      return fail (L"no file list");
+
+    utf_table_s list;
+    if (! list.parse (toc.data () + 0x10, toc.size () - 0x10))
+      return fail (L"unexpected file list");
+
+    uint64_t dtt_off = 0, dtt_size = 0;
+    bool     found   = false;
+    for (uint32_t row = 0; row < list.nrows && (! found); ++row)
+    {
+      std::string dir, name;
+      uint64_t    off = 0, size = 0, extract = 0;
+      if (list.string  (row, "DirName",     dir)     && dir  == "ui"          &&
+          list.string  (row, "FileName",    name)    && name == "ui_core.dtt" &&
+          list.integer (row, "FileOffset",  off)     &&
+          list.integer (row, "FileSize",    size)    &&
+          list.integer (row, "ExtractSize", extract))
+      {
+        if (size != extract)
+          return fail (L"ui_core.dtt is compressed");
+
+        dtt_off = toc_off + off;
+        dtt_size = size;
+        found   = true;
+      }
+    }
+    if (! found)
+      return fail (L"no ui\\ui_core.dtt");
+
+    // DAT archive: count, offsets table, extensions, names (length-prefixed), sizes
+    uint8_t dat [0x400] = { };
+    if (dtt_size < sizeof (dat) || ! ReadAt (file, dtt_off, dat, sizeof (dat)) || memcmp (dat, "DAT\0", 4) != 0)
+      return fail (L"ui_core.dtt is not a DAT archive");
+
+    auto le32 = [&](size_t at) -> uint32_t {
+      return at + 4 <= sizeof (dat) ? *reinterpret_cast <const uint32_t *> (&dat [at]) : 0;
+    };
+
+    const uint32_t count     = le32 (0x04), offsets = le32 (0x08), names = le32 (0x10), sizes = le32 (0x14);
+    const uint32_t name_len  = le32 (names);
+    uint64_t       wtp_off   = 0, wtp_size = 0;
+
+    for (uint32_t i = 0; i < count && i < 64 && name_len > 0 && name_len < 64; ++i)
+    {
+      const size_t at = (size_t)names + 4 + (size_t)i * name_len;
+      if (at + name_len > sizeof (dat))
+        break;
+
+      if (strncmp (reinterpret_cast <const char *> (&dat [at]), "core.wtp", name_len) == 0)
+      {
+        wtp_off  = dtt_off + le32 (offsets + i * 4);
+        wtp_size = le32 (sizes + i * 4);
+      }
+    }
+    if (wtp_size == 0)
+      return fail (L"no core.wtp");
+
+    // The textures, one after another: the atlas is the third
+    constexpr uint64_t span    = 8 * 1024 * 1024;
+    const     DWORD    to_read = (DWORD)std::min (wtp_size, span);
+
+    std::vector <uint8_t> wtp (to_read);
+    if (! ReadAt (file, wtp_off, wtp.data (), to_read))
+      return fail (L"cannot read core.wtp");
+
+    CloseHandle (file);
+    file = INVALID_HANDLE_VALUE;
+
+    size_t dds = 0, at = 0;
+    for (int n = 0; n < 3; ++n)
+    {
+      auto hit = std::search (wtp.begin () + at, wtp.end (), "DDS |", "DDS |" + 5);
+      if (hit == wtp.end ())
+      {
+        SK_LOGi0 (L"Software cursor: the atlas is missing in core.wtp");
+        return false;
+      }
+      dds = hit - wtp.begin ();
+      at  = dds + 4;
+    }
+
+    if (dds + 128 > wtp.size ())
+      return false;
+
+    const uint32_t height = *reinterpret_cast <const uint32_t *> (&wtp [dds + 12]);
+    const uint32_t width  = *reinterpret_cast <const uint32_t *> (&wtp [dds + 16]);
+
+    if (width != atlas_size || height != atlas_size || memcmp (&wtp [dds + 84], "DXT5", 4) != 0)
+    {
+      SK_LOGi0 (L"Software cursor: unexpected atlas (%ux%u)", width, height);
+      return false;
+    }
+
+    const size_t pitch = (atlas_size / 4) * 16;
+    const size_t data  = dds + 128;
+
+    if (data + (block_y + blocks_h) * pitch > wtp.size ())
+      return false;
+
+    out.resize (blocks_w * blocks_h * 16);
+
+    UINT opaque = 0;
+    for (UINT y = 0; y < blocks_h; ++y)
+    {
+      const uint8_t* row = &wtp [data + (block_y + y) * pitch + block_x * 16];
+      memcpy (&out [y * blocks_w * 16], row, blocks_w * 16);
+
+      for (UINT x = 0; x < blocks_w; ++x)
+        opaque += (row [x * 16] >= 0xC0); // BC3 alpha endpoint 0
+    }
+
+    // The dart covers about a third of the blocks; anything else is not it
+    if (opaque < 20)
+    {
+      SK_LOGi0 (L"Software cursor: the dart is not where it was expected (%u opaque blocks)", opaque);
+      out.clear ();
+      return false;
+    }
+
+    SK_LOGi0 (L"Software cursor: loaded the dart from %ws", path.c_str ());
+    return true;
+  }
+
+  void
+  StartLoading (void)
+  {
+    if (InterlockedCompareExchange (&load_state, 1, 0) != 0)
+      return;
+
+    SK_Thread_CreateEx ([](LPVOID) -> DWORD
+    {
+      const bool ok = LoadDart (blocks);
+
+      InterlockedExchange (&load_state, ok ? 2 : 3);
+
+      SK_Thread_CloseSelf ();
+
+      return 0;
+    }, L"[SK] NieR:Automata Cursor Art");
+  }
+
+  // The dart's texture, on the render thread (nullptr: draw the plain shape)
+  ID3D11ShaderResourceView*
+  Texture (void)
+  {
+    if (ReadAcquire (&load_state) != 2 || tex_failed)
+      return nullptr;
+
+    auto& rb = SK_GetCurrentRenderBackend ();
+    if (rb.api != SK_RenderAPI::D3D11)
+      return nullptr;
+
+    SK_ComQIPtr <ID3D11Device> dev (rb.device);
+    if (dev == nullptr)
+      return nullptr;
+
+    if (dev.p != srv_device.p)
+    {
+      srv        = nullptr;
+      srv_device = dev.p;
+
+      D3D11_TEXTURE2D_DESC desc = { };
+      desc.Width            = blocks_w * 4;
+      desc.Height           = blocks_h * 4;
+      desc.MipLevels        = 1;
+      desc.ArraySize        = 1;
+      desc.Format           = DXGI_FORMAT_BC3_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.Usage            = D3D11_USAGE_IMMUTABLE;
+      desc.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+
+      D3D11_SUBRESOURCE_DATA init = { blocks.data (), blocks_w * 16, 0 };
+
+      SK_ComPtr <ID3D11Texture2D> tex;
+      if (FAILED (dev->CreateTexture2D (&desc, &init, &tex.p)) ||
+          FAILED (dev->CreateShaderResourceView (tex, nullptr, &srv.p)))
+      {
+        SK_LOGi0 (L"Software cursor: could not create its texture");
+        tex_failed = true;
+        srv        = nullptr;
+      }
+    }
+
+    return srv.p;
+  }
+
+  bool
+  Available (void)
+  {
+    return game_shown != nullptr && has_mouse;
+  }
+}
+
+// Draws the software cursor (Special K's overlay, every frame, just before the frame is shown)
+void
+DrawSoftCursor (bool control_panel_open)
+{
+  using namespace soft_cursor;
+
+  if (control_panel_open || (! settings.soft_cursor) || (! Available ()) || *game_shown == 0)
+    return;
+
+  HWND hwnd =
+    game_window.child != 0 ? game_window.child : game_window.hWnd;
+
+  POINT pt = { };
+  if (! SK_GetCursorPos (&pt))
+    return;
+
+  // Not over the game (another window, its title bar or borders): Windows' own cursor shows
+  const HWND under = WindowFromPoint (pt);
+  if (under != hwnd && under != game_window.hWnd)
+    return;
+
+  POINT client = pt;
+  RECT  rect   = { };
+  ScreenToClient (hwnd, &client);
+  GetClientRect  (hwnd, &rect);
+  if (! PtInRect (&rect, client))
+    return;
+
+  StartLoading ();
+
+  SK_ImGui_Cursor.ScreenToLocal (&pt);
+
+  const float display_height =
+    std::max (ImGui::GetIO ().DisplaySize.y, 480.0f);
+
+  // About 30 pixels tail to tip at 1080p, like the Windows arrow; turned from pointing right
+  //   to up and to the left (-120 degrees)
+  const float scale =
+    std::clamp (settings.soft_cursor_size, 0.25f, 4.0f) * (30.0f / length) * (display_height / 1080.0f);
+
+  constexpr float angle = -2.0943951f;
+  const     float c     = cosf (angle) * scale,
+                  s     = sinf (angle) * scale;
+
+  const ImVec2 at ((float)pt.x, (float)pt.y);
+
+  auto place = [&](float u, float v, ImVec2 offset = ImVec2 (0.0f, 0.0f)) {
+    const float x = u - tip_x,
+                y = v - tip_y;
+    return ImVec2 (at.x + x * c - y * s + offset.x, at.y + x * s + y * c + offset.y);
+  };
+
+  ImDrawList* draw = ImGui::GetForegroundDrawList ();
+
+  // Its own HDR brightness (ignored in SDR), back to the overlay's after it
+  const float game_white = settings.soft_cursor_match ? SK_FAR_HDRGameWhiteNits () : 0.0f;
+  const float nits       = game_white > 0.0f ? game_white : std::clamp (settings.soft_cursor_nits, 80.0f, 10000.0f);
+
+  draw->AddCallback (SK_ImGui_HDRNitsCallback, SK_ImGui_HDRNitsData (nits));
+
+  const float outline = std::max (1.0f, display_height / 1080.0f);
+  const ImVec2 around [] = {
+    { -outline, 0.0f }, { outline, 0.0f }, { 0.0f, -outline }, { 0.0f, outline },
+    { -outline, -outline }, { outline, -outline }, { -outline, outline }, { outline, outline }
+  };
+
+  const float w = (float)(blocks_w * 4),
+              h = (float)(blocks_h * 4);
+
+  if (ID3D11ShaderResourceView* tex = Texture (); tex != nullptr)
+  {
+    // A dark outline, so it shows on bright scenes too
+    for (const auto& o : around)
+      draw->AddImageQuad ( (ImTextureID)tex,
+                             place (0.0f, 0.0f, o), place (w, 0.0f, o), place (w, h, o), place (0.0f, h, o),
+                               ImVec2 (0.0f, 0.0f), ImVec2 (1.0f, 0.0f), ImVec2 (1.0f, 1.0f), ImVec2 (0.0f, 1.0f),
+                                 IM_COL32 (0, 0, 0, 150) );
+
+    draw->AddImageQuad ( (ImTextureID)tex,
+                           place (0.0f, 0.0f), place (w, 0.0f), place (w, h), place (0.0f, h),
+                             ImVec2 (0.0f, 0.0f), ImVec2 (1.0f, 0.0f), ImVec2 (1.0f, 1.0f), ImVec2 (0.0f, 1.0f),
+                               IM_COL32_WHITE );
+  }
+
+  else
+  {
+    // The same shape, plain
+    const ImVec2 dart [] = {
+      place (tip_x - length, tip_y), place (20.0f, 3.0f), place (tip_x, tip_y), place (20.0f, 32.0f)
+    };
+
+    draw->AddConvexPolyFilled (dart, (int)std::size (dart), IM_COL32_WHITE);
+    draw->AddPolyline         (dart, (int)std::size (dart), IM_COL32 (0, 0, 0, 200), ImDrawFlags_Closed, outline);
+    draw->AddCircleFilled     (place (14.0f, tip_y), 3.0f * scale, IM_COL32 (40, 40, 40, 255));
+  }
+
+  draw->AddCallback (SK_ImGui_HDRNitsCallback, SK_ImGui_HDRNitsData (0.0f));
+}
+
 // Custom mouse cursor: replaces the game window's class cursor (the standard arrow), which
-//   Windows shows whenever the game shows the cursor.  Checked once per input update.
+//   Windows shows whenever the game shows the cursor.  Checked once per input update.  The
+//     software cursor uses the same: a blank class cursor while it is drawn.
 struct {
   HWND         hwnd           = nullptr; // Window the custom cursor is applied to
   HCURSOR      original       = nullptr; // Its class cursor before that
+  HCURSOR      applied        = nullptr; // The class cursor set now
   HCURSOR      loaded         = nullptr;
   std::wstring loaded_file;
   std::wstring failed_file;              // Not retried every frame
@@ -2135,10 +2646,12 @@ UpdateCustomCursor (void)
 
     if (HCURSOR loaded = LoadCursorFromFileW (path.c_str ()); loaded != nullptr)
     {
-      if (custom_cursor_state.hwnd != nullptr)
+      // The old one may be the class cursor: replace it first
+      if (custom_cursor_state.hwnd != nullptr && custom_cursor_state.applied == custom_cursor_state.loaded)
       {
         SetClassLongPtrW (custom_cursor_state.hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (loaded));
         SetCursor        (loaded);
+        custom_cursor_state.applied = loaded;
       }
 
       if (custom_cursor_state.loaded != nullptr)
@@ -2159,17 +2672,50 @@ UpdateCustomCursor (void)
     }
   }
 
+  // The software cursor (drawn while the game shows the cursor) hides the Windows one, except
+  //   while Special K's control panel is open (it uses the Windows cursor)
+  const bool soft =
+    settings.soft_cursor && soft_cursor::Available () && (! SK_ImGui_Visible);
+
+  if (soft && soft_cursor::blank == nullptr)
+  {
+    BYTE and_mask [32 * 32 / 8];
+    BYTE xor_mask [32 * 32 / 8] = { };
+    memset (and_mask, 0xFF, sizeof (and_mask));
+
+    soft_cursor::blank =
+      CreateCursor (GetModuleHandleW (nullptr), 0, 0, 32, 32, and_mask, xor_mask);
+
+    soft_cursor::StartLoading ();
+  }
+
+  HCURSOR target = nullptr;
+
+  if (soft)
+    target = soft_cursor::blank;
+  else if (want && custom_cursor_state.loaded != nullptr && settings.cursor_file == custom_cursor_state.loaded_file)
+    target = custom_cursor_state.loaded;
+
   const bool apply =
-    want && custom_cursor_state.loaded != nullptr && settings.cursor_file == custom_cursor_state.loaded_file && IsWindow (hwnd);
+    target != nullptr && IsWindow (hwnd);
 
   if (apply && custom_cursor_state.hwnd != hwnd)
   {
     // A new window: the previous one (if any) is gone or replaced
     custom_cursor_state.original =
-      reinterpret_cast <HCURSOR> (SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (custom_cursor_state.loaded)));
-    custom_cursor_state.hwnd = hwnd;
+      reinterpret_cast <HCURSOR> (SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (target)));
+    custom_cursor_state.hwnd    = hwnd;
+    custom_cursor_state.applied = target;
 
-    SetCursor (custom_cursor_state.loaded);
+    SetCursor (target);
+  }
+
+  else if (apply && custom_cursor_state.applied != target)
+  {
+    SetClassLongPtrW (hwnd, GCLP_HCURSOR, reinterpret_cast <LONG_PTR> (target));
+    custom_cursor_state.applied = target;
+
+    SetCursor (target);
   }
 
   else if ((! apply) && custom_cursor_state.hwnd != nullptr)
@@ -2182,6 +2728,7 @@ UpdateCustomCursor (void)
 
     custom_cursor_state.hwnd     = nullptr;
     custom_cursor_state.original = nullptr;
+    custom_cursor_state.applied  = nullptr;
   }
 }
 
@@ -3078,6 +3625,10 @@ LoadSettings (void)
   settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
   settings.ini.center_cursor       = Bool  (L"CenterMenuCursor",              L"Center the Cursor in Menus",        settings.center_cursor);
   settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
+  settings.ini.soft_cursor         = Bool  (L"SoftwareCursor",               L"Draw the Game's Dart as the Mouse Cursor", settings.soft_cursor);
+  settings.ini.soft_cursor_size    = Float (L"SoftwareCursorSize",           L"Software Mouse Cursor Size",        settings.soft_cursor_size);
+  settings.ini.soft_cursor_match   = Bool  (L"SoftwareCursorMatchGameHDR",   L"Software Mouse Cursor Matches the Game's HDR White", settings.soft_cursor_match);
+  settings.ini.soft_cursor_nits    = Float (L"SoftwareCursorHDRNits",        L"Software Mouse Cursor HDR Brightness (nits)", settings.soft_cursor_nits);
   settings.ini.custom_cursor       = Bool  (L"CustomCursor",                 L"Use a Custom Mouse Cursor",         settings.custom_cursor);
 
   settings.ini.cursor_file =
@@ -6031,6 +6582,16 @@ InstallPatches (void)
   const bool found_loading = FindSite (site_loadtype) && FindSite (site_loadwait) &&
                              FindSite (site_uitime)   && FindSite (site_loadflag);
 
+  // Software cursor: the game's cursor visibility (read only), and the art read ahead
+  if (FindSite (site_cursorshow))
+  {
+    soft_cursor::game_shown =
+      reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_cursorshow.addr, 3, 7));
+
+    if (settings.soft_cursor)
+      soft_cursor::StartLoading ();
+  }
+
   if (FindSite (site_toolmode))
   {
     tool_mode_flag =
@@ -6644,6 +7205,12 @@ SK_FAR_Input_RateFixesSummary (void)
   return summary;
 }
 
+void
+SK_FAR_Input_DrawCursor (bool control_panel_open)
+{
+  DrawSoftCursor (control_panel_open);
+}
+
 bool
 SK_FAR_Input_DebugMenuOpen (void)
 {
@@ -6986,20 +7553,85 @@ SK_FAR_Input_ControlPanel (void)
                           "The mouse aims once it moves, until the gamepad's stick is used." );
     Unavailable (has_podaim);
 
-    // Needs the per-frame input update hook (installed with the mouse button support)
-    ImGui::BeginDisabled (! has_mouse);
+    // Needs the per-frame input update hook (installed with the mouse button support) and the
+    //   game's cursor visibility
+    const bool has_softcursor = soft_cursor::Available ();
+
+    ImGui::BeginDisabled (! has_softcursor);
+    if (ImGui::Checkbox ("Draw the Game's Dart as the Mouse Cursor", &settings.soft_cursor))
+    {
+      changed = true;
+      settings.ini.soft_cursor->store (settings.soft_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
+                          "the game wherever the game shows the mouse cursor (menus, map, hacking, the Pod's "
+                          "aim...), in place of the Windows arrow.\n\n"
+                          "The art is read from the game's files (data\\data009.cpk); a plain dart is drawn "
+                          "if it cannot be.  The Windows cursor returns while Special K's control panel is open." );
+    Unavailable (has_softcursor);
+
+    if (settings.soft_cursor && has_softcursor)
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::SliderFloat ("Cursor Size", &settings.soft_cursor_size, 0.5f, 2.5f, "%.2fx"))
+      {
+        changed = true;
+        settings.ini.soft_cursor_size->store (settings.soft_cursor_size);
+      }
+
+      if (ImGui::Checkbox ("Match the Game's HDR Brightness", &settings.soft_cursor_match))
+      {
+        changed = true;
+        settings.ini.soft_cursor_match->store (settings.soft_cursor_match);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the game's white "
+                            "(200 nits, as its menus).  Otherwise the brightness below is used." );
+
+      const float game_white = SK_FAR_HDRGameWhiteNits ();
+
+      if (settings.soft_cursor_match && game_white > 0.0f)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextDisabled ("(%.0f nits)", game_white);
+      }
+
+      ImGui::BeginDisabled (settings.soft_cursor_match && game_white > 0.0f);
+      if (ImGui::SliderFloat ("Cursor Brightness (HDR)", &settings.soft_cursor_nits, 80.0f, 1500.0f, "%.0f nits"))
+      {
+        changed = true;
+        settings.ini.soft_cursor_nits->store (settings.soft_cursor_nits);
+      }
+      ImGui::EndDisabled ();
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "The dart's white while the game shows HDR (no effect in SDR).  The Windows "
+                            "cursor is drawn at the SDR content brightness set in Windows' HDR settings." );
+
+      if (ReadAcquire (&soft_cursor::load_state) == 3 || soft_cursor::tex_failed)
+        ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.4f, 1.0f), "The game's dart could not be loaded: drawing a plain one (see SpecialK.log)");
+
+      ImGui::TreePop ();
+    }
+
+    ImGui::BeginDisabled ((! has_mouse) || (settings.soft_cursor && has_softcursor));
     if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
     {
       changed = true;
       settings.ini.custom_cursor->store (settings.custom_cursor);
     }
     ImGui::EndDisabled ();
-    if (ImGui::IsItemHovered ())
+    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
       ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
-                          "shows the cursor.  Only this game's window is affected." );
+                          "shows the cursor.  Only this game's window is affected.\n\n"
+                          "Not used while the game's dart is drawn as the cursor." );
     Unavailable (has_mouse);
 
-    if (settings.custom_cursor && has_mouse)
+    if (settings.custom_cursor && has_mouse && (! (settings.soft_cursor && has_softcursor)))
     {
       ImGui::TreePush ("");
 

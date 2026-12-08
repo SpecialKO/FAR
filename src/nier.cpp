@@ -3929,6 +3929,17 @@ struct far_hdr_s {
   volatile ULONG64                encode_frame = 0; // When the game last wrote HDR10
 } static far_hdr;
 
+// The game's white (its 1.0, which its menus use) while it outputs HDR10, in nits; else 0.
+//   The game's encode puts it at 200 nits, and so does FAR's.
+float
+SK_FAR_HDRGameWhiteNits (void)
+{
+  const ULONG64 frame = ReadULong64Acquire (&far_hdr.encode_frame);
+
+  return (frame != 0 && frame + 2 >= SK_GetFramesDrawn ()) ? FAR_HDR_PAPER_WHITE
+                                                           : 0.0f;
+}
+
 static const char far_hdr_tonemap_hlsl [] = R"(
 cbuffer PSParamBuffer1 : register (b1) { float4 g_ExposureParam; float4 g_Brightness; float4 g_VignettoParam; }
 
@@ -4711,6 +4722,7 @@ SK_FAR_InitPlugin (void)
   plugin_mgr->first_frame_fns.emplace (SK_FAR_PresentFirstFrame);
   plugin_mgr->config_fns.emplace      (SK_FAR_PlugInCfg);
   plugin_mgr->draw_window_fns.emplace (SK_FAR_Actors_DrawWindows);
+  plugin_mgr->draw_window_fns.emplace (SK_FAR_Input_DrawCursor);
 
   SK_CreateFuncHook (       L"ID3D11Device::CreateBuffer",
                                D3D11Dev_CreateBuffer_Override,
