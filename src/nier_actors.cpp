@@ -1,0 +1,4438 @@
+// This is an open source non-commercial project. Dear PVS-Studio, please check it.
+// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
+//
+// Copyright 2026  Special K contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sub license, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
+// NieR: Automata actor tracker (debugging aid).
+//
+//  Every entity the game creates (player, partners, enemies, behaviors, map
+//    instances, ...) goes through one registration function, which puts
+//      { handle, info* } into a global table; the game resolves handles through
+//        it (handle = (generation << 16 | slot) << 8).  The tracker reads that
+//          table once per frame and keeps its own list:
+//
+//    * spawns and despawns, with the frame and time (an actor that lives for
+//        less than one frame is missed)
+//    * per actor: name, class (RTTI), object, vtable, position, yaw,
+//        speed (per frame, real time) and its peak, age
+//    * watch fields: offsets into the object of the actors matching a filter;
+//        integer fields log every change (states), all are shown and recorded
+//    * fast moves: speeds above a threshold are logged
+//    * recording: every frame, one CSV row per matching actor
+//
+//  Events go to logs\far_actors.log, recordings to logs\far_actor_track.csv.
+//
+//  Info layout (2026 Steam exe; the code using it is the same in all builds):
+//    +08 name (char [32], often empty)  +2C flags (& 3 = dead)  +30 handle
+//    +48 object  +60 object (preferred); the class name comes from its RTTI
+//  Object: +50 position (x y z), +94 yaw (radians)
+//
+
+#include <SpecialK/stdafx.h>
+
+#include <SpecialK/plugin/plugin_mgr.h>
+#include <SpecialK/plugin/nier.h>
+
+#include <imgui/imgui.h>
+
+#ifndef __SK_SUBSYSTEM__
+#define __SK_SUBSYSTEM__ L"NieR Actors"
+#endif
+
+#include <tlhelp32.h>
+#include <deque>
+#include <map>
+#include <unordered_map>
+
+namespace
+{
+
+// Handle lookup: cmp ecx,[capacity] ... add rcx,[table]
+constexpr const char* actor_table_pattern =
+  "8B 11 85 D2 74 ?? 8B C2 C1 F8 08 0F B7 C8 3B 0D ?? ?? ?? ?? 73 ?? 48 C1 E1 04 48 03 0D ?? ?? ?? ?? 8B 01 33 C2 A9 00 FF FF FF";
+
+// Actor registration (every spawn): rcx = info, rdx = creation parameters ([[rdx+10]] = name)
+constexpr const char* actor_register_pattern =
+  "48 89 54 24 10 53 55 56 57 41 54 41 55 41 56 41 57 48 83 EC 68 48 C7 44 24 40 FE FF FF FF 48 8B EA 48 8B F9 4C 8B 72 10 4D 8B 6E 10 45 8B 66 08";
+
+// The game's string hash: CRC32 (rcx = string, rdx = length), used for signal names
+constexpr const char* name_hash_pattern =
+  "40 57 48 8D 3D ?? ?? ?? ?? 4C 8B DA 4C 8B D1 B8 FF FF FF FF 48 83 FA 08 0F 82";
+
+constexpr int      source_depth  = 12;   // stack frames kept per spawn
+constexpr float    jump_distance = 25.0f; // units in one frame: a teleport (warp, respawn, wrap), not a move
+
+constexpr size_t   info_size     = 0x68;
+constexpr uint32_t max_slots     = 0x10000;
+
+enum class field_type_e { u8, i32, u32, f32, ptr };
+
+struct watch_field_s
+{
+  uint32_t     offset = 0;
+  field_type_e type   = field_type_e::i32;
+};
+
+struct actor_s
+{
+  uint32_t  handle     = 0;
+  uint32_t  slot       = 0;
+  uintptr_t info       = 0;
+  uintptr_t obj        = 0;
+  uintptr_t vtable     = 0;
+  uint32_t  flags      = 0;
+  char      name [32]  = { };
+  char      type [48]  = { };   // class (RTTI)
+
+  float     pos  [3]   = { };
+  float     yaw        = 0.0f;
+  float     speed      = 0.0f;
+  float     peak       = 0.0f;
+  double    peak_time  = 0.0;
+  double    last_fast  = -1.0;
+  bool      has_pos    = false;
+
+  double    spawn_time  = 0.0;
+  uint64_t  spawn_frame = 0;
+  bool      seen        = false;
+  bool      matches     = false;
+
+  std::vector <uint64_t> watch;      // raw bits of the watch fields
+  std::vector <double>   watch_since; // when each took its value (frame-rate comparison)
+  bool                   watch_ok = false;
+
+  std::string            source;      // the code that spawned it (top frame), if the hook saw it
+  std::string            stack;       // ... and the whole call stack, one frame per line
+};
+
+// What the registration hook saw, until the tracker finds the actor in the table
+struct spawn_source_s
+{
+  uintptr_t info    = 0;
+  uintptr_t vtable  = 0;              // the object's, right after registration
+  uint32_t  handle  = 0;
+  DWORD     thread  = 0;
+  uint64_t  frame   = 0;              // tracker frame when it registered
+  USHORT    depth   = 0;
+  void*     stack [source_depth] = { };
+  char      name  [32]           = { };
+};
+
+struct source_count_s
+{
+  std::string key;                    // class + top frame
+  std::string stack;
+  uint64_t    count     = 0;
+  double      last_time = 0.0;
+};
+
+namespace event_kind_e
+{
+  enum : int { spawn, despawn, state, fast, game, script, other, count };
+}
+
+struct event_s
+{
+  double      time  = 0.0;
+  uint64_t    frame = 0;
+  int         kind  = event_kind_e::other;
+  std::string text;
+  std::string context;               // game state at the time (pause, loading, slow motion...)
+};
+
+// Frame-rate comparison: what each class did during one capture
+struct state_stat_s
+{
+  uint64_t count = 0;                // completed stays in a state
+  double   time  = 0.0;
+};
+
+struct class_stat_s
+{
+  double   alive_time  = 0.0;        // actor-seconds
+  double   moving_time = 0.0;
+  double   distance    = 0.0;
+  float    peak        = 0.0f;
+  uint64_t jumps       = 0;          // teleports
+  uint64_t spawns      = 0;
+  uint64_t despawns    = 0;
+  double   lifetime    = 0.0;        // of the despawned ones
+
+  std::map <std::string, state_stat_s> states;   // "+670 = 5" -> stays
+};
+
+struct capture_s
+{
+  bool     active   = false;
+  bool     done     = false;
+  double   start    = 0.0;
+  double   time     = 0.0;
+  double   duration = 0.0;           // stops on its own after this long (0 = by hand)
+  uint64_t frames   = 0;
+  std::string cause;                 // what started it
+  std::string end;                   // what stopped it
+
+  int         stop_kind = -1;        // stops on its own when this happens (trigger_kind_e, -1 = no)
+  std::string stop_text;
+
+  std::map <std::string, class_stat_s> classes;
+};
+
+// Game state (pause, loading, flags, time step)
+struct game_state_s
+{
+  bool     have        = false;
+  uint32_t phase       = 0;
+  uint32_t step        = 0;
+  bool     loading     = false;
+  float    time_step   = 0.0f;       // 60 FPS frames
+  float    time_scale  = 1.0f;       // time step / real frame time
+  int      speed       = 0;          // 0 normal, 1 stopped, 2 slow, 3 fast
+  int      speed_new   = 0;
+  int      speed_hold  = 0;
+  uint32_t flags [0x38] = { };       // script flags (0x80 before group 0) .. end of the debug groups
+  uint32_t flag_changes [0x38] = { };
+  double   flag_muted  [0x38] = { };
+  bool     flags_ok    = false;
+  std::string context;
+};
+
+// Script engine view
+struct trigger_view_s
+{
+  SK_FAR_ScriptTrigger t;
+  double   started  = 0.0;           // handler started (0 = not running)
+  double   last_run = 0.0;           // last run's length
+  uint64_t runs     = 0;
+  uint64_t seen     = 0;             // tracker frame
+};
+
+struct signal_s
+{
+  uint64_t    frame  = 0;
+  uint64_t    value  = 0;            // entry +8
+  uint32_t    hash   = 0;            // CRC32 of the name
+  char        name [48] = { };
+};
+
+struct signal_count_s
+{
+  uint64_t count     = 0;
+  double   last_time = 0.0;
+  std::string last_target;
+};
+
+// Timeline: the matching actors of each recent frame that game time moved in
+struct history_actor_s
+{
+  uint32_t               handle = 0;
+  float                  pos [3] = { };
+  float                  yaw    = 0.0f;
+  float                  speed  = 0.0f;
+  std::vector <uint64_t> watch;
+};
+
+struct history_frame_s
+{
+  uint64_t                       frame = 0;
+  double                         time  = 0.0;
+  float                          step  = 0.0f;   // game time step (60 FPS frames)
+  std::vector <history_actor_s>  actors;
+};
+
+struct tracker_s
+{
+  std::mutex  lock;
+
+  std::deque <history_frame_s>               history;
+  size_t                                     history_max = 1800;   // frames
+  std::unordered_map <uint32_t, std::string> history_labels;       // handle -> "name <class>"
+
+  uint32_t*   capacity  = nullptr;   // &game's slot count
+  uintptr_t*  table     = nullptr;   // &game's table pointer
+  uintptr_t   exe_base  = 0;
+  bool        found     = false;
+
+  bool        enabled   = false;
+  bool        recording = false;
+  bool        only_matching = false;
+  float       fast_speed    = 0.0f;  // log moves faster than this (units / s), 0 = off
+  char        filter [128]  = { };   // substring of name / type, or vtable RVA (hex)
+  char        fields [256]  = "670:i32 674:i32 94:f32";
+
+  std::vector <watch_field_s>             watch_fields;
+  std::unordered_map <uint32_t, actor_s>  actors;   // by handle
+  std::deque <event_s>                    events;
+
+  uint64_t    frame     = 0;
+  double      time      = 0.0;
+  double      last_time = 0.0;
+
+  iSK_Logger* log       = nullptr;
+  FILE*       csv       = nullptr;
+
+  bool        hooked    = false;     // registration hook installed
+
+  std::unordered_map <std::string, source_count_s> source_counts;
+
+  capture_s   captures [2];          // frame-rate comparison A, B
+  int         capturing = -1;
+
+  // Starts a capture in game, on the frame something happens
+  struct capture_trigger_s
+  {
+    int         capture  = -1;       // -1 = not armed
+    int         kind     = 0;        // trigger_kind_e
+    std::string text;                // substring of the script / signal / actor name
+    double      duration = 0.0;
+
+    int         stop_kind = -1;      // ... and stops when this happens (-1 = no)
+    std::string stop_text;
+  } trigger;
+
+  game_state_s game;
+  bool         log_game = true;
+
+  std::unordered_map <uintptr_t, trigger_view_s>   scripts;   // by trigger
+  std::map           <std::string, signal_count_s> signal_counts;
+  std::deque         <signal_s>                    signal_log;
+  bool         log_scripts = true;
+  bool         log_signals = true;
+  bool         signal_hook = false;
+} tracker;
+
+namespace trigger_kind_e
+{
+  enum : int { now, script, signal, spawn, loaded, count };
+}
+
+const char* trigger_kind_names [trigger_kind_e::count] =
+  { "now", "script", "signal", "spawn", "loaded" };
+
+// Filled by the signal sink on the script thread
+struct signal_queue_s
+{
+  std::mutex              lock;
+  std::vector <signal_s>  queue;
+} signal_queue;
+
+// Filled by the registration hook on the game's threads
+struct sources_s
+{
+  std::mutex                                     lock;
+  std::unordered_map <uint32_t, spawn_source_s>  pending;   // by handle
+} sources;
+
+using ActorRegister_pfn = uintptr_t (__fastcall *)(uintptr_t info, uintptr_t params);
+      ActorRegister_pfn ActorRegister_Original = nullptr;
+
+// Debug pause / frame step. Game time is held through the game's time scale (nier.cpp calls
+//   SK_FAR_Debug_TimeScale once per frame); scripts are held by skipping their per-frame tick.
+//   Code that moves things by a fixed amount per frame keeps running while paused.
+struct time_control_s
+{
+  std::atomic <bool>     paused         { false };
+  std::atomic <int>      steps          { 0 };     // frames still to let through
+  std::atomic <bool>     freeze_scripts { true };
+  std::atomic <bool>     scripts_run    { true };  // scripts tick this frame
+  std::atomic <uint64_t> stepped        { 0 };     // frames let through since the pause began
+  std::atomic <bool>     available      { false }; // the game's time scale is known
+  bool                   hooked         = false;   // script tick hook installed
+} timectl;
+
+// A script's per-frame tick (virtual): resumes its main fiber, then runs its event handlers.
+//   Returns false once the script is done (the caller then destroys it).
+//   mov [rsp+8],rbx | push rdi | sub rsp,70h | mov rax,[rcx] | mov rdi,rcx | call [rax+8] | test al,al
+//   je | mov rax,[rdi+8] | xor bl,bl | mov qword [rax+28h],0 | cmp dword [rdi+18h],0
+constexpr const char* script_tick_pattern =
+  "48 89 5C 24 08 57 48 83 EC 70 48 8B 01 48 8B F9 FF 50 08 84 C0 0F 84 ?? ?? ?? ?? 48 8B 47 08 32 DB 48 C7 40 28 00 00 00 00 83 7F 18 00";
+
+using ScriptTick_pfn = bool (__fastcall *)(void* script);
+      ScriptTick_pfn ScriptTick_Original = nullptr;
+
+bool
+__fastcall
+ScriptTick_Detour (void* script)
+{
+  // Held: report it as still running, it ticks again once the pause ends
+  if (! timectl.scripts_run.load ())
+    return true;
+
+  return ScriptTick_Original (script);
+}
+
+double
+Now (void)
+{
+  static LARGE_INTEGER freq = { };
+  static LARGE_INTEGER base = { };
+
+  if (freq.QuadPart == 0)
+  {
+    QueryPerformanceFrequency (&freq);
+    QueryPerformanceCounter   (&base);
+  }
+
+  LARGE_INTEGER now;
+  QueryPerformanceCounter (&now);
+
+  return static_cast <double> (now.QuadPart - base.QuadPart) /
+         static_cast <double> (freq.QuadPart);
+}
+
+// The game frees actors on its own threads: every read of its memory can fault
+bool
+SafeRead (uintptr_t src, void* dst, size_t len)
+{
+  if (src < 0x10000)
+    return false;
+
+  __try {
+    memcpy (dst, reinterpret_cast <const void *> (src), len);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+template <typename T>
+bool
+Read (uintptr_t src, T& out)
+{
+  return SafeRead (src, &out, sizeof (T));
+}
+
+void
+ReadString (uintptr_t src, char* dst, size_t len)
+{
+  dst [0] = '\0';
+
+  if (SafeRead (src, dst, len - 1))
+    dst [len - 1] = '\0';
+  else
+    dst [0] = '\0';
+
+  for (size_t i = 0; i < len && dst [i] != '\0'; ++i)
+  {
+    if (static_cast <unsigned char> (dst [i]) < 0x20 ||
+        static_cast <unsigned char> (dst [i]) > 0x7E)
+    {
+      dst [i] = '\0';
+      break;
+    }
+  }
+}
+
+size_t
+FieldSize (field_type_e type)
+{
+  switch (type)
+  {
+    case field_type_e::u8:  return 1;
+    case field_type_e::ptr: return 8;
+    default:                return 4;
+  }
+}
+
+std::string
+FormatField (field_type_e type, uint64_t bits)
+{
+  char buf [64] = { };
+
+  switch (type)
+  {
+    case field_type_e::u8:
+      snprintf (buf, sizeof (buf), "%u",   static_cast <unsigned> (bits & 0xFF));   break;
+    case field_type_e::i32:
+      snprintf (buf, sizeof (buf), "%d",   static_cast <int32_t>  (bits));          break;
+    case field_type_e::u32:
+      snprintf (buf, sizeof (buf), "0x%X", static_cast <uint32_t> (bits));          break;
+    case field_type_e::f32:
+    {
+      float f;
+      uint32_t u = static_cast <uint32_t> (bits);
+      memcpy (&f, &u, 4);
+      snprintf (buf, sizeof (buf), "%.3f", f);
+    } break;
+    case field_type_e::ptr:
+      snprintf (buf, sizeof (buf), "%llX", static_cast <unsigned long long> (bits)); break;
+  }
+
+  return buf;
+}
+
+const char*
+FieldTypeName (field_type_e type)
+{
+  switch (type)
+  {
+    case field_type_e::u8:  return "u8";
+    case field_type_e::i32: return "i32";
+    case field_type_e::u32: return "u32";
+    case field_type_e::f32: return "f32";
+    case field_type_e::ptr: return "ptr";
+  }
+
+  return "?";
+}
+
+// "670:i32 674 94:f32" (offsets in hex, type defaults to i32)
+std::vector <watch_field_s>
+ParseFields (const char* text)
+{
+  std::vector <watch_field_s> out;
+
+  const char* p = text;
+
+  while (*p != '\0')
+  {
+    while (*p == ' ' || *p == ',' || *p == ';') ++p;
+
+    if (*p == '\0')
+      break;
+
+    char* end = nullptr;
+
+    const unsigned long offset =
+      strtoul (p, &end, 16);
+
+    if (end == p)
+    {
+      while (*p != '\0' && *p != ' ' && *p != ',' && *p != ';') ++p;
+      continue;
+    }
+
+    watch_field_s field;
+    field.offset = static_cast <uint32_t> (offset);
+
+    p = end;
+
+    if (*p == ':')
+    {
+      ++p;
+
+      if      (_strnicmp (p, "u8",  2) == 0) field.type = field_type_e::u8;
+      else if (_strnicmp (p, "i32", 3) == 0) field.type = field_type_e::i32;
+      else if (_strnicmp (p, "u32", 3) == 0) field.type = field_type_e::u32;
+      else if (_strnicmp (p, "f32", 3) == 0) field.type = field_type_e::f32;
+      else if (_strnicmp (p, "ptr", 3) == 0) field.type = field_type_e::ptr;
+
+      while (*p != '\0' && *p != ' ' && *p != ',' && *p != ';') ++p;
+    }
+
+    if (field.offset < 0x100000)
+      out.push_back (field);
+  }
+
+  return out;
+}
+
+const char*
+SK_FAR_StrStrI (const char* haystack, const char* needle)
+{
+  const size_t len = strlen (needle);
+
+  for (const char* p = haystack; *p != '\0'; ++p)
+  {
+    if (_strnicmp (p, needle, len) == 0)
+      return p;
+  }
+
+  return nullptr;
+}
+
+bool
+Matches (const actor_s& actor)
+{
+  const char* filter = tracker.filter;
+
+  if (filter [0] == '\0')
+    return true;
+
+  if (SK_FAR_StrStrI (actor.name, filter) != nullptr ||
+      SK_FAR_StrStrI (actor.type, filter) != nullptr)
+    return true;
+
+  // A class: the vtable's RVA, e.g. c61628
+  char* end = nullptr;
+
+  const unsigned long long rva =
+    strtoull (filter, &end, 16);
+
+  return (end != filter && *end == '\0' && actor.vtable != 0 &&
+          actor.vtable - tracker.exe_base == rva);
+}
+
+// The class's name from MSVC's RTTI: vtable [-1] -> complete object locator
+//   { signature 1, offset, cd offset, type descriptor RVA, ... } -> ".?AVPl0000@@"
+void
+ClassName (uintptr_t vtable, char* dst, size_t len)
+{
+  static std::unordered_map <uintptr_t, std::string> names;
+
+  dst [0] = '\0';
+
+  if (vtable == 0)
+    return;
+
+  auto cached = names.find (vtable);
+
+  if (cached == names.end ())
+  {
+    std::string name;
+
+    uintptr_t locator   = 0;
+    uint32_t  header [4] = { };
+
+    if (Read (vtable - 8, locator) && SafeRead (locator, header, sizeof (header)) && header [0] == 1)
+    {
+      char raw [64];
+      ReadString (tracker.exe_base + header [3] + 0x10, raw, sizeof (raw));
+
+      name = raw;
+
+      if (name.starts_with (".?AV") || name.starts_with (".?AU")) name.erase (0, 4);
+      if (name.ends_with   ("@@"))                                name.resize (name.size () - 2);
+    }
+
+    cached = names.emplace (vtable, std::move (name)).first;
+  }
+
+  strncpy_s (dst, len, cached->second.c_str (), _TRUNCATE);
+}
+
+const char*
+Label (const actor_s& actor)
+{
+  return actor.name [0] != '\0' ? actor.name :
+         actor.type [0] != '\0' ? actor.type : "(unnamed)";
+}
+
+std::string
+Describe (const actor_s& actor)
+{
+  char buf [256];
+
+  snprintf ( buf, sizeof (buf), "%-24s %-28s slot %4u handle %08X obj %llX vtable exe+%llX",
+               actor.name [0] != '\0' ? actor.name : "(unnamed)", actor.type, actor.slot, actor.handle,
+                 static_cast <unsigned long long> (actor.obj),
+                 static_cast <unsigned long long> (actor.vtable != 0 ? actor.vtable - tracker.exe_base : 0) );
+
+  return buf;
+}
+
+void
+AddEvent (std::string text)
+{
+  const std::string& context = tracker.game.context;
+
+  if (tracker.log != nullptr)
+    tracker.log->Log (L"[f %8llu  %9.3f s%hs%hs] %hs", tracker.frame, tracker.time,
+                        context.empty () ? "" : "  ", context.c_str (), text.c_str ());
+
+  const int kind =
+    text.starts_with ("SPAWN")   ? event_kind_e::spawn   :
+    text.starts_with ("DESPAWN") ? event_kind_e::despawn :
+    text.starts_with ("STATE")   ? event_kind_e::state   :
+    text.starts_with ("FAST")    ? event_kind_e::fast    :
+    text.starts_with ("GAME")    ? event_kind_e::game    :
+    text.starts_with ("FLAG")    ? event_kind_e::game    :
+    text.starts_with ("TIME")    ? event_kind_e::game    :
+    text.starts_with ("SCRIPT")  ? event_kind_e::script  :
+    text.starts_with ("SIGNAL")  ? event_kind_e::script  : event_kind_e::other;
+
+  tracker.events.push_back ({ tracker.time, tracker.frame, kind, std::move (text), context });
+
+  while (tracker.events.size () > 2000)
+    tracker.events.pop_front ();
+}
+
+void
+OpenLog (void)
+{
+  if (tracker.log == nullptr)
+    tracker.log = SK_CreateLog (LR"(logs\far_actors.log)");
+}
+
+void
+StartRecording (void)
+{
+  if (tracker.csv != nullptr)
+    return;
+
+  const std::wstring path =
+    std::wstring (SK_GetConfigPath ()) + LR"(logs\far_actor_track.csv)";
+
+  tracker.csv = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
+
+  if (tracker.csv != nullptr)
+  {
+    fputs ("frame,time,handle,name,class,vtable,x,y,z,yaw,speed", tracker.csv);
+
+    for (const auto& field : tracker.watch_fields)
+      fprintf (tracker.csv, ",+%X:%s", field.offset, FieldTypeName (field.type));
+
+    fputs ("\n", tracker.csv);
+
+    AddEvent ("Recording to logs\\far_actor_track.csv");
+  }
+}
+
+void
+StopRecording (void)
+{
+  if (tracker.csv != nullptr)
+  {
+    fclose (tracker.csv);
+    tracker.csv = nullptr;
+
+    AddEvent ("Recording stopped");
+  }
+}
+
+// Reads one actor's info and object; false if the entry is gone or dead
+bool
+ReadActor (uint32_t slot, uint32_t handle, uintptr_t info, actor_s& actor)
+{
+  uint8_t raw [info_size];
+
+  if (! SafeRead (info, raw, sizeof (raw)))
+    return false;
+
+  uintptr_t obj48, obj60;
+  uint8_t   flags = raw [0x2C];
+
+  memcpy (&obj48, raw + 0x48, 8);
+  memcpy (&obj60, raw + 0x60, 8);
+
+  if ((flags & 3) != 0)
+    return false;
+
+  actor.slot   = slot;
+  actor.handle = handle;
+  actor.info   = info;
+  actor.flags  = flags;
+  actor.obj    = obj60 != 0 ? obj60 : obj48;
+
+  if (actor.name [0] == '\0')
+    ReadString (info + 0x08, actor.name, sizeof (actor.name));
+
+  const uintptr_t vtable = actor.vtable;
+
+  actor.vtable = 0;
+
+  if (actor.obj != 0)
+    Read (actor.obj, actor.vtable);
+
+  if (actor.vtable != vtable || actor.type [0] == '\0')
+    ClassName (actor.vtable, actor.type, sizeof (actor.type));
+
+  return true;
+}
+
+// The class's stats in the running frame-rate capture, or nullptr
+class_stat_s*
+CaptureStats (const actor_s& actor)
+{
+  if (tracker.capturing < 0)
+    return nullptr;
+
+  return &tracker.captures [tracker.capturing].classes [actor.type [0] != '\0' ? actor.type : Label (actor)];
+}
+
+void
+UpdateMotion (actor_s& actor, double dt)
+{
+  float pos [4] = { };
+
+  if (actor.obj == 0 || (! SafeRead (actor.obj + 0x50, pos, sizeof (pos))))
+  {
+    actor.has_pos = false;
+    return;
+  }
+
+  Read (actor.obj + 0x94, actor.yaw);
+
+  if (actor.has_pos && dt > 0.0)
+  {
+    const float dx = pos [0] - actor.pos [0],
+                dy = pos [1] - actor.pos [1],
+                dz = pos [2] - actor.pos [2];
+
+    const float dist = sqrtf (dx * dx + dy * dy + dz * dz);
+
+    // Teleports (respawn, warps, wrap-arounds) are not moves.  By distance, not speed:
+    //   a one-frame jump at a higher frame rate is a higher speed.
+    const bool jump = dist > jump_distance;
+
+    actor.speed =
+      jump ? 0.0f : static_cast <float> (dist / dt);
+
+    if (jump)
+    {
+      if (class_stat_s* stats = CaptureStats (actor); stats != nullptr)
+        stats->jumps++;
+    }
+
+    else if (class_stat_s* stats = CaptureStats (actor); stats != nullptr)
+    {
+      stats->distance += dist;
+      stats->peak      = std::max (stats->peak, actor.speed);
+
+      if (actor.speed > 0.5f)
+        stats->moving_time += dt;
+    }
+
+    if (actor.speed > actor.peak)
+    {
+      actor.peak      = actor.speed;
+      actor.peak_time = tracker.time;
+    }
+
+    if ( tracker.fast_speed > 0.0f && actor.speed > tracker.fast_speed &&
+         (! tracker.only_matching || actor.matches) &&
+         tracker.time - actor.last_fast > 0.25 )
+    {
+      char buf [192];
+
+      snprintf ( buf, sizeof (buf), "FAST    %-24s %-24s handle %08X %7.1f u/s  (%.2f %.2f %.2f) -> (%.2f %.2f %.2f)",
+                   actor.name [0] != '\0' ? actor.name : "(unnamed)", actor.type, actor.handle, actor.speed,
+                     actor.pos [0], actor.pos [1], actor.pos [2], pos [0], pos [1], pos [2] );
+
+      AddEvent (buf);
+
+      actor.last_fast = tracker.time;
+    }
+  }
+
+  memcpy (actor.pos, pos, sizeof (actor.pos));
+
+  actor.has_pos = true;
+}
+
+void
+UpdateWatch (actor_s& actor)
+{
+  const auto& fields = tracker.watch_fields;
+
+  if (actor.watch.size () != fields.size ())
+  {
+    actor.watch.assign       (fields.size (), 0);
+    actor.watch_since.assign (fields.size (), tracker.time);
+    actor.watch_ok = false;
+  }
+
+  if (actor.obj == 0 || fields.empty ())
+    return;
+
+  std::string changes;
+
+  for (size_t i = 0; i < fields.size (); ++i)
+  {
+    uint64_t bits = 0;
+
+    if (! SafeRead (actor.obj + fields [i].offset, &bits, FieldSize (fields [i].type)))
+      continue;
+
+    const bool integer =
+      fields [i].type == field_type_e::u8  ||
+      fields [i].type == field_type_e::i32 ||
+      fields [i].type == field_type_e::u32;
+
+    if (integer && actor.watch_ok && bits != actor.watch [i])
+    {
+      changes += "  +" + std::format ("{:X}", fields [i].offset) + " " +
+        FormatField (fields [i].type, actor.watch [i]) + " -> " + FormatField (fields [i].type, bits);
+
+      // How long it stayed in the old value (the first one's start is unknown)
+      if (class_stat_s* stats = CaptureStats (actor); stats != nullptr && actor.watch_since [i] > tracker.captures [tracker.capturing].start)
+      {
+        auto& state =
+          stats->states [std::format ("+{:X} = {}", fields [i].offset, FormatField (fields [i].type, actor.watch [i]))];
+
+        state.count++;
+        state.time += tracker.time - actor.watch_since [i];
+      }
+
+      actor.watch_since [i] = tracker.time;
+    }
+
+    actor.watch [i] = bits;
+  }
+
+  if (! changes.empty ())
+    AddEvent ("STATE   " + std::string (Label (actor)) + " <" + actor.type + "> " + std::format ("{:08X}", actor.handle) + changes);
+
+  actor.watch_ok = true;
+}
+
+void
+RecordRow (const actor_s& actor)
+{
+  if (tracker.csv == nullptr)
+    return;
+
+  fprintf ( tracker.csv, "%llu,%.5f,%08X,%s,%s,%llX,%.4f,%.4f,%.4f,%.4f,%.2f",
+              tracker.frame, tracker.time, actor.handle, actor.name, actor.type,
+                static_cast <unsigned long long> (actor.vtable != 0 ? actor.vtable - tracker.exe_base : 0),
+                  actor.pos [0], actor.pos [1], actor.pos [2], actor.yaw, actor.speed );
+
+  for (size_t i = 0; i < tracker.watch_fields.size () && i < actor.watch.size (); ++i)
+    fprintf (tracker.csv, ",%s", FormatField (tracker.watch_fields [i].type, actor.watch [i]).c_str ());
+
+  fputs ("\n", tracker.csv);
+}
+
+void AttachSource     (actor_s& actor);
+void ReportShortLived (void);
+void StartCapture     (int i);
+void StopCapture      (void);
+
+// An armed capture starts when this happens (kind trigger_kind_e, name of what did)
+void
+FireTrigger (int kind, const char* name)
+{
+  auto matches = [&](const std::string& text)
+  {
+    return text.empty () || SK_FAR_StrStrI (name, text.c_str ()) != nullptr;
+  };
+
+  const std::string what =
+    name [0] != '\0' ? std::format ("{} {}", trigger_kind_names [kind], name)
+                     : std::string (trigger_kind_names [kind]);
+
+  // Stop: a running capture's own condition (not on the frame it started, so
+  //   "on loaded until loaded" means the next load)
+  if (tracker.capturing >= 0)
+  {
+    auto& capture = tracker.captures [tracker.capturing];
+
+    if ( capture.stop_kind == kind && capture.frames > 0 && matches (capture.stop_text) )
+    {
+      capture.end = what;
+
+      StopCapture ();
+    }
+  }
+
+  // Start
+  auto& trigger = tracker.trigger;
+
+  if (trigger.capture < 0 || trigger.kind != kind || ! matches (trigger.text))
+    return;
+
+  const int i = std::exchange (trigger.capture, -1);
+
+  StartCapture (i);
+
+  auto& capture = tracker.captures [i];
+
+  capture.duration  = trigger.duration;
+  capture.stop_kind = trigger.stop_kind;
+  capture.stop_text = trigger.stop_text;
+  capture.cause     = what;
+
+  AddEvent (std::format ("Frame-rate capture {} triggered by {}{}{}", i == 0 ? "A" : "B", capture.cause,
+                           capture.stop_kind >= 0 ? std::format (", stops on {}{}{}", trigger_kind_names [capture.stop_kind],
+                                                                   capture.stop_text.empty () ? "" : " ", capture.stop_text) : "",
+                           capture.duration > 0.0 ? std::format (", stops after {:.1f} s at most", capture.duration) : ""));
+}
+
+const char*
+PhaseName (uint32_t phase)
+{
+  switch (phase)
+  {
+    case 1:  return "gameplay";
+    case 2:  return "pause menu";
+    case 3:  return "pause (3)";
+    case 4:  return "pause screen";
+    default: return "?";
+  }
+}
+
+const char*
+SpeedName (int speed)
+{
+  static const char* names [] = { "normal", "stopped", "slow", "fast" };
+
+  return names [std::clamp (speed, 0, 3)];
+}
+
+// Script flags (one scheme from 0x80 before group 0) and the debug flag groups
+std::string
+FlagName (uint32_t dword, uint32_t mask)
+{
+  const uint32_t byte = dword * 4;   // from the start of the script flags
+  unsigned long  bit  = 0;
+
+  _BitScanReverse (&bit, mask);
+
+  const uint32_t n = (31 - bit);
+
+  struct group_s { uint32_t start, end; const char* name; } static const groups [] =
+  {
+    { 0x30, 0x38, "player restrict"  }, // group 8
+    { 0x80, 0xA0, "DBG"              }, // group 0
+    { 0xA0, 0xBC, "DBDISP"           }, // group 2
+    { 0xBC, 0xCC, "DBSTP"            },
+    { 0xCC, 0xE0, "DBGRAPHIC"        }, // group 3
+  };
+
+  for (const auto& g : groups)
+  {
+    if (byte >= g.start && byte < g.end)
+      return std::format ("{} #{} (+{:X} {:08X})", g.name, (byte - g.start) * 8 + n, byte, mask);
+  }
+
+  return std::format ("script #{} (+{:X} {:08X})", byte * 8 + n, byte, mask);
+}
+
+// The game's time step (60 FPS frames), 0 if it cannot be read
+float
+TimeStep (const SK_FAR_GameGlobals& g)
+{
+  if (g.timer_get == nullptr)
+    return 0.0f;
+
+  __try
+  {
+    return g.timer_get (g.timer);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return 0.0f;
+  }
+}
+
+// Pause / menu phase, loading, flags and the game's time step; sets the event context
+void
+UpdateGame (double dt)
+{
+  const auto& g    = SK_FAR_Input_GameGlobals ();
+  auto&       game = tracker.game;
+
+  if (! g.ready)
+    return;
+
+  uint32_t phase = 0, step = 0, not_loading = 1;
+
+  if (g.pause_phase != nullptr) Read (reinterpret_cast <uintptr_t> (g.pause_phase), phase);
+  if (g.pause_step  != nullptr) Read (reinterpret_cast <uintptr_t> (g.pause_step),  step);
+  if (g.not_loading != nullptr) Read (reinterpret_cast <uintptr_t> (g.not_loading), not_loading);
+
+  const bool loading = (not_loading == 0);
+
+  const float time_step = TimeStep (g);
+
+  const float scale =
+    dt > 0.0 ? static_cast <float> (time_step / (dt * 60.0)) : 1.0f;
+
+  const int speed =
+    time_step <= 0.0f ? 1 :
+    scale      < 0.8f ? 2 :
+    scale      > 1.25f ? 3 : 0;
+
+  if (game.have && tracker.log_game)
+  {
+    if (phase != game.phase)
+      AddEvent (std::format ("GAME    phase {} ({}) -> {} ({})", game.phase, PhaseName (game.phase), phase, PhaseName (phase)));
+
+    if (loading != game.loading)
+      AddEvent (loading ? "GAME    loading started" : "GAME    loading finished");
+  }
+
+  if (game.have && game.loading && ! loading)
+    FireTrigger (trigger_kind_e::loaded, "");
+
+  // Time step: report a change once it holds for 3 frames (one-frame hitches are not)
+  if (speed != game.speed)
+  {
+    if (speed != game.speed_new)
+    {
+      game.speed_new  = speed;
+      game.speed_hold = 0;
+    }
+
+    if (++game.speed_hold >= 3)
+    {
+      // Loading screens and menus run their own timing: only gameplay changes are news
+      if (game.have && tracker.log_game && ! loading && phase == 1)
+        AddEvent (std::format ("TIME    {} -> {} (step {:.3f} frames, x{:.2f})", SpeedName (game.speed), SpeedName (speed), time_step, scale));
+
+      game.speed = speed;
+    }
+  }
+
+  else
+    game.speed_hold = 0;
+
+  game.phase      = phase;
+  game.step       = step;
+  game.loading    = loading;
+  game.time_step  = time_step;
+  game.time_scale = scale;
+
+  // Flags: script flags from 0x80 before debug group 0, to the end of the debug groups
+  if (g.flags != nullptr)
+  {
+    uint32_t flags [0x38] = { };
+
+    if (SafeRead (reinterpret_cast <uintptr_t> (g.flags) - 0x80, flags, sizeof (flags)))
+    {
+      for (int i = 0; i < 0x38; ++i)
+      {
+        const uint32_t diff = flags [i] ^ game.flags [i];
+
+        if (diff == 0 || ! game.flags_ok)
+          continue;
+
+        // Words that change all the time get muted for 10 s
+        if (++game.flag_changes [i] > 20)
+        {
+          if (game.flag_muted [i] < tracker.time)
+            AddEvent (std::format ("FLAG    +{:X} changes too often, muted for 10 s", i * 4));
+
+          game.flag_muted   [i] = tracker.time + 10.0;
+          game.flag_changes [i] = 0;
+        }
+
+        if (game.flag_muted [i] > tracker.time || ! tracker.log_game)
+          continue;
+
+        for (uint32_t mask = 0x80000000; mask != 0; mask >>= 1)
+        {
+          if (diff & mask)
+            AddEvent (std::format ("FLAG    {} {}", FlagName (i, mask), (flags [i] & mask) ? "on" : "off"));
+        }
+      }
+
+      memcpy (game.flags, flags, sizeof (flags));
+      game.flags_ok = true;
+
+      // Change counters decay once a second
+      static double last_decay = 0.0;
+
+      if (tracker.time - last_decay > 1.0)
+      {
+        memset (game.flag_changes, 0, sizeof (game.flag_changes));
+        last_decay = tracker.time;
+      }
+    }
+  }
+
+  game.have = true;
+
+  // Event context: what is unusual right now
+  std::string context;
+
+  if (loading)                    context += "loading ";
+  if (phase != 1 && phase != 0)   context += std::string (PhaseName (phase)) + " ";
+  if (game.speed != 0)            context += std::format ("time {} x{:.2f} ", SpeedName (game.speed), scale);
+
+  if (! context.empty ())
+    context.pop_back ();
+
+  game.context = std::move (context);
+}
+
+// Script event triggers: handler starts and ends
+void
+UpdateScripts (void)
+{
+  static SK_FAR_ScriptTrigger list [2048];
+
+  const size_t n =
+    SK_FAR_Input_ScriptTriggers (list, std::size (list));
+
+  if (n == 0 && tracker.scripts.empty ())
+    return;
+
+  const bool first = tracker.scripts.empty ();
+
+  for (size_t i = 0; i < n; ++i)
+  {
+    const auto& t = list [i];
+
+    auto [it, added] = tracker.scripts.try_emplace (t.trigger);
+    auto& view       = it->second;
+
+    if (added)
+    {
+      view.t = t;
+
+      if (t.busy)
+        view.started = tracker.time;
+
+      if (! first && tracker.log_scripts)
+        AddEvent (std::format ("SCRIPT  + {:<40} manager {} kind {}", t.name, t.manager, t.kind));
+    }
+
+    else
+    {
+      // A handler starts in a new fiber; the old one stays in the slot after it returns
+      const bool new_fiber = t.fiber != 0 && t.fiber != view.t.fiber;
+
+      if (view.t.busy && (! t.busy || new_fiber))
+      {
+        view.last_run = tracker.time - view.started;
+        view.started  = 0.0;
+
+        if (tracker.log_scripts)
+          AddEvent (std::format ("SCRIPT  end   {:<36} manager {} (ran {:.2f} s){}", t.name, t.manager, view.last_run, t.done ? ", done" : ""));
+      }
+
+      if (t.busy && (! view.t.busy || new_fiber))
+      {
+        view.started = tracker.time;
+        view.runs++;
+
+        if (tracker.log_scripts)
+          AddEvent (std::format ("SCRIPT  start {:<36} manager {}", t.name, t.manager));
+
+        FireTrigger (trigger_kind_e::script, t.name);
+      }
+
+      view.t = t;
+    }
+
+    view.seen = tracker.frame;
+  }
+
+  for (auto it = tracker.scripts.begin (); it != tracker.scripts.end (); )
+  {
+    if (it->second.seen != tracker.frame)
+    {
+      if (tracker.log_scripts && n != 0)
+        AddEvent (std::format ("SCRIPT  - {:<40} manager {}", it->second.t.name, it->second.t.manager));
+
+      it = tracker.scripts.erase (it);
+    }
+
+    else
+      ++it;
+  }
+}
+
+// Script thread, signal store locked: copy the list that was readable last frame
+void
+SignalSink (const uint8_t* list)
+{
+  if (! tracker.enabled)
+    return;
+
+  const uintptr_t l = reinterpret_cast <uintptr_t> (list);
+
+  uintptr_t data  = 0;
+  uint64_t  count = 0;
+
+  if (! (Read (l + 0x08, data) && Read (l + 0x10, count)) || data == 0 || count == 0)
+    return;
+
+  std::scoped_lock lock (signal_queue.lock);
+
+  for (uint64_t i = 0; i < std::min <uint64_t> (count, 256) && signal_queue.queue.size () < 4096; ++i)
+  {
+    // Entry (28h): key vtable, value (+8), CRC32 of the name (+10), two unused qwords
+    const uintptr_t e = data + i * 0x28;
+
+    signal_s sig;
+
+    Read (e + 0x08, sig.value);
+    Read (e + 0x10, sig.hash);
+
+    signal_queue.queue.push_back (sig);
+  }
+}
+
+// Names the game hashed (CRC32), learned by the hash function hook
+struct name_table_s
+{
+  static constexpr size_t size = 16384; // power of two
+
+  struct entry_s
+  {
+    volatile uint32_t hash = 0;
+    char              name [44] = { };
+  };
+
+  SRWLOCK  lock  = SRWLOCK_INIT;
+  entry_s  table [size];
+  size_t   count = 0;
+} names;
+
+using NameHash_pfn = uint32_t (*)(const char* str, size_t len);
+      NameHash_pfn NameHash_Original = nullptr;
+
+// Game threads, often: remember a printable name the first time it is hashed
+uint32_t
+NameHash_Detour (const char* str, size_t len)
+{
+  const uint32_t hash =
+    NameHash_Original (str, len);
+
+  if ((! tracker.enabled) || str == nullptr || len == 0 || len >= sizeof (name_table_s::entry_s::name) || hash == 0)
+    return hash;
+
+  size_t slot = hash & (name_table_s::size - 1);
+
+  // Known (racy read, fine: a miss only costs a locked look)
+  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  {
+    const uint32_t h = names.table [slot].hash;
+
+    if (h == hash) return hash;
+    if (h == 0)    break;
+  }
+
+  for (size_t i = 0; i < len; ++i)
+  {
+    if (str [i] < 0x20 || str [i] > 0x7E)
+      return hash;
+  }
+
+  AcquireSRWLockExclusive (&names.lock);
+
+  slot = hash & (name_table_s::size - 1);
+
+  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  {
+    auto& entry = names.table [slot];
+
+    if (entry.hash == hash)
+      break;
+
+    if (entry.hash == 0)
+    {
+      memcpy (entry.name, str, len);
+      entry.name [len] = '\0';
+      entry.hash       = hash; // last: readers check the hash first
+      names.count++;
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive (&names.lock);
+
+  return hash;
+}
+
+// The name behind a hash, or #hash
+std::string
+HashName (uint32_t hash)
+{
+  size_t slot = hash & (name_table_s::size - 1);
+
+  AcquireSRWLockShared (&names.lock);
+
+  std::string name;
+
+  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  {
+    const auto& entry = names.table [slot];
+
+    if (entry.hash == hash) { name = entry.name; break; }
+    if (entry.hash == 0)      break;
+  }
+
+  ReleaseSRWLockShared (&names.lock);
+
+  return name.empty () ? std::format ("#{:08X}", hash) : name;
+}
+
+void
+UpdateSignals (void)
+{
+  std::vector <signal_s> queue;
+
+  {
+    std::scoped_lock lock (signal_queue.lock);
+    queue.swap (signal_queue.queue);
+  }
+
+  for (auto& sig : queue)
+  {
+    sig.frame = tracker.frame;
+
+    const std::string name  = HashName (sig.hash);
+    const std::string value = std::format ("{:X}", sig.value);
+
+    strncpy_s (sig.name, name.c_str (), _TRUNCATE);
+
+    auto& count = tracker.signal_counts [name];
+
+    count.count++;
+    count.last_time   = tracker.time;
+    count.last_target = value;
+
+    if (tracker.log_signals)
+      AddEvent (std::format ("SIGNAL  {:<32} value {}", name, value));
+
+    tracker.signal_log.push_back (sig);
+
+    FireTrigger (trigger_kind_e::signal, name.c_str ());
+  }
+
+  while (tracker.signal_log.size () > 1000)
+    tracker.signal_log.pop_front ();
+}
+
+// Timeline: the matching actors of this frame
+void
+RecordHistory (void)
+{
+  history_frame_s hf;
+
+  hf.frame = tracker.frame;
+  hf.time  = tracker.time;
+  hf.step  = tracker.game.time_step;
+
+  hf.actors.reserve (tracker.actors.size ());
+
+  for (const auto& [handle, actor] : tracker.actors)
+  {
+    if (! (actor.matches && actor.has_pos))
+      continue;
+
+    history_actor_s ha;
+
+    ha.handle = handle;
+    ha.yaw    = actor.yaw;
+    ha.speed  = actor.speed;
+    ha.watch  = actor.watch;
+
+    memcpy (ha.pos, actor.pos, sizeof (ha.pos));
+
+    if (! tracker.history_labels.contains (handle))
+      tracker.history_labels [handle] = std::format ("{} <{}>", Label (actor), actor.type);
+
+    hf.actors.push_back (std::move (ha));
+  }
+
+  tracker.history.push_back (std::move (hf));
+
+  while (tracker.history.size () > tracker.history_max)
+    tracker.history.pop_front ();
+
+  // Labels of actors long gone: drop them all now and then (the live ones are added back)
+  if (tracker.history_labels.size () > 50000)
+    tracker.history_labels.clear ();
+}
+
+void UpdateWriteWatch (void);                // after the console command
+void StopWriteWatch   (const char* why);
+
+void
+Tick (void)
+{
+  uint32_t  capacity = 0;
+  uintptr_t table    = 0;
+
+  if ((! Read (reinterpret_cast <uintptr_t> (tracker.capacity), capacity)) ||
+      (! Read (reinterpret_cast <uintptr_t> (tracker.table),    table)) || table == 0)
+    return;
+
+  capacity = std::min (capacity, max_slots);
+
+  const double now = Now ();
+  const double dt  = tracker.last_time > 0.0 ? now - tracker.last_time : 0.0;
+
+  tracker.last_time = now;
+  tracker.time      = now;
+  tracker.frame++;
+
+  UpdateGame    (dt);
+  UpdateScripts ();
+  UpdateSignals ();
+  UpdateWriteWatch ();
+
+  if (tracker.capturing >= 0)
+  {
+    auto& capture = tracker.captures [tracker.capturing];
+
+    if (capture.duration > 0.0 && capture.time >= capture.duration)
+    {
+      capture.end = "time limit";
+
+      StopCapture ();
+    }
+
+    else
+    {
+      capture.frames++;
+      capture.time += dt;
+    }
+  }
+
+  for (auto& [handle, actor] : tracker.actors)
+    actor.seen = false;
+
+  for (uint32_t slot = 0; slot < capacity; ++slot)
+  {
+    struct { uint32_t handle; uint32_t pad; uintptr_t info; } entry;
+
+    if (! Read (table + static_cast <uintptr_t> (slot) * 16, entry))
+      break;
+
+    if (entry.handle == 0 || entry.info == 0)
+      continue;
+
+    auto it  = tracker.actors.find (entry.handle);
+    bool new_actor = (it == tracker.actors.end ());
+
+    actor_s scratch;
+    actor_s& actor = new_actor ? scratch : it->second;
+
+    if (! ReadActor (slot, entry.handle, entry.info, actor))
+      continue;
+
+    if (new_actor)
+    {
+      actor.spawn_time  = now;
+      actor.spawn_frame = tracker.frame;
+
+      it = tracker.actors.emplace (entry.handle, std::move (scratch)).first;
+
+      AttachSource (it->second);
+
+      AddEvent ( "SPAWN   " + Describe (it->second) +
+                   (it->second.source.empty () ? std::string () : "  from " + it->second.source) );
+
+      FireTrigger (trigger_kind_e::spawn, (std::string (it->second.name) + " " + it->second.type).c_str ());
+
+      if (class_stat_s* stats = CaptureStats (it->second); stats != nullptr)
+        stats->spawns++;
+    }
+
+    actor_s& live = it->second;
+
+    live.seen    = true;
+    live.matches = Matches (live);
+
+    UpdateMotion (live, dt);
+
+    if (class_stat_s* stats = CaptureStats (live); stats != nullptr)
+      stats->alive_time += dt;
+
+    if (live.matches)
+    {
+      UpdateWatch (live);
+
+      if (tracker.csv != nullptr)
+        RecordRow (live);
+    }
+  }
+
+  for (auto it = tracker.actors.begin (); it != tracker.actors.end (); )
+  {
+    if (! it->second.seen)
+    {
+      char buf [64];
+      snprintf (buf, sizeof (buf), "  (lived %.2f s, %llu frames)",
+                  now - it->second.spawn_time, tracker.frame - it->second.spawn_frame);
+
+      AddEvent ("DESPAWN " + Describe (it->second) + buf);
+
+      if (class_stat_s* stats = CaptureStats (it->second); stats != nullptr)
+      {
+        stats->despawns++;
+
+        // Only lifetimes that started within the capture
+        if (it->second.spawn_time >= tracker.captures [tracker.capturing].start)
+          stats->lifetime += now - it->second.spawn_time;
+        else
+          stats->despawns--;
+      }
+
+      it = tracker.actors.erase (it);
+    }
+
+    else
+      ++it;
+  }
+
+  if (tracker.hooked)
+    ReportShortLived ();
+
+  // Timeline: frames that game time moved in (all of them if the game state is unknown)
+  if ((! tracker.game.have) || tracker.game.time_step > 0.0f)
+    RecordHistory ();
+
+  if (tracker.csv != nullptr)
+    fflush (tracker.csv);
+}
+
+void
+DumpSnapshot (void)
+{
+  AddEvent ("SNAPSHOT " + std::to_string (tracker.actors.size ()) + " actors");
+
+  std::vector <const actor_s *> sorted;
+
+  for (const auto& [handle, actor] : tracker.actors)
+    sorted.push_back (&actor);
+
+  std::sort (sorted.begin (), sorted.end (),
+    [](const actor_s* a, const actor_s* b) { return a->slot < b->slot; });
+
+  for (const auto* actor : sorted)
+  {
+    char buf [160];
+
+    snprintf ( buf, sizeof (buf), "  pos (%.2f %.2f %.2f) yaw %.3f speed %.1f peak %.1f age %.1f s",
+                 actor->pos [0], actor->pos [1], actor->pos [2], actor->yaw, actor->speed,
+                   actor->peak, tracker.time - actor->spawn_time );
+
+    std::string line = "  " + Describe (*actor) + buf;
+
+    if (actor->matches)
+    {
+      for (size_t i = 0; i < tracker.watch_fields.size () && i < actor->watch.size (); ++i)
+        line += " +" + std::format ("{:X}", tracker.watch_fields [i].offset) + "=" +
+                FormatField (tracker.watch_fields [i].type, actor->watch [i]);
+    }
+
+    AddEvent (line);
+  }
+}
+
+// Every actor registration (any thread): remember who called, for the next Tick
+uintptr_t
+__fastcall
+ActorRegister_Detour (uintptr_t info, uintptr_t params)
+{
+  const uintptr_t ret =
+    ActorRegister_Original (info, params);
+
+  if (! tracker.enabled)
+    return ret;
+
+  spawn_source_s source;
+
+  source.info   = info;
+  source.thread = GetCurrentThreadId ();
+  source.frame  = tracker.frame;
+  source.depth  = RtlCaptureStackBackTrace (1, source_depth, source.stack, nullptr);
+
+  if (! Read (info + 0x30, source.handle) || source.handle == 0)
+    return ret;
+
+  ReadString (info + 0x08, source.name, sizeof (source.name));
+
+  uintptr_t obj = 0;
+
+  if ((Read (info + 0x60, obj) && obj != 0) || (Read (info + 0x48, obj) && obj != 0))
+    Read (obj, source.vtable);
+
+  std::scoped_lock lock (sources.lock);
+
+  if (sources.pending.size () < 8192)
+    sources.pending [source.handle] = source;
+
+  return ret;
+}
+
+// exe+RVA, or module+offset for code outside the game
+std::string
+FormatFrame (void* addr)
+{
+  const uintptr_t a = reinterpret_cast <uintptr_t> (addr);
+
+  HMODULE module = nullptr;
+
+  if (! GetModuleHandleExW ( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast <LPCWSTR> (addr), &module ))
+    return std::format ("{:X}", a);
+
+  const uintptr_t base = reinterpret_cast <uintptr_t> (module);
+
+  if (base == tracker.exe_base)
+    return std::format ("exe+{:X}", a - base);
+
+  static std::unordered_map <uintptr_t, std::string> module_names;
+
+  auto name = module_names.find (base);
+
+  if (name == module_names.end ())
+  {
+    wchar_t path [MAX_PATH] = { };
+    GetModuleFileNameW (module, path, MAX_PATH);
+
+    const wchar_t* file = wcsrchr (path, L'\\');
+
+    name = module_names.emplace (base, SK_WideCharToUTF8 (file != nullptr ? file + 1 : path)).first;
+  }
+
+  return std::format ("{}+{:X}", name->second, a - base);
+}
+
+// Short: the first few frames; full: one frame per line
+void
+FormatSource (const spawn_source_s& source, std::string& brief, std::string& full)
+{
+  brief.clear ();
+  full = std::format ("Thread {}\n", source.thread);
+
+  for (USHORT i = 0; i < source.depth; ++i)
+  {
+    const std::string frame = FormatFrame (source.stack [i]);
+
+    if (i < 4)
+      brief += (i == 0 ? "" : " <- ") + frame;
+
+    full += frame + "\n";
+  }
+}
+
+void
+CountSource (const char* type, const std::string& brief, const std::string& full)
+{
+  const std::string key = std::string (type) + "|" + brief;
+
+  auto& count = tracker.source_counts [key];
+
+  if (count.count++ == 0)
+  {
+    count.key   = key;
+    count.stack = full;
+  }
+
+  count.last_time = tracker.time;
+}
+
+// SPAWN: attach what the hook saw
+void
+AttachSource (actor_s& actor)
+{
+  spawn_source_s source;
+
+  {
+    std::scoped_lock lock (sources.lock);
+
+    auto it = sources.pending.find (actor.handle);
+
+    if (it == sources.pending.end ())
+      return;
+
+    source = it->second;
+    sources.pending.erase (it);
+  }
+
+  std::string brief;
+
+  FormatSource (source, brief, actor.stack);
+
+  actor.source = brief;
+
+  CountSource (actor.type, brief, actor.stack);
+}
+
+// Registered, but gone (or dead) before a Tick saw it in the table
+void
+ReportShortLived (void)
+{
+  std::vector <spawn_source_s> gone;
+
+  {
+    std::scoped_lock lock (sources.lock);
+
+    for (auto it = sources.pending.begin (); it != sources.pending.end (); )
+    {
+      if (it->second.frame + 1 < tracker.frame)
+      {
+        gone.push_back (it->second);
+        it = sources.pending.erase (it);
+      }
+
+      else
+        ++it;
+    }
+  }
+
+  for (const auto& source : gone)
+  {
+    char type [48] = { };
+
+    if (source.vtable != 0)
+      ClassName (source.vtable, type, sizeof (type));
+
+    std::string brief, full;
+
+    FormatSource (source, brief, full);
+    CountSource  (type, brief, full);
+
+    AddEvent ( std::format ( "SPAWN   {:<24} {:<28} handle {:08X} never seen in the table (died within a frame)  from {}",
+                               source.name [0] != '\0' ? source.name : "(unnamed)", type, source.handle, brief ) );
+  }
+}
+
+void InitChapters (void); // Chapter jump, with the menu bar below
+} // namespace
+
+
+void
+SK_FAR_Actors_Init (void)
+{
+  tracker.exe_base =
+    reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr));
+
+  uint8_t* lookup =
+    SK_FAR_Input_FindPattern ("Actor handle lookup", actor_table_pattern);
+
+  if (lookup == nullptr)
+    return;
+
+  int32_t cap_disp = 0,
+          tab_disp = 0;
+
+  memcpy (&cap_disp, lookup + 0x10, 4);   // cmp ecx,[rip+disp]  (6 bytes at +0x0E)
+  memcpy (&tab_disp, lookup + 0x1D, 4);   // add rcx,[rip+disp]  (7 bytes at +0x1A)
+
+  tracker.capacity = reinterpret_cast <uint32_t  *> (lookup + 0x14 + cap_disp);
+  tracker.table    = reinterpret_cast <uintptr_t *> (lookup + 0x21 + tab_disp);
+  tracker.found    = true;
+
+  tracker.watch_fields = ParseFields (tracker.fields);
+
+  SK_LOGi0 ( L"Actor table @ %p (slots @ %p)", tracker.table, tracker.capacity );
+
+  // Signals come from FAR's script signal patch (installed by the input patches' thread)
+  SK_FAR_Input_SetSignalSink (SignalSink);
+
+  SK_FAR_Actors_RegisterCommands ();
+
+  // Who spawns what (optional: the tracker works without it)
+  uint8_t* reg =
+    SK_FAR_Input_FindPattern ("Actor registration", actor_register_pattern);
+
+  if ( reg != nullptr &&
+       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Actor Registration", reg, ActorRegister_Detour,
+                                      static_cast_p2p <void> (&ActorRegister_Original) ) )
+  {
+    MH_QueueEnableHook (reg);
+
+    tracker.hooked = true;
+  }
+
+  // Signal and script names: the game's string hash (CRC32 of a string and length)
+  uint8_t* hash =
+    SK_FAR_Input_FindPattern ("Name hash", name_hash_pattern);
+
+  if ( hash != nullptr &&
+       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Name Hash", hash, NameHash_Detour,
+                                      static_cast_p2p <void> (&NameHash_Original) ) )
+  {
+    MH_QueueEnableHook (hash);
+  }
+
+  // Script tick: held while the debug pause freezes scripts
+  uint8_t* tick =
+    SK_FAR_Input_FindPattern ("Script tick", script_tick_pattern);
+
+  if ( tick != nullptr &&
+       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Script Tick", tick, ScriptTick_Detour,
+                                      static_cast_p2p <void> (&ScriptTick_Original) ) )
+  {
+    MH_QueueEnableHook (tick);
+
+    timectl.hooked = true;
+  }
+
+  // Chapter jump: Chapter Select's entries, started from the frame thread
+  InitChapters ();
+}
+
+bool
+SK_FAR_Debug_TimeScale (float& scale)
+{
+  timectl.available = true;
+
+  // The game's own step is frame time x 60 (newer builds), the scale multiplies it
+  static double last = 0.0;
+  const  double now  = Now ();
+  const  double dt   = last > 0.0 ? now - last : 1.0 / 60.0;
+
+  last = now;
+
+  if (! timectl.paused.load ())
+  {
+    timectl.scripts_run = true;
+    return false;
+  }
+
+  if (timectl.steps.load () > 0)
+  {
+    timectl.steps--;
+    timectl.stepped++;
+
+    // One 60 FPS frame of game time, whatever this frame took
+    scale               = static_cast <float> (std::clamp (1.0 / (60.0 * dt), 0.1, 10.0));
+    timectl.scripts_run = true;
+  }
+
+  else
+  {
+    scale               = 0.0f;
+    timectl.scripts_run = ! timectl.freeze_scripts.load ();
+  }
+
+  return true;
+}
+
+// Once per frame, from the end of the frame
+void
+SK_FAR_Actors_Tick (void)
+{
+  if (! (tracker.found && tracker.enabled))
+    return;
+
+  std::scoped_lock lock (tracker.lock);
+
+  Tick ();
+}
+
+namespace
+{
+
+struct ui_s
+{
+  bool tools        = false;  // the debug tools' menu bar, and the windows below
+  bool settings     = true;   // FAR Debug Tools (settings)
+  bool actors       = true;   // FAR Actors
+  bool events       = true;   // FAR Actor Events
+  bool sources      = false;  // FAR Spawn Sources
+  bool scripts      = false;  // FAR Scripts
+  bool compare      = false;  // FAR Frame-Rate Compare
+  bool keep_visible = false;  // ... while the control panel is closed (no input)
+
+  bool show_kind [event_kind_e::count] = { true, true, true, true, true, true, true };
+  char event_filter [128] = { };
+  bool follow       = true;
+
+  bool     timeline        = false;  // FAR Timeline
+  bool     timeline_follow = true;   // stay on the newest frame
+  int      timeline_index  = 0;
+  uint32_t timeline_sel    = 0;      // highlighted actor
+  int      timeline_trail  = 120;    // frames of trail on the map
+  int      step_count      = 10;
+} ui;
+
+// Actions shared by the windows and the FAR.Debug console command (tracker locked)
+void
+StopCapture (void)
+{
+  if (tracker.capturing < 0)
+    return;
+
+  auto&       capture = tracker.captures [tracker.capturing];
+  const char* label   = tracker.capturing == 0 ? "A" : "B";
+
+  capture.active    = false;
+  capture.done      = true;
+  tracker.capturing = -1;
+
+  if (capture.end.empty ())
+    capture.end = "by hand";
+
+  AddEvent (std::format ("Frame-rate capture {} stopped ({}): {:.1f} s, {} frames ({:.1f} FPS)",
+                           label, capture.end, capture.time, capture.frames, capture.time > 0.0 ? capture.frames / capture.time : 0.0));
+}
+
+void
+StartCapture (int i)
+{
+  StopCapture ();
+
+  auto& capture = tracker.captures [i];
+
+  capture           = { };
+  capture.active    = true;
+  capture.start     = tracker.time;
+  tracker.capturing = i;
+
+  // State durations count from the next change on
+  for (auto& [handle, actor] : tracker.actors)
+    actor.watch_since.assign (actor.watch_since.size (), tracker.time);
+
+  AddEvent (std::format ("Frame-rate capture {} started", i == 0 ? "A" : "B"));
+}
+
+void
+SetTracking (bool enable)
+{
+  if (enable == tracker.enabled)
+    return;
+
+  tracker.enabled = enable;
+
+  if (enable)
+  {
+    OpenLog  ();
+    AddEvent ("Tracking started");
+    return;
+  }
+
+  StopCapture   ();
+  StopRecording  ();
+  StopWriteWatch ("tracking stopped");
+  tracker.trigger.capture = -1;
+  AddEvent ("Tracking stopped");
+  tracker.recording = false;
+  tracker.actors.clear ();
+  tracker.history.clear ();
+  tracker.history_labels.clear ();
+  tracker.scripts.clear ();
+  tracker.last_time = 0.0;
+  tracker.game      = { };
+
+  std::scoped_lock lock (sources.lock);
+  sources.pending.clear ();
+}
+
+void
+SetRecording (bool enable)
+{
+  tracker.recording = enable && tracker.enabled;
+
+  if (tracker.recording) StartRecording ();
+  else                   StopRecording  ();
+}
+
+void
+SetWatchFields (const char* fields)
+{
+  strncpy_s (tracker.fields, fields, _TRUNCATE);
+
+  tracker.watch_fields = ParseFields (tracker.fields);
+
+  if (tracker.recording)
+  {
+    StopRecording  ();
+    StartRecording ();
+  }
+}
+
+void
+DumpSources (void)
+{
+  AddEvent ("SOURCES " + std::to_string (tracker.source_counts.size ()));
+
+  for (const auto& [key, count] : tracker.source_counts)
+  {
+    AddEvent (std::format ("  {:6} {}", count.count, key));
+
+    // The whole stack of its first spawn, on one line (the first line names the thread)
+    std::string frames;
+    size_t      line = count.stack.find ('\n');
+
+    while (line != std::string::npos && line + 1 < count.stack.size ())
+    {
+      const size_t next = count.stack.find ('\n', line + 1);
+
+      frames += (frames.empty () ? "" : " <- ") +
+        count.stack.substr (line + 1, (next == std::string::npos ? count.stack.size () : next) - line - 1);
+
+      line = next;
+    }
+
+    AddEvent ("         stack " + frames);
+  }
+}
+
+void DumpCompare (void); // after CompareCaptures
+
+std::string
+TriggerText (void)
+{
+  const auto& t = tracker.trigger;
+
+  if (t.capture < 0)
+    return "not armed";
+
+  return std::format ( "capture {} on {}{}{}{}{}", t.capture == 0 ? "A" : "B", trigger_kind_names [t.kind],
+                         t.text.empty () ? "" : " ", t.text,
+                         t.stop_kind >= 0 ? std::format (" until {}{}{}", trigger_kind_names [t.stop_kind],
+                                                           t.stop_text.empty () ? "" : " ", t.stop_text) : "",
+                         t.duration > 0.0 ? std::format (" for {:.1f} s", t.duration) : "" );
+}
+
+// Capture i: now, or armed to start when 'kind' happens (name containing 'text');
+//   stops when 'stop_kind' happens (-1: no) or after 'duration' s (0: no)
+void
+ArmCapture (int i, int kind, const std::string& text, double duration,
+            int stop_kind = -1, const std::string& stop_text = { })
+{
+  if (stop_kind == trigger_kind_e::now)
+    stop_kind = -1;
+
+  if (kind == trigger_kind_e::now)
+  {
+    tracker.trigger.capture = -1;
+
+    StartCapture (i);
+
+    auto& capture = tracker.captures [i];
+
+    capture.duration  = duration;
+    capture.stop_kind = stop_kind;
+    capture.stop_text = stop_text;
+    capture.cause     = "by hand";
+    return;
+  }
+
+  tracker.trigger = { i, kind, text, duration, stop_kind, stop_text };
+
+  AddEvent ("Frame-rate " + TriggerText () + " armed");
+}
+
+void
+DrawSettings (void)
+{
+  bool enabled = tracker.enabled;
+
+  if (ImGui::Checkbox ("Track Actors", &enabled))
+    SetTracking (enabled);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Reads the game's actor table every frame: spawns, despawns, states and fast moves\n"
+                       "go to logs\\far_actors.log.");
+
+  ImGui::SameLine ();
+
+  if (tracker.enabled)
+    ImGui::Text ("%zu actors, frame %llu", tracker.actors.size (), tracker.frame);
+  else
+    ImGui::TextDisabled ("Off");
+
+  ImGui::SetNextItemWidth (250.0f);
+  ImGui::InputTextWithHint ("Filter", "name, class or vtable RVA", tracker.filter, sizeof (tracker.filter));
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Matching actors get their watch fields read (and recorded).");
+
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Only Matching", &tracker.only_matching);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("List (and log fast moves for) only the actors matching the filter.");
+
+  ImGui::SetNextItemWidth (250.0f);
+
+  if (ImGui::InputTextWithHint ("Watch Fields", "670:i32 94:f32 (hex offset:type)", tracker.fields, sizeof (tracker.fields)))
+    SetWatchFields (tracker.fields);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Offsets (hex) into the object of each matching actor; types u8 i32 u32 f32 ptr.\n"
+                       "Integer fields log every change (e.g. states).");
+
+  ImGui::SetNextItemWidth (250.0f);
+  ImGui::InputFloat ("Log Moves Faster Than (units / s)", &tracker.fast_speed, 10.0f, 100.0f, "%.0f");
+  tracker.fast_speed = std::max (0.0f, tracker.fast_speed);
+
+  ImGui::BeginDisabled (! tracker.enabled);
+
+  if (bool recording = tracker.recording; ImGui::Checkbox ("Record Matching Actors (CSV)", &recording))
+    SetRecording (recording);
+
+  if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip ("Every frame, one row per matching actor: logs\\far_actor_track.csv.");
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Dump to Log"))
+    DumpSnapshot ();
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Reset Peaks"))
+  {
+    for (auto& [handle, actor] : tracker.actors)
+      actor.peak = 0.0f;
+  }
+
+  ImGui::EndDisabled ();
+
+  // Game state
+  ImGui::Separator ();
+
+  if (tracker.enabled && tracker.game.have)
+  {
+    const auto& game = tracker.game;
+
+    ImGui::Text ( "Game: %s%s, time step %.3f frames (x%.2f, %s)",
+                    PhaseName (game.phase), game.loading ? ", loading" : "",
+                      game.time_step, game.time_scale, SpeedName (game.speed) );
+  }
+  else
+    ImGui::TextDisabled ("Game state: %s", tracker.enabled ? "not found yet" : "tracking is off");
+
+  ImGui::Checkbox ("Log Game State", &tracker.log_game);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("GAME (pause / menu phase, loading), TIME (game time stopped, slowed or sped up for 3+ frames)\n"
+                       "and FLAG (script and debug flag bits) events.  Every event also notes the state it happened in.");
+
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Log Script Handlers", &tracker.log_scripts);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("SCRIPT events: script event handlers starting and ending, triggers added and removed.");
+
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Log Signals", &tracker.log_signals);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("SIGNAL events: every script signal, with the actor it was sent to.\n"
+                       "Needs FAR's script signal fix to be installed (Frame-Rate fixes).");
+
+  ImGui::Separator ();
+
+  ImGui::TextDisabled ("Windows are opened and closed from the View menu at the top of the screen.");
+}
+
+void
+DrawActorTable (void)
+{
+  if (! tracker.enabled)
+  {
+    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    return;
+  }
+
+  std::vector <actor_s *> sorted;
+
+  for (auto& [handle, actor] : tracker.actors)
+  {
+    if ((! tracker.only_matching) || actor.matches)
+      sorted.push_back (&actor);
+  }
+
+  std::sort (sorted.begin (), sorted.end (),
+    [](const actor_s* a, const actor_s* b) { return a->slot < b->slot; });
+
+  ImGui::Text ("%zu actors shown", sorted.size ());
+
+  const int columns =
+    std::min (11 + static_cast <int> (tracker.watch_fields.size ()), 64);
+
+  constexpr ImGuiTableFlags table_flags =
+    ImGuiTableFlags_Borders   | ImGuiTableFlags_RowBg    | ImGuiTableFlags_ScrollY |
+    ImGuiTableFlags_ScrollX   | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit;
+
+  if (! ImGui::BeginTable ("##FAR_Actors", columns, table_flags, ImVec2 (0.0f, 0.0f)))
+    return;
+
+  ImGui::TableSetupScrollFreeze (3, 1);
+  ImGui::TableSetupColumn ("Slot");
+  ImGui::TableSetupColumn ("Name");
+  ImGui::TableSetupColumn ("Class");
+  ImGui::TableSetupColumn ("VTable");
+  ImGui::TableSetupColumn ("Object");
+  ImGui::TableSetupColumn ("Position");
+  ImGui::TableSetupColumn ("Yaw");
+  ImGui::TableSetupColumn ("Speed");
+  ImGui::TableSetupColumn ("Peak");
+  ImGui::TableSetupColumn ("Age");
+  ImGui::TableSetupColumn ("Spawned From");
+
+  for (int i = 11; i < columns; ++i)
+    ImGui::TableSetupColumn (std::format ("+{:X}", tracker.watch_fields [i - 11].offset).c_str ());
+
+  ImGui::TableHeadersRow ();
+
+  ImGuiListClipper clipper;
+  clipper.Begin (static_cast <int> (sorted.size ()));
+
+  while (clipper.Step ())
+  {
+    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+    {
+      const actor_s* actor = sorted [row];
+
+      ImGui::TableNextRow ();
+
+      ImGui::TableNextColumn (); ImGui::Text ("%u", actor->slot);
+      ImGui::TableNextColumn ();
+
+      ImGui::PushID (static_cast <int> (actor->handle));
+
+      if (ImGui::Selectable (actor->name [0] != '\0' ? actor->name : "(unnamed)", actor->matches && tracker.filter [0] != '\0'))
+        ImGui::SetClipboardText (std::format ("{:X}", actor->obj).c_str ());
+
+      ImGui::PopID ();
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Click: copy the object's address\nHandle %08X  info %llX",
+                             actor->handle, static_cast <unsigned long long> (actor->info));
+
+      ImGui::TableNextColumn (); ImGui::TextUnformatted (actor->type);
+      ImGui::TableNextColumn (); ImGui::Text ("%llX", static_cast <unsigned long long> (actor->vtable != 0 ? actor->vtable - tracker.exe_base : 0));
+      ImGui::TableNextColumn (); ImGui::Text ("%llX", static_cast <unsigned long long> (actor->obj));
+      ImGui::TableNextColumn (); ImGui::Text ("%8.2f %8.2f %8.2f", actor->pos [0], actor->pos [1], actor->pos [2]);
+      ImGui::TableNextColumn (); ImGui::Text ("%6.3f", actor->yaw);
+      ImGui::TableNextColumn (); ImGui::Text ("%7.1f", actor->speed);
+      ImGui::TableNextColumn (); ImGui::Text ("%7.1f", actor->peak);
+      ImGui::TableNextColumn (); ImGui::Text ("%6.1f s", tracker.time - actor->spawn_time);
+      ImGui::TableNextColumn ();
+
+      if (! actor->source.empty ())
+      {
+        ImGui::TextUnformatted (actor->source.c_str ());
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("%s", actor->stack.c_str ());
+      }
+
+      for (int i = 11; i < columns; ++i)
+      {
+        ImGui::TableNextColumn ();
+
+        const size_t field = static_cast <size_t> (i - 11);
+
+        if (actor->matches && field < actor->watch.size ())
+          ImGui::TextUnformatted (FormatField (tracker.watch_fields [field].type, actor->watch [field]).c_str ());
+      }
+    }
+  }
+
+  ImGui::EndTable ();
+}
+
+void
+DrawEvents (void)
+{
+  static const char* kind_names [event_kind_e::count] =
+    { "Spawn", "Despawn", "State", "Fast", "Game", "Script", "Other" };
+
+  for (int kind = 0; kind < event_kind_e::count; ++kind)
+  {
+    if (kind > 0)
+      ImGui::SameLine ();
+
+    ImGui::Checkbox (kind_names [kind], &ui.show_kind [kind]);
+  }
+
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (200.0f);
+  ImGui::InputTextWithHint ("##EventFilter", "text filter", ui.event_filter, sizeof (ui.event_filter));
+
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Follow", &ui.follow);
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Clear"))
+    tracker.events.clear ();
+
+  std::vector <const event_s *> shown;
+
+  for (const auto& event : tracker.events)
+  {
+    if (! ui.show_kind [event.kind])
+      continue;
+
+    if (ui.event_filter [0] != '\0' && SK_FAR_StrStrI (event.text.c_str (), ui.event_filter) == nullptr)
+      continue;
+
+    shown.push_back (&event);
+  }
+
+  if (ImGui::BeginChild ("##FAR_ActorEventList", ImVec2 (0.0f, 0.0f), true, ImGuiWindowFlags_HorizontalScrollbar))
+  {
+    ImGuiListClipper clipper;
+    clipper.Begin (static_cast <int> (shown.size ()));
+
+    while (clipper.Step ())
+    {
+      for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+      {
+        const auto* event = shown [i];
+
+        if (event->context.empty ())
+          ImGui::Text ("[f %llu  %.3f s] %s", event->frame, event->time, event->text.c_str ());
+        else
+          ImGui::Text ("[f %llu  %.3f s  %s] %s", event->frame, event->time, event->context.c_str (), event->text.c_str ());
+      }
+    }
+
+    if (ui.follow)
+      ImGui::SetScrollHereY (1.0f);
+  }
+
+  ImGui::EndChild ();
+}
+
+// Debug pause / frame step (UI, menu and console command; tracker locked)
+void
+SetPaused (bool on)
+{
+  if (on == timectl.paused.load ())
+    return;
+
+  if (on)
+  {
+    timectl.steps   = 0;
+    timectl.stepped = 0;
+  }
+
+  timectl.paused = on;
+
+  AddEvent (on ? std::string ("Debug pause: game time held") + (timectl.freeze_scripts ? ", scripts held" : "")
+               : std::format ("Debug pause off ({} frames stepped)", timectl.stepped.load ()));
+}
+
+void
+StepFrames (int frames)
+{
+  SetPaused (true);
+
+  timectl.steps += std::max (1, frames);
+}
+
+std::string
+PauseStatus (void)
+{
+  if (! timectl.available)
+    return "pause unavailable (no game time scale)";
+
+  if (! timectl.paused)
+    return "running";
+
+  return std::format ("paused, {} frames stepped{}{}", timectl.stepped.load (),
+                        timectl.steps > 0 ? std::format (", {} to go", timectl.steps.load ()) : "",
+                        timectl.freeze_scripts ? (timectl.hooked ? ", scripts held" : ", scripts NOT held (hook missing)") : "");
+}
+
+void
+DrawPauseControls (void)
+{
+  ImGui::BeginDisabled (! timectl.available);
+
+  if (ImGui::Button (timectl.paused ? "Resume" : "Pause"))
+    SetPaused (! timectl.paused);
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Step"))
+    StepFrames (1);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Let one 60 FPS frame of game time through, then hold again.");
+
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (ImGui::GetFontSize () * 5.0f);
+  ImGui::InputInt ("##StepCount", &ui.step_count);
+  ui.step_count = std::clamp (ui.step_count, 1, 6000);
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Step N"))
+    StepFrames (ui.step_count);
+
+  ImGui::SameLine ();
+
+  if (bool freeze = timectl.freeze_scripts; ImGui::Checkbox ("Hold Scripts", &freeze))
+    timectl.freeze_scripts = freeze;
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("While paused, skip the scripts' per-frame tick too (their handlers and main fibers),\n"
+                       "so nothing that polls every frame runs.  Stepping runs them for that frame.");
+
+  ImGui::EndDisabled ();
+
+  ImGui::SameLine ();
+  ImGui::TextDisabled ("%s", PauseStatus ().c_str ());
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Pause holds the game's time scale at 0.  Code that moves things a fixed amount per frame\n"
+                       "keeps going while paused: whatever still moves is frame-rate dependent.");
+}
+
+void
+DrawTimeline (void)
+{
+  DrawPauseControls ();
+
+  ImGui::Separator ();
+
+  auto& history = tracker.history;
+
+  if (! tracker.enabled)
+  {
+    ImGui::TextDisabled ("Tracking is off (Debug > Track Actors).");
+    return;
+  }
+
+  if (history.empty ())
+  {
+    ImGui::TextDisabled ("No frames recorded yet.");
+    return;
+  }
+
+  const int last = static_cast <int> (history.size ()) - 1;
+
+  if (ui.timeline_follow)
+    ui.timeline_index = last;
+
+  ui.timeline_index = std::clamp (ui.timeline_index, 0, last);
+
+  if (ImGui::ArrowButton ("##Back", ImGuiDir_Left) && ui.timeline_index > 0)
+  {
+    ui.timeline_index--;
+    ui.timeline_follow = false;
+  }
+
+  ImGui::SameLine ();
+
+  if (ImGui::ArrowButton ("##Forward", ImGuiDir_Right) && ui.timeline_index < last)
+    ui.timeline_index++;
+
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (ImGui::GetContentRegionAvail ().x - ImGui::GetFontSize () * 14.0f);
+
+  if (ImGui::SliderInt ("##Frame", &ui.timeline_index, 0, last, std::format ("{} frames back", last - ui.timeline_index).c_str ()))
+    ui.timeline_follow = (ui.timeline_index == last);
+
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Live", &ui.timeline_follow);
+
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (ImGui::GetFontSize () * 5.0f);
+  ImGui::InputInt ("Trail", &ui.timeline_trail, 10, 60);
+  ui.timeline_trail = std::clamp (ui.timeline_trail, 0, static_cast <int> (tracker.history_max));
+
+  const history_frame_s& hf   = history [ui.timeline_index];
+  const history_frame_s* prev = ui.timeline_index > 0 ? &history [ui.timeline_index - 1] : nullptr;
+
+  ImGui::Text ("Frame %llu, %.2f s ago, game step %.3f, %zu actors   (%zu frames kept: only frames game time moved in)",
+                 hf.frame, tracker.time - hf.time, hf.step, hf.actors.size (), history.size ());
+
+  // Where each actor was a recorded frame earlier: its step
+  std::unordered_map <uint32_t, const history_actor_s *> before;
+
+  if (prev != nullptr)
+  {
+    for (const auto& a : prev->actors)
+      before [a.handle] = &a;
+  }
+
+  auto label = [&](uint32_t handle) -> const char*
+  {
+    auto it = tracker.history_labels.find (handle);
+    return it != tracker.history_labels.end () ? it->second.c_str () : "?";
+  };
+
+  const float map_size = std::min (ImGui::GetContentRegionAvail ().y, ImGui::GetFontSize () * 22.0f);
+
+  // Actors of the frame
+  if (ImGui::BeginChild ("##TimelineTable", ImVec2 (ImGui::GetContentRegionAvail ().x - map_size - ImGui::GetStyle ().ItemSpacing.x, 0.0f)))
+  {
+    const int fields  = static_cast <int> (tracker.watch_fields.size ());
+    const int columns = 8 + fields;
+
+    if (ImGui::BeginTable ("##TimelineActors", columns, ImGuiTableFlags_ScrollY | ImGuiTableFlags_ScrollX | ImGuiTableFlags_RowBg |
+                                                         ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit))
+    {
+      ImGui::TableSetupScrollFreeze (0, 1);
+      ImGui::TableSetupColumn ("Handle");
+      ImGui::TableSetupColumn ("Actor");
+      ImGui::TableSetupColumn ("X");
+      ImGui::TableSetupColumn ("Y");
+      ImGui::TableSetupColumn ("Z");
+      ImGui::TableSetupColumn ("Step");
+      ImGui::TableSetupColumn ("Speed");
+      ImGui::TableSetupColumn ("Yaw");
+
+      for (const auto& field : tracker.watch_fields)
+        ImGui::TableSetupColumn (std::format ("+{:X}", field.offset).c_str ());
+
+      ImGui::TableHeadersRow ();
+
+      ImGuiListClipper clipper;
+      clipper.Begin (static_cast <int> (hf.actors.size ()));
+
+      while (clipper.Step ())
+      {
+        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+        {
+          const history_actor_s& a = hf.actors [row];
+
+          ImGui::TableNextRow ();
+          ImGui::TableNextColumn ();
+
+          ImGui::PushID (static_cast <int> (a.handle));
+
+          if (ImGui::Selectable (std::format ("{:08X}", a.handle).c_str (), ui.timeline_sel == a.handle,
+                                   ImGuiSelectableFlags_SpanAllColumns))
+            ui.timeline_sel = (ui.timeline_sel == a.handle) ? 0 : a.handle;
+
+          ImGui::PopID ();
+
+          ImGui::TableNextColumn (); ImGui::TextUnformatted (label (a.handle));
+          ImGui::TableNextColumn (); ImGui::Text ("%8.2f", a.pos [0]);
+          ImGui::TableNextColumn (); ImGui::Text ("%8.2f", a.pos [1]);
+          ImGui::TableNextColumn (); ImGui::Text ("%8.2f", a.pos [2]);
+          ImGui::TableNextColumn ();
+
+          if (auto it = before.find (a.handle); it != before.end ())
+          {
+            const float dx = a.pos [0] - it->second->pos [0],
+                        dy = a.pos [1] - it->second->pos [1],
+                        dz = a.pos [2] - it->second->pos [2];
+
+            ImGui::Text ("%.3f", sqrtf (dx * dx + dy * dy + dz * dz));
+          }
+          else
+            ImGui::TextDisabled ("-");
+
+          ImGui::TableNextColumn (); ImGui::Text ("%.1f", a.speed);
+          ImGui::TableNextColumn (); ImGui::Text ("%.3f", a.yaw);
+
+          for (int i = 0; i < fields; ++i)
+          {
+            ImGui::TableNextColumn ();
+
+            if (i < static_cast <int> (a.watch.size ()))
+              ImGui::TextUnformatted (FormatField (tracker.watch_fields [i].type, a.watch [i]).c_str ());
+          }
+        }
+      }
+
+      ImGui::EndTable ();
+    }
+  }
+
+  ImGui::EndChild ();
+
+  ImGui::SameLine ();
+
+  // Top-down map (X right, Z down) of the frame, with the selected actor's trail up to it
+  if (ImGui::BeginChild ("##TimelineMap", ImVec2 (map_size, map_size), true))
+  {
+    ImDrawList*  draw   = ImGui::GetWindowDrawList ();
+    const ImVec2 origin = ImGui::GetCursorScreenPos ();
+    const ImVec2 size   = ImGui::GetContentRegionAvail ();
+
+    float min_x =  FLT_MAX, max_x = -FLT_MAX,
+          min_z =  FLT_MAX, max_z = -FLT_MAX;
+
+    for (const auto& a : hf.actors)
+    {
+      min_x = std::min (min_x, a.pos [0]); max_x = std::max (max_x, a.pos [0]);
+      min_z = std::min (min_z, a.pos [2]); max_z = std::max (max_z, a.pos [2]);
+    }
+
+    const float span  = std::max ({ max_x - min_x, max_z - min_z, 10.0f }) * 1.1f;
+    const float mid_x = (min_x + max_x) * 0.5f,
+                mid_z = (min_z + max_z) * 0.5f;
+    const float scale = std::min (size.x, size.y) / span;
+
+    auto to_screen = [&](const float* p)
+    {
+      return ImVec2 (origin.x + size.x * 0.5f + (p [0] - mid_x) * scale,
+                     origin.y + size.y * 0.5f + (p [2] - mid_z) * scale);
+    };
+
+    const ImU32 dot      = ImGui::GetColorU32 (ImGuiCol_TextDisabled);
+    const ImU32 selected = IM_COL32 (255, 200, 60, 255);
+
+    for (const auto& a : hf.actors)
+      draw->AddCircleFilled (to_screen (a.pos), a.handle == ui.timeline_sel ? 4.0f : 2.0f,
+                               a.handle == ui.timeline_sel ? selected : dot);
+
+    if (ui.timeline_sel != 0)
+    {
+      ImVec2 last_point;
+      bool   have_last = false;
+
+      for (int i = std::max (0, ui.timeline_index - ui.timeline_trail); i <= ui.timeline_index; ++i)
+      {
+        for (const auto& a : history [i].actors)
+        {
+          if (a.handle != ui.timeline_sel)
+            continue;
+
+          const ImVec2 point = to_screen (a.pos);
+
+          if (have_last)
+            draw->AddLine (last_point, point, selected, 1.5f);
+
+          last_point = point;
+          have_last  = true;
+          break;
+        }
+      }
+    }
+
+    draw->AddText (ImVec2 (origin.x + 4.0f, origin.y + 2.0f), dot, std::format ("{:.0f} units across, X right, Z down", span).c_str ());
+  }
+
+  ImGui::EndChild ();
+}
+
+void
+DrawSources (void)
+{
+  static char filter [128] = { };
+
+  ImGui::SetNextItemWidth (250.0f);
+  ImGui::InputTextWithHint ("##SourceFilter", "class or address", filter, sizeof (filter));
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Clear"))
+    tracker.source_counts.clear ();
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Dump to Log"))
+    DumpSources ();
+
+  std::vector <const source_count_s *> sorted;
+
+  for (const auto& [key, count] : tracker.source_counts)
+  {
+    if (filter [0] == '\0' || SK_FAR_StrStrI (key.c_str (), filter) != nullptr)
+      sorted.push_back (&count);
+  }
+
+  std::sort (sorted.begin (), sorted.end (),
+    [](const source_count_s* a, const source_count_s* b) { return a->count > b->count; });
+
+  constexpr ImGuiTableFlags table_flags =
+    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg     | ImGuiTableFlags_ScrollY |
+    ImGuiTableFlags_ScrollX | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit;
+
+  if (! ImGui::BeginTable ("##FAR_SpawnSources", 4, table_flags))
+    return;
+
+  ImGui::TableSetupScrollFreeze (0, 1);
+  ImGui::TableSetupColumn ("Count");
+  ImGui::TableSetupColumn ("Class");
+  ImGui::TableSetupColumn ("Last");
+  ImGui::TableSetupColumn ("Spawned From");
+  ImGui::TableHeadersRow ();
+
+  ImGuiListClipper clipper;
+  clipper.Begin (static_cast <int> (sorted.size ()));
+
+  while (clipper.Step ())
+  {
+    for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+    {
+      const auto*  count = sorted [row];
+      const size_t bar   = count->key.find ('|');
+
+      ImGui::TableNextRow ();
+      ImGui::TableNextColumn (); ImGui::Text ("%llu", count->count);
+      ImGui::TableNextColumn (); ImGui::TextUnformatted (count->key.substr (0, bar).c_str ());
+      ImGui::TableNextColumn (); ImGui::Text ("%.1f s ago", tracker.time - count->last_time);
+      ImGui::TableNextColumn ();
+
+      ImGui::PushID (row);
+
+      if (ImGui::Selectable (count->key.substr (bar + 1).c_str ()))
+        ImGui::SetClipboardText (count->stack.c_str ());
+
+      ImGui::PopID ();
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Click: copy the call stack\n%s", count->stack.c_str ());
+    }
+  }
+
+  ImGui::EndTable ();
+}
+
+void
+DrawScripts (void)
+{
+  if (! tracker.enabled)
+  {
+    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    return;
+  }
+
+  static char filter [128] = { };
+  static bool running_only = false;
+
+  ImGui::SetNextItemWidth (250.0f);
+  ImGui::InputTextWithHint ("##ScriptFilter", "script or signal name", filter, sizeof (filter));
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Running Only", &running_only);
+
+  if (ImGui::BeginTabBar ("##FAR_ScriptTabs"))
+  {
+    if (ImGui::BeginTabItem ("Event Handlers"))
+    {
+      std::vector <const trigger_view_s *> sorted;
+
+      for (const auto& [trigger, view] : tracker.scripts)
+      {
+        if (running_only && ! view.t.busy)
+          continue;
+
+        if (filter [0] != '\0' && SK_FAR_StrStrI (view.t.name, filter) == nullptr)
+          continue;
+
+        sorted.push_back (&view);
+      }
+
+      std::sort (sorted.begin (), sorted.end (), [](const trigger_view_s* a, const trigger_view_s* b)
+      {
+        if (a->t.busy != b->t.busy) return a->t.busy;
+        if (a->t.manager != b->t.manager) return a->t.manager < b->t.manager;
+        return strcmp (a->t.name, b->t.name) < 0;
+      });
+
+      ImGui::Text ("%zu triggers shown (%zu in all)", sorted.size (), tracker.scripts.size ());
+
+      constexpr ImGuiTableFlags table_flags =
+        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg     | ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_ScrollX | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit;
+
+      if (ImGui::BeginTable ("##FAR_ScriptTriggers", 7, table_flags))
+      {
+        ImGui::TableSetupScrollFreeze (0, 1);
+        ImGui::TableSetupColumn ("Mgr");
+        ImGui::TableSetupColumn ("Script");
+        ImGui::TableSetupColumn ("Kind");
+        ImGui::TableSetupColumn ("Handler");
+        ImGui::TableSetupColumn ("Runs");
+        ImGui::TableSetupColumn ("Last Run");
+        ImGui::TableSetupColumn ("Trigger");
+        ImGui::TableHeadersRow ();
+
+        ImGuiListClipper clipper;
+        clipper.Begin (static_cast <int> (sorted.size ()));
+
+        while (clipper.Step ())
+        {
+          for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row)
+          {
+            const auto* view = sorted [row];
+
+            ImGui::TableNextRow ();
+            ImGui::TableNextColumn (); ImGui::Text ("%d", view->t.manager);
+            ImGui::TableNextColumn (); ImGui::TextUnformatted (view->t.name);
+            ImGui::TableNextColumn (); ImGui::Text ("%u", view->t.kind);
+            ImGui::TableNextColumn ();
+
+            if (view->t.busy)
+              ImGui::TextColored (ImVec4 (0.4f, 1.0f, 0.4f, 1.0f), "running %.1f s", tracker.time - view->started);
+            else if (view->t.done)
+              ImGui::TextDisabled ("done");
+            else
+              ImGui::TextDisabled ("idle");
+
+            ImGui::TableNextColumn (); ImGui::Text ("%llu", view->runs);
+            ImGui::TableNextColumn ();
+
+            if (view->last_run > 0.0)
+              ImGui::Text ("%.2f s", view->last_run);
+
+            ImGui::TableNextColumn (); ImGui::Text ("%llX", static_cast <unsigned long long> (view->t.trigger));
+          }
+        }
+
+        ImGui::EndTable ();
+      }
+
+      ImGui::EndTabItem ();
+    }
+
+    if (ImGui::BeginTabItem ("Signals"))
+    {
+      if (tracker.signal_counts.empty ())
+        ImGui::TextDisabled ("No signals yet (they need FAR's script signal fix: Frame-Rate fixes).");
+
+      if (ImGui::Button ("Clear"))
+      {
+        tracker.signal_counts.clear ();
+        tracker.signal_log.clear    ();
+      }
+
+      constexpr ImGuiTableFlags table_flags =
+        ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg     | ImGuiTableFlags_ScrollY |
+        ImGuiTableFlags_ScrollX | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit;
+
+      if (ImGui::BeginTable ("##FAR_Signals", 4, table_flags))
+      {
+        ImGui::TableSetupScrollFreeze (0, 1);
+        ImGui::TableSetupColumn ("Signal");
+        ImGui::TableSetupColumn ("Count");
+        ImGui::TableSetupColumn ("Last");
+        ImGui::TableSetupColumn ("Last Value");
+        ImGui::TableHeadersRow ();
+
+        for (const auto& [name, count] : tracker.signal_counts)
+        {
+          if (filter [0] != '\0' && SK_FAR_StrStrI (name.c_str (), filter) == nullptr)
+            continue;
+
+          if (running_only && tracker.time - count.last_time > 5.0)
+            continue;
+
+          ImGui::TableNextRow ();
+          ImGui::TableNextColumn (); ImGui::TextUnformatted (name.c_str ());
+          ImGui::TableNextColumn (); ImGui::Text ("%llu", count.count);
+          ImGui::TableNextColumn (); ImGui::Text ("%.1f s ago", tracker.time - count.last_time);
+          ImGui::TableNextColumn (); ImGui::TextUnformatted (count.last_target.c_str ());
+        }
+
+        ImGui::EndTable ();
+      }
+
+      ImGui::EndTabItem ();
+    }
+
+    ImGui::EndTabBar ();
+  }
+}
+
+// Frame-rate comparison
+struct compare_row_s
+{
+  std::string type;
+  std::string metric;
+  double      a     = 0.0;
+  double      b     = 0.0;
+  double      ratio = 1.0;
+  bool        flag  = false;
+};
+
+std::vector <compare_row_s>
+CompareCaptures (void)
+{
+  std::vector <compare_row_s> rows;
+
+  const auto& A = tracker.captures [0];
+  const auto& B = tracker.captures [1];
+
+  if (A.time <= 0.0 || B.time <= 0.0)
+    return rows;
+
+  auto add = [&](const std::string& type, const std::string& metric, double a, double b)
+  {
+    if (a <= 0.0 && b <= 0.0)
+      return;
+
+    compare_row_s row { type, metric, a, b };
+
+    row.ratio = a > 0.0 ? b / a : 99.0;
+    row.flag  = row.ratio < 0.8 || row.ratio > 1.25;
+
+    rows.push_back (row);
+  };
+
+  for (const auto& [type, a] : A.classes)
+  {
+    auto it = B.classes.find (type);
+
+    if (it == B.classes.end ())
+      continue;
+
+    const auto& b = it->second;
+
+    // Movement: speed while moving, and how much of its life it spends moving
+    if (a.moving_time >= 2.0 && b.moving_time >= 2.0)
+    {
+      add (type, "speed while moving (u/s)", a.distance / a.moving_time, b.distance / b.moving_time);
+
+      if (a.alive_time > 0.0 && b.alive_time > 0.0)
+        add (type, "time spent moving (share)", a.moving_time / a.alive_time, b.moving_time / b.alive_time);
+    }
+
+    // Counts: enough of them, and a difference bigger than chance (a few either way)
+    auto counted = [](uint64_t x, uint64_t y)
+    {
+      return std::min (x, y) >= 10 && (x > y ? x - y : y - x) >= 4;
+    };
+
+    if (counted (a.spawns, b.spawns))
+      add (type, "spawns per minute", a.spawns / A.time * 60.0, b.spawns / B.time * 60.0);
+
+    if (counted (a.jumps, b.jumps))
+      add (type, "teleports per minute", a.jumps / A.time * 60.0, b.jumps / B.time * 60.0);
+
+    if (a.despawns >= 5 && b.despawns >= 5)
+      add (type, "lifetime (s)", a.lifetime / a.despawns, b.lifetime / b.despawns);
+
+    for (const auto& [state, sa] : a.states)
+    {
+      auto sb = b.states.find (state);
+
+      if (sb == b.states.end () || sa.count < 5 || sb->second.count < 5)
+        continue;
+
+      add (type, "time in state " + state + " (s)", sa.time / sa.count, sb->second.time / sb->second.count);
+    }
+  }
+
+  std::sort (rows.begin (), rows.end (), [](const compare_row_s& x, const compare_row_s& y)
+  {
+    if (x.flag != y.flag) return x.flag;
+    return fabs (log (std::max (x.ratio, 1e-6))) > fabs (log (std::max (y.ratio, 1e-6)));
+  });
+
+  return rows;
+}
+
+void
+DumpCompare (void)
+{
+  const auto rows = CompareCaptures ();
+
+  if (rows.empty ())
+  {
+    AddEvent ("COMPARE needs both captures");
+    return;
+  }
+
+  AddEvent ( std::format ( "COMPARE A {:.1f} FPS vs B {:.1f} FPS",
+                             tracker.captures [0].frames / tracker.captures [0].time,
+                             tracker.captures [1].frames / tracker.captures [1].time ) );
+
+  for (const auto& row : rows)
+    AddEvent (std::format ("  {} {:<28} {:<36} A {:10.3f}  B {:10.3f}  x{:.2f}", row.flag ? "!!" : "  ",
+                             row.type, row.metric, row.a, row.b, row.ratio));
+}
+
+void
+DrawCompare (void)
+{
+  if (! tracker.enabled)
+  {
+    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    return;
+  }
+
+  ImGui::TextWrapped ( "Play the same scene twice, once per capture, at two frame rates (e.g. 60 FPS, then 120 FPS). "
+                       "Classes whose movement, lifetimes or state durations change with the frame rate are listed first. "
+                       "State durations use the watch fields of matching actors (filter + watch fields in FAR Debug Tools)." );
+
+  for (int i = 0; i < 2; ++i)
+  {
+    auto& capture = tracker.captures [i];
+
+    ImGui::PushID (i);
+
+    const char* label = i == 0 ? "A" : "B";
+
+    if (capture.active)
+    {
+      if (ImGui::Button (std::format ("Stop Capture {}", label).c_str ()))
+        StopCapture ();
+    }
+
+    else
+    {
+      ImGui::BeginDisabled (tracker.capturing >= 0);
+
+      if (ImGui::Button (std::format ("Start Capture {}", label).c_str ()))
+        StartCapture (i);
+
+      ImGui::EndDisabled ();
+    }
+
+    ImGui::SameLine ();
+
+    if (capture.time > 0.0)
+      ImGui::Text ( "%s%.1f s, %llu frames, %.1f FPS, %zu classes", capture.active ? "recording: " : "",
+                      capture.time, capture.frames, capture.frames / capture.time, capture.classes.size () );
+    else
+      ImGui::TextDisabled ("empty");
+
+    if (! capture.cause.empty ())
+    {
+      ImGui::SameLine ();
+      ImGui::TextDisabled ("(%s)", capture.cause.c_str ());
+    }
+
+    ImGui::PopID ();
+  }
+
+  // Start on the frame something happens, so both runs line up
+  {
+    static int   which    = 0;
+    static int   kind     = trigger_kind_e::script;
+    static char  text [64] = { };
+    static int   stop     = 0;        // 0 = no stop event, else trigger_kind_e
+    static char  stop_text [64] = { };
+    static float duration = 20.0f;
+
+    ImGui::SetNextItemWidth (60.0f);
+    ImGui::Combo ("##TriggerCapture", &which, "A\0B\0");
+    ImGui::SameLine ();
+    ImGui::TextUnformatted ("on");
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (90.0f);
+    ImGui::Combo ("##TriggerKind", &kind, "now\0script\0signal\0spawn\0loaded\0");
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (180.0f);
+    ImGui::BeginDisabled (kind == trigger_kind_e::now || kind == trigger_kind_e::loaded);
+    ImGui::InputTextWithHint ("##TriggerText", "name contains", text, sizeof (text));
+    ImGui::EndDisabled ();
+    ImGui::SameLine ();
+    ImGui::TextUnformatted ("until");
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (90.0f);
+    ImGui::Combo ("##TriggerStop", &stop, "-\0script\0signal\0spawn\0loaded\0");
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (180.0f);
+    ImGui::BeginDisabled (stop == 0 || stop == trigger_kind_e::loaded);
+    ImGui::InputTextWithHint ("##TriggerStopText", "name contains", stop_text, sizeof (stop_text));
+    ImGui::EndDisabled ();
+    ImGui::SameLine ();
+    ImGui::TextUnformatted ("max");
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (90.0f);
+    ImGui::InputFloat ("s##TriggerFor", &duration, 0.0f, 0.0f, "%.1f");
+    duration = std::max (0.0f, duration);
+    ImGui::SameLine ();
+
+    if (ImGui::Button (kind == trigger_kind_e::now ? "Start" : "Arm"))
+      ArmCapture (which, kind, text, duration, stop == 0 ? -1 : stop, stop_text);
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Starts the capture on the frame a script handler starts, a signal is sent, an actor spawns\n"
+                         "or loading ends (name: part of the script / signal / actor name or class).  Stops on the\n"
+                         "'until' event, or after the given seconds at most (0 = no limit), or by hand.\n"
+                         "Console: FAR.Debug capture A on loaded until script <name> for 600");
+
+    if (tracker.trigger.capture >= 0)
+    {
+      ImGui::SameLine ();
+
+      if (ImGui::Button ("Disarm"))
+        tracker.trigger.capture = -1;
+
+      ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.3f, 1.0f), "Armed: %s", TriggerText ().c_str ());
+    }
+  }
+
+  const auto rows = CompareCaptures ();
+
+  if (rows.empty ())
+  {
+    ImGui::TextDisabled ("Record both captures to compare them.");
+    return;
+  }
+
+  if (ImGui::Button ("Dump Comparison to Log"))
+    DumpCompare ();
+
+  ImGui::SameLine ();
+  ImGui::Text ("%zu rows, %zu differ by more than 25%%", rows.size (),
+                 static_cast <size_t> (std::count_if (rows.begin (), rows.end (), [](const auto& r) { return r.flag; })));
+
+  constexpr ImGuiTableFlags table_flags =
+    ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg     | ImGuiTableFlags_ScrollY |
+    ImGuiTableFlags_ScrollX | ImGuiTableFlags_NoSavedSettings | ImGuiTableFlags_SizingFixedFit;
+
+  if (! ImGui::BeginTable ("##FAR_Compare", 5, table_flags))
+    return;
+
+  ImGui::TableSetupScrollFreeze (0, 1);
+  ImGui::TableSetupColumn ("Class");
+  ImGui::TableSetupColumn ("Measure");
+  ImGui::TableSetupColumn ("A");
+  ImGui::TableSetupColumn ("B");
+  ImGui::TableSetupColumn ("B / A");
+  ImGui::TableHeadersRow ();
+
+  ImGuiListClipper clipper;
+  clipper.Begin (static_cast <int> (rows.size ()));
+
+  while (clipper.Step ())
+  {
+    for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i)
+    {
+      const auto& row = rows [i];
+
+      ImGui::TableNextRow ();
+      ImGui::TableNextColumn (); ImGui::TextUnformatted (row.type.c_str ());
+      ImGui::TableNextColumn (); ImGui::TextUnformatted (row.metric.c_str ());
+      ImGui::TableNextColumn (); ImGui::Text ("%.3f", row.a);
+      ImGui::TableNextColumn (); ImGui::Text ("%.3f", row.b);
+      ImGui::TableNextColumn ();
+
+      if (row.flag)
+        ImGui::TextColored (ImVec4 (1.0f, 0.45f, 0.3f, 1.0f), "x%.2f", row.ratio);
+      else
+        ImGui::Text ("x%.2f", row.ratio);
+    }
+  }
+
+  ImGui::EndTable ();
+}
+
+std::string WriteWatchStatus (void);
+void        StopWriteWatch   (const char* why);
+
+// Chapter jump: starts any Chapter Select entry on the fly, the way the title menu's Chapter
+//   Select does.  The entries are ChapterData.cha ("SCH": entries at +[+8], 0x50 bytes each,
+//   count u16 at +10), read through [exe+11EABC8] (Steam build).  An entry:
+//     +0 index, +1 chapter (1-17), +2 section, +3 part, +4 route token (0 A, 1 B, 2 the character's,
+//     3 C), +8 playable characters (bit 0 2B, 1 9S, 2 A2), +C phase (i16), +E start point.
+//   The menu's confirm handler (exe+95d210; this = the menu, [this+28] its layout) takes the
+//     selected entry from the layout (0x54-byte copies at +3518, count +3520, index +6020 plus
+//     scroll +602C, character tab +6040), sets the PL/ and Route/ tokens, resets some state and
+//     calls exe+9c6340 (phase, start point, index + 1), which rebuilds the save state for the
+//     chapter and asks for the phase change.  FAR calls that handler with a stand-in menu and
+//     layout holding the one entry, on the game's frame thread (the time step, exe+14bff0).
+constexpr const char* chapter_table_pattern   = // the entry lookup (exe+7dd310)
+  "48 8B 15 ?? ?? ?? ?? 0F B7 42 10 3B C8 7C 03 33 C0 C3 48 63 C1 48 8D 0C 80 8B 42 08 48 C1 E1 04";
+constexpr const char* chapter_confirm_pattern =
+  "40 55 57 41 56 48 8B EC 48 83 EC 30 48 C7 45 F0 FE FF FF FF 48 89 5C 24 58 48 89 74 24 60 48 8B F1 83 79 68 00 0F 85 ?? ?? ?? ?? 48 8B 49 28 33 FF 48 39 B9 20 35 00 00";
+constexpr const char* time_step_pattern       =
+  "F3 0F 10 91 B0 00 00 00 F3 0F 10 41 68 F3 0F 11 41 70 F3 0F 59 D0 0F 28 CA F3 0F 59 49 6C";
+
+constexpr size_t chapter_entry_size = 0x50;
+constexpr const char* chapter_characters [3] = { "2B", "9S", "A2" };
+
+using ChapterConfirm_pfn = void (__fastcall *)(void* menu);
+using TimeStep_pfn       = void (__fastcall *)(void* time);
+
+struct chapters_s
+{
+  uint8_t**            table     = nullptr; // [table] = ChapterData.cha
+  ChapterConfirm_pfn   confirm   = nullptr;
+  bool                 hooked    = false;   // time step hook installed
+  std::atomic <int>    pending   { -1 };    // entry to start on the next frame
+  std::atomic <int>    tab       { 0 };     // its character tab (0 or 1)
+  std::atomic <int>    started   { -1 };    // the last one started
+  std::atomic <bool>   failed    { false }; // the handler raised an exception
+} chapters;
+
+TimeStep_pfn TimeStep_Original = nullptr;
+
+struct chapter_info_s
+{
+  int         index      = -1;
+  int         chapter    = 0,
+              section    = 0,
+              part       = 0,
+              token      = 0;
+  uint32_t    characters = 0;
+  int         phase      = 0;
+  std::string label;
+};
+
+int
+ChapterCount (void)
+{
+  const uint8_t* table = chapters.table != nullptr ? *chapters.table : nullptr;
+
+  uint16_t count = 0;
+
+  if (table == nullptr || ! SafeRead (reinterpret_cast <uintptr_t> (table) + 0x10, &count, sizeof (count)))
+    return 0;
+
+  return count;
+}
+
+bool
+ReadChapter (int index, chapter_info_s& info)
+{
+  const uint8_t* table = chapters.table != nullptr ? *chapters.table : nullptr;
+
+  if (table == nullptr || index < 0 || index >= ChapterCount ())
+    return false;
+
+  uint32_t first = 0;
+  uint8_t  entry [chapter_entry_size] = { };
+
+  if (! SafeRead (reinterpret_cast <uintptr_t> (table) + 8, &first, sizeof (first)) ||
+      ! SafeRead (reinterpret_cast <uintptr_t> (table) + first + index * chapter_entry_size, entry, sizeof (entry)))
+    return false;
+
+  int16_t phase = 0;
+  memcpy (&phase,           entry + 0x0C, sizeof (phase));
+  memcpy (&info.characters, entry + 0x08, sizeof (info.characters));
+
+  info.index   = index;
+  info.chapter = entry [1];
+  info.section = entry [2];
+  info.part    = entry [3];
+  info.token   = static_cast <int8_t> (entry [4]);
+  info.phase   = phase;
+  info.label.assign (reinterpret_cast <const char *> (entry + 0x0E),
+                     strnlen (reinterpret_cast <const char *> (entry + 0x0E), chapter_entry_size - 0x0E));
+
+  return true;
+}
+
+// The character tabs of an entry, as the game lists them (exe+8a2f80): the first two of
+//   2B, 9S, A2 that it allows.  Route 17 chapters 9 and 11 force 9S and A2.
+std::vector <int>
+ChapterCharacters (const chapter_info_s& info)
+{
+  if (info.chapter == 17 && info.section == 9)  return { 1 };
+  if (info.chapter == 17 && info.section == 11) return { 2 };
+
+  std::vector <int> list;
+
+  for (int c = 0; c < 3 && list.size () < 2; ++c)
+    if (info.characters & (1u << c))
+      list.push_back (c);
+
+  return list;
+}
+
+std::string
+ChapterName (const chapter_info_s& info)
+{
+  std::string chars;
+
+  for (int c : ChapterCharacters (info))
+    chars += std::string (chars.empty () ? "" : "/") + chapter_characters [c];
+
+  const std::string section = info.part != 0 ? std::format ("{}.{}", info.section, info.part)
+                                             : std::format ("{}",    info.section);
+
+  return std::format ("{:2}: chapter {:2}-{:<4} phase {:03X}  {}  [{}]",
+                        info.index, info.chapter, section, info.phase, info.label, chars);
+}
+
+// Queues an entry; character -1 = the first one it allows.  Returns an error, or nothing.
+std::string
+RequestChapter (int index, int character)
+{
+  if (chapters.confirm == nullptr || chapters.table == nullptr || ! chapters.hooked)
+    return "Chapter jump is not available in this build (pattern not found)";
+
+  chapter_info_s info;
+
+  if (! ReadChapter (index, info))
+    return std::format ("No chapter {} (the game has {})", index, ChapterCount ());
+
+  const std::vector <int> list = ChapterCharacters (info);
+
+  int tab = 0;
+
+  if (character >= 0)
+  {
+    auto it = std::find (list.begin (), list.end (), character);
+
+    if (it == list.end ())
+      return std::format ("Chapter {} cannot be played as {}", index, chapter_characters [character]);
+
+    tab = static_cast <int> (it - list.begin ());
+  }
+
+  int expected = -1;
+
+  chapters.tab = tab;
+
+  if (! chapters.pending.compare_exchange_strong (expected, index))
+    return "A chapter jump is already waiting for the next frame";
+
+  SK_LOGi0 (L"Chapter jump requested: %hs as %hs", ChapterName (info).c_str (),
+              list.empty () ? "?" : chapter_characters [list [tab]]);
+
+  return { };
+}
+
+// On the game's frame thread: the stand-in menu and layout for the confirm handler
+bool
+StartChapter (int index, int tab)
+{
+  static uint8_t layout [0x6048];
+  static uint8_t menu   [0x70];
+  static uint8_t entry  [0x54];
+
+  const uint8_t* table = *chapters.table;
+
+  if (table == nullptr)
+    return false;
+
+  uint32_t first = 0;
+  memcpy (&first, table + 8, sizeof (first));
+
+  memset (layout, 0, sizeof (layout));
+  memset (menu,   0, sizeof (menu));
+  memset (entry,  0, sizeof (entry));
+  memcpy (entry, table + first + index * chapter_entry_size, chapter_entry_size);
+
+  const uintptr_t list  = reinterpret_cast <uintptr_t> (entry);
+  const uint64_t  count = 1;
+  const int32_t   pick  = tab;
+  const uintptr_t owner = reinterpret_cast <uintptr_t> (layout);
+
+  memcpy (layout + 0x3518, &list,  sizeof (list));
+  memcpy (layout + 0x3520, &count, sizeof (count));
+  memcpy (layout + 0x6040, &pick,  sizeof (pick));
+  memcpy (menu   + 0x28,   &owner, sizeof (owner));
+
+  __try
+  {
+    chapters.confirm (menu);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+
+  return true;
+}
+
+void
+__fastcall
+TimeStep_Detour (void* time)
+{
+  if (const int index = chapters.pending.exchange (-1); index >= 0)
+  {
+    const bool ok = StartChapter (index, chapters.tab.load ());
+
+    chapters.started = index;
+    chapters.failed  = ! ok;
+
+    SK_LOGi0 (L"Chapter jump to entry %d: %hs", index, ok ? "started" : "failed (exception)");
+  }
+
+  TimeStep_Original (time);
+}
+
+void
+InitChapters (void)
+{
+  uint8_t* lookup  = SK_FAR_Input_FindPattern ("Chapter table",           chapter_table_pattern);
+  uint8_t* confirm = SK_FAR_Input_FindPattern ("Chapter Select confirm",  chapter_confirm_pattern);
+  uint8_t* step    = SK_FAR_Input_FindPattern ("Time step",               time_step_pattern);
+
+  if (lookup == nullptr || confirm == nullptr || step == nullptr)
+    return;
+
+  int32_t disp = 0;
+  memcpy (&disp, lookup + 3, sizeof (disp));                       // mov rdx,[rip+disp]
+
+  chapters.table   = reinterpret_cast <uint8_t **>       (lookup + 7 + disp);
+  chapters.confirm = reinterpret_cast <ChapterConfirm_pfn> (confirm);
+
+  if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Time Step", step, TimeStep_Detour,
+                                      static_cast_p2p <void> (&TimeStep_Original) ) )
+  {
+    MH_QueueEnableHook (step);
+
+    chapters.hooked = true;
+  }
+
+  SK_LOGi0 (L"Chapter table pointer @ %p, Chapter Select confirm @ %p", chapters.table, confirm);
+}
+
+// Debug > Chapters: one item per entry (a submenu per character where it has two)
+void
+DrawChapterMenu (void)
+{
+  const bool available = chapters.confirm != nullptr && chapters.hooked && ChapterCount () > 0;
+
+  if (! ImGui::BeginMenu ("Chapters", available))
+  {
+    if (! available && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip (chapters.confirm == nullptr ? "Chapter Select was not found in this build."
+                                                     : "The chapter list is not loaded yet.");
+    return;
+  }
+
+  ImGui::TextDisabled ("Starts the chapter as Chapter Select does: story progress is set to it.");
+  ImGui::Separator ();
+
+  int chapter = -1;
+  bool open = false;
+
+  for (int i = 0, count = ChapterCount (); i < count; ++i)
+  {
+    chapter_info_s info;
+
+    if (! ReadChapter (i, info))
+      break;
+
+    if (info.chapter != chapter)
+    {
+      if (open)
+        ImGui::EndMenu ();
+
+      chapter = info.chapter;
+      open    = ImGui::BeginMenu (std::format ("Chapter {}", chapter).c_str ());
+    }
+
+    if (! open)
+      continue;
+
+    const std::string       name = ChapterName (info);
+    const std::vector <int> list = ChapterCharacters (info);
+
+    if (list.size () > 1)
+    {
+      if (ImGui::BeginMenu (name.c_str ()))
+      {
+        for (int c : list)
+        {
+          if (ImGui::MenuItem (chapter_characters [c]))
+            RequestChapter (i, c);
+        }
+
+        ImGui::EndMenu ();
+      }
+    }
+
+    else if (ImGui::MenuItem (name.c_str ()))
+      RequestChapter (i, -1);
+  }
+
+  if (open)
+    ImGui::EndMenu ();
+
+  ImGui::EndMenu ();
+}
+
+// A menu bar across the top of the game window: View opens and closes the
+// windows, Debug holds the actions; the right side shows what is running.
+void
+DrawMenuBar (void)
+{
+  if (! ImGui::BeginMainMenuBar ())
+    return;
+
+  ImGui::TextDisabled ("FAR Debug");
+
+  if (ImGui::BeginMenu ("View"))
+  {
+    ImGui::MenuItem ("Settings",           nullptr, &ui.settings);
+    ImGui::MenuItem ("Actors",             nullptr, &ui.actors);
+    ImGui::MenuItem ("Event Log",          nullptr, &ui.events);
+    ImGui::MenuItem ("Scripts",            nullptr, &ui.scripts);
+    ImGui::MenuItem ("Frame-Rate Compare", nullptr, &ui.compare);
+    ImGui::MenuItem ("Timeline",           nullptr, &ui.timeline);
+    ImGui::MenuItem ("Spawn Sources",      nullptr, &ui.sources, tracker.hooked);
+
+    if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ("The actor registration hook is not installed (pattern not found).");
+
+    ImGui::Separator ();
+    ImGui::MenuItem ("Keep Windows Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("The windows stay over the game but take no input until the control panel opens again.\n"
+                         "The menu bar only shows while the control panel is open.");
+
+    ImGui::Separator ();
+
+    if (ImGui::MenuItem ("Close Debug Tools"))
+      ui.tools = false;
+
+    ImGui::EndMenu ();
+  }
+
+  if (ImGui::BeginMenu ("Debug"))
+  {
+    if (ImGui::MenuItem (timectl.paused ? "Resume" : "Pause", nullptr, false, timectl.available.load ()))
+      SetPaused (! timectl.paused);
+
+    if (ImGui::MenuItem ("Step One Frame", nullptr, false, timectl.available.load ()))
+      StepFrames (1);
+
+    if (ImGui::MenuItem (std::format ("Step {} Frames", ui.step_count).c_str (), nullptr, false, timectl.available.load ()))
+      StepFrames (ui.step_count);
+
+    if (bool freeze = timectl.freeze_scripts; ImGui::MenuItem ("Hold Scripts While Paused", nullptr, &freeze, timectl.hooked))
+      timectl.freeze_scripts = freeze;
+
+    ImGui::Separator ();
+
+    if (bool on = tracker.enabled; ImGui::MenuItem ("Track Actors", nullptr, &on))
+      SetTracking (on);
+
+    ImGui::BeginDisabled (! tracker.enabled);
+
+    if (bool on = tracker.recording; ImGui::MenuItem ("Record Matching Actors (CSV)", nullptr, &on))
+      SetRecording (on);
+
+    ImGui::Separator ();
+    ImGui::MenuItem ("Log Game State",      nullptr, &tracker.log_game);
+    ImGui::MenuItem ("Log Script Handlers", nullptr, &tracker.log_scripts);
+    ImGui::MenuItem ("Log Signals",         nullptr, &tracker.log_signals);
+
+    ImGui::Separator ();
+
+    if (ImGui::MenuItem ("Stop Frame-Rate Capture", nullptr, false, tracker.capturing >= 0))
+      StopCapture ();
+
+    if (ImGui::MenuItem ("Disarm Capture Trigger", nullptr, false, tracker.trigger.capture >= 0))
+    {
+      tracker.trigger.capture = -1;
+      AddEvent ("Frame-rate capture trigger disarmed");
+    }
+
+    if (ImGui::MenuItem ("Stop Write Watch", nullptr, false, ! WriteWatchStatus ().empty ()))
+      StopWriteWatch ("by hand");
+
+    ImGui::Separator ();
+
+    if (ImGui::BeginMenu ("Dump to Log"))
+    {
+      if (ImGui::MenuItem ("Actors"))             DumpSnapshot ();
+      if (ImGui::MenuItem ("Spawn Sources"))      DumpSources  ();
+      if (ImGui::MenuItem ("Frame-Rate Compare")) DumpCompare  ();
+
+      ImGui::EndMenu ();
+    }
+
+    if (ImGui::BeginMenu ("Clear"))
+    {
+      if (ImGui::MenuItem ("Events"))        tracker.events.clear ();
+      if (ImGui::MenuItem ("Spawn Sources")) tracker.source_counts.clear ();
+      if (ImGui::MenuItem ("Signals"))     { tracker.signal_counts.clear (); tracker.signal_log.clear (); }
+      if (ImGui::MenuItem ("Peak Speeds"))
+      {
+        for (auto& [handle, actor] : tracker.actors)
+          actor.peak = 0.0f;
+      }
+
+      ImGui::EndMenu ();
+    }
+
+    ImGui::EndDisabled ();
+
+    ImGui::Separator ();
+    DrawChapterMenu ();
+
+    ImGui::EndMenu ();
+  }
+
+  // Status, right-aligned
+  std::string status = timectl.paused ? PauseStatus () + "  |  " : std::string ();
+
+  if (tracker.enabled)
+  {
+    status += std::format ("{} actors", tracker.actors.size ());
+
+    if (tracker.game.have)
+      status += std::format ("  |  {}{}", PhaseName (tracker.game.phase), tracker.game.loading ? ", loading" : "");
+
+    if (tracker.recording)
+      status += "  |  recording";
+
+    if (tracker.capturing >= 0)
+      status += std::format ("  |  capture {} {:.0f} s", tracker.capturing == 0 ? "A" : "B",
+                               tracker.captures [tracker.capturing].time);
+    else if (tracker.trigger.capture >= 0)
+      status += std::format ("  |  capture {} armed", tracker.trigger.capture == 0 ? "A" : "B");
+
+    if (! WriteWatchStatus ().empty ())
+      status += "  |  write watch";
+  }
+  else
+    status += "tracking off";
+
+  const float width = ImGui::CalcTextSize (status.c_str ()).x + ImGui::GetStyle ().ItemSpacing.x * 2.0f;
+
+  if (ImGui::GetContentRegionAvail ().x > width)
+    ImGui::SetCursorPosX (ImGui::GetCursorPosX () + ImGui::GetContentRegionAvail ().x - width);
+
+  ImGui::TextUnformatted (status.c_str ());
+
+  ImGui::EndMainMenuBar ();
+}
+
+} // namespace
+
+
+bool
+SK_FAR_Actors_ControlPanel (void)
+{
+  if (! tracker.found)
+    return false;
+
+  if (! ImGui::CollapsingHeader ("Debug Tools"))
+    return false;
+
+  ImGui::TreePush ("");
+
+  if (ImGui::Button (ui.tools ? "Close Debug Tools" : "Open Debug Tools"))
+    ui.tools = ! ui.tools;
+
+  ImGui::SameLine ();
+
+  {
+    std::scoped_lock lock (tracker.lock);
+
+    if (tracker.enabled)
+      ImGui::Text ("Tracking %zu actors", tracker.actors.size ());
+    else
+      ImGui::TextDisabled ("Actor tracking is off");
+  }
+
+  ImGui::TreePop ();
+
+  return false;
+}
+
+// Every frame (SK's plug-in window hook), whether or not the control panel is open
+void
+SK_FAR_Actors_DrawWindows (bool control_panel_open)
+{
+  if (! (tracker.found && ui.tools))
+    return;
+
+  if (! (control_panel_open || ui.keep_visible))
+    return;
+
+  const ImGuiWindowFlags flags =
+    control_panel_open ? ImGuiWindowFlags_None
+                       : ImGuiWindowFlags_NoInputs;
+
+  std::scoped_lock lock (tracker.lock);
+
+  // The menu bar takes input, so it is only drawn while the control panel is open
+  if (control_panel_open)
+    DrawMenuBar ();
+
+  if (! ui.tools) // closed from the menu
+    return;
+
+  if (ui.settings)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (520.0f, 260.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Debug Tools", &ui.settings, flags))
+      DrawSettings ();
+
+    ImGui::End ();
+  }
+
+  if (ui.actors)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (900.0f, 420.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Actors", &ui.actors, flags))
+      DrawActorTable ();
+
+    ImGui::End ();
+  }
+
+  if (ui.events)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (900.0f, 260.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Actor Events", &ui.events, flags))
+      DrawEvents ();
+
+    ImGui::End ();
+  }
+
+  if (ui.scripts)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (800.0f, 420.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Scripts", &ui.scripts, flags))
+      DrawScripts ();
+
+    ImGui::End ();
+  }
+
+  if (ui.compare)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (800.0f, 420.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Frame-Rate Compare", &ui.compare, flags))
+      DrawCompare ();
+
+    ImGui::End ();
+  }
+
+  if (ui.timeline)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (1000.0f, 460.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Timeline", &ui.timeline, flags))
+      DrawTimeline ();
+
+    ImGui::End ();
+  }
+
+  if (ui.sources && tracker.hooked)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (700.0f, 320.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Spawn Sources", &ui.sources, flags))
+      DrawSources ();
+
+    ImGui::End ();
+  }
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
+// FAR.Debug console command: the debug tools without the UI (for automation,
+//   e.g. through Special K's console or the sk-devtools sk_run tool)
+//////////////////////////////////////////////////////////////////////////////
+namespace
+{
+
+bool
+ParseOnOff (const std::string& arg, bool current)
+{
+  if (arg == "on"  || arg == "1" || arg == "true")  return true;
+  if (arg == "off" || arg == "0" || arg == "false") return false;
+
+  return ! current; // toggle
+}
+
+std::string WriteWatchStatus (void); // with the write watch, below
+
+std::string
+Status (void)
+{
+  std::string out =
+    std::format ( "tracking {}, {} actors, frame {}, filter '{}' (only matching {}), watch '{}', fast {:.0f} u/s, recording {}, spawn hook {}",
+                    tracker.enabled ? "on" : "off", tracker.actors.size (), tracker.frame,
+                    tracker.filter, tracker.only_matching ? "on" : "off", tracker.fields,
+                    tracker.fast_speed, tracker.recording ? "on" : "off", tracker.hooked ? "on" : "off" );
+
+  const auto& game = tracker.game;
+
+  if (game.have)
+    out += std::format ( "; game {}{}, time step {:.3f} (x{:.2f} {})", PhaseName (game.phase),
+                           game.loading ? " loading" : "", game.time_step, game.time_scale, SpeedName (game.speed) );
+
+  out += std::format ( "; logs game {} scripts {} signals {}; {} script triggers ({} running), {} signal names",
+                         tracker.log_game ? "on" : "off", tracker.log_scripts ? "on" : "off", tracker.log_signals ? "on" : "off",
+                         tracker.scripts.size (),
+                         std::count_if (tracker.scripts.begin (), tracker.scripts.end (), [](const auto& kv) { return kv.second.t.busy; }),
+                         tracker.signal_counts.size () );
+
+  for (int i = 0; i < 2; ++i)
+  {
+    const auto& c = tracker.captures [i];
+
+    out += std::format ( "; capture {} {}{:.1f} s {} frames{}{}", i == 0 ? "A" : "B", c.active ? "recording " : "",
+                           c.time, c.frames, c.time > 0.0 ? std::format (" {:.1f} FPS", c.frames / c.time) : "",
+                           c.cause.empty () ? "" : " (" + c.cause + ")" );
+
+    if (c.active && c.stop_kind >= 0)
+      out += std::format (" until {}{}{}", trigger_kind_names [c.stop_kind], c.stop_text.empty () ? "" : " ", c.stop_text);
+
+    if (c.done && ! c.end.empty ())
+      out += " stopped by " + c.end;
+  }
+
+  out += "; trigger " + TriggerText ();
+
+  out += WriteWatchStatus ();
+  out += "; " + PauseStatus ();
+
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Write watch: a hardware data breakpoint (DR0, 4 bytes, writes) on one field
+// of one actor, set on every thread of the game. A vectored handler counts
+// the instructions that write it, the largest change each one made and the
+// stack of its first hit. Threads created later are not covered.
+// ---------------------------------------------------------------------------
+
+struct write_hit_s
+{
+  std::atomic <uintptr_t> rip      { 0 };
+  std::atomic <LONG>      count    { 0 };
+  std::atomic <float>     max_step { 0.0f };
+  std::atomic <uint64_t>  first    { 0 };
+  std::atomic <uint64_t>  last     { 0 };
+  void*                   stack [12] = { };
+  std::atomic <USHORT>    frames   { 0 };
+};
+
+struct write_watch_s
+{
+  std::atomic <uintptr_t> addr    { 0 };
+  std::atomic <float>     prev    { 0.0f };
+  std::atomic <uint64_t>  frame   { 0 };
+  PVOID                   veh     = nullptr;
+  uint32_t                handle  = 0;
+  uint32_t                offset  = 0;
+  double                  until   = 0.0;
+  int                     threads = 0;
+  std::string             label;
+  write_hit_s             hits [64];
+} write_watch;
+
+LONG
+WINAPI
+WriteWatch_Handler (EXCEPTION_POINTERS* ep)
+{
+  if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  CONTEXT* ctx = ep->ContextRecord;
+
+  if ((ctx->Dr6 & 1) == 0)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  ctx->Dr6 = 0;
+
+  const uintptr_t addr = write_watch.addr.load ();
+
+  if (addr == 0)
+    return EXCEPTION_CONTINUE_EXECUTION;
+
+  // Data breakpoints trap after the write: ExceptionAddress is the next instruction
+  const uintptr_t rip   = reinterpret_cast <uintptr_t> (ep->ExceptionRecord->ExceptionAddress);
+  float           value = 0.0f;
+
+  SafeRead (addr, &value, sizeof (value));
+
+  const float step  = fabsf (value - write_watch.prev.exchange (value));
+  const auto  frame = write_watch.frame.load ();
+
+  for (auto& hit : write_watch.hits)
+  {
+    uintptr_t expected = 0;
+
+    if (hit.rip.load () != rip && ! hit.rip.compare_exchange_strong (expected, rip))
+    {
+      if (expected != rip)
+        continue;
+    }
+
+    if (hit.count.fetch_add (1) == 0)
+    {
+      hit.first  = frame;
+      hit.frames = RtlCaptureStackBackTrace (0, 12, hit.stack, nullptr);
+    }
+
+    hit.last = frame;
+
+    for (float old = hit.max_step.load (); step > old && ! hit.max_step.compare_exchange_weak (old, step); )
+      ;
+
+    break;
+  }
+
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+struct dr_request_s { uintptr_t addr; int threads; };
+
+// Runs on its own thread, so that every game thread (the caller's too) can be suspended
+DWORD
+WINAPI
+WriteWatch_SetThreads (LPVOID param)
+{
+  auto* req = static_cast <dr_request_s *> (param);
+
+  HANDLE snap = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
+
+  if (snap == INVALID_HANDLE_VALUE)
+    return 0;
+
+  THREADENTRY32 te = { sizeof (te) };
+
+  const DWORD pid  = GetCurrentProcessId (),
+              self = GetCurrentThreadId  ();
+
+  for (BOOL ok = Thread32First (snap, &te); ok; ok = Thread32Next (snap, &te))
+  {
+    if (te.th32OwnerProcessID != pid || te.th32ThreadID == self)
+      continue;
+
+    HANDLE thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+
+    if (thread == nullptr)
+      continue;
+
+    if (SuspendThread (thread) != static_cast <DWORD> (-1))
+    {
+      CONTEXT ctx      = { };
+      ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+
+      if (GetThreadContext (thread, &ctx))
+      {
+        // DR0 only: L0 (bit 0), RW0 = 01 write (bits 16-17), LEN0 = 11 four bytes (bits 18-19)
+        ctx.Dr7 &= ~static_cast <DWORD64> (0xF0003);
+
+        if (req->addr != 0)
+        {
+          ctx.Dr0  = req->addr;
+          ctx.Dr7 |= 1 | (1 << 16) | (3 << 18);
+        }
+        else
+          ctx.Dr0 = 0;
+
+        ctx.Dr6 = 0;
+
+        if (SetThreadContext (thread, &ctx))
+          req->threads++;
+      }
+
+      ResumeThread (thread);
+    }
+
+    CloseHandle (thread);
+  }
+
+  CloseHandle (snap);
+
+  return 0;
+}
+
+int
+WriteWatch_Apply (uintptr_t addr)
+{
+  dr_request_s req = { addr, 0 };
+
+  HANDLE worker = CreateThread (nullptr, 0, WriteWatch_SetThreads, &req, 0, nullptr);
+
+  if (worker != nullptr)
+  {
+    WaitForSingleObject (worker, 5000);
+    CloseHandle (worker);
+  }
+
+  return req.threads;
+}
+
+void
+DumpWriteWatch (void)
+{
+  std::vector <const write_hit_s *> hits;
+
+  for (const auto& hit : write_watch.hits)
+  {
+    if (hit.rip.load () != 0)
+      hits.push_back (&hit);
+  }
+
+  std::sort (hits.begin (), hits.end (), [](auto* a, auto* b) { return a->count.load () > b->count.load (); });
+
+  AddEvent (std::format ("WRITES  {} ({} writers)", write_watch.label, hits.size ()));
+
+  for (const auto* hit : hits)
+  {
+    std::string stack;
+
+    // Skip this handler and the exception dispatcher: start at the first frame in the game
+    for (USHORT i = 0, shown = 0; i < hit->frames && shown < 6; ++i)
+    {
+      const std::string frame = FormatFrame (hit->stack [i]);
+
+      if (shown == 0 && frame.rfind ("exe+", 0) != 0)
+        continue;
+
+      stack += (shown++ == 0 ? "" : " <- ") + frame;
+    }
+
+    AddEvent (std::format ("  after {:<12} {:7} writes, frames {}-{}, max change {:.3f}   stack {}",
+                             FormatFrame (reinterpret_cast <void *> (hit->rip.load ())), hit->count.load (),
+                             hit->first.load (), hit->last.load (), hit->max_step.load (), stack));
+  }
+}
+
+void
+StopWriteWatch (const char* why)
+{
+  if (write_watch.addr.load () == 0)
+    return;
+
+  WriteWatch_Apply (0);
+  write_watch.addr = 0;
+
+  AddEvent (std::format ("Write watch stopped ({})", why));
+  DumpWriteWatch ();
+}
+
+std::string
+StartWriteWatch (uint32_t handle, uint32_t offset, double seconds)
+{
+  auto it = tracker.actors.find (handle);
+
+  if (it == tracker.actors.end () || it->second.obj == 0)
+    return std::format ("No tracked actor with handle {:08X}", handle);
+
+  StopWriteWatch ("replaced");
+
+  if (write_watch.veh == nullptr)
+    write_watch.veh = AddVectoredExceptionHandler (1, WriteWatch_Handler);
+
+  for (auto& hit : write_watch.hits)
+  {
+    hit.rip = 0; hit.count = 0; hit.max_step = 0.0f; hit.first = 0; hit.last = 0; hit.frames = 0;
+  }
+
+  const uintptr_t addr = it->second.obj + offset;
+  float           value = 0.0f;
+
+  SafeRead (addr, &value, sizeof (value));
+
+  write_watch.prev   = value;
+  write_watch.frame  = tracker.frame;
+  write_watch.handle = handle;
+  write_watch.offset = offset;
+  write_watch.until  = tracker.time + (seconds > 0.0 ? seconds : 30.0);
+  write_watch.label  = std::format ("{} <{}> {:08X} +{:X}", Label (it->second), it->second.type, handle, offset);
+  write_watch.addr   = addr;
+
+  write_watch.threads = WriteWatch_Apply (addr);
+
+  AddEvent (std::format ("Write watch on {} ({} threads, {:.0f} s)", write_watch.label, write_watch.threads,
+                           write_watch.until - tracker.time));
+
+  return { };
+}
+
+std::string
+WriteWatchStatus (void)
+{
+  if (write_watch.addr.load () == 0)
+    return { };
+
+  return std::format ("; write watch {} ({} threads, {:.0f} s left)", write_watch.label, write_watch.threads,
+                        write_watch.until - tracker.time);
+}
+
+void
+UpdateWriteWatch (void)
+{
+  if (write_watch.addr.load () == 0)
+    return;
+
+  write_watch.frame = tracker.frame;
+
+  if (tracker.time > write_watch.until)
+    StopWriteWatch ("time limit");
+
+  else if (! tracker.actors.contains (write_watch.handle))
+    StopWriteWatch ("actor gone");
+}
+
+constexpr const char* debug_help =
+  "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
+  "record on/off | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
+  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] (hardware write breakpoint) | writes stop | "
+  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off.  Output goes to logs\far_actors.log.";
+
+class SK_FAR_DebugCmd : public SK_ICommand
+{
+public:
+  SK_ICommandResult execute (const char* szArgs) override
+  {
+    std::string args = szArgs != nullptr ? szArgs : "";
+
+    auto take = [&](void) -> std::string
+    {
+      const size_t start = args.find_first_not_of (' ');
+
+      if (start == std::string::npos)
+      {
+        args.clear ();
+        return { };
+      }
+
+      const size_t end  = args.find (' ', start);
+      std::string  word = args.substr (start, end == std::string::npos ? std::string::npos : end - start);
+
+      args = end == std::string::npos ? std::string () : args.substr (end + 1);
+
+      for (char& c : word)
+        c = static_cast <char> (tolower (static_cast <unsigned char> (c)));
+
+      return word;
+    };
+
+    auto rest = [&](void) -> std::string
+    {
+      const size_t start = args.find_first_not_of (' ');
+      return start == std::string::npos ? std::string () : args.substr (start);
+    };
+
+    const std::string cmd = take ();
+    std::string       result;
+
+    if (! tracker.found)
+      return SK_ICommandResult ("FAR.Debug", szArgs, "The actor table was not found", false);
+
+    {
+      std::scoped_lock lock (tracker.lock);
+
+      if (cmd.empty () || cmd == "help")
+        result = debug_help;
+
+      else if (cmd == "status")
+        result = Status ();
+
+      else if (cmd == "track")
+        SetTracking (ParseOnOff (take (), tracker.enabled));
+
+      else if (cmd == "filter")
+        strncpy_s (tracker.filter, rest ().c_str (), _TRUNCATE);
+
+      else if (cmd == "only")
+        tracker.only_matching = ParseOnOff (take (), tracker.only_matching);
+
+      else if (cmd == "watch")
+        SetWatchFields (rest ().c_str ());
+
+      else if (cmd == "fast")
+        tracker.fast_speed = std::max (0.0f, static_cast <float> (atof (rest ().c_str ())));
+
+      else if (cmd == "record")
+        SetRecording (ParseOnOff (take (), tracker.recording));
+
+      else if (cmd == "log")
+      {
+        const std::string what = take ();
+        bool* flag = what == "game"    ? &tracker.log_game    :
+                     what == "scripts" ? &tracker.log_scripts :
+                     what == "signals" ? &tracker.log_signals : nullptr;
+
+        if (flag != nullptr)
+          *flag = ParseOnOff (take (), *flag);
+        else
+          result = "log game|scripts|signals on|off";
+      }
+
+      // capture A|B [on script|signal|spawn <name> | on loaded] [for <seconds>]
+      //   capture stop | capture disarm
+      else if (cmd == "capture")
+      {
+        const std::string what = take ();
+
+        if (! tracker.enabled)
+          result = "Tracking is off";
+
+        else if (what == "stop")
+          StopCapture ();
+
+        else if (what == "disarm")
+        {
+          tracker.trigger.capture = -1;
+          AddEvent ("Frame-rate capture trigger disarmed");
+        }
+
+        else if (what == "a" || what == "b")
+        {
+          int         kind      = trigger_kind_e::now;
+          int         stop_kind = -1;
+          std::string text, stop_text;
+          double      duration  = 0.0;
+
+          const char* usage =
+            "capture A|B [on <event>] [until <event>] [for <seconds>], event = script|signal|spawn <name> or loaded";
+
+          // <event>: a kind, and a name for all but loaded
+          auto event = [&](int& k, std::string& name)
+          {
+            const std::string word = take ();
+
+            k = -1;
+
+            for (int n = 1; n < trigger_kind_e::count; ++n)
+            {
+              if (word == trigger_kind_names [n])
+                k = n;
+            }
+
+            if (k < 0)
+              return false;
+
+            if (k != trigger_kind_e::loaded)
+              name = take (); // lower case; matching ignores case anyway
+
+            return true;
+          };
+
+          for (std::string word = take (); ! word.empty () && result.empty (); word = take ())
+          {
+            if      (word == "on")    { if (! event (kind,      text))      result = usage; }
+            else if (word == "until") { if (! event (stop_kind, stop_text)) result = usage; }
+            else if (word == "for")   duration = atof (take ().c_str ());
+            else                      result = usage;
+          }
+
+          if (result.empty ())
+            ArmCapture (what == "a" ? 0 : 1, kind, text, duration, stop_kind, stop_text);
+        }
+
+        else
+          result = "capture A|B [on <event>] [until <event>] [for <seconds>] | capture stop | capture disarm";
+      }
+
+      else if (cmd == "dump")
+      {
+        const std::string what = take ();
+
+        if      (what == "actors")  DumpSnapshot ();
+        else if (what == "sources") DumpSources  ();
+        else if (what == "compare") DumpCompare  ();
+        else                        result = "dump actors|sources|compare";
+      }
+
+      else if (cmd == "clear")
+      {
+        const std::string what = take ();
+
+        if      (what == "events")  tracker.events.clear ();
+        else if (what == "sources") tracker.source_counts.clear ();
+        else if (what == "signals") { tracker.signal_counts.clear (); tracker.signal_log.clear (); }
+        else                        result = "clear events|sources|signals";
+      }
+
+      else if (cmd == "reset")
+      {
+        for (auto& [handle, actor] : tracker.actors)
+          actor.peak = 0.0f;
+      }
+
+      // writes <handle> [<offset>] [for <s>] | writes stop
+      else if (cmd == "writes")
+      {
+        const std::string what = take ();
+
+        if (what == "stop")
+          StopWriteWatch ("by hand");
+
+        else if (! what.empty ())
+        {
+          const uint32_t handle  = static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
+          uint32_t       offset  = 0x50;
+          double         seconds = 30.0;
+
+          for (std::string word = take (); ! word.empty (); word = take ())
+          {
+            if (word == "for") seconds = atof (take ().c_str ());
+            else               offset  = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
+          }
+
+          result = StartWriteWatch (handle, offset, seconds);
+        }
+
+        else
+          result = "writes <handle> [<offset hex, default 50>] [for <s>] | writes stop";
+      }
+
+      // chapter list | chapter <n> [2b|9s|a2]
+      else if (cmd == "chapter")
+      {
+        const std::string what = take ();
+
+        if (what == "list")
+        {
+          for (int i = 0, count = ChapterCount (); i < count; ++i)
+          {
+            chapter_info_s info;
+
+            if (ReadChapter (i, info))
+              result += ChapterName (info) + "\n";
+          }
+
+          if (result.empty ())
+            result = "The chapter list is not loaded";
+        }
+
+        else if (! what.empty () && isdigit (static_cast <unsigned char> (what [0])))
+        {
+          const std::string who = take ();
+          int character = -1;
+
+          for (int c = 0; c < 3; ++c)
+            if (_stricmp (who.c_str (), chapter_characters [c]) == 0)
+              character = c;
+
+          if (! who.empty () && character < 0)
+            result = "chapter <n> [2b|9s|a2]";
+          else
+          {
+            result = RequestChapter (atoi (what.c_str ()), character);
+
+            if (result.empty ())
+              result = std::format ("Chapter {} starts on the next frame", what);
+          }
+        }
+
+        else
+          result = std::format ("chapter list | chapter <n> [2b|9s|a2]  (last started: {}{})",
+                                  chapters.started.load (), chapters.failed ? ", failed" : "");
+      }
+
+      // pause [on|off] | step [n] | scripts hold|run
+      else if (cmd == "pause")
+      {
+        if (! timectl.available)
+          result = "The game's time scale is not known in this build";
+        else
+          SetPaused (ParseOnOff (take (), ! timectl.paused));
+      }
+
+      else if (cmd == "step")
+      {
+        if (! timectl.available)
+          result = "The game's time scale is not known in this build";
+        else
+        {
+          const std::string n = take ();
+          StepFrames (n.empty () ? 1 : atoi (n.c_str ()));
+        }
+      }
+
+      else if (cmd == "scripts")
+      {
+        const std::string what = take ();
+
+        if      (what == "hold") timectl.freeze_scripts = true;
+        else if (what == "run")  timectl.freeze_scripts = false;
+        else                     result = "scripts hold|run (while paused)";
+      }
+
+      else if (cmd == "windows")
+        ui.tools = ParseOnOff (take (), ui.tools);
+
+      else
+        result = std::string ("Unknown command. ") + debug_help;
+
+      if (result.empty ())
+        result = Status ();
+    }
+
+    return SK_ICommandResult ("FAR.Debug", szArgs, result.c_str (), true);
+  }
+
+  const char* getHelp (void) noexcept override { return debug_help; }
+
+  int getNumArgs         (void) noexcept override { return 1; }
+  int getNumOptionalArgs (void) noexcept override { return 1; }
+};
+
+} // namespace
+
+void
+SK_FAR_Actors_RegisterCommands (void)
+{
+  static bool registered = false;
+
+  if (! std::exchange (registered, true))
+    SK_GetCommandProcessor ()->AddCommand ("FAR.Debug", new SK_FAR_DebugCmd ());
+}

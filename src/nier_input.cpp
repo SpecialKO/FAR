@@ -117,6 +117,14 @@ struct emitter_s
     return p - 4;
   }
 
+  // Forward near jmp, bound later with bind32
+  uint8_t* jmp32 (void)
+  {
+    bytes ({ 0xE9 });
+    i32   (0);
+    return p - 4;
+  }
+
   void bind8 (uint8_t* at)
   {
     const intptr_t d = p - (at + 1);
@@ -168,10 +176,18 @@ struct alignas (16) cave_data_s
   volatile uint8_t debug_menu;     // Debug menu key pressed this frame (set by input, consumed by the opener)
   volatile uint8_t fast_screens;   // Loading screens play their animations faster
   volatile uint8_t pause_menu;     // Pause menu key armed (set by input, consumed by the pause decision)
-  uint8_t  pad2        [13];       // (80 bytes total)
+  volatile uint8_t hack_aim;       // Hacking: 0 = the game's aim, 1 = virtual stick, 2 = the mouse cursor
+  volatile uint8_t hack_live;      // Hacking: frames left since the ship's aim last ran (set by the ship, used by input)
+  volatile uint8_t hack_ok;        // Hacking: hack_angle is the cursor's, use it
+  volatile uint8_t hack_lock;      // Hacking: frames left to lock and hide the cursor (set by the ship, used by the lock)
+  uint8_t  pad2        [1];
+  float    hack_angle;             // Hacking: yaw from the ship to the cursor on the floor
+  float    hack_one;               // Hacking: aim length handed to the game (1.0)
+  uint8_t  pad3        [4];
+  void*    hack_input;             // Hacking: the ship's input (set by the ship, used by input) (96 bytes total)
 };
 
-static_assert (sizeof (cave_data_s) == 80);
+static_assert (sizeof (cave_data_s) == 96);
 
 struct patch_site_s
 {
@@ -205,6 +221,22 @@ patch_site_s site_sens    { "Camera sensitivity",        "E8 ?? ?? ?? ?? 44 0F 2
 //     camera's 200 deadzone to a moving axis, so movements under 100 more were lost: the
 //       jae over the drop becomes a jmp while the mouse camera is fixed.
 patch_site_s site_threshold { "Mouse stick threshold",   "0F 2F 0D ?? ?? ?? ?? F3 0F 11 8B 74 01 00 00 73 0D C7 83 74 01 00 00 00 00 00 00 0F 57 C9", 15 };
+// Hacking aim: the ship turns toward the aim's angle (the mouse first, then the gamepad), and
+//   the mouse's aim is the direction of this frame's movement: it followed each frame's jitter,
+//     and fell back to the idle aim when the mouse rested.  FAR aims at the cursor instead.
+//  * The player input update runs the mouse's stick struct at [input + n] when the mouse is on:
+//      cmp [rbx+724h],0 | je | lea rcx,[rbx+n] | ... | call (the mouse update)
+patch_site_s site_mouseinput { "Mouse stick struct",      "83 BB 24 07 00 00 00 74 ?? 48 8D 8B ?? ?? ?? ?? 0F 28 DF 0F 28 D6 48 8B D6 E8", 9 };
+//  * The hacking ship's aim reads the angle and length from its input:
+//      lea rcx,[rdi+input] | call angle | movaps xmm6,xmm0 | lea rcx,[rdi+input] | call length | ucomiss xmm0,xmm8
+patch_site_s site_hackaim  { "Hacking ship aim",          "48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 41 0F 2E C0", 0 };
+//  * The current camera: mov rax,[camera] | mov rbx,rcx | mov edx,50h | movups xmm0,[rax] (view, then
+//      projection at +40h and view * projection at +80h, row vectors)
+//  * The mouse lock: once per frame the game decides whether to lock the cursor (ebx = 1: center
+//      it, hide it) and hacking leaves it unlocked.  mov ecx,ebx | call set lock | test ebx,ebx | je
+patch_site_s site_shmupaim { "Flight unit 360 aim",       "48 8B CB E8 ?? ?? ?? ?? 48 8B CB 41 0F 2F C3 76 ?? BE 01 00 00 00 E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 58 F1", 0 };
+patch_site_s site_hacklock { "Mouse lock decision",       "8B CB E8 ?? ?? ?? ?? 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8D 54 24 20 48 8B C8 FF 15", 0 };
+patch_site_s site_camerap  { "Current camera",            "48 8B 05 ?? ?? ?? ?? 48 8B D9 BA 50 00 00 00 0F 10 00 0F 11 01 0F 10 48 10", 0 };
 // Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
 //   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
 //     FPS menus scrolled twice as fast; the stubs add the game's time step instead (x 256).
@@ -220,6 +252,9 @@ patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 0
 //   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
 patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
 const volatile uint32_t* tool_mode_flag = nullptr;
+
+SK_FAR_GameGlobals                game_globals;              // For the debug tools
+std::atomic <SK_FAR_SignalSink_pfn> signal_sink = nullptr;   // Debug tools: each frame's signals
 // The pause button picks the full Pause Menu (map, items, save / load) or the Pause Screen with no
 //   options. Every reason for the Pause Screen (a script's PauseMask, as in conversations; the player
 //   jumping, falling or attacking; global event flags) ends at one `mov ecx,4` (4 = Pause Screen,
@@ -326,6 +361,10 @@ struct settings_s
   bool  pod_order           = true;
   float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
   bool  menu_repeat         = false; // Off: menus above 60 FPS soft-lock an NPC's Achievement Store (no farewell)
+  bool  hack_aim            = false;  // Hacking: aim at the mouse cursor
+  bool  hack_stick          = true;   // Hacking: the mouse turns the aim (when not aiming at the cursor)
+  bool  hack_knob           = false;  // Hacking: ... as a knob (only movement around the ship), else by steering
+  float hack_stick_radius   = 150.0f; // Mouse counts per radian of turn
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -352,6 +391,10 @@ struct settings_s
     sk::ParameterBool*    pod_order           = nullptr;
     sk::ParameterFloat*   mouse_sensitivity   = nullptr;
     sk::ParameterBool*    menu_repeat         = nullptr;
+    sk::ParameterBool*    hack_aim            = nullptr;
+    sk::ParameterBool*    hack_stick          = nullptr;
+    sk::ParameterBool*    hack_knob           = nullptr;
+    sk::ParameterFloat*   hack_stick_radius   = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
 #if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -365,6 +408,19 @@ struct settings_s
 } settings;
 
 cave_data_s* cave        = nullptr;
+
+// Hacking aim at the cursor (see UpdateHackingAim)
+struct {
+  int32_t   input_off = 0;       // The ship's input in the ship
+  int32_t   mouse_off = 0;       // The mouse's stick struct in the input
+  int32_t   pad_len   = 0;       // The gamepad's stick length in the input
+  uint8_t** camera    = nullptr; // The current camera (view, projection, view * projection)
+  bool      mouse     = false;   // The mouse is the aim device (moved since the gamepad's stick last was)
+  bool      turned    = false;   // Turn modes: the aim has a direction
+  float     theta     = 0.0f;    // Turn modes: the aim's direction on screen (radians; x right, y down)
+  float     radius    = 150.0f;  // Turn modes: mouse counts per radian
+  bool      knob      = false;   // Turn mode: knob (else steering)
+} hack_aim;
 bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
 bool         sse41       = false;
@@ -396,7 +452,8 @@ bool has_dodge   = false,
      has_debugmenu = false, // Keyboard key for the game's debug menu
      has_pausemenu = false, // Key that forces the full Pause Menu where the game shows the Pause Screen
      has_fastscreens = false, // Faster loading screen animations
-     has_debugflags = false; // Hidden flags added to the debug menu's FLAG TOOLS
+     has_debugflags = false, // Hidden flags added to the debug menu's FLAG TOOLS
+     has_hackaim    = false; // Hacking: virtual mouse aim stick
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -940,6 +997,94 @@ BuildMouseStub (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// Hacking ship aim: marks the frame and which input is the ship's (for UpdateHackingAim), runs
+//   the game's two getters, then, when the cursor's angle is ready, hands it to the game as the
+//     aim's angle with a non-zero length.  rax is free (the getters return in xmm0).
+uint8_t*
+BuildHackAimStub (emitter_s& e, uint8_t* site, int32_t input_off)
+{
+  uint8_t* stub = e.p;
+
+  const uint8_t* angle  = DecodeRipTarget (site + 0x07, 1, 5);
+  const uint8_t* length = DecodeRipTarget (site + 0x16, 1, 5);
+
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_live, 1); e.bytes ({ 0x02 }); // mov byte [live],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_lock, 1); e.bytes ({ 0x02 }); // mov byte [lock],2
+  e.bytes ({ 0x48, 0x8D, 0x87 }); e.i32 (input_off);                           // lea rax,[rdi+input]
+  e.bytes ({ 0x48, 0x89, 0x05 }); e.rip (&cave->hack_input);                  // mov [hack_input],rax
+
+  e.bytes ({ 0x48, 0x8D, 0x8F }); e.i32 (input_off);                           // lea rcx,[rdi+input]
+  e.call  (angle);
+  e.bytes ({ 0x0F, 0x28, 0xF0 });                                              // movaps xmm6,xmm0
+  e.bytes ({ 0x48, 0x8D, 0x8F }); e.i32 (input_off);                           // lea rcx,[rdi+input]
+  e.call  (length);
+
+  e.cmp_byte0 (&cave->hack_aim); auto off  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->hack_ok);  auto none = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x35 }); e.rip (&cave->hack_angle);            // movss xmm6,[angle]
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (&cave->hack_one);              // movss xmm0,[one]
+  e.bind8 (off);
+  e.bind8 (none);
+  e.jmp   (site + 27);
+
+  return stub;
+}
+
+// Flight unit aim in the 360 degree shoot-'em-up sections (same ship class as hacking, other
+//   code): rbx is the input, the length getter decides whether the stick aims, then the angle
+//     getter + a camera offset (xmm9) is the target the facing turns to (in xmm6, with esi = 1).
+//       The cursor's angle is already a world angle, so it skips the getters and the offset.
+uint8_t*
+BuildShmupAimStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  const uint8_t* length = DecodeRipTarget (site + 0x03, 1, 5);
+
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_live, 1); e.bytes ({ 0x02 }); // mov byte [live],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_lock, 1); e.bytes ({ 0x02 }); // mov byte [lock],2
+  e.bytes ({ 0x48, 0x89, 0x1D }); e.rip (&cave->hack_input);                  // mov [hack_input],rbx
+
+  e.cmp_byte0 (&cave->hack_aim); auto off  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->hack_ok);  auto none = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x35 }); e.rip (&cave->hack_angle);            // movss xmm6,[angle]
+  e.bytes ({ 0xBE, 0x01, 0x00, 0x00, 0x00 });                                  // mov esi,1
+  e.jmp   (site + 0x23);                                                       // after addss xmm6,xmm9
+  e.bind8 (off);
+  e.bind8 (none);
+  e.bytes ({ 0x48, 0x8B, 0xCB });                                              // mov rcx,rbx (displaced)
+  e.call  (length);
+  e.jmp   (site + 0x08);
+
+  return stub;
+}
+
+// Mouse lock decision, while a ship's aim keeps running (a pause menu stops it: the lock lapses
+//   two frames later and the menu gets its cursor).  ebx is the game's decision.
+//     Knob: locks (centers and hides) the cursor like gameplay does.
+//     Mouse Cursor: unlocks it (the shoot-'em-up sections lock it; hacking already doesn't).
+uint8_t*
+BuildHackLockStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->hack_aim);
+  auto game  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->hack_lock);
+  auto idle  = e.jcc8 (cc_e);
+  e.bytes ({ 0xFE, 0x0D }); e.rip (&cave->hack_lock);                         // dec byte [lock]
+  e.bytes ({ 0x31, 0xDB });                                                    // xor ebx,ebx
+  e.bytes ({ 0x80, 0x3D }); e.rip (&cave->hack_aim, 1); e.bytes ({ 0x01 });  // cmp byte [aim],1 (knob)
+  e.bytes ({ 0x0F, 0x94, 0xC3 });                                              // sete bl
+  e.bind8 (game);
+  e.bind8 (idle);
+  e.bytes ({ 0x8B, 0xCB });                                                    // mov ecx,ebx
+  e.call  (DecodeRipTarget (site + 2, 1, 5));                                  // call set lock
+  e.jmp   (site + 7);
+
+  return stub;
+}
+
 // The UI frame time (seconds), found through site_uitime: unlike the world time step, it keeps
 //   running while a menu is open
 uint8_t* ui_frame_time = nullptr;
@@ -1302,6 +1447,177 @@ TryTaunt (void* input)
   }
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Hacking: aim at the mouse cursor
+//
+//  The cursor's ray (unprojected through the current camera) meets the floor at the ship's
+//    height; the ship aims from its position toward that point (yaw = atan2 (dx, dz), as the
+//      game's own aim at a target).  The mouse is the aim device once it moves, until the
+//        gamepad's stick is used.  Runs after the ship's input update; the ship's aim stub
+//          (BuildHackAimStub) hands hack_angle to the game while hack_ok is set.
+//
+//  Turn modes (the game hides and centers the cursor, see BuildHackLockStub): the mouse turns an
+//    aim direction on screen, and the ship aims at a point that way from its position on screen,
+//      keeping its aim while the mouse rests.  Steering turns it toward the direction of movement
+//        by the distance moved; Knob turns it by the movement around the ship only.  (The game's own mouse aim turns this frame's movement into
+//        a stick (built with the ship's own rotation as its frame), so it never held a direction.)
+//////////////////////////////////////////////////////////////////////////////
+void
+UpdateHackingAim (void* input)
+{
+  if (cave == nullptr || cave->hack_aim == 0 || hack_aim.camera == nullptr)
+    return;
+
+  if (cave->hack_live == 0)
+  {
+    cave->hack_ok  = 0;
+    hack_aim.mouse = false;
+    hack_aim.turned = false;
+    return;
+  }
+
+  if (input == nullptr || input != cave->hack_input)
+    return;
+
+  cave->hack_live = cave->hack_live - 1;
+
+  __try
+  {
+    auto* in = static_cast <uint8_t *> (input);
+
+    const float dx  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE4);
+    const float dy  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE8);
+    const float pad = *reinterpret_cast <float *> (in + hack_aim.pad_len);
+
+    if (pad > 0.0f)                    hack_aim.mouse = false;
+    else if (dx != 0.0f || dy != 0.0f) hack_aim.mouse = true;
+
+    const bool stick = (cave->hack_aim == 1);
+
+    if (stick)
+    {
+      const float d = std::sqrt (dx * dx + dy * dy);
+
+      if (! hack_aim.mouse)
+        hack_aim.turned = false;
+
+      else if (std::isfinite (d) && d > 0.0f)
+      {
+        // The first movement sets the direction
+        if (! hack_aim.turned)
+        {
+          hack_aim.theta  = std::atan2 (dy, dx);
+          hack_aim.turned = true;
+        }
+
+#if 0 // Steering: disabled, it felt disruptive (hard to tell where the aim would end up)
+        // Steering: the aim turns toward the direction of movement, by the distance moved
+        else if (! hack_aim.knob)
+        {
+          constexpr float pi = 3.14159265f;
+
+          float diff = std::remainder (std::atan2 (dy, dx) - hack_aim.theta, 2.0f * pi);
+
+          const float step = std::min (std::fabs (diff), d / hack_aim.radius);
+
+          hack_aim.theta += std::copysign (step, diff);
+        }
+#endif
+
+        // Knob: only movement around the ship turns the aim (its tangential part)
+        else
+        {
+          const float t = std::cos (hack_aim.theta) * dy - std::sin (hack_aim.theta) * dx;
+
+          hack_aim.theta += t / hack_aim.radius;
+        }
+
+        hack_aim.theta = std::remainder (hack_aim.theta, 2.0f * 3.14159265f);
+      }
+    }
+
+    const uint8_t* camera = *hack_aim.camera;
+    HWND           hwnd   = game_window.hWnd;
+
+    POINT cursor = { };
+    RECT  client = { };
+
+    if ( (! hack_aim.mouse) || camera == nullptr || (! IsWindow (hwnd)) ||
+         (! GetCursorPos (&cursor)) || (! ScreenToClient (hwnd, &cursor)) ||
+         (! GetClientRect (hwnd, &client)) || client.right <= 0 || client.bottom <= 0 )
+    {
+      cave->hack_ok = 0;
+      return;
+    }
+
+    float nx = 2.0f * (static_cast <float> (cursor.x) + 0.5f) / static_cast <float> (client.right)  - 1.0f;
+    float ny = 1.0f - 2.0f * (static_cast <float> (cursor.y) + 0.5f) / static_cast <float> (client.bottom);
+
+    DirectX::XMFLOAT4X4 vp_f;
+    memcpy (&vp_f, camera + 0x80, sizeof (vp_f));
+
+    const float* ship = reinterpret_cast <float *> (in - hack_aim.input_off + 0x50);
+
+    // Turn modes: a point in the aim's direction, a quarter of the screen's height from the ship
+    if (stick)
+    {
+      if (! hack_aim.turned)
+      {
+        cave->hack_ok = 0; // Not moved yet: the game's own aim
+        return;
+      }
+
+      DirectX::XMFLOAT3 s;
+      DirectX::XMStoreFloat3 (&s, DirectX::XMVector3TransformCoord (DirectX::XMVectorSet (ship [0], ship [1], ship [2], 1.0f),
+                                                                    DirectX::XMLoadFloat4x4 (&vp_f)));
+
+      const float aspect = static_cast <float> (client.right) / static_cast <float> (client.bottom);
+
+      nx = s.x + 0.5f * std::cos (hack_aim.theta) / aspect;
+      ny = s.y - 0.5f * std::sin (hack_aim.theta);
+    }
+
+    DirectX::XMVECTOR det;
+    const DirectX::XMMATRIX inv =
+      DirectX::XMMatrixInverse (&det, DirectX::XMLoadFloat4x4 (&vp_f));
+
+    if (std::fabs (DirectX::XMVectorGetX (det)) < 1e-12f)
+    {
+      cave->hack_ok = 0;
+      return;
+    }
+
+    // Two points on the cursor's ray (any two depths: the depth convention does not matter)
+    DirectX::XMFLOAT3 p0, p1;
+    DirectX::XMStoreFloat3 (&p0, DirectX::XMVector3TransformCoord (DirectX::XMVectorSet (nx, ny, 0.25f, 1.0f), inv));
+    DirectX::XMStoreFloat3 (&p1, DirectX::XMVector3TransformCoord (DirectX::XMVectorSet (nx, ny, 0.75f, 1.0f), inv));
+
+    const float ry = p1.y - p0.y;
+
+    if (std::fabs (ry) < 1e-6f || (! std::isfinite (ry)))
+    {
+      cave->hack_ok = 0;
+      return;
+    }
+
+    const float t  = (ship [1] - p0.y) / ry;
+    const float ax = p0.x + t * (p1.x - p0.x) - ship [0];
+    const float az = p0.z + t * (p1.z - p0.z) - ship [2];
+
+    // On the ship itself: keep the last angle
+    if (std::isfinite (ax) && std::isfinite (az) && (ax * ax + az * az) > 1e-4f)
+    {
+      cave->hack_angle = std::atan2 (ax, az);
+      cave->hack_ok    = 1;
+    }
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    cave->hack_ok = 0;
+  }
+}
+
 int64_t
 __fastcall
 PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
@@ -1314,6 +1630,8 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
 
   const int64_t ret =
     PlayerInputUpdate_Original (input, ctx, a, b);
+
+  UpdateHackingAim (input);
 
   if (taunt_held && (! taunt_prev) && input != nullptr)
     TryTaunt (input);
@@ -2308,6 +2626,21 @@ ApplySettings (void)
     cave->camera_fix    = (settings.camera_fix && has_camera) ? 1 : 0;
     cave->menu_repeat   = (settings.menu_repeat && has_repeat) ? 1 : 0;
     cave->fast_screens  = (fast_screens && has_fastscreens) ? 1 : 0;
+#if 0 // Game: the original mouse aim (this frame's movement direction) as an option
+    cave->hack_aim      = (! has_hackaim)     ? 0 :
+                           settings.hack_aim   ? 2 :
+                           settings.hack_stick ? 1 : 0;
+#else
+    cave->hack_aim      = (! has_hackaim)     ? 0 :
+                           settings.hack_aim   ? 2 : 1;
+#endif
+    hack_aim.radius     = std::clamp (settings.hack_stick_radius, 10.0f, 10000.0f);
+#if 0 // Steering
+    hack_aim.knob       = settings.hack_knob;
+#else
+    hack_aim.knob       = true;
+#endif
+    cave->hack_one      = 1.0f;
     cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
                                  / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
   }
@@ -2500,6 +2833,12 @@ LoadSettings (void)
   settings.ini.mouse_bindable      = Bool  (L"MouseButtonsInGameBindings", L"Mouse 3/4/5 in Game Key Bindings", settings.mouse_bindable);
   settings.ini.pod_order           = Bool  (L"ConsistentPodSelection",  L"Consistent Pod Program Selection", settings.pod_order);
   settings.ini.menu_repeat         = Bool  (L"TimeBasedMenuRepeat",     L"Menu Key Repeat Independent of Frame Rate", settings.menu_repeat);
+  settings.ini.hack_aim            = Bool  (L"HackingAimAtCursor",      L"Hacking: Aim at the Mouse Cursor", settings.hack_aim);
+  settings.ini.hack_stick          = Bool  (L"HackingMouseTurnsAim",    L"Hacking: Mouse Turns the Aim", settings.hack_stick);
+#if 0 // Steering
+  settings.ini.hack_knob           = Bool  (L"HackingAimKnob",          L"Hacking: Turn the Aim as a Knob (else Steering)", settings.hack_knob);
+#endif
+  settings.ini.hack_stick_radius   = Float (L"HackingAimTurnCounts",    L"Hacking: Mouse Counts per Radian of Aim Turn", settings.hack_stick_radius);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
@@ -2757,10 +3096,14 @@ struct alignas (16) rate_data_s
   uint8_t  pad [3];
   float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
   float    x60;             // UI frame time (seconds) -> step
-  uint8_t  pad2 [8];        // (64 bytes total: the stubs start at +64)
+  float    frame_eps,       // Whole 60 FPS frames of a timer: less than this over is no frame
+           step_whole;      // Below this step a timer is rounded to whole 60 FPS frames
+                            // (64 bytes total: the stubs start at +64)
 };
 
 static_assert (sizeof (rate_data_s) == 64);
+
+constexpr size_t rate_mem_size = 16384; // Rate data and stubs
 
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
@@ -2775,10 +3118,20 @@ struct rate_group_s
 };
 
 rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
+             rate_hackpath  { "Hacking enemy patterns (figure-8, sway, spin)" },
+             rate_hackfire  { "Hacking enemy fire cycle (pause timers)" },
+             rate_hackburst { "Hacking enemy gun burst (cooldown)" },
+             rate_hackspin  { "Hacking core part spin" },
              rate_plship    { "Player ship move (Pl0000, Ending E)" },
              rate_shippush  { "Ship push (knockback, both ships)" },
+             rate_hackpush  { "Hacking enemy push (knockback)" },
+             rate_hackhoming { "Hacking enemy homing turn" },
+             rate_hackease  { "Hacking enemy speed ease" },
+             rate_camramp   { "Camera transition ramps" },
              rate_water     { "Water surface scrolling" },
              rate_flyers    { "Et0005 sky flyers" },
+             rate_bossgun   { "Engels gun stream (one shot per frame)" },
+             rate_fxcache   { "Effect model cache (kept 5 frames)" },
              rate_crossfade { "Lighting crossfades" },
              rate_shmup     { "Shoot 'em up flyers (Em0030)" },
              rate_route     { "Shoot 'em up flyer routes" },
@@ -3059,11 +3412,14 @@ BuildRateAddScaledMem (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// addss xmm0,[rip+x] (8 bytes)  ->  xmm0 += [x] * step
+// addss xmmN,[rip+x] (8 bytes, N = 0 or 2-7)  ->  xmmN += [x] * step  (xmm1 is kept)
 uint8_t*
 BuildRateAddScaledRip (emitter_s& e, uint8_t* site)
 {
-  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 && site [3] == 0x05);
+  const uint8_t dst = (site [3] >> 3) & 7;
+
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 &&
+                   (site [3] & 0xC7) == 0x05 && dst != 1);
 
   uint8_t* stub = e.p;
 
@@ -3072,8 +3428,34 @@ BuildRateAddScaledRip (emitter_s& e, uint8_t* site)
   SseRip  (e, sse_movss, 1, DecodeRipTarget (site, 4, 8));
   e.call  (rate_step_fn);
   SseRip  (e, sse_mulss, 1, &rate->step);
-  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC1 });                           // addss xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x58, static_cast <uint8_t> (0xC1 | (dst << 3)) }); // addss xmmN,xmm1
   e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// addss xmmN,[rip+x] (8 bytes, N = 0-7)  ->  xmmN += [x] * step, with xmm0 or xmm1 (whichever
+//   N is not) kept as scratch.  nullptr if the instruction is not of that form.
+uint8_t*
+BuildRateAddScaledRipAny (emitter_s& e, uint8_t* site)
+{
+  if (site [0] != 0xF3 || site [1] != 0x0F || site [2] != 0x58 || (site [3] & 0xC7) != 0x05)
+    return nullptr;
+
+  const uint8_t dst = (site [3] >> 3) & 7;
+  const uint8_t tmp = dst == 0 ? 1 : 0;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, static_cast <uint8_t> (0x04 | (tmp << 3)), 0x24 }); // movups [rsp],xmmT
+  SseRip  (e, sse_movss, tmp, DecodeRipTarget (site, 4, 8));
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_mulss, tmp, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x58, static_cast <uint8_t> (0xC0 | (dst << 3) | tmp) }); // addss xmmN,xmmT
+  e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (0x04 | (tmp << 3)), 0x24 }); // movups xmmT,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
 
@@ -3157,6 +3539,46 @@ BuildRateGateCall (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// mov dword [rbx+44h],imm32 (7 bytes): a countdown in frames.  Stores ceil (imm / step)
+//   instead, so it lasts as long as 'imm' frames do at 60 FPS.  Uses eax (dead here).
+uint8_t*
+BuildRateFramesCeil (emitter_s& e, uint8_t* site)
+{
+  int32_t frames;
+  memcpy (&frames, site + 3, 4);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x52 });                                             // push rdx
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
+  e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
+  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  e.bytes ({ 0x5A });                                             // pop rdx
+  e.bytes ({ 0x89, 0x43, 0x44 });                                 // mov [rbx+44h],eax
+  e.jmp   (site + 7);
+
+  return stub;
+}
+
+// call fire | inc dword [reg+disp32] (6 bytes): a shot (and its count) each frame.
+//   Fires only with chance 'step', so the shots per second match 60 FPS on average.
+uint8_t*
+BuildRateGateShot (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  EmitRateGate (e);
+  auto skip = e.jcc32 (cc_ae);
+  e.call  (DecodeRipTarget (site, 1, 5));
+  CopyCode (e, site + 5, 6);
+  e.bind32 (skip);
+  e.jmp   (site + 11);
+
+  return stub;
+}
+
 // mov eax,[...] (first bytes) <rest> -> the same with shl eax,8: a frame count loaded x 256
 uint8_t*
 BuildRateLoadX256 (emitter_s& e, uint8_t* site, size_t first, size_t total)
@@ -3203,6 +3625,116 @@ BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
   e.bytes  ({ 0x2B, 0x05 }); e.rip (&rate->step256);              // sub eax,[step256]
   CopyCode (e, site + 2, total - 2);
   e.jmp    (site + total);
+
+  return stub;
+}
+
+// mov eax,[reg+src] | mov [reg+dst],eax (6 + 6 bytes): a timer of T seconds (re)loaded at the
+//   start of a state.  At 60 FPS the state lasts whole frames, ceil (T x 60), and the changes
+//     of state around it cost whole frames too; above 60 FPS those shrink to the frame time.
+//       Above 60 FPS this loads (ceil (T x 60) + frames - per_step x step) / 60 instead: the
+//         same time as at 60 FPS, less what the changes of state still cost at this rate.
+//   Keeps every register but eax (left as the value stored) and the flags.
+uint8_t*
+BuildRateWholeFrameTimer (emitter_s& e, uint8_t* site, float frames, float per_step)
+{
+  SK_ReleaseAssert (site [0] == 0x8B && (site [1] & 0xC7) == 0x83 &&
+                    site [6] == 0x89 && (site [7] & 0xC7) == 0x83);
+
+  uint8_t* stub = e.p;
+  uint8_t* data;
+
+  CopyCode (e, site, 12);                                         // the original load and store
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
+  auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
+  e.bytes ({ 0x66, 0x0F, 0x6E, 0xC0 });                           // movd xmm0,eax
+  SseRip  (e, sse_mulss, 0, &rate->x60);
+  SseRip  (e, sse_subss, 0, &rate->frame_eps);
+  e.bytes ({ 0x66, 0x0F, 0x3A, 0x0A, 0xC0, 0x0A });               // roundss xmm0,xmm0,0Ah (up)
+  auto k_frames = e.p + 4;                                        // (its disp32, patched below)
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0x05 }); e.i32 (0);                // addss xmm0,[frames]
+  auto k_step   = e.p + 4;
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x0D }); e.i32 (0);                // mulss xmm1,[per_step]
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
+  SseRip  (e, sse_divss, 0, &rate->x60);
+  e.bytes ({ 0x66, 0x0F, 0x7E, 0xC0 });                           // movd eax,xmm0
+  CopyCode (e, site + 6, 6);                                      // mov [reg+dst],eax
+  e.bind8 (at60);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x9D });                                             // popfq
+  e.jmp   (site + 12);
+
+  data = e.p;
+  memcpy (e.p, &frames,   4); e.p += 4;
+  memcpy (e.p, &per_step, 4); e.p += 4;
+
+  auto patch = [](uint8_t* disp, const uint8_t* target)
+  {
+    const auto rel = static_cast <int32_t> (target - (disp + 4));
+    memcpy (disp, &rel, 4);
+  };
+  patch (k_frames,     data);
+  patch (k_step,       data + 4);
+
+  return stub;
+}
+
+// <len bytes of the original> | above 60 FPS, if the timer [rbx+disp] > 0 (it was just reloaded):
+//   timer += (frames - per_step x step) / 60, the time that changes of state cost at 60 FPS
+//     on top of the timer, less what they still cost at this rate.
+//   Keeps every register and the flags.
+uint8_t*
+BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
+                        float frames, float per_step)
+{
+  uint8_t* data = e.p;
+
+  memcpy (e.p, &frames,   4); e.p += 4;
+  memcpy (e.p, &per_step, 4); e.p += 4;
+
+  uint8_t* stub = e.p;
+
+  auto rbx_disp = [&](uint8_t op, uint8_t xmm)                     // op xmm,[rbx+disp]
+  {
+    e.bytes ({ 0xF3, 0x0F, op, static_cast <uint8_t> (0x83 | (xmm << 3)) });
+    e.i32   (disp);
+  };
+
+  CopyCode (e, site, len);
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
+  auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
+  rbx_disp (sse_movss, 0);                                        // movss xmm0,[rbx+disp]
+  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0xC1 });                                 // comiss xmm0,xmm1
+  auto idle = e.jcc8 (cc_be);                                     // (not reloaded: nothing fired)
+  SseRip  (e, sse_movss, 1, &rate->step);
+  SseRip  (e, sse_mulss, 1, data + 4);                            // xmm1 = per_step x step
+  SseRip  (e, sse_movss, 0, data);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
+  SseRip  (e, sse_divss, 0, &rate->x60);
+  rbx_disp (sse_addss, 0);                                        // addss xmm0,[rbx+disp]
+  rbx_disp (sse_store, 0);                                        // movss [rbx+disp],xmm0
+  e.bind8 (at60);
+  e.bind8 (idle);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x9D });                                             // popfq
+  e.jmp   (site + len);
 
   return stub;
 }
@@ -3396,6 +3928,47 @@ BuildRateChaseMul (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, int 
   uint8_t* stub = e.p;
   SseRip  (e, sse_mulss, xmm, DecodeRipTarget (site, len - 4, len));
   EmitRateChase (e, chase, xmm);
+  e.jmp   (site + len);
+
+  return stub;
+}
+
+// mulss xmmN,[base+disp32] (a chase factor kept in memory; N not 0, base not rsp)
+//   -> xmmN *= chase ([base+disp32]).  8 bytes, or 9 with a REX prefix.  nullptr if the
+//     instruction is not of that form.
+uint8_t*
+BuildRateChaseMulMem (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  const bool    has_rex = (site [1] & 0xF0) == 0x40;
+  const uint8_t rex     = has_rex ? site [1] : 0;
+  const uint8_t* op     = site + (has_rex ? 2 : 1);
+  const size_t  len     = has_rex ? 9 : 8;
+
+  if (site [0] != 0xF3 || op [0] != 0x0F || op [1] != 0x59 || (rex & 0x0A) != 0)
+    return nullptr;
+
+  const uint8_t modrm = op [2];
+  const int     xmm   = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+
+  if ((modrm & 0xC0) != 0x80 || (modrm & 7) == 4 || xmm == 0)
+    return nullptr;
+
+  int32_t disp = 0;
+  memcpy (&disp, op + 3, sizeof (disp));
+
+  uint8_t* stub = e.p;
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0xF3 });
+  if (rex & 1) e.bytes ({ 0x41 });
+  e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (modrm & 0xC7) }); // movss xmm0,[base+disp32]
+  e.i32   (disp);
+  e.call  (chase);
+  e.bytes ({ 0xF3 });
+  if (xmm >= 8) e.bytes ({ 0x44 });
+  e.bytes ({ 0x0F, 0x59, static_cast <uint8_t> (0xC0 | ((xmm & 7) << 3)) }); // mulss xmmN,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + len);
 
   return stub;
@@ -3760,6 +4333,10 @@ SignalPruneSeen (uint64_t now)
 void
 SignalListRotate (uint8_t* list)
 {
+  // The debug tools see each frame's signals once, as its read list rotates out
+  if (auto sink = signal_sink.load (); sink != nullptr && list != nullptr)
+    sink (list);
+
   if ( (! signals.ready) || rate == nullptr || (! rate->enabled) ||
        list != SignalWriteList () )
   {
@@ -4072,7 +4649,7 @@ InstallRateFixes (void)
   uint8_t* getter = DecodeRipTarget (site_frametime.addr + 7, 1, 5);
 
   auto* mem =
-    AllocNear (reinterpret_cast <uintptr_t> (site_frametime.addr), 8192);
+    AllocNear (reinterpret_cast <uintptr_t> (site_frametime.addr), rate_mem_size);
 
   if (mem == nullptr)
   {
@@ -4091,6 +4668,8 @@ InstallRateFixes (void)
   rate->x256     = 256.0f;
   rate->x65536   = 65536.0f;
   rate->x60      = 60.0f;
+  rate->frame_eps  = 0.001f;
+  rate->step_whole = 0.95f;
   rate->step_min = 0.01f;
   rate->step_max = 4.0f;
   rate->enabled  = rate_wanted ? 1 : 0;
@@ -4159,6 +4738,125 @@ InstallRateFixes (void)
     finish (rate_hacking, ok);
   }
 
+  // Hacking enemies that fly a pattern instead of moving at a speed (+36AC stays 0, so the
+  //   moves above never run for them).  All in one function, every frame:
+  //
+  //   * Figure-8: two phases step pi/100 and 2pi/100 (wrapping at 2pi), and the position
+  //       moves by f(phase) x 0.1 along each axis.  Measured: one loop every 0.55 s at
+  //         345 FPS instead of 3.3 s.
+  //   * Back-and-forth sway: one phase of pi/100, the same move x 0.1 x amplitude.
+  //   * Spin: the heading turns by a rate in degrees per frame.
+  //
+  //  The phase steps (addss xmm6,[rip]) add pi/100 x step, the 0.1 move factors
+  //    (mulss xmm0,[rip]) and the spin's degrees-to-radians factor are multiplied by step.
+  {
+    auto eight1 = FindAll ("Hacking figure-8 (1st axis)", "E8 ?? ?? ?? ?? F3 0F 58 35 ?? ?? ?? ?? F3 0F 59 05 ?? ?? ?? ?? F3 0F 10 3D", 5);
+    auto eight2 = FindAll ("Hacking figure-8 (2nd axis)", "E8 ?? ?? ?? ?? F3 0F 58 35 ?? ?? ?? ?? F3 0F 59 05 ?? ?? ?? ?? 0F 2F F7", 5);
+    auto sway   = FindAll ("Hacking sway",                "E8 ?? ?? ?? ?? F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 35 ?? ?? ?? ?? F3 0F 59 87 80 37 00 00", 5);
+    auto spin   = FindAll ("Hacking spin",                "F3 0F 10 87 04 15 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 87 14 37 00 00", 8);
+
+    bool ok = all ({ &eight1, &eight2, &sway, &spin });
+
+    constexpr float pi = 3.14159265f;
+
+    // A constant that is not what was measured means the code is not what it was
+    auto near_to = [](float v, float want) { return v > want * 0.999f && v < want * 1.001f; };
+
+    if (ok)
+    {
+      ok = near_to (ReadRipFloat (eight1 [0],      4, 8), pi / 100.0f)  && // addss xmm6,[phase step]
+           near_to (ReadRipFloat (eight1 [0] +  8, 4, 8), 0.1f)         && // mulss xmm0,[0.1]
+           near_to (ReadRipFloat (eight2 [0],      4, 8), pi /  50.0f)  &&
+           near_to (ReadRipFloat (eight2 [0] +  8, 4, 8), 0.1f)         &&
+           near_to (ReadRipFloat (sway   [0],      4, 8), 0.1f)         && // mulss xmm0,[0.1]
+           near_to (ReadRipFloat (sway   [0] +  8, 4, 8), pi / 100.0f)  && // addss xmm6,[phase step]
+           near_to (ReadRipFloat (spin   [0],      4, 8), pi / 180.0f);
+    }
+
+    if (ok)
+    {
+      jumps.push_back ({ eight1 [0],     BuildRateAddScaledRip (e, eight1 [0]),        8 });
+      jumps.push_back ({ eight1 [0] + 8, BuildRateRipScale     (e, eight1 [0] + 8, 0), 8 });
+      jumps.push_back ({ eight2 [0],     BuildRateAddScaledRip (e, eight2 [0]),        8 });
+      jumps.push_back ({ eight2 [0] + 8, BuildRateRipScale     (e, eight2 [0] + 8, 0), 8 });
+      jumps.push_back ({ sway   [0],     BuildRateRipScale     (e, sway   [0],     0), 8 });
+      jumps.push_back ({ sway   [0] + 8, BuildRateAddScaledRip (e, sway   [0] + 8),    8 });
+      jumps.push_back ({ spin   [0],     BuildRateRipScale     (e, spin   [0],     0), 8 }); // cmp's flags (je below) are kept
+    }
+
+    finish (rate_hackpath, ok);
+  }
+
+  // Hacking enemy fire cycle (the core turrets, same class as the pattern flyers above):
+  //   armed for a window [+3734] of 0.1 s (from +3730), then a pause [+373C] of 0.01 s
+  //     (from +3738), firing whenever armed and the cooldown +36F8 (0.1 s from +3768) is out.
+  //       The timers count the entity delta, but at 60 FPS each state lasts whole frames and
+  //         every change of state costs one: 8-9 frames a volley, against about 0.11 s plus
+  //           a few frame times above 60 FPS.  Measured: 7.1 volleys/s at 60 FPS, 8.9 at 316.
+  //
+  //   Only the pause is lengthened.  The window must stay as long as the cooldown, or the
+  //     cooldown runs out inside the window and the core fires twice per window.
+  //
+  //   update exe+6c7ec0 (this core): the pause loads on the frame the window runs out and
+  //     counts from the next one; arming waits for the cooldown and returns, firing comes on
+  //       the next frame.  At 60 FPS the cooldown, as long as the window, is often still a
+  //         hair over 0 after 6 frames (float), costing a frame half the time.  60 FPS: fire,
+  //           5 frames, pause loaded, 3.5 frames on average to the next fire.  Above 60 FPS:
+  //             0.1 + pause + one frame time.  Pause = (ceil (P x 60) + 1.5 - step) / 60.
+  //   update exe+6c7640: window and pause both count down on the frame they are loaded, and
+  //     the window again on the frame that arms and fires.  Pause = (ceil + 0.5 - step) / 60.
+  //     (Simulated, 75-500 FPS: 7.1 and 8.0 volleys/s, as at 60 FPS; 8.3-9.0 without.)
+  {
+    auto pause1 = FindAll ("Hacking fire pause",        "8B 83 38 37 00 00 89 83 3C 37 00 00 FF 83 EC 3F 00 00 48 8B CB",    0);
+    auto pause2 = FindAll ("Hacking fire pause (alt.)", "89 83 F4 36 00 00 8B 83 38 37 00 00 89 83 3C 37 00 00 48 8B CB E8", 6);
+
+    bool ok = all ({ &pause1, &pause2 });
+
+    if (ok)
+    {
+      jumps.push_back ({ pause1 [0], BuildRateWholeFrameTimer (e, pause1 [0], 0.5f, 1.0f), 12 });
+      jumps.push_back ({ pause2 [0], BuildRateWholeFrameTimer (e, pause2 [0], 1.5f, 1.0f), 12 });
+    }
+
+    finish (rate_hackfire, ok);
+  }
+
+  // Hacking enemy gun burst (exe+6c8650, an attack of the AI exe+6c9260): after a 1 s wind-up,
+  //   two rows of three guns fire together whenever the cooldown +36F8 is out; each shot
+  //     reloads it (from +3768, 0.1 s on the core).  Above 0 the cooldown is counted down and
+  //       the function returns, so the frame it runs out on fires nothing: at 60 FPS a burst
+  //         every 7-8 frames (8.06/s), above 60 FPS every 0.1 s plus about a frame (9.6/s at
+  //           316 FPS).  After the guns' loop (only reached having fired, or with every gun
+  //             masked off, when the cooldown is left alone) the cooldown gets
+  //               (1.5 - 1.5 x step) / 60 more.  Simulated, 90-500 FPS: 7.9-8.0 bursts/s.
+  {
+    auto burst = FindAll ("Hacking gun burst", "4C 8D 8B 90 00 00 00 48 8B CB 4C 8D 44 24 40 48 8D 54 24 30 E8 ?? ?? ?? ?? FF C6 83 FE 03 0F 8C ?? ?? ?? ?? 44 0F 28 64 24 50", 36);
+
+    bool ok = all ({ &burst });
+
+    if (ok)
+      jumps.push_back ({ burst [0], BuildRateAddLostFrames (e, burst [0], 6, 0x36F8, 1.5f, 1.5f), 6 }); // movaps xmm12,[rsp+50h]
+
+    finish (rate_hackburst, ok);
+  }
+
+  // Hacking core parts (update exe+6c7640): two parts turn by [+1504] degrees every frame,
+  //   [part+84] += [+1504] x pi/180.  The rbx twin of the spin above.  The degrees-to-radians
+  //     factor (mulss xmm0,[rip]) is multiplied by step.
+  {
+    auto spin = FindAll ("Hacking core part spin", "F3 0F 10 83 04 15 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 81 84 00 00 00", 8, 2);
+
+    bool ok = all ({ &spin });
+
+    for (auto* s : spin)
+      ok = ok && ReadRipFloat (s, 4, 8) > 0.01745f && ReadRipFloat (s, 4, 8) < 0.01746f;
+
+    if (ok)
+      for (auto* s : spin) jumps.push_back ({ s, BuildRateRipScale (e, s, 0), 8 });
+
+    finish (rate_hackspin, ok);
+  }
+
   // Player ship (Pl0000 in its flight form, the Ending E credits shooter): the same
   //   pos += direction x speed every frame as the hacking ship, speed at +128D8, in a
   //     function of its own (the hacking ship's signatures differ in one byte).
@@ -4189,6 +4887,118 @@ InstallRateFixes (void)
     }
 
     finish (rate_shippush, ok);
+  }
+
+  // Hacking enemy push (knockback, exe+573c40): the enemy twin of the ship push above, with
+  //   the strength at +D88.  pos += normalize (dir) x strength, then strength *= 0.9, every
+  //     frame.  Move by strength x step, and decay so the total distance stays the same.
+  {
+    auto push  = FindAll ("Hacking enemy push move",  "F3 0F 10 93 88 0D 00 00 48 8D 54 24 20 48 8D 4C 24 30", 0);
+    auto decay = FindAll ("Hacking enemy push decay", "F3 0F 10 83 88 0D 00 00 0F 5A C0 F2 0F 59 05", 0xB);
+
+    const bool ok = all ({ &push, &decay });
+
+    if (ok)
+    {
+      jumps.push_back ({ push  [0], BuildRateLoadScale   (e, push  [0], 8, 2), 8 });
+      jumps.push_back ({ decay [0], BuildRateDecayDouble (e, decay [0]),       8 });
+    }
+
+    finish (rate_hackpush, ok);
+  }
+
+  // Hacking enemy homing turn (AI states around exe+6d9f00-6dd100): the move direction
+  //   +36B0 = lerp (+36B0, toward target, [+1448]) once per frame.  The factor is chase-
+  //     corrected, so the turn takes the same time at any frame rate.
+  {
+    auto lerp1 = FindAll ("Hacking enemy homing (1)", "F3 0F 10 9F 48 14 00 00 4C 8D 44 24 30 F3 0F 10 35", 0);
+    auto lerp2 = FindAll ("Hacking enemy homing (2)", "F3 0F 10 9F 48 14 00 00 4C 8D 45 E7 48 8D 97 B0 36 00 00 48 8D 8F B0 36 00 00 E8", 0);
+    auto lerp3 = FindAll ("Hacking enemy homing (3)", "F3 0F 10 9B 48 14 00 00 48 8D 8B B0 36 00 00 F3 0F 10 B3 50 14 00 00 4C 8D 44 24 40 48 8B D1 E8", 0);
+
+    const bool ok = all ({ &lerp1, &lerp2, &lerp3 });
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      for (auto* s : { lerp1 [0], lerp2 [0], lerp3 [0] })        // movss xmm3,[reg+1448h]
+        jumps.push_back ({ s, BuildRateChaseAfter (e, chase, s, 8, { 3 }), 8 });
+    }
+
+    finish (rate_hackhoming, ok);
+  }
+
+  // Hacking enemy speed ease (same AI states): speed = cur + (target - cur) x [+1454] once
+  //   per frame, as mulss xmmN,[reg+1454h] | addss xmmN,xmm0.  The factor is chase-corrected.
+  {
+    auto ease  = FindAll ("Hacking enemy speed ease",        "F3 0F 59 ?? 54 14 00 00 F3 0F 58",          0, 7);
+    auto ease8 = FindAll ("Hacking enemy speed ease (xmm8)", "F3 44 0F 59 87 54 14 00 00 F3 44 0F 58 C0", 0, 3);
+
+    bool ok = all ({ &ease, &ease8 });
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      std::vector <std::pair <uint8_t*, uint8_t*>> stubs;
+
+      for (auto* list : { &ease, &ease8 })
+        for (auto* s : *list)
+          stubs.push_back ({ s, BuildRateChaseMulMem (e, chase, s) });
+
+      for (auto& [s, stub] : stubs)
+        ok = ok && stub != nullptr;
+
+      if (ok)
+        for (auto& [s, stub] : stubs)
+          jumps.push_back ({ s, stub, static_cast <size_t> ((s [1] & 0xF0) == 0x40 ? 9 : 8) });
+    }
+
+    finish (rate_hackease, ok);
+  }
+
+  // Camera transition ramps (cCameraGame, static at exe+1020bb0; one function per camera mode,
+  //   picked by [+390] in exe+721df0): the follow rate [+39C] rises by a constant every frame
+  //     (0.0002 .. 0.02, capped at 0.1 or 1.0), so a mode change settles twice as fast at
+  //       120 FPS.  The constant is scaled by step.  28 sites load [+39C] and add a rip
+  //         constant at once; the load-and-add with a register (exe+731918) is left alone.
+  //   Mode 10 (exe+736a80) adds later, and also eases [+3B0] toward 6.5 by 0.05 every frame
+  //     (chase-corrected); exe+737218 adds after storing [+210].
+  {
+    auto ramp   = FindAll ("Camera ramp",            "F3 0F 10 ?? 9C 03 00 00 F3 0F 58 ?? ?? ?? ?? ??", 8, 29);
+    auto ramp10 = FindAll ("Camera ramp (mode 10)",  "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 0F 2F C2 F3 0F 11 83 9C 03 00 00", 0);
+    auto ramp2  = FindAll ("Camera ramp (after +210)", "F3 41 0F 11 86 10 02 00 00 F3 0F 58 05", 9);
+    auto ease10 = FindAll ("Camera ease (mode 10)",  "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8B B0 03 00 00 F3 0F 11 93 10 02 00 00", 0);
+
+    bool ok = all ({ &ramp, &ramp10, &ramp2, &ease10 });
+
+    if (ok)
+    {
+      std::vector <std::pair <uint8_t*, uint8_t*>> stubs;
+
+      for (auto* s : ramp)
+        if (uint8_t* stub = BuildRateAddScaledRipAny (e, s))       // skips the register add
+          stubs.push_back ({ s, stub });
+
+      for (auto* s : { ramp10 [0], ramp2 [0] })
+        stubs.push_back ({ s, BuildRateAddScaledRipAny (e, s) });
+
+      ok = stubs.size () == 30;
+
+      for (auto& [s, stub] : stubs)
+        ok = ok && stub != nullptr;
+
+      if (ok)
+      {
+        for (auto& [s, stub] : stubs)
+          jumps.push_back ({ s, stub, 8 });
+
+        uint8_t* chase = BuildRateChase (e);
+        jumps.push_back ({ ease10 [0], BuildRateChaseMul (e, chase, ease10 [0], 8, 1), 8 });
+      }
+    }
+
+    finish (rate_camramp, ok);
   }
 
   // Water surfaces: UV offsets += numerator / period (in frames) every frame, 8 in one block
@@ -4235,6 +5045,32 @@ InstallRateFixes (void)
     }
 
     finish (rate_flyers, ok);
+  }
+
+  // Effect model cache (exe+21d150, once per frame): a finished model effect is parked for
+  //   5 frames and reused by the next request for the same model.  At 120 FPS that is half
+  //     as long, so time-based requests miss it and spawn new effects (3x in the Gruen fight).
+  {
+    auto keep = FindAll ("Effect model cache keep", "48 8B 4B 38 48 89 74 24 30 C7 43 44 05 00 00 00 E8 ?? ?? ?? ?? 33 F6 48 8B D0", 9);
+
+    const bool ok = all ({ &keep });
+
+    if (ok) // mov dword ptr [rbx+44h],5
+      jumps.push_back ({ keep [0], BuildRateFramesCeil (e, keep [0]), 7 });
+
+    finish (rate_fxcache, ok);
+  }
+
+  // Engels (boss, 1-3): gun mode 2 spawns a bullet every frame while its animation event is on
+  {
+    auto shot = FindAll ("Engels gun stream", "BA 10 00 00 00 48 8B CF E8 ?? ?? ?? ?? FF 87 30 C4 02 00 83 BF 30 C4 02 00 05", 8);
+
+    const bool ok = all ({ &shot });
+
+    if (ok) // call bullet spawn | inc [rdi+2C430h] (shot count, every 5th differs)
+      jumps.push_back ({ shot [0], BuildRateGateShot (e, shot [0]), 11 });
+
+    finish (rate_bossgun, ok);
   }
 
   // Lighting / environment crossfade: a counter += 1.0 (xmm1) every frame, blend = counter / frames
@@ -4691,9 +5527,9 @@ InstallRateFixes (void)
     finish (rate_menulist, ok);
   }
 
-  SK_ReleaseAssert (e.p < mem + 8192);
+  SK_ReleaseAssert (e.p < mem + rate_mem_size);
 
-  FlushInstructionCache (GetCurrentProcess (), mem, 8192);
+  FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
 
   SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs", rate_groups, rate_total, static_cast <size_t> (e.p - mem));
 }
@@ -4759,6 +5595,32 @@ InstallPatches (void)
   {
     tool_mode_flag =
       reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_toolmode.addr, 2, 10));
+  }
+
+  // For the debug tools (nier_actors.cpp), decoded before anything is patched
+  {
+    auto& g = game_globals;
+
+    if (found_pause)
+    {
+      uint8_t* match = site_pausemenu.addr - site_pausemenu.offset;
+
+      g.pause_step  = reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (match + 0x18, 2, 10));
+      g.pause_phase = reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (match + 0x27, 2, 10));
+    }
+
+    if (site_loadflag.addr != nullptr || FindSite (site_loadflag))
+      g.not_loading = reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_loadflag.addr, 2, 6));
+
+    g.flags = tool_mode_flag;
+
+    if (site_frametime.addr != nullptr)
+    {
+      g.timer     = DecodeRipTarget (site_frametime.addr,     3, 7);
+      g.timer_get = reinterpret_cast <SK_FAR_GameGlobals::timer_get_pfn> (DecodeRipTarget (site_frametime.addr + 7, 1, 5));
+    }
+
+    g.ready = true;
   }
 
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
@@ -4881,6 +5743,68 @@ InstallPatches (void)
         WriteJump (site_camera.addr, camera, 5);
 
         has_camera = true;
+      }
+
+      // Hacking: the ship aims at the mouse cursor
+      if (FindSite (site_mouseinput) && FindSite (site_hackaim) && FindSite (site_camerap))
+      {
+        int32_t input_off = 0, // the player's input in the ship  (lea rcx,[rdi+n])
+                mouse_off = 0; // the mouse's stick struct in it (lea rcx,[rbx+n])
+
+        memcpy (&input_off, site_hackaim.addr    + 3, 4);
+        memcpy (&mouse_off, site_mouseinput.addr + 3, 4);
+
+        // The length getter: mouse first (cmp [rcx+724h],0 ... [rcx+mouse+178h]), then
+        //   the gamepad (cmp [rcx+728h],0 | je | movss xmm1,[rcx+pad length])
+        const uint8_t* getter = DecodeRipTarget (site_hackaim.addr + 0x16, 1, 5);
+
+        static constexpr uint8_t head [] = { 0x83, 0xB9, 0x24, 0x07, 0x00, 0x00, 0x00, 0x0F, 0x57, 0xC0, 0x74 };
+        static constexpr uint8_t pad  [] = { 0x83, 0xB9, 0x28, 0x07, 0x00, 0x00, 0x00, 0x74 };
+
+        int32_t mouse_len = 0,
+                pad_len   = 0;
+
+        const bool getter_ok =
+          memcmp (getter,      head, sizeof (head)) == 0 &&
+          memcmp (getter + 29, pad,  sizeof (pad))  == 0 &&
+          getter [12] == 0xF3 && getter [15] == 0x89 && getter [38] == 0xF3 && getter [41] == 0x89;
+
+        if (getter_ok)
+        {
+          memcpy (&mouse_len, getter + 16, 4);
+          memcpy (&pad_len,   getter + 42, 4);
+        }
+
+        if (getter_ok && mouse_len == mouse_off + 0x178 && site_hackaim.addr [0] == 0x48 && has_input)
+        {
+          hack_aim.input_off = input_off;
+          hack_aim.mouse_off = mouse_off;
+          hack_aim.pad_len   = pad_len;
+          hack_aim.camera    = reinterpret_cast <uint8_t **> (DecodeRipTarget (site_camerap.addr, 3, 7));
+
+          auto* aim = BuildHackAimStub (e, site_hackaim.addr, input_off);
+
+          WriteJump (site_hackaim.addr, aim, 27);
+
+          has_hackaim = true;
+
+          // Optional: the 360 degree shoot-'em-up sections, same getter (length) as hacking
+          if (FindSite (site_shmupaim) && DecodeRipTarget (site_shmupaim.addr + 0x03, 1, 5) == getter)
+          {
+            auto* shmup = BuildShmupAimStub (e, site_shmupaim.addr);
+            WriteJump (site_shmupaim.addr, shmup, 8);
+          }
+
+          // Optional: without it, the virtual stick leaves the cursor visible and free
+          if (FindSite (site_hacklock))
+          {
+            auto* lock = BuildHackLockStub (e, site_hacklock.addr);
+            WriteJump (site_hacklock.addr, lock, 7);
+          }
+        }
+
+        else
+          SK_LOGi0 (L"Hacking mouse aim: unexpected code, left off");
       }
 
       // Before the loading screen stub replaces site_uitime's instruction
@@ -5180,7 +6104,7 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_plship, &rate_shippush, &rate_water,  &rate_flyers, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
@@ -5198,6 +6122,93 @@ bool
 SK_FAR_Input_DebugMenuOpen (void)
 {
   return ready && tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
+}
+
+uint8_t*
+SK_FAR_Input_FindPattern (const char* name, const char* pattern)
+{
+  patch_site_s site { name, pattern, 0 };
+
+  return FindSite (site) ? site.addr : nullptr;
+}
+
+const SK_FAR_GameGlobals&
+SK_FAR_Input_GameGlobals (void)
+{
+  return game_globals;
+}
+
+bool
+SK_FAR_Input_SetSignalSink (SK_FAR_SignalSink_pfn sink)
+{
+  signal_sink.store (sink);
+
+  return signals.ready;
+}
+
+size_t
+SK_FAR_Input_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
+{
+  if (triggers.managers == nullptr || out == nullptr)
+    return 0;
+
+  size_t n = 0;
+
+  // The game changes these lists on its own; a torn read only costs one sample
+  __try
+  {
+    int m = 0;
+
+    for ( uint8_t* mgr = *triggers.managers;
+                   mgr != nullptr && m < 64 && n < max;
+                   mgr = *reinterpret_cast <uint8_t **> (mgr + ScriptMgrNext), ++m )
+    {
+      auto*        objs  = *reinterpret_cast <uint8_t ***> (mgr + ScriptMgrTriggers);
+      const size_t count = *reinterpret_cast <size_t    *> (mgr + ScriptMgrTriggers + 8);
+
+      for (size_t i = 0; objs != nullptr && i < count && i < 4096 && n < max; ++i)
+      {
+        uint8_t* t = objs [i];
+
+        if (t == nullptr)
+          continue;
+
+        auto& s = out [n++];
+
+        s.trigger = reinterpret_cast <uintptr_t> (t);
+        s.manager = m;
+        s.kind    = *reinterpret_cast <uint32_t *> (t);
+        s.done    = t [TriggerDone] != 0;
+        s.fiber   = *reinterpret_cast <uint64_t *> (t + TriggerFiber);
+        s.busy    = s.fiber != 0 || *reinterpret_cast <uint32_t *> (t + TriggerFiber + 8) != 0;
+
+        // The slot (an mrb_value) keeps the handler's fiber after it returns, so a set
+        //   slot does not mean running.  A fiber whose call stack is back at its base
+        //     (mrb_context ci == cibase, at RFiber+18h -> +20h / +28h) has finished.
+        s.depth = -1;
+
+        if (s.fiber != 0)
+        {
+          auto* cxt    = *reinterpret_cast <uint8_t **> (s.fiber + 0x18);
+          auto  ci     = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x20) : 0;
+          auto  cibase = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x28) : 0;
+
+          if (ci >= cibase && cibase != 0 && (ci - cibase) % 0x50 == 0 && (ci - cibase) < 0x50 * 4096)
+          {
+            s.depth = static_cast <int> ((ci - cibase) / 0x50);
+            s.busy  = s.depth > 0;
+          }
+        }
+
+        strncpy_s (s.name, TriggerName (t), _TRUNCATE);
+      }
+    }
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+
+  return n;
 }
 
 bool
@@ -5348,6 +6359,86 @@ SK_FAR_Input_ControlPanel (void)
                             "which now only affect the gamepad.\n\n"
                             "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees\n"
                             "per mouse count, the same both ways. Ctrl+Click to type in a value." );
+
+      ImGui::TreePop ();
+    }
+
+    // Hacking mouse aim
+    ImGui::BeginDisabled (! has_hackaim);
+#if 0 // Steering
+    int hack_mode = settings.hack_aim ? 3 : (! settings.hack_stick) ? 0 : settings.hack_knob ? 2 : 1;
+    if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Steering (hidden cursor)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+    {
+      changed = true;
+      settings.hack_aim   = (hack_mode == 3);
+      settings.hack_stick = (hack_mode == 1 || hack_mode == 2);
+      settings.hack_knob  = (hack_mode == 2);
+      settings.ini.hack_aim->store   (settings.hack_aim);
+      settings.ini.hack_stick->store (settings.hack_stick);
+      settings.ini.hack_knob->store  (settings.hack_knob);
+    }
+#elif 0 // Game: the original mouse aim as an option
+    int hack_mode = settings.hack_aim ? 2 : settings.hack_stick ? 1 : 0;
+    if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+    {
+      changed = true;
+      settings.hack_aim   = (hack_mode == 2);
+      settings.hack_stick = (hack_mode == 1);
+      settings.ini.hack_aim->store   (settings.hack_aim);
+      settings.ini.hack_stick->store (settings.hack_stick);
+    }
+#else
+    int hack_mode = settings.hack_aim ? 1 : 0;
+    if (ImGui::Combo ("Ship Mouse Aim", &hack_mode, "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+    {
+      changed = true;
+      settings.hack_aim   = (hack_mode == 1);
+      settings.hack_stick = (hack_mode == 0);
+      settings.ini.hack_aim->store   (settings.hack_aim);
+      settings.ini.hack_stick->store (settings.hack_stick);
+    }
+#endif
+    ImGui::EndDisabled ();
+#if 0 // Steering
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+                          "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
+                          "Steering: the aim turns toward the direction the mouse moves, by how far it moves.\n\n"
+                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise).\n\n"
+                          "Both turning modes hide the cursor and keep the aim while the mouse rests.\n\n"
+                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                          "The mouse aims once it moves, until the gamepad's stick is used." );
+#elif 0 // Game: the original mouse aim as an option
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+                          "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
+                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
+                          "the cursor is hidden and the aim stays while the mouse rests.\n\n"
+                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                          "The mouse aims once it moves, until the gamepad's stick is used." );
+#else
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ( "Hacking and the flight unit's 360 degree sections.\n\n"
+                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
+                          "the cursor is hidden and the aim stays while the mouse rests.\n\n"
+                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                          "The mouse aims once it moves, until the gamepad's stick is used." );
+#endif
+    Unavailable (has_hackaim);
+
+    if ((! settings.hack_aim) && has_hackaim)
+    {
+      ImGui::TreePush ("");
+
+      if (ImGui::SliderFloat ("Aim Turn Distance", &settings.hack_stick_radius, 20.0f, 1000.0f, "%.0f counts / radian"))
+      {
+        changed = true;
+        settings.ini.hack_stick_radius->store (settings.hack_stick_radius);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ( "How far the mouse moves (in counts) to turn the aim by one radian (57 degrees).\n\n"
+                            "Smaller turns faster; larger turns slower and finer." );
 
       ImGui::TreePop ();
     }

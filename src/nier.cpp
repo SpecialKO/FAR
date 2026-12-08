@@ -52,6 +52,8 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (newer builds)
          bool   __FAR_ForeignSaves = true; // Load save games written by other Steam users
+         bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
+         bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
 
 extern float __target_fps;
 
@@ -465,6 +467,8 @@ sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
+sk::ParameterBool*    far_skip_logos                = nullptr;
+sk::ParameterBool*    far_no_idle_movie             = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -1367,6 +1371,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_EndFrameEx_Original (bWaitOnFail);
 
+  SK_FAR_Actors_Tick ();
+
   if (far_osd_disclaimer->get_value ())
     SK_DrawExternalOSD ( "FAR", "  Press Ctrl + Shift + O         to toggle In-Game OSD\n"
                                 "  Press Ctrl + Shift + Backspace to access In-Game Config Menu\n"
@@ -1614,6 +1620,19 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
         *game_state.pTimeScale = 1.0f;
 
         game_state.time_scaled = false;
+      }
+    }
+
+    // FAR Debug pause / frame step (nier_actors.cpp): holds game time, or lets one frame through
+    if (game_state.pTimeScale != nullptr)
+    {
+      float scale = *game_state.pTimeScale;
+
+      if (SK_FAR_Debug_TimeScale (scale))
+      {
+        *game_state.pTimeScale = scale;
+
+        game_state.time_scaled = true; // put back to 1.0 once the pause ends
       }
     }
 
@@ -4424,6 +4443,166 @@ SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[ FARSaves ]  Save owner check not found; saves of other users stay hidden");
 }
 
+// Startup logos and the title screen's idle movie.
+//
+//  Logos: the startup loop calls updateLogoSequence (a state machine that plays
+//    movie_logo/logo_01.usm and logo_02.usm) and moves on once it returns 1:
+//
+//   mov rcx,rbx | call updateLogoSequence | test eax,eax | je | inc [rbx] | mov [rbx+4],1 |
+//     mov rax,[rdi+120h]
+//
+//  The call becomes mov eax,1, so the loop goes on as if the logos had finished (it still
+//    waits for its loading steps).
+//
+//  Idle movie: while the title screen waits for input it adds the frame's time step (60 per
+//    second) to a timer at +954h and, past 1800 (30 s), switches to mode 12, which queues the
+//      intro movie (event 1400h / 1402h):
+//
+//   addss xmm0,[rbx+954h] | comiss xmm0,[1800.0] | movss [rbx+954h],xmm0 | jbe skip |
+//     mov eax,[rbx] | mov [rbx+8],eax
+//
+//  The jbe becomes a jmp, so the timer never switches to the movie.
+static uint8_t* far_logo_call   = nullptr;
+static uint8_t  far_logo_orig [5] = { };
+static uint8_t* far_idle_jbe    = nullptr;
+
+static void
+SK_FAR_PatchCode (uint8_t* pAddr, const uint8_t* pBytes, size_t len)
+{
+  if (pAddr == nullptr || memcmp (pAddr, pBytes, len) == 0)
+    return;
+
+  DWORD dwOldProt = 0;
+
+  if (VirtualProtect (pAddr, len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+  {
+    memcpy (pAddr, pBytes, len);
+
+    FlushInstructionCache (GetCurrentProcess (), pAddr, len);
+    VirtualProtect        (pAddr, len, dwOldProt, &dwOldProt);
+  }
+}
+
+static void
+SK_FAR_ApplyTitlePatches (void)
+{
+  if (far_logo_call != nullptr)
+  {
+    static const uint8_t mov_eax_1 [5] = { 0xB8, 0x01, 0x00, 0x00, 0x00 };
+
+    SK_FAR_PatchCode (far_logo_call, __FAR_SkipLogos ? mov_eax_1 : far_logo_orig, 5);
+  }
+
+  if (far_idle_jbe != nullptr)
+  {
+    const uint8_t op = __FAR_NoIdleMovie ? 0xEB : 0x76; // jmp : jbe
+
+    SK_FAR_PatchCode (far_idle_jbe, &op, 1);
+  }
+}
+
+static void
+SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pLogo =
+    scan.find ( { 0x48, 0x8B, 0xCB,                   // mov  rcx,rbx
+                  0xE8,   -1,   -1,   -1,   -1,       // call updateLogoSequence
+                  0x85, 0xC0,                         // test eax,eax
+                  0x74, 0x09,                         // je
+                  0xFF, 0x03,                         // inc  dword ptr [rbx]
+                  0xC7, 0x43, 0x04, 0x01, 0x00, 0x00, 0x00, // mov dword ptr [rbx+4],1
+                  0x48, 0x8B, 0x87, 0x20, 0x01, 0x00, 0x00  // mov  rax,[rdi+120h]
+                }, 1, true );
+
+  if (pLogo != nullptr)
+  {
+    far_logo_call = pLogo + 3;
+    memcpy (far_logo_orig, far_logo_call, 5);
+
+    dll_log->Log (L"[FAR Title ]  Startup logo sequence call @ %p", far_logo_call);
+  }
+  else
+    dll_log->Log (L"[FAR Title ]  Startup logo sequence call not found; logos stay");
+
+  uint8_t* pIdle =
+    scan.find ( { 0xF3, 0x0F, 0x58, 0x83, 0x54, 0x09, 0x00, 0x00, // addss xmm0,[rbx+954h]
+                  0x0F, 0x2F, 0x05,   -1,   -1,   -1,   -1,       // comiss xmm0,[1800.0]
+                  0xF3, 0x0F, 0x11, 0x83, 0x54, 0x09, 0x00, 0x00, // movss [rbx+954h],xmm0
+                  0x76,   -1,                                     // jbe   skip
+                  0x8B, 0x03,                                     // mov   eax,[rbx]
+                  0x89, 0x43, 0x08                                // mov   [rbx+8],eax
+                }, 1, true );
+
+  far_idle_jbe =
+    pIdle != nullptr ? pIdle + 23 : nullptr;
+
+  if (far_idle_jbe != nullptr)
+    dll_log->Log (L"[FAR Title ]  Title idle movie timer @ %p", far_idle_jbe);
+  else
+    dll_log->Log (L"[FAR Title ]  Title idle movie timer not found; the intro still plays when idle");
+}
+
+// Windowed mode in a remote desktop session.
+//
+//  At startup the game asks GetSystemMetrics (SM_REMOTESESSION) and, in a remote session,
+//    sets the display mode to 2 (a borderless window at the desktop size) whatever the saved
+//      mode is. Its options menu only does that for modes other than 1 (windowed), so a
+//        windowed game gets the desktop size only when it starts. Here the startup code
+//          passes the saved mode instead, so mode 0 still becomes 2 but windowed stays windowed:
+//
+//   test eax,eax | je | cmp [mode],ebx | jne x | lea ecx,[rbx+2] | mov [mode],2 | call set | ...
+//     x: lea ecx,[rbx+2] | call set | mov [saved],2 | mov ecx,2 | call set
+//
+//  The last mov ecx,2 becomes mov ecx,[mode] (the slot is [rsp+58h] in the Steam builds and
+//    [rbp-10h] in the Microsoft Store one, so it is taken from the cmp).
+static void
+SK_FAR_FixRemoteWindowedMode (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pTail =
+    scan.find ( { 0x8D, 0x4B, 0x02,                         // lea  ecx,[rbx+2]
+                  0xE8,   -1,   -1,   -1,   -1,             // call set display mode
+                  0xC7, 0x05,   -1,   -1,   -1,   -1,       // mov  [saved mode],2
+                  0x02, 0x00, 0x00, 0x00,
+                  0xB9, 0x02, 0x00, 0x00, 0x00,             // mov  ecx,2
+                  0xE8                                      // call set display mode
+                }, 1, true );
+
+  uint8_t* pMov = nullptr;
+  uint8_t  mov [5] = { 0x8B, 0, 0x90, 0x90, 0x90 };         // mov ecx,[mode] | nop...
+
+  // The cmp [mode],ebx that follows the first GetSystemMetrics: test eax,eax | je | cmp
+  for (uint8_t* p = pTail; p != nullptr && p > pTail - 0x60; --p)
+  {
+    if (p [0] == 0x85 && p [1] == 0xC0 && p [2] == 0x74 && p [4] == 0x39)
+    {
+      const uint8_t modrm = p [5];
+      const uint8_t md    = modrm >> 6;
+      const uint8_t rm    = modrm & 7;
+
+      if (md != 1 || ((modrm >> 3) & 7) != 3)               // [base+disp8], ebx
+        break;
+
+      const size_t len = (rm == 4) ? 3 : 2;                 // modrm (+ SIB) + disp8
+
+      mov [1] = static_cast <uint8_t> ((modrm & 0xC7) | 0x08); // reg = ecx
+      memcpy (&mov [2], &p [6], len - 1);
+
+      pMov = pTail + 18;
+      break;
+    }
+  }
+
+  if (pMov == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Remote session display mode check not found; windowed mode stays a desktop-sized window over remote desktop");
+    return;
+  }
+
+  SK_FAR_PatchCode (pMov, mov, 5);
+
+  dll_log->Log (L"[FAR Window]  Windowed mode kept in remote sessions @ %p", pMov);
+}
+
 // Steam leaderboard range off by one (the Ending E crash at about the 21st death).
 //
 //  The game's network messages (the player messages shown in Ending E, among others) are
@@ -4531,6 +4710,7 @@ SK_FAR_InitPlugin (void)
 
   plugin_mgr->first_frame_fns.emplace (SK_FAR_PresentFirstFrame);
   plugin_mgr->config_fns.emplace      (SK_FAR_PlugInCfg);
+  plugin_mgr->draw_window_fns.emplace (SK_FAR_Actors_DrawWindows);
 
   SK_CreateFuncHook (       L"ID3D11Device::CreateBuffer",
                                D3D11Dev_CreateBuffer_Override,
@@ -4708,6 +4888,40 @@ SK_FAR_InitPlugin (void)
     // Before the game reads its saves, which can be before the first frame
     SK_FAR_FindSaveOwnerCheck  (SK_FAR_CodeScan { });
     SK_FAR_ApplySaveOwnerPatch ();
+
+    far_skip_logos =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Skip the startup logos") );
+
+    far_skip_logos->register_to_ini ( far_prefs,
+                                        L"FAR.Title",
+                                          L"SkipLogos" );
+
+    if (! far_skip_logos->load (__FAR_SkipLogos))
+    {
+      far_skip_logos->store (__FAR_SkipLogos = true);
+    }
+
+    far_no_idle_movie =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"No intro movie when idle on the title screen") );
+
+    far_no_idle_movie->register_to_ini ( far_prefs,
+                                           L"FAR.Title",
+                                             L"NoIdleMovie" );
+
+    if (! far_no_idle_movie->load (__FAR_NoIdleMovie))
+    {
+      far_no_idle_movie->store (__FAR_NoIdleMovie = true);
+    }
+
+    // Before the swap chain exists: the logos start right after it is created
+    SK_FAR_FixRemoteWindowedMode (SK_FAR_CodeScan { });
+
+    SK_FAR_FindTitlePatches  (SK_FAR_CodeScan { });
+    SK_FAR_ApplyTitlePatches ();
 
     SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
 
@@ -5170,6 +5384,9 @@ SK_FAR_InitPlugin (void)
 
     // Keyboard & Mouse fixes; queues hooks applied below
     SK_FAR_Input_Init ();
+
+    // Actor tracker (debugging aid, off until enabled in the control panel)
+    SK_FAR_Actors_Init ();
 
 
 
@@ -5962,6 +6179,37 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop        ();
     }
 
+    if ((far_logo_call != nullptr || far_idle_jbe != nullptr) && ImGui::CollapsingHeader ("Title Screen"))
+    {
+      ImGui::TreePush ("");
+
+      if (far_logo_call != nullptr && ImGui::Checkbox ("Skip Startup Logos", &__FAR_SkipLogos))
+      {
+        changed = true;
+
+        far_skip_logos->store    (__FAR_SkipLogos);
+        SK_FAR_ApplyTitlePatches ();
+      }
+
+      if (far_logo_call != nullptr && ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("The game starts at the title screen without playing the logo movies.\n"
+                           "Takes effect the next time the game starts.");
+
+      if (far_idle_jbe != nullptr && ImGui::Checkbox ("No Intro Movie When Idle", &__FAR_NoIdleMovie))
+      {
+        changed = true;
+
+        far_no_idle_movie->store (__FAR_NoIdleMovie);
+        SK_FAR_ApplyTitlePatches ();
+      }
+
+      if (far_idle_jbe != nullptr && ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("The title screen plays the intro movie after 30 seconds without input.\n"
+                           "This keeps it at the title screen instead.");
+
+      ImGui::TreePop ();
+    }
+
     if (far_save_owner_je != nullptr && ImGui::CollapsingHeader ("Save Games"))
     {
       ImGui::TreePush ("");
@@ -5984,6 +6232,7 @@ SK_FAR_PlugInCfg (void)
     }
 
     changed |= SK_FAR_Input_ControlPanel ();
+    changed |= SK_FAR_Actors_ControlPanel ();
 
     bool reshade =
       ImGui::CollapsingHeader ("ReShade", ImGuiTreeNodeFlags_DefaultOpen);
