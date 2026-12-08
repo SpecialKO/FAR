@@ -3132,6 +3132,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_flyers    { "Et0005 sky flyers" },
              rate_bossgun   { "Engels gun stream (one shot per frame)" },
              rate_fxcache   { "Effect model cache (kept 5 frames)" },
+             rate_camsnap   { "Camera snap after a reset (frames)" },
+             rate_turnsnap  { "Instant character turns (rate 1)" },
              rate_crossfade { "Lighting crossfades" },
              rate_shmup     { "Shoot 'em up flyers (Em0030)" },
              rate_route     { "Shoot 'em up flyer routes" },
@@ -3558,6 +3560,77 @@ BuildRateFramesCeil (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x5A });                                             // pop rdx
   e.bytes ({ 0x89, 0x43, 0x44 });                                 // mov [rbx+44h],eax
   e.jmp   (site + 7);
+
+  return stub;
+}
+
+// mov dword [rbx+disp32],imm32 (10 bytes): a countdown in frames.  Stores ceil (imm / step)
+//   instead, so it lasts as long as 'imm' frames do at 60 FPS.  Keeps every register.
+uint8_t*
+BuildRateFramesCeilRbx (emitter_s& e, uint8_t* site)
+{
+  int32_t disp, frames;
+  memcpy (&disp,   site + 2, 4);
+  memcpy (&frames, site + 6, 4);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x50, 0x52 });                                       // push rax | push rdx
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
+  e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
+  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  e.bytes ({ 0x89, 0x83 }); e.i32 (disp);                         // mov [rbx+disp],eax
+  e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
+  e.jmp   (site + 10);
+
+  return stub;
+}
+
+// mov dword [rip+target],imm32 (10 bytes): the same, for a static counter.  Keeps every register.
+uint8_t*
+BuildRateFramesCeilRip (emitter_s& e, uint8_t* site)
+{
+  int32_t frames;
+  memcpy (&frames, site + 6, 4);
+
+  uint8_t* target = DecodeRipTarget (site, 2, 10);
+  uint8_t* stub   = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x50, 0x52 });                                       // push rax | push rdx
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
+  e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
+  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  e.bytes ({ 0x89, 0x05 }); e.rip (target);                       // mov [target],eax
+  e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
+  e.jmp   (site + 10);
+
+  return stub;
+}
+
+// Turn toward a direction (exe+416860 and a twin): blend = min (rate x step, 1); with blend 1
+//   and a max turn of pi or more, the yaw is set at once.  Rate 1 is meant as "turn now", but
+//     at 120 FPS the blend is 0.5 and the character only turns half way (2B leaves the Bunker's
+//       transporter at 45 degrees).  Also snaps when the rate itself is 1 or more, which is what
+//         60 FPS does.  Replaces minss xmm6,[one] | comiss xmm6,[one] (15 bytes); xmm9 = rate.
+uint8_t*
+BuildTurnSnap (emitter_s& e, uint8_t* site)
+{
+  uint8_t* one = DecodeRipTarget (site, 4, 8);
+
+  if (DecodeRipTarget (site + 8, 3, 7) != one || *reinterpret_cast <float *> (one) != 1.0f)
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0x35 });       e.rip (one);        // minss  xmm6,[one]
+  e.bytes ({ 0x0F, 0x2F, 0x35 });             e.rip (one);        // comiss xmm6,[one]
+  e.bytes ({ 0x73, 0x08 });                                       // jae    done
+  e.bytes ({ 0x44, 0x0F, 0x2F, 0x0D });       e.rip (one);        // comiss xmm9,[one]
+  e.jmp   (site + 15);                                            // done: jb not-instant
 
   return stub;
 }
@@ -5047,6 +5120,89 @@ InstallRateFixes (void)
     finish (rate_flyers, ok);
   }
 
+  // Camera snap after a reset (cCameraGame, e.g. when a level finishes loading): [+20C] = 4,
+  //   counted down once per frame (exe+73df27).  While it is above 0 the camera turns at
+  //     full rate, but each frame's turn is still capped at max speed x step, so at 120 FPS
+  //       the 4 frames only turn it half way; the rest eases in slowly ([+39C] ramp).  In
+  //         6-5 the side-view camera faded in from the wrong spot.  Count 4 frames' time.
+  //   11 more sites store to the static camera's counter directly (4, 15 and 60 frames; the
+  //     Bunker's transporter uses 15).  The counter is found through a store of r15d (left
+  //       alone, it clears it) right after lea rcx,[camera]; all three exes have 11 sites.
+  {
+    auto snap   = FindAll ("Camera snap frames",  "C7 83 0C 02 00 00 04 00 00 00", 0, 3);
+    auto anchor = FindAll ("Camera snap counter", "48 8D 0D ?? ?? ?? ?? 44 89 3D ?? ?? ?? ?? E8", 7);
+
+    bool ok = all ({ &snap, &anchor });
+
+    std::vector <uint8_t *> statics;
+
+    if (ok)
+    {
+      uint8_t* counter = DecodeRipTarget (anchor [0],     3, 7);
+      uint8_t* camera  = DecodeRipTarget (anchor [0] - 7, 3, 7);
+
+      ok = counter == camera + 0x20C;
+
+      std::vector <uint8_t> bytes, mask;
+
+      if (ok && ParsePattern ("C7 05 ?? ?? ?? ?? ?? ?? 00 00", bytes, mask))
+      {
+        for ( uint8_t* p = ScanCode (bytes, mask);
+                       p != nullptr;
+                       p = ScanCode (bytes, mask, p + 1) )
+        {
+          int32_t frames;
+          memcpy (&frames, p + 6, 4);
+
+          if (DecodeRipTarget (p, 2, 10) == counter && frames > 0)
+            statics.push_back (p);
+        }
+      }
+
+      if (statics.size () != 11)
+      {
+        SK_LOGi0 (L"Camera snap counter: %zu static stores, expected 11", statics.size ());
+        ok = false;
+      }
+    }
+
+    if (ok)
+    {
+      for (auto* s : snap)    // mov dword ptr [rbx+20Ch],4
+        jumps.push_back ({ s, BuildRateFramesCeilRbx (e, s), 10 });
+
+      for (auto* s : statics) // mov dword ptr [camera+20Ch],n
+        jumps.push_back ({ s, BuildRateFramesCeilRip (e, s), 10 });
+    }
+
+    finish (rate_camsnap, ok);
+  }
+
+  // Instant turns: see BuildTurnSnap.  Two copies of the turn function (Pl0000 and another class).
+  {
+    auto turn = FindAll ("Turn blend clamp", "F3 0F 5D 35 ?? ?? ?? ?? 0F 2F 35 ?? ?? ?? ?? 72 14 44 0F 2F 05", 0, 2);
+
+    bool ok = all ({ &turn });
+
+    std::vector <std::pair <uint8_t*, uint8_t*>> stubs;
+
+    if (ok)
+    {
+      for (auto* s : turn)
+      {
+        uint8_t* stub = BuildTurnSnap (e, s);
+        ok = ok && stub != nullptr;
+        stubs.push_back ({ s, stub });
+      }
+    }
+
+    if (ok)
+      for (auto& [s, stub] : stubs)
+        jumps.push_back ({ s, stub, 15 });
+
+    finish (rate_turnsnap, ok);
+  }
+
   // Effect model cache (exe+21d150, once per frame): a finished model effect is parked for
   //   5 frames and reused by the next request for the same model.  At 120 FPS that is half
   //     as long, so time-based requests miss it and spawn new effects (3x in the Gruen fight).
@@ -6104,7 +6260,7 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
