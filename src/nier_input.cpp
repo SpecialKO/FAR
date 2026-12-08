@@ -184,10 +184,23 @@ struct alignas (16) cave_data_s
   float    hack_angle;             // Hacking: yaw from the ship to the cursor on the floor
   float    hack_one;               // Hacking: aim length handed to the game (1.0)
   uint8_t  pad3        [4];
-  void*    hack_input;             // Hacking: the ship's input (set by the ship, used by input) (96 bytes total)
+  void*    hack_input;             // Hacking: the ship's input (set by the ship, used by input)
+
+  volatile uint8_t pod_aim;        // Pod (side views): aim at the mouse cursor
+  volatile uint8_t pod_live;       // Pod: frames left since the player's Pod aim last ran (set by the Pod, used by input)
+  volatile uint8_t pod_ok;         // Pod: pod_angle is the cursor's, use it
+  volatile uint8_t pod_lock;       // Pod: frames left to leave the cursor unlocked (set by the Pod, used by the lock)
+  float    pod_angle;              // Pod: yaw from the Pod to the cursor
+  float    pod_len;                // Pod: aim length handed to the game (above its 300 threshold)
+  volatile uint8_t pod_use;        // Pod: this frame's aim length is ours, the angle stubs hand over the cursor's
+  uint8_t  pad4        [3];
+  void*    pod_input;              // Pod: the player's input (the one the mouse moves, set by input)
+  void*    pod_obj;                // Pod: the player's Pod (its position at +50h, set by the Pod)
+  float    pod_screen;             // Pod: screen angle from the Pod to the cursor (0 up, +pi/2 left)
+  uint8_t  pad5        [12];       // (144 bytes total)
 };
 
-static_assert (sizeof (cave_data_s) == 96);
+static_assert (sizeof (cave_data_s) == 144);
 
 struct patch_site_s
 {
@@ -235,7 +248,19 @@ patch_site_s site_hackaim  { "Hacking ship aim",          "48 8D 8F ?? ?? ?? ?? 
 //  * The mouse lock: once per frame the game decides whether to lock the cursor (ebx = 1: center
 //      it, hide it) and hacking leaves it unlocked.  mov ecx,ebx | call set lock | test ebx,ebx | je
 patch_site_s site_shmupaim { "Flight unit 360 aim",       "48 8B CB E8 ?? ?? ?? ?? 48 8B CB 41 0F 2F C3 76 ?? BE 01 00 00 00 E8 ?? ?? ?? ?? 0F 28 F0 F3 41 0F 58 F1", 0 };
-patch_site_s site_hacklock { "Mouse lock decision",       "8B CB E8 ?? ?? ?? ?? 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8D 54 24 20 48 8B C8 FF 15", 0 };
+// Pod aim in the 2D views (side and top-down): the Pod turns toward the right stick, the mouse's
+//   stick being only this frame's movement, so its aim snapped back to 2B's facing once the mouse
+//     rested.  FAR aims it at the cursor instead.
+//       mov rcx,rsi | call length | movss xmm7,[300] | comiss | jbe idle | comiss xmm9,[rbx+n] | jb |
+//       mov [rbx+n],r12d | mov [rbx+n],2.0 | cmp [2D flag],0 | jne 2D | cmp [rdi+n],0 | jne 2D |
+//       mov rcx,rsi | call angle (a yaw) | movaps xmm1,xmm0 | jmp turn
+patch_site_s site_podaim   { "Pod aim (2D views)",        "48 8B CE E8 ?? ?? ?? ?? F3 0F 10 3D ?? ?? ?? ?? 0F 2F C7 0F 86 ?? ?? ?? ?? 44 0F 2F 8B ?? ?? ?? ?? 0F 82 ?? ?? ?? ?? 44 89 A3 ?? ?? ?? ?? C7 83 ?? ?? ?? ?? 00 00 00 40 83 3D ?? ?? ?? ?? 00 75 ?? 83 BF ?? ?? ?? ?? 00 75 ?? 48 8B CE E8 ?? ?? ?? ?? 0F 28 C8 E9", 0 };
+// The shots' direction in the 2D views: the player's update (rdi = the player) reads the stick again
+//   each frame, and without it (length under its threshold) the shots go where 2B faces.  World yaw:
+//     lea rcx,[rdi+input] | call length (+7h) | comiss xmm0,xmm6 | jbe | lea rcx,[rdi+input] | call yaw
+//       (+1Ch) | ...; camera plane: ... | call length (+78h) | ... | call screen angle (+B6h)
+patch_site_s site_podshot  { "Pod shot direction (2D views)", "48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 2F C6 0F 86 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 C8 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 87 ?? ?? ?? ?? 48 8D 95 ?? ?? ?? ?? 48 8D 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 85 ?? ?? ?? ?? E9 ?? ?? ?? ?? 41 0F 28 D9 F3 44 0F 11 4C 24 20 0F 57 D2 48 8D 4C 24 70 0F 57 C9 E8 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 2F C6 76 ?? 48 8D 55 C0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 57 DB F3 44 0F 11 4C 24 20 41 0F 28 D1 89 75 C4 0F 57 C9 48 8D 4D 90 E8 ?? ?? ?? ?? 48 8D 8F ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 D8", 0 };
+patch_site_s site_hacklock { "Mouse lock decision",     "8B CB E8 ?? ?? ?? ?? 85 DB 74 ?? E8 ?? ?? ?? ?? 48 8D 54 24 20 48 8B C8 FF 15", 0 };
 patch_site_s site_camerap  { "Current camera",            "48 8B 05 ?? ?? ?? ?? 48 8B D9 BA 50 00 00 00 0F 10 00 0F 11 01 0F 10 48 10", 0 };
 // Menu key repeat: while the same keys / buttons stay held, a counter goes up by 1 each frame
 //   and the keys repeat once it passes the delay (10), then every interval (3) frames.  At 120
@@ -365,6 +390,7 @@ struct settings_s
   bool  hack_stick          = true;   // Hacking: the mouse turns the aim (when not aiming at the cursor)
   bool  hack_knob           = false;  // Hacking: ... as a knob (only movement around the ship), else by steering
   float hack_stick_radius   = 150.0f; // Mouse counts per radian of turn
+  bool  pod_aim             = true;   // Pod in 2D views: aim at the mouse cursor
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -395,6 +421,7 @@ struct settings_s
     sk::ParameterBool*    hack_stick          = nullptr;
     sk::ParameterBool*    hack_knob           = nullptr;
     sk::ParameterFloat*   hack_stick_radius   = nullptr;
+    sk::ParameterBool*    pod_aim             = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
 #if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -421,6 +448,11 @@ struct {
   float     radius    = 150.0f;  // Turn modes: mouse counts per radian
   bool      knob      = false;   // Turn mode: knob (else steering)
 } hack_aim;
+
+// Pod aim at the cursor in the 2D views (see UpdatePodAim); shares hack_aim's offsets and camera
+struct {
+  bool      mouse     = false;   // The mouse is the aim device (moved since the gamepad's stick last was)
+} pod_aim;
 bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
 bool         sse41       = false;
@@ -453,7 +485,8 @@ bool has_dodge   = false,
      has_pausemenu = false, // Key that forces the full Pause Menu where the game shows the Pause Screen
      has_fastscreens = false, // Faster loading screen animations
      has_debugflags = false, // Hidden flags added to the debug menu's FLAG TOOLS
-     has_hackaim    = false; // Hacking: virtual mouse aim stick
+     has_hackaim    = false, // Hacking: virtual mouse aim stick
+     has_podaim     = false; // Pod aims at the cursor in 2D views
 
 //////////////////////////////////////////////////////////////////////////////
 // Mouse buttons in the game's key bindings
@@ -1068,6 +1101,17 @@ BuildHackLockStub (emitter_s& e, uint8_t* site)
 {
   uint8_t* stub = e.p;
 
+  // The Pod's cursor aim in the 2D views: unlocked while its aim runs
+  e.cmp_byte0 (&cave->pod_aim);
+  auto no_pod = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->pod_lock);
+  auto pod_idle = e.jcc8 (cc_e);
+  e.bytes ({ 0xFE, 0x0D }); e.rip (&cave->pod_lock);                          // dec byte [pod_lock]
+  e.bytes ({ 0x31, 0xDB });                                                    // xor ebx,ebx
+  e.bytes ({ 0xEB, 0x00 }); auto pod_set = e.p - 1;                           // jmp set
+  e.bind8 (no_pod);
+  e.bind8 (pod_idle);
+
   e.cmp_byte0 (&cave->hack_aim);
   auto game  = e.jcc8 (cc_e);
   e.cmp_byte0 (&cave->hack_lock);
@@ -1078,9 +1122,106 @@ BuildHackLockStub (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x0F, 0x94, 0xC3 });                                              // sete bl
   e.bind8 (game);
   e.bind8 (idle);
+  e.bind8 (pod_set);
   e.bytes ({ 0x8B, 0xCB });                                                    // mov ecx,ebx
   e.call  (DecodeRipTarget (site + 2, 1, 5));                                  // call set lock
   e.jmp   (site + 7);
+
+  return stub;
+}
+
+// Pod aim in the 2D views (site_podaim), rsi = the owner's input, rbx = the Pod, rdi = the owner.
+//   The player's Pod (its input is the one the mouse moves, see UpdatePodAim; 9S's input reads
+//     the mouse too) marks the frame for UpdatePodAim.  While the cursor's angles are ready the aim
+//       length is above the game's threshold, so the Pod keeps aiming while the mouse rests, and the
+//         angle stubs hand over the cursor's: a yaw (BuildPodAngleStub) or, where the game's 2D flag
+//           picks the camera plane, a screen angle whose sign picks left or right (BuildPodScreenStub).
+uint8_t*
+BuildPodAimStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  const uint8_t* length = DecodeRipTarget (site + 0x03, 1, 5);
+
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_use, 1); e.bytes ({ 0x00 });    // mov byte [pod_use],0
+  e.bytes ({ 0x48, 0x8B, 0xCE });                                              // mov rcx,rsi (displaced)
+  e.call  (length);
+
+  e.bytes ({ 0x48, 0x3B, 0x35 }); e.rip (&cave->pod_input);                   // cmp rsi,[pod_input]
+  auto other = e.jcc8 (cc_ne);
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_live, 1); e.bytes ({ 0x02 });   // mov byte [pod_live],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_lock, 1); e.bytes ({ 0x02 });   // mov byte [pod_lock],2
+  e.bytes ({ 0x48, 0x89, 0x1D }); e.rip (&cave->pod_obj);                     // mov [pod_obj],rbx
+
+  e.cmp_byte0 (&cave->pod_aim); auto off  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->pod_ok);  auto none = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (&cave->pod_len);               // movss xmm0,[pod_len]
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_use, 1); e.bytes ({ 0x01 });    // mov byte [pod_use],1
+  e.bind8 (other);
+  e.bind8 (off);
+  e.bind8 (none);
+  e.jmp   (site + 0x08);
+
+  return stub;
+}
+
+// The shots' direction (site_podshot): its getter calls target this instead, which returns the
+//   cursor's value (length, yaw or screen angle) for the player's input while the Pod's cursor aim
+//     runs (pod_live: the 2D views), else runs the game's getter.  rcx = the input.
+uint8_t*
+BuildPodShotStub (emitter_s& e, const float* value, const uint8_t* getter)
+{
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x3B, 0x0D }); e.rip (&cave->pod_input);                   // cmp rcx,[pod_input]
+  auto other = e.jcc8 (cc_ne);
+  e.cmp_byte0 (&cave->pod_aim);  auto off  = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->pod_ok);   auto none = e.jcc8 (cc_e);
+  e.cmp_byte0 (&cave->pod_live); auto idle = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (value);                        // movss xmm0,[value]
+  e.bytes ({ 0xC3 });                                                          // ret
+  e.bind8 (other);
+  e.bind8 (off);
+  e.bind8 (none);
+  e.bind8 (idle);
+  e.jmp   (getter);
+
+  return stub;
+}
+
+// The camera-plane aim's angle getter (called twice, site_podaim + 5Dh and + C3h): the call targets
+//   this instead, which returns the cursor's screen angle while the length stub took this frame's aim.
+uint8_t*
+BuildPodScreenStub (emitter_s& e, const uint8_t* getter)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&cave->pod_use); auto game = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x05 }); e.rip (&cave->pod_screen);            // movss xmm0,[pod_screen]
+  e.bytes ({ 0xC3 });                                                          // ret
+  e.bind8 (game);
+  e.jmp   (getter);
+
+  return stub;
+}
+
+// The yaw aim's angle getter (site_podaim + 4Ah: mov rcx,rsi | call angle | movaps xmm1,xmm0, then
+//   jmp turn at +55h): the cursor's yaw while the length stub took this frame's aim.
+uint8_t*
+BuildPodAngleStub (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  const uint8_t* angle = DecodeRipTarget (site + 0x4D, 1, 5);
+
+  e.cmp_byte0 (&cave->pod_use); auto game = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x0D }); e.rip (&cave->pod_angle);             // movss xmm1,[pod_angle]
+  e.jmp   (site + 0x55);
+  e.bind8 (game);
+  e.bytes ({ 0x48, 0x8B, 0xCE });                                              // mov rcx,rsi (displaced)
+  e.call  (angle);
+  e.bytes ({ 0x0F, 0x28, 0xC8 });                                              // movaps xmm1,xmm0
+  e.jmp   (site + 0x55);
 
   return stub;
 }
@@ -1618,6 +1759,145 @@ UpdateHackingAim (void* input)
   }
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Pod: aim at the mouse cursor in the 2D views (side and top-down)
+//
+//  The cursor's ray meets a plane through the Pod: the floor when the camera looks down steeply,
+//    else the upright plane facing the camera (side views: left / right of the Pod).  The Pod aims
+//      along the floor toward that point (its aim is a yaw).  The mouse is the aim device once it
+//        moves, until the gamepad's stick is used.  Runs after the player's input update; the
+//          Pod's stubs (BuildPodAimStub, BuildPodAngleStub) hand pod_angle to the game.  Side views
+//            that aim in the camera's plane (the game's 2D flag) take the screen angle from the Pod
+//              to the cursor instead (pod_screen, BuildPodScreenStub): left or right of the Pod.
+//////////////////////////////////////////////////////////////////////////////
+void
+UpdatePodAim (void* input)
+{
+  if (cave == nullptr || cave->pod_aim == 0 || hack_aim.camera == nullptr || input == nullptr)
+    return;
+
+  __try
+  {
+    auto* in = static_cast <uint8_t *> (input);
+
+    const float dx  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE4);
+    const float dy  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE8);
+    const float pad = *reinterpret_cast <float *> (in + hack_aim.pad_len);
+
+    // The player's input is the one the mouse moves (the Pod stub only takes this one's Pod)
+    if (dx != 0.0f || dy != 0.0f)
+      cave->pod_input = input;
+
+    if (input != cave->pod_input)
+      return;
+
+    if (cave->pod_live == 0)
+    {
+      cave->pod_ok  = 0;
+      pod_aim.mouse = false;
+      return;
+    }
+
+    cave->pod_live = cave->pod_live - 1;
+
+    if (pad > 0.0f)                    pod_aim.mouse = false;
+    else if (dx != 0.0f || dy != 0.0f) pod_aim.mouse = true;
+
+    const uint8_t* camera = *hack_aim.camera;
+    const uint8_t* pod    = static_cast <const uint8_t *> (cave->pod_obj);
+    HWND           hwnd   = game_window.hWnd;
+
+    POINT cursor = { };
+    RECT  client = { };
+
+    if ( (! pod_aim.mouse) || camera == nullptr || pod == nullptr || (! IsWindow (hwnd)) ||
+         (! GetCursorPos (&cursor)) || (! ScreenToClient (hwnd, &cursor)) ||
+         (! GetClientRect (hwnd, &client)) || client.right <= 0 || client.bottom <= 0 )
+    {
+      cave->pod_ok = 0;
+      return;
+    }
+
+    const float nx = 2.0f * (static_cast <float> (cursor.x) + 0.5f) / static_cast <float> (client.right)  - 1.0f;
+    const float ny = 1.0f - 2.0f * (static_cast <float> (cursor.y) + 0.5f) / static_cast <float> (client.bottom);
+
+    DirectX::XMFLOAT4X4 vp_f;
+    memcpy (&vp_f, camera + 0x80, sizeof (vp_f));
+
+    DirectX::XMVECTOR det;
+    const DirectX::XMMATRIX inv =
+      DirectX::XMMatrixInverse (&det, DirectX::XMLoadFloat4x4 (&vp_f));
+
+    if (std::fabs (DirectX::XMVectorGetX (det)) < 1e-12f)
+    {
+      cave->pod_ok = 0;
+      return;
+    }
+
+    using namespace DirectX;
+
+    // The cursor's ray and the view's center ray (any two depths: the depth convention does not matter)
+    const XMVECTOR p0 = XMVector3TransformCoord (XMVectorSet (nx,   ny,   0.25f, 1.0f), inv);
+    const XMVECTOR p1 = XMVector3TransformCoord (XMVectorSet (nx,   ny,   0.75f, 1.0f), inv);
+    const XMVECTOR c0 = XMVector3TransformCoord (XMVectorSet (0.0f, 0.0f, 0.25f, 1.0f), inv);
+    const XMVECTOR c1 = XMVector3TransformCoord (XMVectorSet (0.0f, 0.0f, 0.75f, 1.0f), inv);
+
+    const XMVECTOR ray  = XMVectorSubtract (p1, p0);
+    const XMVECTOR view = XMVector3Normalize (XMVectorSubtract (c1, c0));
+
+    const float* pos = reinterpret_cast <const float *> (pod + 0x50);
+    const XMVECTOR origin = XMVectorSet (pos [0], pos [1], pos [2], 1.0f);
+
+    // Steep (top-down): the floor; else the upright plane facing the camera
+    XMVECTOR normal =
+      std::fabs (XMVectorGetY (view)) > 0.5f ? XMVectorSet (0.0f, 1.0f, 0.0f, 0.0f)
+                                             : XMVector3Normalize (XMVectorSet (XMVectorGetX (view), 0.0f, XMVectorGetZ (view), 0.0f));
+
+    const float denom = XMVectorGetX (XMVector3Dot (ray, normal));
+
+    if (std::fabs (denom) < 1e-6f || (! std::isfinite (denom)))
+    {
+      cave->pod_ok = 0;
+      return;
+    }
+
+    const float    t   = XMVectorGetX (XMVector3Dot (XMVectorSubtract (origin, p0), normal)) / denom;
+    const XMVECTOR hit = XMVectorAdd (p0, XMVectorScale (ray, t));
+
+    const float ax = XMVectorGetX (hit) - pos [0];
+    const float az = XMVectorGetZ (hit) - pos [2];
+
+    // The camera-plane aim: the screen angle from the Pod to the cursor, its sign picks the side
+    //   (0 up, +pi/2 left, as the game's stick angle: tested, +pi/2 turned the Pod screen-left)
+    XMFLOAT4 s;
+    XMStoreFloat4 (&s, XMVector4Transform (origin, XMLoadFloat4x4 (&vp_f)));
+
+    const float aspect = static_cast <float> (client.right) / static_cast <float> (client.bottom);
+
+    if (s.w > 1e-6f)
+    {
+      const float sx = (nx - s.x / s.w) * aspect;
+      const float sy =  ny - s.y / s.w;
+
+      // Straight above or below the Pod: keep the last side
+      if (std::isfinite (sx) && std::isfinite (sy) && std::fabs (sx) > 1e-3f)
+        cave->pod_screen = std::atan2 (-sx, sy);
+    }
+
+    // On the Pod itself (or straight above it in a side view): keep the last angle
+    if (std::isfinite (ax) && std::isfinite (az) && (ax * ax + az * az) > 1e-4f)
+    {
+      cave->pod_angle = std::atan2 (ax, az);
+      cave->pod_ok    = 1;
+    }
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    cave->pod_ok = 0;
+  }
+}
+
 int64_t
 __fastcall
 PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
@@ -1632,6 +1912,7 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
     PlayerInputUpdate_Original (input, ctx, a, b);
 
   UpdateHackingAim (input);
+  UpdatePodAim     (input);
 
   if (taunt_held && (! taunt_prev) && input != nullptr)
     TryTaunt (input);
@@ -2641,6 +2922,8 @@ ApplySettings (void)
     hack_aim.knob       = true;
 #endif
     cave->hack_one      = 1.0f;
+    cave->pod_aim       = (has_podaim && settings.pod_aim) ? 1 : 0;
+    cave->pod_len       = 1000.0f;
     cave->mouse_scale   = MouseScalePerUnit * std::clamp (settings.mouse_sensitivity, 0.01f, 100.0f)
                                  / (site_sens.addr != nullptr ? 1.0f : GameDefaultSensitivity);
   }
@@ -2839,6 +3122,7 @@ LoadSettings (void)
   settings.ini.hack_knob           = Bool  (L"HackingAimKnob",          L"Hacking: Turn the Aim as a Knob (else Steering)", settings.hack_knob);
 #endif
   settings.ini.hack_stick_radius   = Float (L"HackingAimTurnCounts",    L"Hacking: Mouse Counts per Radian of Aim Turn", settings.hack_stick_radius);
+  settings.ini.pod_aim             = Bool  (L"PodAimAtCursor",          L"Pod: Aim at the Mouse Cursor in 2D Views", settings.pod_aim);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
@@ -5956,6 +6240,92 @@ InstallPatches (void)
           {
             auto* lock = BuildHackLockStub (e, site_hacklock.addr);
             WriteJump (site_hacklock.addr, lock, 7);
+
+            // Optional: the Pod in the 2D views (needs the unlock: the cursor is its aim).  Its
+            //   length getter reads the mouse first, as the ship's (cmp [rcx+724h],0)
+            if (FindSite (site_podaim))
+            {
+              uint8_t* const site = site_podaim.addr;
+
+              const uint8_t* pod_length = DecodeRipTarget (site + 0x03, 1, 5);
+              const uint8_t* pod_angle  = DecodeRipTarget (site + 0x4D, 1, 5);
+
+              // The camera-plane aim (the 2D flag's jne lands at +5Ah): mov rcx,rsi | call screen angle,
+              //   then again at +C0h (after the camera's basis is built)
+              static constexpr uint8_t call_rsi [] = { 0x48, 0x8B, 0xCE, 0xE8 };
+
+              const bool plane_ok =
+                memcmp (site + 0x5A, call_rsi, sizeof (call_rsi)) == 0 &&
+                memcmp (site + 0xC0, call_rsi, sizeof (call_rsi)) == 0 &&
+                DecodeRipTarget (site + 0x5D, 1, 5) == DecodeRipTarget (site + 0xC3, 1, 5) &&
+                site + 0x41 + static_cast <int8_t> (site [0x40]) == site + 0x5A; // jne 2D (at +3Fh)
+
+              const uint8_t* pod_plane = plane_ok ? DecodeRipTarget (site + 0x5D, 1, 5) : nullptr;
+
+              if (plane_ok && memcmp (pod_length, head, 7) == 0 && memcmp (pod_angle, head, 7) == 0 &&
+                              memcmp (pod_plane,  head, 7) == 0)
+              {
+                auto* pod    = BuildPodAimStub    (e, site);
+                auto* angle  = BuildPodAngleStub  (e, site);
+                auto* screen = BuildPodScreenStub (e, pod_plane);
+
+                // Point a call (E8 rel32) at a stub
+                auto redirect = [] (uint8_t* call, const uint8_t* target)
+                {
+                  const intptr_t rel =
+                    reinterpret_cast <intptr_t> (target) - reinterpret_cast <intptr_t> (call + 5);
+
+                  SK_ReleaseAssert (rel >= INT32_MIN && rel <= INT32_MAX);
+
+                  const auto rel32 = static_cast <int32_t> (rel);
+
+                  WriteCode (call + 1, &rel32, 4);
+                };
+
+                redirect (site + 0x5D, screen);
+                redirect (site + 0xC3, screen);
+
+                WriteJump (site,        pod,   8);
+                WriteJump (site + 0x4A, angle, 11);
+
+                has_podaim = true;
+
+                // The shots' direction: the player's update reads the same stick (its lengths
+                //   through the ship's getter), rcx = the player's input
+                if (FindSite (site_podshot))
+                {
+                  uint8_t* const shot = site_podshot.addr;
+
+                  bool shot_ok =
+                    DecodeRipTarget (shot + 0x07, 1, 5) == getter    &&
+                    DecodeRipTarget (shot + 0x78, 1, 5) == getter    &&
+                    DecodeRipTarget (shot + 0x1C, 1, 5) == pod_angle &&
+                    DecodeRipTarget (shot + 0xB6, 1, 5) == pod_plane;
+
+                  for (ptrdiff_t lea : { 0x00, 0x15, 0x71, 0xAF })
+                  {
+                    int32_t disp = 0;
+                    memcpy (&disp, shot + lea + 3, 4);
+
+                    shot_ok &= (disp == PlayerFromInput);
+                  }
+
+                  if (shot_ok)
+                  {
+                    redirect (shot + 0x07, BuildPodShotStub (e, &cave->pod_len,    getter));
+                    redirect (shot + 0x78, BuildPodShotStub (e, &cave->pod_len,    getter));
+                    redirect (shot + 0x1C, BuildPodShotStub (e, &cave->pod_angle,  pod_angle));
+                    redirect (shot + 0xB6, BuildPodShotStub (e, &cave->pod_screen, pod_plane));
+                  }
+
+                  else
+                    SK_LOGi0 (L"Pod mouse aim: unexpected shot code, shots left to the game");
+                }
+              }
+
+              else
+                SK_LOGi0 (L"Pod mouse aim: unexpected code, left off");
+            }
           }
         }
 
@@ -6598,6 +6968,23 @@ SK_FAR_Input_ControlPanel (void)
 
       ImGui::TreePop ();
     }
+
+    // Pod mouse aim in the 2D views
+    ImGui::BeginDisabled (! has_podaim);
+    if (ImGui::Checkbox ("Pod Aims at the Mouse Cursor in 2D Views", &settings.pod_aim))
+    {
+      changed = true;
+      settings.ini.pod_aim->store (settings.pod_aim);
+    }
+    ImGui::EndDisabled ();
+
+    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ( "Side-scrolling and top-down sections: the cursor stays visible and the Pod "
+                          "turns toward it, keeping its aim while the mouse rests.\n\n"
+                          "The game's own mouse aim follows only each frame's movement, so the Pod "
+                          "snapped back to 2B's facing as soon as the mouse stopped.\n\n"
+                          "The mouse aims once it moves, until the gamepad's stick is used." );
+    Unavailable (has_podaim);
 
     // Needs the per-frame input update hook (installed with the mouse button support)
     ImGui::BeginDisabled (! has_mouse);
