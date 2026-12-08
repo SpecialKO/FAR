@@ -277,6 +277,13 @@ patch_site_s site_padrepeat { "Gamepad button repeat",   "8B 4B 30 8B 05 ?? ?? ?
 //   (0x4000) and presses Back (0x200):  test [pressed],10000200h | je | test [held],4000h | je
 //     The keyboard never reaches those pad bits, so FAR's key skips both tests.
 patch_site_s site_debugmenu { "Debug menu opener",       "F7 05 ?? ?? ?? ?? 00 02 00 10 74 ?? F7 05 ?? ?? ?? ?? 00 40 00 00 74 ??", 0 };
+// The Arcade's list of hacking games (list mode 3) could not select its top visible row with
+//   the mouse.  Before it selects the row under the cursor, the list asks whether the entry is a
+//     category header (an Archives ID ending in 000), but it reads the Archives table, not its own
+//       list, and by the row's place on screen: row 0 is always Archives entry 0, a header.  The
+//         jne over that check becomes a jmp.  Game bug, also without FAR's mouse changes.
+//   cmp edi,3 | jne select | mov edx,r14d | lea rcx,[game] | call header check | test eax,eax | jne skip
+patch_site_s site_arcadehover { "Arcade list mouse hover", "83 FF 03 75 ?? 41 8B D6 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 75 ??", 3 };
 // The debug menu sets TOOL_MODE (DBG bit 7) while it is open: or [DBG flags],1000000h | mov ecx,1 |
 //   or [DBGRAPHIC flags],20000000h. It also sets the game's loading flag, which is not a loading screen.
 patch_site_s site_toolmode  { "Debug menu open flag",    "81 0D ?? ?? ?? ?? 00 00 00 01 B9 01 00 00 00 81 0D ?? ?? ?? ?? 00 00 00 20", 0 };
@@ -7055,6 +7062,10 @@ InstallPatches (void)
   has_taunt = found_taunt && site_taunt.addr [0] == 0x77;
 
   has_threshold = FindSite (site_threshold) && site_threshold.addr [0] == 0x73;
+
+  // A game bug: always fixed (the mouse can select the Arcade list's top row)
+  if (FindSite (site_arcadehover) && site_arcadehover.addr [0] == 0x75)
+    WriteByte (site_arcadehover.addr, 0xEB);
   has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
   has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
 
