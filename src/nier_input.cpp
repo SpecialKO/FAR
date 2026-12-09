@@ -4031,7 +4031,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
              rate_signals   { "Script signals (history)" },
              rate_triggers  { "Script event triggers (kept signals)" },
-             rate_menulist  { "Menu list scrolling" };
+             rate_menulist  { "Menu list scrolling" },
+             rate_marquee   { "Settings text scrolling (long values)" },
+             rate_marqueepp { "Settings text scrolling (back and forth, delays)" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -4169,6 +4171,133 @@ BuildRateMenuListEnd (emitter_s& e, uint8_t* site)
   e.bind8 (off);
   CopyCode (e, site, 12);                                         // original
   e.jmp   (site + 12);
+
+  return stub;
+}
+
+// A per-frame UI step  addss xmmN,[rip+k]  (8 bytes at 'site'): xmmN += k x UI frame time x 60
+//   instead, the same scale as BuildRateMenuListAdd.  A second register (xmm1, or xmm2 when N
+//     is 1) is kept in a slot of its own; flags must be dead after the site.
+uint8_t*
+BuildRateUiAddConst (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x58 &&
+                    (site [3] & 0xC7) == 0x05);
+
+  const int    n = (site [3] >> 3) & 7;
+  const int    t = (n == 1) ? 2 : 1;
+  const float* k = reinterpret_cast <const float *> (DecodeRipTarget (site, 4, 8));
+
+  auto* keep = reinterpret_cast <float *> (e.p);
+  *keep = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_store, t, keep);                                // movss [keep],xmmT
+  SseRip  (e, sse_movss, t, ui_frame_time);                       // xmmT = UI frame time
+  SseRip  (e, sse_mulss, t, &rate->x60);
+  SseRip  (e, sse_maxss, t, &rate->step_min);
+  SseRip  (e, sse_minss, t, &rate->step_max);
+  SseRip  (e, sse_mulss, t, k);                                   // x the game's step
+  e.bytes ({ 0xF3, 0x0F, 0x58,
+             static_cast <uint8_t> (0xC0 | (n << 3) | t) });     // addss xmmN,xmmT
+  SseRip  (e, sse_movss, t, keep);                                // movss xmmT,[keep]
+  e.jmp   (site + 8);
+  e.bind8 (off);
+  SseRip  (e, sse_addss, n, k);                                   // original
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// xmmT = UI step: UI frame time x 60, clamped, or 1.0 while the setting is off.  Sets flags.
+void
+EmitRateUiStep (emitter_s& e, int t)
+{
+  SseRip  (e, sse_movss, t, &rate->one);
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  SseRip  (e, sse_movss, t, ui_frame_time);
+  SseRip  (e, sse_mulss, t, &rate->x60);
+  SseRip  (e, sse_maxss, t, &rate->step_min);
+  SseRip  (e, sse_minss, t, &rate->step_max);
+  e.bind8 (off);
+}
+
+// Settings text that scrolls back and forth: 27 bytes at 'site',
+//   movss xmm1,[rip+2.0] | cmp dword [rbx+98h],0 | je | addss xmm6,xmm1 | jmp | subss xmm6,xmm1
+//     xmm1 (the step, also used by the end tests after the site) becomes 2.0 x UI step.  The back
+//       end is found by xmm6 == 0.0 exactly, so going back stops at 0 (the original always lands
+//         on 0 with whole 2.0 steps).  xmm0 and flags are dead here.
+uint8_t*
+BuildRateUiPingPong (emitter_s& e, uint8_t* site)
+{
+  const float* k    = reinterpret_cast <const float *> (DecodeRipTarget (site, 4, 8));
+  uint8_t*     back = site + 27;
+  uint8_t*     stub = e.p;
+
+  EmitRateUiStep (e, 1);
+  SseRip  (e, sse_mulss, 1, k);                                   // xmm1 = 2.0 x step
+  CopyCode (e, site + 8, 7);                                      // cmp dword [rbx+98h],0
+  auto rev = e.jcc8 (cc_e);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xF1 });                           // addss xmm6,xmm1
+  e.jmp   (back);
+  e.bind8 (rev);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xF1 });                           // subss xmm6,xmm1
+  e.cmp_byte0 (&rate->enabled);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x0F, 0x57, 0xC0 });                                 // xorps xmm0,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x5F, 0xF0 });                           // maxss xmm6,xmm0
+  e.bind8 (off);
+  e.jmp   (back);
+
+  return stub;
+}
+
+// mov dword [rbx+disp32],imm32 (10 bytes) or mov qword [rbx+disp32],imm32 (11 bytes): a menu
+//   countdown in frames.  Stores ceil (imm / UI step) instead (the qword's high half stays 0).
+//     Keeps every register; flags must be dead after the site.
+uint8_t*
+BuildRateUiFramesRbx (emitter_s& e, uint8_t* site)
+{
+  const bool qword = site [0] == 0x48;
+  const size_t len = qword ? 11 : 10;
+  const uint8_t* m = site + (qword ? 1 : 0);
+
+  SK_ReleaseAssert (m [0] == 0xC7 && m [1] == 0x83);
+
+  int32_t disp, frames;
+  memcpy (&disp,   m + 2, 4);
+  memcpy (&frames, m + 6, 4);
+
+  auto* s256 = reinterpret_cast <int32_t *> (e.p);
+  *s256 = 256;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x50, 0x52 });                                       // push rax | push rdx
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  EmitRateUiStep (e, 0);
+  SseRip  (e, sse_mulss, 0, &rate->x256);
+  e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
+  e.bytes ({ 0x89, 0x05 }); e.rip (s256);                         // mov [s256],eax
+  e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
+  e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
+  e.bytes ({ 0xF7, 0x35 }); e.rip (s256);                         // div dword [s256]
+  e.bytes ({ 0x89, 0x83 }); e.i32 (disp);                         // mov [rbx+disp],eax
+  if (qword)
+  {
+    e.bytes ({ 0xC7, 0x83 }); e.i32 (disp + 4); e.i32 (0);        // mov dword [rbx+disp+4],0
+  }
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
+  e.jmp   (site + len);
 
   return stub;
 }
@@ -6909,6 +7038,58 @@ InstallRateFixes (void)
     finish (rate_menulist, ok);
   }
 
+  // Settings rows whose value is too wide for its box (Select Monitor's display name) scroll
+  //   it 2.0 px per frame: lea rcx,[rsp+30h] | call | movss xmm0,[rbx+ofs] | addss xmm0,[2.0] |
+  //     movss [rbx+ofs],xmm0, then the wrap test (comiss, flags set there).  Three row types,
+  //       exe+998F63 / 999333 / 999DCD in the 2026 Steam build; 3 matches in every build.
+  {
+    auto add = FindAll ("Settings text scroll",
+      "48 8D 4C 24 30 E8 ?? ?? ?? ?? F3 0F 10 83 ?? 00 00 00 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 ?? 00 00 00", 18, 3);
+
+    bool ok = ui_frame_time != nullptr && all ({ &add });
+
+    for (auto* p : add)
+      ok = ok && *reinterpret_cast <const float *> (DecodeRipTarget (p, 4, 8)) == 2.0f;
+
+    if (ok)
+    {
+      for (auto* p : add)
+        jumps.push_back ({ p, BuildRateUiAddConst (e, p), 8 });
+    }
+
+    finish (rate_marquee, ok);
+  }
+
+  // The same rows' delays and the back-and-forth variant (all three counted in frames, 2017
+  //   debug build has other code):
+  //  * 15 frames before the text starts to scroll: mov qword [rbx+94h or B4h],0Fh (3 sites)
+  //  * 90 frames at each end of the back-and-forth scroll: mov dword [rbx+90h],5Ah (2 sites)
+  //  * Its step, movss xmm1,[2.0] then +/- xmm1 to [rbx+94h] (exe+9981DE in the 2026 Steam build)
+  {
+    auto delay = FindAll ("Settings text scroll delay",
+      "C7 80 30 02 00 00 00 00 00 00 48 C7 83 ?? 00 00 00 0F 00 00 00 48 8D 4B 40", 10, 3);
+
+    auto pause = FindAll ("Settings text scroll pause",
+      "C7 83 90 00 00 00 5A 00 00 00 C7 83 98 00 00 00", 0, 2);
+
+    auto pp    = FindAll ("Settings text scroll back and forth",
+      "F3 0F 10 0D ?? ?? ?? ?? 83 BB 98 00 00 00 00 74 06 F3 0F 58 F1 EB 04 F3 0F 5C F1 F3 0F 11 B3 94 00 00 00", 0, 1);
+
+    bool ok = ui_frame_time != nullptr && all ({ &delay, &pause, &pp });
+
+    ok = ok && *reinterpret_cast <const float *> (DecodeRipTarget (pp [0], 4, 8)) == 2.0f;
+
+    if (ok)
+    {
+      for (auto* p : delay) jumps.push_back ({ p, BuildRateUiFramesRbx (e, p), 11 });
+      for (auto* p : pause) jumps.push_back ({ p, BuildRateUiFramesRbx (e, p), 10 });
+
+      jumps.push_back ({ pp [0], BuildRateUiPingPong (e, pp [0]), 27 });
+    }
+
+    finish (rate_marqueepp, ok);
+  }
+
   SK_ReleaseAssert (e.p < mem + rate_mem_size);
 
   FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
@@ -7590,7 +7771,7 @@ SK_FAR_Input_RateFixesSummary (void)
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
-                        &rate_menulist } )
+                        &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
