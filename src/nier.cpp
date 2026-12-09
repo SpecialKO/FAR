@@ -4837,6 +4837,76 @@ SK_FAR_SkipStartupWindow (const SK_FAR_CodeScan& scan)
   }
 }
 
+// Default keyboard layout from Windows.
+//
+//  Settings > Language > Keyboard Layout (0 QWERTY, 1 AZERTY, 2 QWERTZ) remaps the game's
+//    letter keys. The game never looks at the Windows layout: when it builds fresh settings
+//      (no GameData.dat yet) it always writes 0. FAR changes that 0 to the layout that fits the
+//        active Windows keyboard layout. Settings loaded from GameData.dat are kept.
+//
+//  The layout is told by where Windows puts W, Q and Y (scan codes), as SK_Input_InitKeyboard does:
+//    QWERTY W 11 Q 10 Y 15, QWERTZ W 11 Q 10 Y 2C, AZERTY W 2C Q 1E.
+//
+//   mov [rdi+1F0h],eax (voice) | call | lea rcx,[rdi+250h] | mov [rdi+1F4h],eax (text) |
+//     xor edx,edx | mov dword ptr [rdi+1F8h],0 (keyboard layout)
+static void
+SK_FAR_DefaultKeyboardLayout (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pDefault =
+    scan.find ( { 0x89, 0x87, 0xF0, 0x01, 0x00, 0x00,       // mov [rdi+1F0h],eax  (voice)
+                  0xE8,   -1,   -1,   -1,   -1,             // call
+                  0x48, 0x8D, 0x8F, 0x50, 0x02, 0x00, 0x00, // lea rcx,[rdi+250h]
+                  0x89, 0x87, 0xF4, 0x01, 0x00, 0x00,       // mov [rdi+1F4h],eax  (text)
+                  0x33, 0xD2,                               // xor edx,edx
+                  0xC7, 0x87, 0xF8, 0x01, 0x00, 0x00,       // mov dword ptr [rdi+1F8h],
+                  0x00, 0x00, 0x00, 0x00                    //   0  (keyboard layout)
+                }, 1, true );
+
+  if (pDefault == nullptr)
+  {
+    dll_log->Log (L"[FAR Input ]  Default keyboard layout not found; QWERTY stays the default");
+    return;
+  }
+
+  // SK_Input_GetKeyboardLayout () is still null here: SK_InitCore runs plug-ins before SK_Input_Init
+  const HKL hkl = GetKeyboardLayout (0);
+
+  const UINT w = MapVirtualKeyExW ('W', MAPVK_VK_TO_VSC, hkl);
+  const UINT q = MapVirtualKeyExW ('Q', MAPVK_VK_TO_VSC, hkl);
+  const UINT y = MapVirtualKeyExW ('Y', MAPVK_VK_TO_VSC, hkl);
+
+  int layout = 0; // QWERTY, and anything else
+
+  if      (w == 0x2C && q == 0x1E)              layout = 1; // AZERTY
+  else if (w == 0x11 && q == 0x10 && y == 0x2C) layout = 2; // QWERTZ
+
+  static const wchar_t* names [] = { L"QWERTY", L"AZERTY", L"QWERTZ" };
+
+  bool written = true;
+
+  if (layout != 0)
+  {
+    uint8_t* pImm = pDefault + 32;
+
+    DWORD dwOldProt = 0;
+
+    written =
+      VirtualProtect (pImm, sizeof (int), PAGE_EXECUTE_READWRITE, &dwOldProt);
+
+    if (written)
+    {
+      memcpy (pImm, &layout, sizeof (int));
+
+      FlushInstructionCache (GetCurrentProcess (), pImm, sizeof (int));
+      VirtualProtect        (pImm, sizeof (int), dwOldProt, &dwOldProt);
+    }
+  }
+
+  dll_log->Log ( L"[FAR Input ]  Keyboard layout %p (W=%x, Q=%x, Y=%x): new settings default to %ws%ws @ %p",
+                   hkl, w, q, y, written ? names [layout] : L"QWERTY",
+                                 written ? L""            : L" (could not patch)", pDefault + 26 );
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
@@ -4845,6 +4915,7 @@ SK_FAR_InitPlugin (void)
               SK_FAR_Display_Init ();
               SK_FAR_SkipStartupWindow    (SK_FAR_CodeScan { });
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
+              SK_FAR_DefaultKeyboardLayout(SK_FAR_CodeScan { });
 
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
