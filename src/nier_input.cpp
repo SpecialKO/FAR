@@ -557,6 +557,16 @@ uint32_t* keys_held      = nullptr; // Key arrays, 192 bits each
 uint32_t* keys_pressed   = nullptr;
 uint32_t* keys_repeat    = nullptr;
 
+// FAR.Debug key: one key held for a number of input updates (pressed on the first), for test runs
+std::atomic <int> inject_key    = -1;
+std::atomic <int> inject_frames =  0;
+
+// FAR.Debug debugmenu: open the game's Debug Menu at the next input update
+std::atomic <bool> debug_menu_request = false;
+
+// FAR.Debug: one function to run on the game's thread, at the next input update
+std::atomic <void (*)(void)> game_thread_call = nullptr;
+
 
 //////////////////////////////////////////////////////////////////////////////
 // Helpers
@@ -2751,6 +2761,30 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
   const uint64_t ret =
     InputUpdate_Original (a, b, c, d);
 
+  if (auto call = game_thread_call.exchange (nullptr); call != nullptr)
+    call ();
+
+  // A key injected by FAR.Debug key: pressed on the first update, then held
+  if (keys_pressed != nullptr && inject_frames.load () > 0)
+  {
+    static int step = 0;
+    const  int key  = inject_key.load ();
+
+    if (key >= 0 && key < 192)
+    {
+      SetKeyBit (keys_held, key, true);
+
+      if (step++ == 0)
+      {
+        SetKeyBit (keys_pressed, key, true);
+        SetKeyBit (keys_repeat,  key, true);
+      }
+    }
+
+    if (inject_frames.fetch_sub (1) <= 1)
+      step = 0;
+  }
+
   UpdateCustomCursor ();
 
   // One frame's worth of "debug menu key pressed", until the next input update
@@ -2761,7 +2795,7 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
     const bool held =
       CanReadKeys () && IsKeyHeld (settings.debug_menu_key);
 
-    cave->debug_menu = (held && (! prev)) ? 1 : 0;
+    cave->debug_menu = ((held && (! prev)) || debug_menu_request.exchange (false)) ? 1 : 0;
     prev             =  held;
   }
 
@@ -3969,6 +4003,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_hackpush  { "Hacking enemy push (knockback)" },
              rate_hackhoming { "Hacking enemy homing turn" },
              rate_hackease  { "Hacking enemy speed ease" },
+             rate_pushapart { "Character push-apart (body collision)" },
              rate_camramp   { "Camera transition ramps" },
              rate_water     { "Water surface scrolling" },
              rate_flyers    { "Et0005 sky flyers" },
@@ -5872,6 +5907,23 @@ InstallRateFixes (void)
     finish (rate_hackease, ok);
   }
 
+  // Character push-apart (exe+7C64E0, every pair of overlapping bodies): both are moved apart by
+  //   overlap x max (0.2, [a+260h], [b+260h]) once per frame, so the overlap closes faster at
+  //     high frame rates.  Seen in the hacking games: two enemies pinning the ship against a wall
+  //       shove it back and forth at 120 FPS (3-6x the path of 60 FPS); with the factor
+  //         chase-corrected the path matches 60 FPS.  maxss xmm6,[rbx+260h] -> then chase (xmm6).
+  {
+    auto pair = FindAll ("Character push-apart",
+                         "F3 0F 10 B7 60 02 00 00 48 8D 55 C7 F3 0F 5F F0 48 8D 4D C7 F3 0F 5F B3 60 02 00 00", 20);
+
+    const bool ok = all ({ &pair });
+
+    if (ok)
+      jumps.push_back ({ pair [0], BuildRateChaseAfter (e, BuildRateChase (e), pair [0], 8, { 6 }), 8 });
+
+    finish (rate_pushapart, ok);
+  }
+
   // Camera transition ramps (cCameraGame, static at exe+1020bb0; one function per camera mode,
   //   picked by [+390] in exe+721df0): the follow rate [+39C] rises by a constant every frame
   //     (0.0002 .. 0.02, capped at 0.1 or 1.0), so a mode change settles twice as fast at
@@ -7202,7 +7254,7 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
@@ -7226,6 +7278,39 @@ bool
 SK_FAR_Input_DebugMenuOpen (void)
 {
   return ready && tool_mode_flag != nullptr && (*tool_mode_flag & 0x1000000) != 0;
+}
+
+bool
+SK_FAR_Input_OpenDebugMenu (void)
+{
+  if (! has_debugmenu)
+    return false;
+
+  debug_menu_request = true;
+  return true;
+}
+
+bool
+SK_FAR_Input_RunOnGameThread (void (*call)(void))
+{
+  if (InputUpdate_Original == nullptr)
+    return false;
+
+  game_thread_call = call;
+  return true;
+}
+
+bool
+SK_FAR_Input_InjectKey (int index, int frames)
+{
+  if (keys_pressed == nullptr || InputUpdate_Original == nullptr || index < 0 || index >= 192 || frames <= 0)
+    return false;
+
+  inject_frames = 0;
+  inject_key    = index;
+  inject_frames = frames;
+
+  return true;
 }
 
 uint8_t*

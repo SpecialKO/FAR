@@ -335,6 +335,9 @@ bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes f
 void        SK_FAR_Input_SetRateFixes       (bool enable);
 std::string SK_FAR_Input_RateFixesSummary   (void);        // One line per fix, + installed / - not found
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
+bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
+bool        SK_FAR_Input_RunOnGameThread    (void (*call)(void));                    // Once, at the next input update (game thread)
+bool        SK_FAR_Input_InjectKey          (int index, int frames);                 // Hold the game's key index for N input updates (pressed on the first)
 
 // Game globals found by the input patches (on their own thread: ready once they are done)
 struct SK_FAR_GameGlobals

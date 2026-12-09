@@ -52,6 +52,8 @@
 
 #include <SpecialK/plugin/plugin_mgr.h>
 #include <SpecialK/plugin/nier.h>
+#include <SpecialK/render/backend.h>
+#include <SpecialK/render/screenshot.h>
 
 #include <imgui/imgui.h>
 
@@ -1442,6 +1444,7 @@ RecordHistory (void)
 
 void UpdateWriteWatch (void);                // after the console command
 void StopWriteWatch   (const char* why);
+void UpdateArcadeSweep (void);
 
 void
 Tick (void)
@@ -1466,6 +1469,7 @@ Tick (void)
   UpdateScripts ();
   UpdateSignals ();
   UpdateWriteWatch ();
+  UpdateArcadeSweep ();
 
   if (tracker.capturing >= 0)
   {
@@ -1682,7 +1686,8 @@ FormatFrame (void* addr)
 
     const wchar_t* file = wcsrchr (path, L'\\');
 
-    name = module_names.emplace (base, SK_WideCharToUTF8 (file != nullptr ? file + 1 : path)).first;
+    // c_str (): SK_WideCharToUTF8's result is padded with NULs, which would hide the "+offset"
+    name = module_names.emplace (base, SK_WideCharToUTF8 (file != nullptr ? file + 1 : path).c_str ()).first;
   }
 
   return std::format ("{}+{:X}", name->second, a - base);
@@ -1792,6 +1797,726 @@ void InitChapters (void); // Chapter jump, with the menu bar below
 } // namespace
 
 
+//////////////////////////////////////////////////////////////////////////////
+// Menu debugging: the menus' mouse hit boxes, and mouse input from the console
+//
+//  * Every menu control tests the mouse with one function (exe+870410 in the
+//      2026 Steam exe).  Its rect: +08 left, +0C bottom, +10 top, +14 right, in
+//        UI units (the UI's render size, [exe+177f600] / [exe+177f604]); the
+//          cursor is a fraction of the window.  The overlay draws the rects tested
+//            in the last frame, green when the cursor is inside, labelled with the
+//              code that asked (and two callers up in the dump).
+//  * Once per frame the game copies the mouse into a block (exe+278470) that the
+//      menus read: +00 held, +04 pressed, +08 released, +0C repeat (1 left,
+//        2 right, 4 middle), +10 x, +14 y (window pixels), +18 wheel, +1C dx,
+//          +20 dy.  The menus only hover on frames with movement.  FAR.Debug mouse
+//            and click write into the block after the game has filled it.
+//////////////////////////////////////////////////////////////////////////////
+namespace
+{
+
+constexpr const char* hit_test_pattern =
+  "40 53 48 83 EC 70 48 C7 44 24 20 FE FF FF FF 0F 29 74 24 60 0F 29 7C 24 50 44 0F 29 44 24 40 "
+  "48 8B D9 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 44 0F 28 C0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 0F 28 F0 F7 05";
+
+constexpr const char* mouse_block_pattern =
+  "8B 05 ?? ?? ?? ?? 89 41 24 8B 05 ?? ?? ?? ?? 89 41 28 F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 41 1C";
+
+// mov r14d,[cursor shown] next to the game's only ShowCursor call (as nier_input.cpp's site_cursorshow)
+constexpr const char* cursor_shown_pattern =
+  "44 8B 35 ?? ?? ?? ?? 41 3B DE 74 ?? 8B CB FF 15 ?? ?? ?? ?? 89 1D";
+
+struct menu_rect_s
+{
+  uint8_t pad [8];
+  float   left, bottom, top, right;
+};
+
+struct mouse_block_s
+{
+  uint32_t held, pressed, released, repeat;
+  float    x, y;     // window pixels
+  int32_t  wheel;
+  float    dx, dy;
+};
+
+using HitTest_pfn   = int   (__fastcall *)(menu_rect_s   *);
+using MouseFill_pfn = void  (__fastcall *)(mouse_block_s *);
+using UICursor_pfn  = float (__fastcall *)(void *);
+using UISize_pfn    = float (*)(void);
+
+HitTest_pfn   HitTest_Original   = nullptr;
+MouseFill_pfn MouseFill_Original = nullptr;
+
+struct menu_hit_s
+{
+  float     left, top, right, bottom; // UI units
+  uintptr_t callers [3];              // return addresses, innermost first
+  int       result;
+};
+
+struct menu_debug_s
+{
+  bool hooked_hits  = false;
+  bool hooked_mouse = false;
+
+  uint8_t*      ui_input = nullptr; // the UI's input struct; +5C / +60 window size
+  UICursor_pfn  cursor_x = nullptr; // the cursor, as fractions of the window
+  UICursor_pfn  cursor_y = nullptr;
+  UISize_pfn    ui_w     = nullptr; // the UI's size in UI units
+  UISize_pfn    ui_h     = nullptr;
+  const float*  ui_scale = nullptr; // a constant (1.0)
+
+  // The game's cursor visibility (1 in menus, 0 in gameplay); the last boxes are only kept
+  //   while it shows, or they would stay on screen after leaving a menu
+  const volatile uint32_t* game_cursor = nullptr;
+
+  std::atomic <bool> overlay = false; // draw the hit boxes
+  std::atomic <bool> logging = false; // record them without drawing (FAR.Debug hits on)
+
+  std::mutex                lock;     // everything below
+  std::vector <menu_hit_s>  current;  // this frame's hit tests
+  std::vector <menu_hit_s>  last;     // the last whole frame that had any (menus test on mouse movement)
+  uint64_t                  frame      = 0;
+  uint64_t                  last_frame = 0;
+  double                    last_time  = 0.0;
+
+  // Mouse input from the console
+  struct inject_s
+  {
+    bool     active = false; // hold the cursor at x, y
+    float    x      = 0.0f,  y      = 0.0f;  // window pixels
+    float    real_x = 0.0f,  real_y = 0.0f;  // the real cursor, last frame
+    float    dx     = 0.0f,  dy     = 0.0f;  // movement to report
+    int      move   = 0;     // frames left to report it
+    uint32_t button = 0;     // 1 left, 2 right, 4 middle
+    int      delay  = 0;     // frames before the press (after a move, so the menu hovers first)
+    int      phase  = 0;     // 0 idle, 1 press, 2-3 held, 4 release
+    int      clicks = 0;     // clicks finished
+  } inject;
+} menu_dbg;
+
+bool
+MenuRecording (void)
+{
+  return menu_dbg.overlay.load (std::memory_order_relaxed) ||
+         menu_dbg.logging.load (std::memory_order_relaxed);
+}
+
+int
+__fastcall
+HitTest_Detour (menu_rect_s* rect)
+{
+  const int result = HitTest_Original (rect);
+
+  if (rect != nullptr && MenuRecording ())
+  {
+    menu_hit_s hit { rect->left, rect->top, rect->right, rect->bottom, { }, result };
+
+    void*        frames [3] = { };
+    const USHORT count      = RtlCaptureStackBackTrace (1, 3, frames, nullptr);
+
+    for (USHORT i = 0; i < count; ++i)
+      hit.callers [i] = reinterpret_cast <uintptr_t> (frames [i]);
+
+    std::scoped_lock lock (menu_dbg.lock);
+
+    if (menu_dbg.current.size () < 1024)
+      menu_dbg.current.push_back (hit);
+  }
+
+  return result;
+}
+
+// Once per frame, before the menus run
+void
+__fastcall
+MouseFill_Detour (mouse_block_s* block)
+{
+  MouseFill_Original (block);
+
+  std::scoped_lock lock (menu_dbg.lock);
+
+  if (! menu_dbg.current.empty ())
+  {
+    menu_dbg.last.swap (menu_dbg.current);
+    menu_dbg.current.clear ();
+
+    menu_dbg.last_frame = menu_dbg.frame;
+    menu_dbg.last_time  = Now ();
+  }
+
+  // Out of the menus (the game hides its cursor) nothing is hit-tested any more: the last
+  //   menu's boxes are dropped instead of staying on screen in gameplay
+  else if (menu_dbg.game_cursor != nullptr && *menu_dbg.game_cursor == 0)
+    menu_dbg.last.clear ();
+
+  menu_dbg.frame++;
+
+  auto& inj = menu_dbg.inject;
+
+  inj.real_x = block->x;
+  inj.real_y = block->y;
+
+  const bool busy = inj.move > 0 || inj.delay > 0 || inj.phase > 0;
+
+  // The real mouse moved: it takes over again
+  if (inj.active && ! busy && (block->dx != 0.0f || block->dy != 0.0f))
+    inj.active = false;
+
+  if (inj.active)
+  {
+    block->x = inj.x;
+    block->y = inj.y;
+
+    if (inj.move > 0)
+    {
+      block->dx = inj.dx;
+      block->dy = inj.dy;
+
+      inj.dx    = 0.0f;
+      inj.dy    = 0.0f;
+      inj.move--;
+    }
+
+    else
+    {
+      block->dx = 0.0f;
+      block->dy = 0.0f;
+    }
+  }
+
+  if (inj.delay > 0)
+    inj.delay--;
+
+  else if (inj.phase > 0)
+  {
+    const uint32_t button = inj.button;
+
+    switch (inj.phase)
+    {
+      case 1: block->held |= button; block->pressed |= button; block->repeat |= button; break;
+      case 2:
+      case 3: block->held |= button;                                                    break;
+      case 4: block->released |= button;                                                break;
+    }
+
+    if (++inj.phase > 4)
+    {
+      inj.phase = 0;
+      inj.clicks++;
+    }
+  }
+}
+
+bool
+MenuUnits (float& per_ui_x, float& per_ui_y) // UI units -> fractions of the window
+{
+  if (menu_dbg.ui_w == nullptr || menu_dbg.ui_h == nullptr || menu_dbg.ui_scale == nullptr)
+    return false;
+
+  const float w = menu_dbg.ui_w (),
+              h = menu_dbg.ui_h ();
+
+  if (! (w > 0.0f && h > 0.0f))
+    return false;
+
+  per_ui_x = *menu_dbg.ui_scale / w;
+  per_ui_y = *menu_dbg.ui_scale / h;
+
+  return true;
+}
+
+bool
+WindowSize (float& w, float& h) // the window size the UI divides the cursor by
+{
+  if (menu_dbg.ui_input == nullptr)
+    return false;
+
+  w = static_cast <float> (*reinterpret_cast <const int32_t *> (menu_dbg.ui_input + 0x5C));
+  h = static_cast <float> (*reinterpret_cast <const int32_t *> (menu_dbg.ui_input + 0x60));
+
+  return w > 0.0f && h > 0.0f;
+}
+
+std::string
+CodeAddress (uintptr_t address)
+{
+  if (address == 0)
+    return "?";
+
+  if (address >= tracker.exe_base && address - tracker.exe_base < 0x10000000)
+    return std::format ("exe+{:X}", address - tracker.exe_base);
+
+  return std::format ("{:X}", address);
+}
+
+// The UI's cursor, in UI units
+bool
+MenuCursor (float& x, float& y)
+{
+  float fx = 0.0f, fy = 0.0f;
+
+  if (! (MenuUnits (fx, fy) && menu_dbg.cursor_x != nullptr && menu_dbg.cursor_y != nullptr))
+    return false;
+
+  x = menu_dbg.cursor_x (menu_dbg.ui_input) / fx;
+  y = menu_dbg.cursor_y (menu_dbg.ui_input) / fy;
+
+  return true;
+}
+
+void
+InitMenuDebug (void)
+{
+  uint8_t* hit   = SK_FAR_Input_FindPattern ("Menu hit test",    hit_test_pattern);
+  uint8_t* mouse = SK_FAR_Input_FindPattern ("Menu mouse block", mouse_block_pattern);
+  uint8_t* shown = SK_FAR_Input_FindPattern ("Menu cursor shown", cursor_shown_pattern);
+
+  auto rip = [](uint8_t* p, int disp_at, int length) -> uint8_t *
+  {
+    int32_t disp = 0;
+    memcpy (&disp, p + disp_at, sizeof (disp));
+    return p + length + disp;
+  };
+
+  if (shown != nullptr)
+    menu_dbg.game_cursor = reinterpret_cast <const volatile uint32_t *> (rip (shown, 3, 7));
+
+  if (hit != nullptr)
+  {
+    menu_dbg.ui_input = rip (hit + 0x22, 3, 7);                                       // lea rcx,[ui input]
+    menu_dbg.cursor_x = reinterpret_cast <UICursor_pfn> (rip (hit + 0x29, 1, 5));    // call cursor x
+    menu_dbg.cursor_y = reinterpret_cast <UICursor_pfn> (rip (hit + 0x39, 1, 5));    // call cursor y
+
+    // After the pattern: call UI width (+68h), movss xmm7,[scale] (+6Dh), call UI height (+9Eh)
+    static constexpr uint8_t movss_xmm7 [] = { 0xF3, 0x0F, 0x10, 0x3D };
+
+    if ( hit [0x68] == 0xE8 && hit [0x9E] == 0xE8 &&
+         memcmp (hit + 0x6D, movss_xmm7, sizeof (movss_xmm7)) == 0 )
+    {
+      menu_dbg.ui_w     = reinterpret_cast <UISize_pfn>    (rip (hit + 0x68, 1, 5));
+      menu_dbg.ui_h     = reinterpret_cast <UISize_pfn>    (rip (hit + 0x9E, 1, 5));
+      menu_dbg.ui_scale = reinterpret_cast <const float *> (rip (hit + 0x6D, 4, 8));
+    }
+
+    if ( MH_OK == SK_CreateFuncHook ( L"NieR:Automata Menu Hit Test", hit, HitTest_Detour,
+                                        static_cast_p2p <void> (&HitTest_Original) ) )
+    {
+      MH_QueueEnableHook (hit);
+
+      menu_dbg.hooked_hits = true;
+    }
+  }
+
+  if ( mouse != nullptr &&
+       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Menu Mouse", mouse, MouseFill_Detour,
+                                      static_cast_p2p <void> (&MouseFill_Original) ) )
+  {
+    MH_QueueEnableHook (mouse);
+
+    menu_dbg.hooked_mouse = true;
+  }
+
+  SK_LOGi0 ( L"Menu debug: hit test hook %d, mouse hook %d, UI input @ %p, UI size %hs",
+               menu_dbg.hooked_hits, menu_dbg.hooked_mouse, menu_dbg.ui_input,
+               menu_dbg.ui_w != nullptr ? "found" : "not found" );
+}
+
+// The hit boxes of the last frame, over the game (any time, control panel or not)
+void
+DrawMenuOverlay (void)
+{
+  if (! (menu_dbg.overlay && menu_dbg.hooked_hits))
+    return;
+
+  // Nothing to show in gameplay (the game hides its cursor there), unless a cursor is injected
+  if ( menu_dbg.game_cursor != nullptr && *menu_dbg.game_cursor == 0 &&
+       ! menu_dbg.inject.active )
+    return;
+
+  float fx = 0.0f, fy = 0.0f;
+
+  if (! MenuUnits (fx, fy))
+    return;
+
+  std::vector <menu_hit_s> hits;
+  bool                     injected = false;
+  double                   age      = 0.0;
+  {
+    std::scoped_lock lock (menu_dbg.lock);
+
+    hits     = menu_dbg.last;
+    injected = menu_dbg.inject.active;
+    age      = Now () - menu_dbg.last_time;
+  }
+
+  ImDrawList*  draw = ImGui::GetForegroundDrawList ();
+  const ImVec2 size = ImGui::GetIO ().DisplaySize;
+
+  const float sx = fx * size.x,
+              sy = fy * size.y;
+
+  // Boxes not tested again for a while (the mouse rests) are drawn fainter
+  const int   alpha         = age < 0.5 ? 255 : 110;
+  const ImU32 inside_color  = IM_COL32 ( 64, 255,  96, alpha);
+  const ImU32 outside_color = IM_COL32 (255,  80,  64, alpha * 2 / 3);
+
+  // The same box, asked for more than once in a frame (often by several functions), is drawn
+  //   once, labelled with the first function that asked and how many others did
+  struct box_s { const menu_hit_s* hit; std::vector <uintptr_t> callers; };
+  std::vector <box_s> shown;
+  int inside = 0;
+
+  for (const auto& hit : hits)
+  {
+    auto it =
+      std::find_if (shown.begin (), shown.end (), [&](const box_s& s)
+      {
+        return s.hit->left  == hit.left  && s.hit->top    == hit.top &&
+               s.hit->right == hit.right && s.hit->bottom == hit.bottom;
+      });
+
+    if (it == shown.end ())
+      shown.push_back ({ &hit, { hit.callers [0] } });
+
+    else if (std::find (it->callers.begin (), it->callers.end (), hit.callers [0]) == it->callers.end ())
+      it->callers.push_back (hit.callers [0]);
+  }
+
+  for (const auto& [hit, callers] : shown)
+  {
+    const ImU32  color = hit->result != 0 ? inside_color : outside_color;
+    const ImVec2 a (hit->left  * sx, hit->top    * sy);
+    const ImVec2 b (hit->right * sx, hit->bottom * sy);
+
+    const std::string label =
+      callers.size () > 1 ? std::format ("{} +{}", CodeAddress (callers [0]), callers.size () - 1)
+                          : CodeAddress (callers [0]);
+
+    draw->AddRect (a, b, color, 0.0f, 0, hit->result != 0 ? 2.5f : 1.0f);
+    draw->AddText (ImVec2 (a.x + 3.0f, a.y - ImGui::GetTextLineHeight ()), color, label.c_str ());
+
+    inside += hit->result != 0;
+  }
+
+  // The cursor as the menus see it
+  float cx = 0.0f, cy = 0.0f;
+
+  std::string info =
+    hits.empty () ? std::string ("Menu hit tests: none yet (menus test when the mouse moves)")
+                  : std::format ("Menu hit tests: {} boxes, {} under the cursor, {:.1f} s ago", shown.size (), inside, age);
+
+  if (MenuCursor (cx, cy))
+  {
+    const ImVec2 c (cx * sx, cy * sy);
+    const ImU32  color = IM_COL32 (255, 255, 0, 255);
+
+    draw->AddLine (ImVec2 (c.x - 12.0f, c.y), ImVec2 (c.x + 12.0f, c.y), color, 1.5f);
+    draw->AddLine (ImVec2 (c.x, c.y - 12.0f), ImVec2 (c.x, c.y + 12.0f), color, 1.5f);
+
+    info += std::format ("  |  cursor {:.0f}, {:.0f} (UI units){}", cx, cy, injected ? ", injected" : "");
+  }
+
+  const ImVec2 at (8.0f, size.y - ImGui::GetTextLineHeight () - 8.0f);
+
+  draw->AddRectFilled (ImVec2 (at.x - 4.0f, at.y - 2.0f),
+                       ImVec2 (at.x + ImGui::CalcTextSize (info.c_str ()).x + 4.0f, at.y + ImGui::GetTextLineHeight () + 2.0f),
+                       IM_COL32 (0, 0, 0, 160));
+  draw->AddText (at, IM_COL32 (255, 255, 255, 255), info.c_str ());
+}
+
+// FAR.Debug hits: the last frame's hit tests as text
+std::string
+DumpMenuHits (void)
+{
+  if (! menu_dbg.hooked_hits)
+    return "The menu hit test was not found in this build";
+
+  if (! MenuRecording ())
+  {
+    menu_dbg.logging = true;
+    return "Recording menu hit tests from the next frame: run 'hits' again (hits off stops)";
+  }
+
+  std::vector <menu_hit_s> hits;
+  bool                     injected = false;
+  uint64_t                 frames   = 0;
+  double                   age      = 0.0;
+  {
+    std::scoped_lock lock (menu_dbg.lock);
+
+    hits     = menu_dbg.last;
+    injected = menu_dbg.inject.active;
+    frames   = menu_dbg.frame - menu_dbg.last_frame;
+    age      = Now () - menu_dbg.last_time;
+  }
+
+  std::string out;
+  float cx = 0.0f, cy = 0.0f;
+
+  if (MenuCursor (cx, cy))
+    out = std::format ("Cursor {:.1f}, {:.1f} UI units{}\n", cx, cy, injected ? " (injected)" : "");
+
+  // Group the same box from the same code
+  struct line_s { const menu_hit_s* hit; int count; };
+  std::vector <line_s> lines;
+
+  for (const auto& hit : hits)
+  {
+    auto it =
+      std::find_if (lines.begin (), lines.end (), [&](const line_s& l)
+      {
+        return std::equal (std::begin (l.hit->callers), std::end (l.hit->callers), std::begin (hit.callers))
+            && l.hit->left == hit.left && l.hit->top == hit.top && l.hit->right == hit.right && l.hit->bottom == hit.bottom;
+      });
+
+    if (it != lines.end ()) it->count++;
+    else                    lines.push_back ({ &hit, 1 });
+  }
+
+  if (hits.empty ())
+    return out + "No hit tests yet (menus test when the mouse moves: try 'mouse <x> <y>')";
+
+  out += std::format ( "{} hit tests ({} boxes) in the last frame that had any, {} frames ({:.1f} s) ago:\n",
+                         hits.size (), lines.size (), frames, age );
+
+  for (const auto& [hit, count] : lines)
+  {
+    out += std::format ( "  {} {:7.1f},{:7.1f} - {:7.1f},{:7.1f}  {} < {} < {}{}\n",
+                           hit->result != 0 ? "INSIDE " : "outside",
+                           hit->left, hit->top, hit->right, hit->bottom,
+                           CodeAddress (hit->callers [0]), CodeAddress (hit->callers [1]),
+                           CodeAddress (hit->callers [2]), count > 1 ? std::format ("  x{}", count) : std::string () );
+  }
+
+  return out;
+}
+
+// FAR.Debug mouse [<x> <y> | off]: in UI units
+std::string
+MenuMouse (const std::string& a, const std::string& b)
+{
+  if (! menu_dbg.hooked_mouse)
+    return "The menu mouse block was not found in this build";
+
+  float fx = 0.0f, fy = 0.0f, ww = 0.0f, wh = 0.0f;
+
+  if (! (MenuUnits (fx, fy) && WindowSize (ww, wh)))
+    return "The UI's size is not known in this build";
+
+  std::scoped_lock lock (menu_dbg.lock);
+
+  auto& inj = menu_dbg.inject;
+
+  if (a == "off")
+  {
+    inj.active = false;
+    return "The real mouse moves the cursor again";
+  }
+
+  if (! a.empty ())
+  {
+    char* end_x = nullptr;
+    char* end_y = nullptr;
+
+    const float x = strtof (a.c_str (), &end_x);
+    const float y = strtof (b.c_str (), &end_y);
+
+    if (end_x == a.c_str () || end_y == b.c_str ())
+      return "mouse <x> <y> (UI units) | mouse off";
+
+    const float from_x = inj.active ? inj.x : inj.real_x;
+    const float from_y = inj.active ? inj.y : inj.real_y;
+
+    inj.x      = x * fx * ww;
+    inj.y      = y * fy * wh;
+    inj.dx     = inj.x - from_x;
+    inj.dy     = inj.y - from_y;
+    inj.move   = 1;
+    inj.active = true;
+
+    if (inj.dx == 0.0f && inj.dy == 0.0f)
+      inj.dx = 1.0f; // still a movement, for the hover
+
+    return std::format ("Cursor held at {:.1f}, {:.1f} UI units (window {:.0f}, {:.0f}) until 'mouse off' or the mouse moves",
+                          x, y, inj.x, inj.y);
+  }
+
+  return std::format ( "Cursor {}: window {:.0f}, {:.0f} (real {:.0f}, {:.0f}); UI units {:.1f}, {:.1f}; {} clicks done",
+                         inj.active ? "injected" : "real",
+                         inj.active ? inj.x : inj.real_x, inj.active ? inj.y : inj.real_y, inj.real_x, inj.real_y,
+                         (inj.active ? inj.x : inj.real_x) / (fx * ww), (inj.active ? inj.y : inj.real_y) / (fy * wh),
+                         inj.clicks );
+}
+
+// FAR.Debug click [left|right|middle] [<x> <y>]
+std::string
+MenuClick (std::vector <std::string> args)
+{
+  if (! menu_dbg.hooked_mouse)
+    return "The menu mouse block was not found in this build";
+
+  uint32_t button = 1;
+
+  if (! args.empty ())
+  {
+    if      (args [0] == "left")   { button = 1; args.erase (args.begin ()); }
+    else if (args [0] == "right")  { button = 2; args.erase (args.begin ()); }
+    else if (args [0] == "middle") { button = 4; args.erase (args.begin ()); }
+  }
+
+  std::string moved;
+
+  if (args.size () >= 2)
+  {
+    moved = MenuMouse (args [0], args [1]);
+
+    if (! moved.starts_with ("Cursor held"))
+      return moved;
+  }
+
+  else if (! args.empty ())
+    return "click [left|right|middle] [<x> <y>]";
+
+  std::scoped_lock lock (menu_dbg.lock);
+
+  auto& inj = menu_dbg.inject;
+
+  if (inj.phase > 0 || inj.delay > 0)
+    return "A click is still in progress";
+
+  inj.button = button;
+  inj.delay  = moved.empty () ? 0 : 3; // let the menu hover the new spot first
+  inj.phase  = 1;
+
+  return std::format ("{} click{}", button == 1 ? "Left" : button == 2 ? "Right" : "Middle",
+                        moved.empty () ? " at the cursor" : " after: " + moved);
+}
+
+// FAR.Debug screenshot [clean] | screenshot last
+//
+//   Special K's own capture (as its screenshot key): the game's swap chain is read, so it works
+//     while the desktop cannot be captured (locked, a disconnected remote session, the game in
+//     the background). The default stage keeps Special K's overlay (the hit boxes, debug
+//     windows); "clean" captures before it. Captures finish a few frames later, so the file is
+//     asked for with "screenshot last".
+struct screenshot_req_s {
+  std::filesystem::file_time_type requested = { };
+  bool                            pending   = false;
+} far_shot;
+
+std::string
+LastScreenshot (void)
+{
+  const wchar_t* base =
+    SK_GetCurrentRenderBackend ().screenshot_mgr->getBasePath ();
+
+  std::error_code ec;
+
+  if (base == nullptr || ! std::filesystem::exists (base, ec))
+    return "No screenshot folder yet";
+
+  std::filesystem::path           newest,      clip;
+  std::filesystem::file_time_type newest_time, clip_time;
+
+  for ( const auto& entry :
+          std::filesystem::recursive_directory_iterator (base, std::filesystem::directory_options::skip_permission_denied, ec) )
+  {
+    if (! entry.is_regular_file (ec))
+      continue;
+
+    const auto time = entry.last_write_time (ec);
+
+    if (ec)
+      continue;
+
+    // Special K's clipboard copies (hdr10_clipboard.png, .avif) are not screenshots
+    if (entry.path ().filename ().wstring ().starts_with (L"hdr10_clipboard"))
+    {
+      if (clip.empty () || time > clip_time)
+      {
+        clip      = entry.path ();
+        clip_time = time;
+      }
+
+      continue;
+    }
+
+    if (newest.empty () || time > newest_time)
+    {
+      newest      = entry.path ();
+      newest_time = time;
+    }
+  }
+
+  if (newest.empty ())
+    return std::format ("No screenshots in {}", SK_WideCharToUTF8 (base).c_str ());
+
+  // Every file written for the last request (an HDR capture writes .jxr and .png)
+  std::string out;
+  bool        fresh = far_shot.pending && newest_time >= far_shot.requested;
+
+  for ( const auto& entry :
+          std::filesystem::directory_iterator (newest.parent_path ().parent_path (), ec) )
+  {
+    if (! entry.is_directory (ec))
+      continue;
+
+    for (const auto& file : std::filesystem::directory_iterator (entry.path (), ec))
+    {
+      const auto time = file.last_write_time (ec);
+
+      if ((! ec) && file.is_regular_file (ec) && file.path ().stem () == newest.stem () &&
+           time >= newest_time - std::chrono::seconds (10))
+        out += std::format ("{}\n", SK_WideCharToUTF8 (file.path ().wstring ()).c_str ());
+    }
+  }
+
+  if (out.empty ())
+    out = std::format ("{}\n", SK_WideCharToUTF8 (newest.wstring ()).c_str ());
+
+  // HDR captures are saved as .jxr only; the clipboard copy (CopyToClipboard) is a PNG that
+  //   ordinary image viewers open (HDR10, so it looks flat without HDR)
+  if ((! clip.empty ()) && clip_time >= newest_time - std::chrono::seconds (10))
+    out += std::format ("{} (clipboard copy, HDR10)\n", SK_WideCharToUTF8 (clip.wstring ()).c_str ());
+
+  if (far_shot.pending && ! fresh)
+    return "The requested screenshot is not written yet (try again); the newest is:\n" + out;
+
+  far_shot.pending = false;
+
+  return out;
+}
+
+std::string
+Screenshot (const std::string& what)
+{
+  if (what == "last")
+    return LastScreenshot ();
+
+  const bool clean = what == "clean";
+
+  if (! what.empty () && ! clean)
+    return "screenshot [clean] | screenshot last";
+
+  far_shot.requested = std::filesystem::file_time_type::clock::now () - std::chrono::seconds (1);
+  far_shot.pending   = true;
+
+  if (! SK::SteamAPI::TakeScreenshot (clean ? SK_ScreenshotStage::BeforeOSD
+                                            : SK_ScreenshotStage::EndOfFrame, false))
+  {
+    far_shot.pending = false;
+    return "Special K could not start a screenshot";
+  }
+
+  return std::format ( "Screenshot requested ({}); 'screenshot last' gives the file once written",
+                         clean ? "without Special K's overlay" : "with Special K's overlay" );
+}
+
+} // namespace
+
+
 void
 SK_FAR_Actors_Init (void)
 {
@@ -1862,6 +2587,9 @@ SK_FAR_Actors_Init (void)
 
   // Chapter jump: Chapter Select's entries, started from the frame thread
   InitChapters ();
+
+  // Menu hit boxes and mouse input from the console
+  InitMenuDebug ();
 }
 
 bool
@@ -3400,10 +4128,206 @@ StartChapter (int index, int tab)
   return true;
 }
 
+// The Start Menu's "Debug Room" (exe+9B4380, shown when the game's flag 5 is set) keeps the save's
+//   route and character tokens and asks for phase 0xFA0 at "START" ({1, 0x78, 0}). FAR makes the
+//   same request on the frame thread: FAR.Debug debugroom.
+constexpr const char* debug_room_pattern =
+  "48 C7 45 EF 78 00 00 00 48 C7 45 E7 01 00 00 00 48 89 5D F7 4C 8D 4D E7 4C 8D 05 ?? ?? ?? ?? "
+  "BA A0 0F 00 00 48 8D 0D ?? ?? ?? ?? E8";
+
+using PhaseRequest_pfn = void (__fastcall *)(void* mgr, uint32_t phase, const char* label, void* params);
+
+struct debug_room_s
+{
+  bool               searched = false;
+  PhaseRequest_pfn   request  = nullptr;
+  void*              mgr      = nullptr;
+  const char*        label    = nullptr;
+  std::atomic <bool> pending  = false;
+} debug_room;
+
+void
+StartDebugRoom (void)
+{
+  uint64_t params [3] = { 1, 0x78, 0 };
+
+  __try
+  {
+    debug_room.request (debug_room.mgr, 0xFA0, debug_room.label, params);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    SK_LOGi0 (L"Debug Room request failed (exception)");
+    return;
+  }
+
+  SK_LOGi0 (L"Debug Room requested (phase FA0 START)");
+}
+
+std::string
+DebugRoomCommand (void)
+{
+  if (! debug_room.searched)
+  {
+    debug_room.searched = true;
+
+    uint8_t* site = SK_FAR_Input_FindPattern ("Debug Room start", debug_room_pattern);
+
+    if (site != nullptr)
+    {
+      auto rel = [](uint8_t* at, int disp, int next) { return at + next + *reinterpret_cast <int32_t *> (at + disp); };
+
+      debug_room.label   = reinterpret_cast <const char *>     (rel (site, 27, 31));
+      debug_room.mgr     =                                      rel (site, 39, 43);
+      debug_room.request = reinterpret_cast <PhaseRequest_pfn> (rel (site, 44, 48));
+    }
+  }
+
+  if (debug_room.request == nullptr || ! chapters.hooked)
+    return "The Debug Room start was not found in this build";
+
+  debug_room.pending = true;
+
+  return std::format ("Debug Room requested (phase FA0 {}) for the next frame", debug_room.label);
+}
+
+// The Debug Menu's second tool, "SIMPLE MODEL SETTING TOOLS (LIMIT 20)" (enemy spawner, exe+87D090),
+//   is only kept in the list in the Debug Room (phase 0xFA0).  Three changes let it work anywhere:
+//
+//   filter  The item filter (exe+92ADC0) removes item 2 unless phase == 0xFA0: je -> jmp.
+//   list    The list's up/down input (exe+8BB4B0) is skipped outside 0xFA0: jne -> nops.
+//   base    "SET" places the enemy at the Debug Room's fixed point (-1132.9, -46.4, -456) plus a
+//           random +-15 m; the base becomes the camera's look target (the player), the vec3 whose
+//           Y the game already uses for "SET" (exe+1020BD0).  The spawn runs when the menu closes
+//           (exe+82B190, FreeEnemy actors, 20 at most).
+constexpr const char* spawner_filter_pattern =
+  "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 5C 24 30 3D A0 0F 00 00 ?? 1C";
+constexpr const char* spawner_list_pattern =
+  "FF C9 3B 4F 38 7D 03 89 4F 38 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D A0 0F 00 00 ?? ?? ?? ?? ?? ?? 48 63";
+constexpr const char* spawner_base_pattern =
+  "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 F8 14 0F 8D ?? ?? ?? ?? F3 0F 10 1D ?? ?? ?? ?? 48 8D 4D B0 "
+  "F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? F3 44 0F 11 44 24 20 E8 ?? ?? ?? ?? 85 F6 75 0D F3 0F 10 05";
+
+struct spawner_s
+{
+  bool               searched = false;
+  bool               found    = false;
+  bool               applied  = false;
+  std::atomic <bool> want     = false;
+
+  uint8_t*           filter   = nullptr;   // je (74) at +22
+  uint8_t*           list     = nullptr;   // jne rel32 (0F 85) at +27
+  uint8_t*           base     = nullptr;   // movss z/y/x displacements at +25/+37/+45
+
+  uint8_t            list_orig [6] = { };
+  int32_t            base_orig [3] = { };
+  int32_t            base_new  [3] = { };
+} spawner;
+
+void
+SpawnerWrite (void* dst, const void* src, size_t len)
+{
+  DWORD dwOld = 0;
+
+  if (VirtualProtect (dst, len, PAGE_EXECUTE_READWRITE, &dwOld))
+  {
+    memcpy                (dst, src, len);
+    VirtualProtect        (dst, len, dwOld, &dwOld);
+    FlushInstructionCache (GetCurrentProcess (), dst, len);
+  }
+}
+
+// Game thread (input update): the menu code never runs while these change
+void
+SpawnerApply (void)
+{
+  const bool on = spawner.want.load ();
+
+  if (on == spawner.applied)
+    return;
+
+  static constexpr uint8_t nops [6] = { 0x66, 0x90, 0x66, 0x90, 0x66, 0x90 };
+
+  const uint8_t je = on ? 0xEB : 0x74;
+
+  SpawnerWrite (spawner.filter + 22, &je, 1);
+  SpawnerWrite (spawner.list   + 27, on ? nops : spawner.list_orig, 6);
+
+  static constexpr int disp_at [3] = { 25, 37, 45 };
+
+  for (int i = 0; i < 3; ++i)
+    SpawnerWrite (spawner.base + disp_at [i], on ? &spawner.base_new [i] : &spawner.base_orig [i], 4);
+
+  spawner.applied = on;
+
+  SK_LOGi0 (L"Debug Menu enemy spawner %ls", on ? L"unlocked" : L"restored");
+}
+
+std::string
+SpawnerCommand (const std::string& arg)
+{
+  if (! spawner.searched)
+  {
+    spawner.searched = true;
+
+    spawner.filter = SK_FAR_Input_FindPattern ("Debug Menu item filter", spawner_filter_pattern);
+    spawner.list   = SK_FAR_Input_FindPattern ("Debug Menu list input",  spawner_list_pattern);
+    spawner.base   = SK_FAR_Input_FindPattern ("Model tool spawn base",  spawner_base_pattern);
+
+    if ( spawner.filter != nullptr && spawner.list != nullptr && spawner.base != nullptr &&
+         spawner.filter [22] == 0x74 && spawner.list [27] == 0x0F && spawner.list [28] == 0x85 )
+    {
+      memcpy (spawner.list_orig, spawner.list + 27, 6);
+
+      auto rel = [](uint8_t* at, int disp, int next) { return at + next + *reinterpret_cast <int32_t *> (at + disp); };
+
+      // movss xmm3,[z] (+21, 8 bytes), xmm2,[y] (+33), xmm1,[x] (+41); the "SET" floor Y (+65)
+      uint8_t* look_y = rel (spawner.base, 69, 73);
+      uint8_t* look [3] = { look_y + 4, look_y, look_y - 4 };
+
+      static constexpr int disp_at [3] = { 25, 37, 45 };
+
+      spawner.found = true;
+
+      for (int i = 0; i < 3; ++i)
+      {
+        memcpy (&spawner.base_orig [i], spawner.base + disp_at [i], 4);
+
+        const intptr_t d = look [i] - (spawner.base + disp_at [i] + 4);
+
+        if (d != static_cast <int32_t> (d))
+          spawner.found = false;
+
+        spawner.base_new [i] = static_cast <int32_t> (d);
+      }
+    }
+  }
+
+  if (! spawner.found)
+    return "The Debug Menu's enemy spawner was not found in this build";
+
+  bool on = ! spawner.want.load ();
+
+  if      (arg == "on")  on = true;
+  else if (arg == "off") on = false;
+
+  spawner.want = on;
+
+  if (! SK_FAR_Input_RunOnGameThread (SpawnerApply))
+    return "The game's input update is not hooked";
+
+  return on ? "Enemy spawner unlocked: Debug Menu > SIMPLE MODEL SETTING TOOLS, SET spawns near the player when the menu closes"
+            : "Enemy spawner restored (Debug Room only)";
+}
+
 void
 __fastcall
 TimeStep_Detour (void* time)
 {
+  if (debug_room.pending.exchange (false))
+    StartDebugRoom ();
+
   if (const int index = chapters.pending.exchange (-1); index >= 0)
   {
     const bool ok = StartChapter (index, chapters.tab.load ());
@@ -3532,6 +4456,16 @@ DrawMenuBar (void)
 
     if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
       ImGui::SetTooltip ("The actor registration hook is not installed (pattern not found).");
+
+    if (bool on = menu_dbg.overlay; ImGui::MenuItem ("Menu Hit Boxes", nullptr, &on, menu_dbg.hooked_hits))
+      menu_dbg.overlay = on;
+
+    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ( menu_dbg.hooked_hits
+        ? "Draws every box the menus tested the mouse against in the last frame (green: under the cursor),\n"
+          "labelled with the code that asked, and the cursor as the menus see it.  Stays on with the control panel closed.\n"
+          "Console: FAR.Debug hitboxes on|off, FAR.Debug hits (as text), FAR.Debug mouse / click."
+        : "The menu hit test was not found in this build." );
 
     ImGui::Separator ();
     ImGui::MenuItem ("Keep Windows Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
@@ -3696,6 +4630,9 @@ SK_FAR_Actors_ControlPanel (void)
 void
 SK_FAR_Actors_DrawWindows (bool control_panel_open)
 {
+  // An overlay, not a window: drawn whether or not the debug tools are open
+  DrawMenuOverlay ();
+
   if (! (tracker.found && ui.tools))
     return;
 
@@ -3852,13 +4789,15 @@ Status (void)
 // ---------------------------------------------------------------------------
 // Write watch: a hardware data breakpoint (DR0, 4 bytes, writes) on one field
 // of one actor, set on every thread of the game. A vectored handler counts
-// the instructions that write it, the largest change each one made and the
-// stack of its first hit. Threads created later are not covered.
+// the writes per instruction and caller (the frame after the writing one),
+// the largest change each made and the stack of its first hit. Threads created
+// later are not covered.
 // ---------------------------------------------------------------------------
 
 struct write_hit_s
 {
   std::atomic <uintptr_t> rip      { 0 };
+  std::atomic <uintptr_t> caller   { 0 };
   std::atomic <LONG>      count    { 0 };
   std::atomic <float>     max_step { 0.0f };
   std::atomic <uint64_t>  first    { 0 };
@@ -3909,20 +4848,36 @@ WriteWatch_Handler (EXCEPTION_POINTERS* ep)
   const float step  = fabsf (value - write_watch.prev.exchange (value));
   const auto  frame = write_watch.frame.load ();
 
+  // The caller: the frame after the writing instruction's own frame in this stack
+  void*      stack [12] = { };
+  const auto depth      = RtlCaptureStackBackTrace (0, 12, stack, nullptr);
+  uintptr_t  caller     = 0;
+
+  for (USHORT i = 0; i + 1 < depth; ++i)
+  {
+    if (reinterpret_cast <uintptr_t> (stack [i]) == rip)
+    {
+      caller = reinterpret_cast <uintptr_t> (stack [i + 1]);
+      break;
+    }
+  }
+
+  // Each slot is claimed once (rip, then caller); a slot being claimed by another thread is skipped
   for (auto& hit : write_watch.hits)
   {
     uintptr_t expected = 0;
 
-    if (hit.rip.load () != rip && ! hit.rip.compare_exchange_strong (expected, rip))
-    {
-      if (expected != rip)
-        continue;
-    }
+    if (hit.rip.load () == 0 && hit.rip.compare_exchange_strong (expected, rip))
+      hit.caller = caller;
+
+    else if (hit.rip.load () != rip || hit.caller.load () != caller)
+      continue;
 
     if (hit.count.fetch_add (1) == 0)
     {
       hit.first  = frame;
-      hit.frames = RtlCaptureStackBackTrace (0, 12, hit.stack, nullptr);
+      hit.frames = depth;
+      memcpy (hit.stack, stack, sizeof (stack));
     }
 
     hit.last = frame;
@@ -4080,7 +5035,7 @@ StartWriteWatch (uint32_t handle, uint32_t offset, double seconds)
 
   for (auto& hit : write_watch.hits)
   {
-    hit.rip = 0; hit.count = 0; hit.max_step = 0.0f; hit.first = 0; hit.last = 0; hit.frames = 0;
+    hit.rip = 0; hit.caller = 0; hit.count = 0; hit.max_step = 0.0f; hit.first = 0; hit.last = 0; hit.frames = 0;
   }
 
   const uintptr_t addr = it->second.obj + offset;
@@ -4129,11 +5084,371 @@ UpdateWriteWatch (void)
     StopWriteWatch ("actor gone");
 }
 
+// FAR.Debug arcade sweep <first> <last> [seconds] | arcade stop | arcade status
+//
+//   Plays each Arcade (Training) hacking game twice, at 60 then 120 FPS, with capture A / B armed
+//     on the stage's spawn, and logs the comparison. Starts from the Training list (opened by
+//     hand), with the player invulnerable during the capture, then not, so the game ends.
+//     Steps: S (down) / W (up) to the game, Enter, click "Yes"; the game is over when its
+//     HackingCelestialSphere actor is gone (every game has one; the stage class varies).
+const char* arcade_list_pattern =
+  "48 83 EC 38 48 C7 44 24 20 FE FF FF FF 48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? "
+  "48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 8D 0D";
+
+struct arcade_sweep_s
+{
+  enum step_e { off, settle, select, confirm, yes, running, ending };
+
+  int      step     = off;
+  int      game     = 0;   // list index (game number - 1)
+  int      last     = 0;
+  int      run      = 0;   // 0: 60 FPS (A), 1: 120 FPS (B)
+  int      assumed  = 0;   // selection when the list is not found
+  double   seconds  = 15.0;
+  double   wait     = 0.0; // next step not before
+  double   deadline = 0.0;
+  bool     searched = false;
+  const volatile int32_t* list = nullptr; // +0x20 top, +0x24 count, +0x28 selection
+  int      done     = 0;
+  int      retries  = 0;   // missed Enter / "Yes" clicks for this run
+} arcade;
+
+bool
+StageAlive (void)
+{
+  for (const auto& [handle, actor] : tracker.actors)
+    if (strstr (actor.type, "BehaviorHackingCelestialSphere") != nullptr)
+      return true;
+
+  return false;
+}
+
+void
+SetInvulnerable (bool on)
+{
+  const auto& g = SK_FAR_Input_GameGlobals ();
+
+  if (g.flags == nullptr)
+    return;
+
+  auto* word = const_cast <volatile uint32_t *> (g.flags + 1); // DBG #49: player ignores damage
+
+  if (on) *word |=  0x4000;
+  else    *word &= ~0x4000U;
+}
+
+void
+SetTargetFPS (int fps)
+{
+  SK_GetCommandProcessor ()->ProcessCommandLine (std::format ("TargetFPS {}", fps).c_str ());
+}
+
+void
+StopArcadeSweep (const std::string& why)
+{
+  if (arcade.step == arcade_sweep_s::off)
+    return;
+
+  arcade.step = arcade_sweep_s::off;
+
+  SetInvulnerable (false);
+  MenuMouse       ("off", "");
+
+  AddEvent ("ARCADE sweep stopped: " + why);
+}
+
+int
+ArcadeSelection (void)
+{
+  return arcade.list != nullptr ? arcade.list [0x28 / 4] : arcade.assumed;
+}
+
+void
+UpdateArcadeSweep (void)
+{
+  auto& a = arcade;
+
+  if (a.step == arcade_sweep_s::off || tracker.time < a.wait)
+    return;
+
+  const double now = tracker.time;
+
+  if (a.deadline > 0.0 && now > a.deadline)
+  {
+    StopArcadeSweep (std::format ("game #{:02} ({} FPS) timed out in step {}", a.game + 1, a.run == 0 ? 60 : 120, a.step));
+    return;
+  }
+
+  switch (a.step)
+  {
+    case arcade_sweep_s::settle:
+      if (StageAlive ())
+        return;
+
+      SetTargetFPS (a.run == 0 ? 60 : 120);
+
+      a.step     = arcade_sweep_s::select;
+      a.wait     = now + 1.5;
+      a.deadline = now + 30.0;
+      break;
+
+    case arcade_sweep_s::select:
+    {
+      const int sel = ArcadeSelection ();
+
+      if (sel != a.game)
+      {
+        const bool down = sel < a.game;
+
+        SK_FAR_Input_InjectKey (down ? 'S' : 'W', 2);
+
+        if (a.list == nullptr)
+          a.assumed += down ? 1 : -1;
+
+        a.wait = now + 0.25;
+        return;
+      }
+
+      SK_FAR_Input_InjectKey (10, 2); // Enter: "Commence training?"
+
+      a.step = arcade_sweep_s::confirm;
+      a.wait = now + 1.2;
+      break;
+    }
+
+    case arcade_sweep_s::confirm:
+      SetInvulnerable (true);
+      ArmCapture      (a.run, trigger_kind_e::spawn, "BehaviorHackingCelestialSphere", a.seconds);
+      MenuClick       ({ "left", "630", "551" }); // "Yes"
+
+      a.step     = arcade_sweep_s::yes;
+      a.wait     = now + 1.0;
+      a.deadline = now + 15.0;
+      break;
+
+    case arcade_sweep_s::yes:
+      MenuMouse ("off", "");
+
+      if (! StageAlive ())
+      {
+        // A missed key press or click: Enter again (closes a dialog left open on "No", or opens it)
+        if (now > a.deadline - 11.0 && a.retries < 4)
+        {
+          a.retries++;
+          tracker.trigger.capture = -1;
+
+          SetInvulnerable (false);
+          AddEvent (std::format ("ARCADE list entry {}: no stage yet, retry {}", a.game + 1, a.retries));
+
+          a.step     = arcade_sweep_s::select;
+          a.wait     = now + 1.0;
+          a.deadline = now + 30.0;
+        }
+
+        return;
+      }
+
+      a.retries = 0;
+
+      a.step     = arcade_sweep_s::running;
+      a.deadline = now + a.seconds + 20.0;
+      break;
+
+    case arcade_sweep_s::running:
+      if (tracker.capturing >= 0 || tracker.trigger.capture >= 0)
+        return;
+
+      SetInvulnerable (false); // the enemies end the game
+
+      a.step     = arcade_sweep_s::ending;
+      a.deadline = now + 180.0;
+      break;
+
+    case arcade_sweep_s::ending:
+      if (StageAlive ())
+        return;
+
+      if (a.run == 0)
+        a.run = 1;
+
+      else
+      {
+        const uint32_t id = a.list != nullptr ? static_cast <uint32_t> (a.list [0x68 / 4 + a.game]) : 0;
+
+        AddEvent (id >= 0xA00 && id < 0xA60
+                ? std::format ("ARCADE game #{:02} (list entry {}, stage {:X})", (id - 0xA00) / 0x20 * 16 + (id & 0x1F) + 1, a.game + 1, id)
+                : std::format ("ARCADE list entry {}", a.game + 1));
+        DumpCompare ();
+
+        a.run = 0;
+        a.done++;
+
+        if (++a.game > a.last)
+        {
+          a.step = arcade_sweep_s::off;
+          SetTargetFPS (60);
+          AddEvent (std::format ("ARCADE sweep done: {} games", a.done));
+          return;
+        }
+      }
+
+      a.step     = arcade_sweep_s::settle;
+      a.wait     = now + 2.5;
+      a.deadline = now + 60.0;
+      break;
+  }
+}
+
+std::string
+ArcadeCommand (const std::string& what, const std::string& x, const std::string& y, const std::string& z)
+{
+  auto& a = arcade;
+
+  if (what == "stop")
+  {
+    StopArcadeSweep ("by hand");
+    return "Arcade sweep stopped";
+  }
+
+  if (! a.searched)
+  {
+    a.searched = true;
+
+    uint8_t* site = SK_FAR_Input_FindPattern ("Arcade list", arcade_list_pattern);
+
+    if (site != nullptr)
+      a.list = reinterpret_cast <const volatile int32_t *> (site + 41 + *reinterpret_cast <int32_t *> (site + 37)); // mov [list],rax
+  }
+
+  if (what == "status" || what.empty ())
+    return std::format ("Arcade sweep: step {}, game #{:02} of #{:02}, {} FPS run, {} compared; list {}, selection {}",
+                          a.step, a.game + 1, a.last + 1, a.run == 0 ? 60 : 120, a.done,
+                          a.list != nullptr ? "found" : "not found", ArcadeSelection () + 1);
+
+  if (what == "sweep")
+  {
+    if (! tracker.enabled)
+      return "Turn tracking on first";
+
+    const int first = x.empty () ? 1  : atoi (x.c_str ());
+    const int last  = y.empty () ? 47 : atoi (y.c_str ());
+
+    if (first < 1 || last < first)
+      return "arcade sweep <first> <last> [seconds]";
+
+    a          = { .searched = a.searched, .list = a.list };
+    a.game     = first - 1;
+    a.last     = last  - 1;
+    a.seconds  = z.empty () ? 15.0 : std::max (2.0, atof (z.c_str ()));
+    a.assumed  = std::max (0, a.game); // without the list: the selection is assumed on the first game
+    a.step     = arcade_sweep_s::settle;
+    a.wait     = tracker.time;
+    a.deadline = tracker.time + 60.0;
+
+    return std::format ("Sweeping Arcade games #{:02}-#{:02}, {:.0f} s each at 60 then 120 FPS (list {})",
+                          first, last, a.seconds, a.list != nullptr ? "found" : "not found: select the first game by hand");
+  }
+
+  return "arcade sweep <first> <last> [seconds] | arcade stop | arcade status";
+}
+
+// FAR.Debug hack <n> [arcade]
+//
+//   Starts Arcade hacking game n (1-48) in gameplay, without an access point: the Arcade's own
+//     start call (exe+807C40) with the game's stage id. "arcade" also sets the flag the Arcade
+//     sets first (exe+1029B04 0x2000), which may send the game back to the Arcade list at its end.
+const char* hack_start_pattern =
+  "48 89 5C 24 10 48 89 6C 24 18 56 41 56 41 57 48 83 EC 40 8B 05 ?? ?? ?? ?? "
+  "41 8B E9 45 8B F0 44 8B FA 8B F1 85 C0 74 ?? 83 F8 0A";
+
+using HackStart_pfn = void (__fastcall *)(uint32_t id, uint32_t a, uint32_t b, uint32_t c, uint32_t d, float e);
+
+struct hack_start_s
+{
+  bool                   searched = false;
+  HackStart_pfn          start    = nullptr;
+  const volatile uint32_t* mode   = nullptr; // exe+11EA248: 0 or 10 to start
+  std::atomic <uint32_t> id       = 0;
+  std::atomic <bool>     arcade   = false;
+} hack;
+
+// Hacking game n (1-48) = stage 0xA00 + 0x20 * block + entry, three blocks of 16. The Arcade's
+//   list (stage ids at +0x68) only has the games the save has unlocked, so its positions can
+//   skip numbers.
+uint32_t
+HackStageId (int n)
+{
+  return 0xA00 + 0x20 * ((n - 1) / 16) + (n - 1) % 16;
+}
+
+void
+HackStartOnGameThread (void)
+{
+  const auto& g = SK_FAR_Input_GameGlobals ();
+
+  if (g.flags != nullptr)
+  {
+    auto* flags = const_cast <volatile uint32_t *> (g.flags);
+
+    if (hack.arcade)
+      flags [-31] |= 0x2000;            // exe+1029B04
+
+    flags [-32] &= 0x7FFFFFFF;          // exe+1029B00
+  }
+
+  hack.start (hack.id, 1, 1, 1, 1, 0.0f);
+}
+
+std::string
+HackCommand (const std::string& which, const std::string& option)
+{
+  if (! hack.searched)
+  {
+    hack.searched = true;
+
+    uint8_t* site = SK_FAR_Input_FindPattern ("Hacking game start", hack_start_pattern);
+
+    if (site != nullptr)
+    {
+      hack.start = reinterpret_cast <HackStart_pfn> (site);
+      hack.mode  = reinterpret_cast <const volatile uint32_t *> (site + 25 + *reinterpret_cast <int32_t *> (site + 21));
+    }
+  }
+
+  if (! arcade.searched)
+    ArcadeCommand ("status", "", "", "");
+
+  const int n = atoi (which.c_str ());
+
+  if (n < 1 || n > 48)
+    return "hack <1-48> [arcade]";
+
+  if (hack.start == nullptr)
+    return "The hacking game start was not found in this build";
+
+  if (*hack.mode != 0 && *hack.mode != 10)
+    return std::format ("Not now: mode {} (starts in 0 or 10)", static_cast <uint32_t> (*hack.mode));
+
+  hack.id     = HackStageId (n);
+  hack.arcade = option == "arcade";
+
+  if (! SK_FAR_Input_RunOnGameThread (HackStartOnGameThread))
+    return "The game's input update is not hooked";
+
+  return std::format ("Starting hacking game #{:02} (stage {:X}){}", n, hack.id.load (), hack.arcade ? " as the Arcade does" : "");
+}
+
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] (hardware write breakpoint) | writes stop | "
-  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off.  Output goes to logs\far_actors.log.";
+  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
+  "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
+  "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
+  "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
+  "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
+  "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom (as the Start Menu's Debug Room) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -4409,6 +5724,100 @@ public:
 
       else if (cmd == "windows")
         ui.tools = ParseOnOff (take (), ui.tools);
+
+      // hitboxes on|off | hits [on|off] | mouse [<x> <y> | off] | click [button] [<x> <y>]
+      else if (cmd == "hitboxes")
+      {
+        if (! menu_dbg.hooked_hits)
+          result = "The menu hit test was not found in this build";
+        else
+        {
+          menu_dbg.overlay = ParseOnOff (take (), menu_dbg.overlay);
+          result = std::format ("Menu hit boxes {}", menu_dbg.overlay ? "shown" : "hidden");
+        }
+      }
+
+      else if (cmd == "hits")
+      {
+        const std::string what = take ();
+
+        if      (what == "off") { menu_dbg.logging = false; result = "Menu hit tests are no longer recorded (unless hit boxes are shown)"; }
+        else if (what == "on")  { menu_dbg.logging = true;  result = "Recording menu hit tests"; }
+        else                      result = DumpMenuHits ();
+      }
+
+      else if (cmd == "mouse")
+      {
+        const std::string x = take ();
+        const std::string y = take ();
+
+        result = MenuMouse (x, y);
+      }
+
+      else if (cmd == "click")
+      {
+        std::vector <std::string> words;
+
+        for (std::string word = take (); ! word.empty (); word = take ())
+          words.push_back (word);
+
+        result = MenuClick (words);
+      }
+
+      else if (cmd == "screenshot")
+        result = Screenshot (take ());
+
+      else if (cmd == "debugroom")
+        result = DebugRoomCommand ();
+
+      else if (cmd == "debugmenu")
+        result = SK_FAR_Input_OpenDebugMenu () ? "Debug Menu key pressed for the next frame"
+                                               : "The Debug Menu opener was not found in this build";
+
+      else if (cmd == "spawner")
+        result = SpawnerCommand (take ());
+
+      else if (cmd == "hack")
+      {
+        const std::string which  = take ();
+        const std::string option = take ();
+
+        result = HackCommand (which, option);
+      }
+
+      else if (cmd == "arcade")
+      {
+        const std::string what = take ();
+        const std::string x    = take ();
+        const std::string y    = take ();
+        const std::string z    = take ();
+
+        result = ArcadeCommand (what, x, y, z);
+      }
+
+      // key <esc | space | letter or digit | game key index> [frames, default 6]
+      else if (cmd == "key")
+      {
+        const std::string name   = take ();
+        const std::string count  = take ();
+        const int         frames = count.empty () ? 6 : atoi (count.c_str ());
+
+        int index = -1;
+
+        if      (name == "esc" || name == "escape") index = 145;
+        else if (name == "space")                   index = ' ';
+        else if (name.size () == 1 && isalnum (static_cast <unsigned char> (name [0])))
+          index = toupper (static_cast <unsigned char> (name [0]));
+        else if (! name.empty () && isdigit (static_cast <unsigned char> (name [0])))
+          index = atoi (name.c_str ());
+
+        if (index < 0)
+          result = "key <esc|space|letter|digit|index> [frames]";
+        else
+          result = SK_FAR_Input_InjectKey (index, frames)
+                 ? std::format ("Key {} held for {} input updates", index, frames)
+                 : std::string ("The game's key arrays or input update were not found");
+      }
 
       else
         result = std::string ("Unknown command. ") + debug_help;
