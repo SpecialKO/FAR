@@ -4022,6 +4022,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_stgturn   { "Shoot 'em up camera turn (formation)" },
              rate_stgslide  { "Shoot 'em up formation slide" },
              rate_angleease { "Turns and camera eases (per-frame constants)" },
+             rate_fxlist    { "Timed effect list (fixed 1/30 s step)" },
              rate_stop      { "Position jump input stop (stopFrame)" },
              rate_chase     { "Scripted camera chase" },
              rate_routemove { "hap RouteMove (hacking moving walls)" },
@@ -4846,6 +4847,32 @@ BuildRateEaseCall (emitter_s& e, uint8_t* chase, uint8_t* site)
   EmitRateChase (e, chase, 2);
   SseRip  (e, sse_mulss, 3, &rate->step);
   e.call  (target);
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
+// movss xmm2,[rax+4]  (5 bytes at 'site'): a per-frame multiplier k, used as  x *= k  every
+//   frame.  xmm2 = k ^ step = 1 - chase (1 - k), for 0 < k < 1 (others kept).  Keeps the flags.
+uint8_t*
+BuildRatePowLoadXmm2 (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x10 && site [3] == 0x50);
+
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, 5);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE8 });                     // lea rsp,[rsp-18h]  (16-aligned with pushfq)
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  SseRip  (e, sse_movss, 0, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC2 });                           // subss xmm0,xmm2      1 - k
+  e.call  (chase);
+  SseRip  (e, sse_movss, 2, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xD0 });                           // subss xmm2,xmm0      k ^ step
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x18 });                     // lea rsp,[rsp+18h]
+  e.bytes ({ 0x9D });                                             // popfq
   e.jmp   (site + 5);
 
   return stub;
@@ -6532,6 +6559,28 @@ InstallRateFixes (void)
     finish (rate_angleease, ok);
   }
 
+  // Timed effect list exe+12504D8, stepped once per frame by exe+82cf60 with a fixed 1/30 s:
+  //   fade time [+1C] += 1/30 up to [+18], second fade [+30], oscillator phases (exe+82d910)
+  //     and the effect's own update (vtbl [1] (1/30)); envelope [+34] *= k every frame.  Output
+  //       [+74] = gain x fades.  Effects ran 2x as fast at 120 FPS as at 60.  The step becomes
+  //         1/30 x step and k becomes k ^ step, so 60 FPS stays as it was.
+  {
+    auto step = FindAll ("Effect list step", "0F 29 74 24 50 0F 57 F6 0F 29 7C 24 40 F3 0F 10 3D ?? ?? ?? ?? 44 0F 29 44 24 30 F3 44 0F 10 05 ?? ?? ?? ?? 44 0F 29 4C 24 20 F3 44 0F 10 0D ?? ?? ?? ?? 48 89 B4 24 80 00 00 00", 13);
+    auto mul  = FindAll ("Effect list envelope", "F3 0F 10 50 04 F3 0F 59 53 34 F3 0F 11 53 34", 0);
+
+    const bool ok = all ({ &step, &mul });
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      jumps.push_back ({ step [0], BuildRateRipScale    (e, step [0], 7),   8 });
+      jumps.push_back ({ mul  [0], BuildRatePowLoadXmm2 (e, chase, mul [0]), 5 });
+    }
+
+    finish (rate_fxlist, ok);
+  }
+
   // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
   //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
   //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
@@ -7538,7 +7587,7 @@ SK_FAR_Input_RateFixesSummary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
-                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease,
+                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
                         &rate_menulist } )
