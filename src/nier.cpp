@@ -51,7 +51,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (newer builds)
-         bool   __FAR_ForeignSaves = true; // Load save games written by other Steam users
+         bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
 
@@ -93,7 +93,7 @@ struct far_game_state_s
 
   float* pHUDOpacity  = nullptr;
 
-  // Steam 2021+ only; nullptr if the address could not be verified
+  // 2021+ code only; nullptr if the address could not be verified
   float* pTimeScale     = nullptr;
   DWORD* pCursorVisible = nullptr;
   DWORD* pWorldActive   = nullptr; // Newer builds only
@@ -124,22 +124,22 @@ struct far_game_state_s
   bool   capped       = true;  // Actual state of limiter
   bool   enforce_cap  = true;  // User's current preference
   bool   patchable    = false; // True only if the memory addresses can be validated
-  bool   bSteam       = false; // Original 2017 Steam release
-  bool   bSteam2021   = false; // 2021+ code: the 2021 and 2026 Steam releases, and the current
-                               //   Microsoft Store (GDK) release
+  bool   b2017        = false; // 2017 code: the original Steam release
+  bool   b2021        = false; // 2021+ code: the Microsoft Store release (March 2021) and its
+                               //   updates, and Steam since July 2021 (same code)
   bool   bMicrosoftStore = false; // Sold through the Microsoft Store, whatever the code
   bool   bLegacy2021  = false; // The build that the hard-coded addresses are for
 
   bool isInMenu   (void) { return ( pMenu      != nullptr && (*pMenu      & 0x1) != 0 ); }
   bool isLoading  (void) { return ( pLoading   != nullptr && (*pLoading   & 0x1) != 0 ); }
-  bool isHacking  (void) { if   (! isSteam2021 ())
+  bool isHacking  (void) { if   (is2017 ())
                            return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 );
                            return ( pHacking   != nullptr && (*pHacking   & 0x2) != 0 );
     }
   bool isShorting (void) { return ( pShortcuts != nullptr && (*pShortcuts & 0x1) != 0 ); }
 
   // Is the executable newer than the one the hard-coded 2021 addresses are for?
-  bool isNewBuild (void) const { return isSteam2021 () && (! bLegacy2021); }
+  bool isNewBuild (void) const { return is2021 () && (! bLegacy2021); }
 
   // On newer builds the loading flag means resources are waiting to be processed, not a
   //   loading screen: it stays set for seconds after a load, and the menu (the first time
@@ -188,7 +188,7 @@ struct far_game_state_s
       if (isOutsideWorld () && (! menus_uncappable))
         return true;
 
-      if (game_state.isSteam2021 ())
+      if (game_state.is2021 ())
       {
         if (ppHacking != nullptr)
         {
@@ -222,10 +222,10 @@ struct far_game_state_s
   void capFPS   (void);
   void uncapFPS (void);
 
-  void initForSteam (void)
+  void initFor2017 (void)
   {
-    bSteam          = true;
-    bSteam2021      = false;
+    b2017          = true;
+    b2021      = false;
     __FAR_FastLoads = false;
 
     // Game state addresses courtesy of Francesco149
@@ -237,41 +237,17 @@ struct far_game_state_s
     pHUDOpacity  = reinterpret_cast <float *> (0x1419861BC); //0x14196C63C;
   }
 
-  void initForMicrosoft (void)
-  {
-    bSteam          = false;
-    bSteam2021      = false;
-    __FAR_FastLoads = true;
+  void initFor2021 (void);
 
-    uiBaseAddr =
-      reinterpret_cast <uintptr_t> (
-        SK_Debug_GetImageBaseAddr ()
-      );
-
-    pMenu      = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A46C);
-    pLoading   = reinterpret_cast <DWORD *> (uiBaseAddr + 0x146AEC0);
-
-    pHacking   = nullptr;
-    pShortcuts = nullptr;
-  //pHacking   = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A46C /* WRONG */);
-  //pShortcuts = reinterpret_cast <DWORD *> (uiBaseAddr + 0x181A408);
-  }
-
-  void initForSteam2021 (void);
-
-  // Steam 2021+: the game state addresses. Searched for at the first frame, not at startup,
+  // 2021+ code: the game state addresses. Searched for at the first frame, not at startup,
   //   where every millisecond delays hooking DXGI (see SK_FAR_PresentFirstFrame).
   void findAddresses2021 (void);
 
-  bool isSteam     (void) const { return bSteam;     }
-  bool isSteam2021 (void) const { return bSteam2021; }
+  // The game's code, whatever the store (see SK_FAR_InitPlugin)
+  bool is2017 (void) const { return b2017; }
+  bool is2021 (void) const { return b2021; }
 
-  // The first (2021) Microsoft Store release (its code, not the store: see SK_FAR_InitPlugin)
-  bool isMicrosoft (void) const { return
-   ! ( isSteam     ()
-    || isSteam2021 () );
-  }
-
+  // The store, whatever the code: only for platform differences (install folder, Steam API)
   bool isMicrosoftStore (void) const { return bMicrosoftStore; }
 
   struct {
@@ -399,7 +375,7 @@ struct far_lod_patch_s {
   static bool init (void)
   {
     // These addresses are only valid in one build of the game
-    if (! (game_state.isSteam2021 () && game_state.bLegacy2021))
+    if (! (game_state.is2021 () && game_state.bLegacy2021))
       return false;
 
     void *pHookTarget        = (void *)(game_state.uiBaseAddr +        HookAddr);
@@ -724,7 +700,7 @@ SK_FAR_CreateBuffer (
                          lights,
              sizeof (far_light_volume_s) * __FAR_GlobalIllumWorkGroupSize );
 
-        if (far_cam.pCamera != nullptr && (game_state.isSteam () || game_state.isSteam2021 ()))
+        if (far_cam.pCamera != nullptr)
         {
           // This code is bloody ugly, but it works ;)
           for (UINT i = 0; i < std::min (__FAR_GlobalIllumWorkGroupSize, 128U); i++)
@@ -865,8 +841,7 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
     init = true;
 
     uint8_t *pSleepPattern =
-      game_state.isSteam     () ? sleep_wait_steam     :
-      game_state.isSteam2021 () ? sleep_wait_steam2021 : nullptr;
+      game_state.is2017 () ? sleep_wait_steam : sleep_wait_steam2021;
 
     psleep =
       pSleepPattern == nullptr ?
@@ -897,7 +872,7 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
       // Relative adddress of spinlock
       pspinlock = psleep + spinlock_offset;
 
-      if (game_state.isSteam ())
+      if (game_state.is2017 ())
       {
         uint8_t tstep0      [] = { 0x73, 0x1C, 0xC7, 0x05, 0x00, 0x00 };
         uint8_t tstep0_mask [] = { 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00 };
@@ -932,10 +907,9 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
   switch (behavior)
   {
     case SK_FAR_WaitBehavior::Busy:
-      if (game_state.isSteam () || game_state.isSteam2021 ())
-                                 memcpy (psleep, busy_wait,            6); break;
+      memcpy (psleep, busy_wait,            6); break;
     case SK_FAR_WaitBehavior::Sleep:
-      if (game_state.isSteam ()) memcpy (psleep, sleep_wait_steam,     6);
+      if (game_state.is2017 ()) memcpy (psleep, sleep_wait_steam,     6);
       else                       memcpy (psleep, sleep_wait_steam2021, 6); break;
   }
   mend (psleep, 6);
@@ -1580,7 +1554,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       }
     }
 
-    else if (game_state.isSteam2021 ())
+    else if (game_state.is2021 ())
     {
       if (far_uncap_fps->get_value () && game_state.pTimeScale != nullptr)
       {
@@ -1926,7 +1900,7 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
     extern void SK_FAR_SyncDisplayIndex (void);
                 SK_FAR_SyncDisplayIndex ();
 
-    if (game_state.isSteam2021 ())
+    if (game_state.is2021 ())
         game_state.findAddresses2021 ();
 
     // Force VSYNC back on in case of a crash while fast loading; only where Fast Load Mode is
@@ -1945,7 +1919,7 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
     // Removing the limiter without a working time scale would fast-forward the game
     game_state.patchable =
-      (! game_state.isSteam2021 () || game_state.pTimeScale    != nullptr
+      (game_state.is2017 () || game_state.pTimeScale    != nullptr
                                    || game_state.pFrameStepMin != nullptr) &&
       SK_FAR_SetLimiterWait ( busy_wait ? SK_FAR_WaitBehavior::Busy :
                                           SK_FAR_WaitBehavior::Sleep );
@@ -2008,6 +1982,9 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 //
 //  Windows Store version increased the resolution to 960x540, but the general overview remains
 //
+// NOTE: The 2021+ code (Microsoft Store and later Steam) makes the pyramid half the render
+//   resolution (960x540 at 1920x1080), so FAR only resizes it for the 2017 code; see BloomWidth.
+//
 
 __declspec (noinline)
 HRESULT
@@ -2018,7 +1995,7 @@ SK_FAR_CreateTexture2D (
   _In_opt_  const D3D11_SUBRESOURCE_DATA *pInitialData,
   _Out_opt_       ID3D11Texture2D        **ppTexture2D )
 {
-  //if (! game_state.isSteam ())
+  //if (! game_state.is2017 ())
   // return
   //  _D3D11Dev_CreateTexture2D_Original ( This,
   //                                        pDesc, pInitialData,
@@ -2030,7 +2007,7 @@ SK_FAR_CreateTexture2D (
   static UINT   resW      = far_bloom.width; // horizontal resolution, must be set at application start
   static double resFactor =
         (double)resW / (
-           game_state.isSteam () ?
+           game_state.is2017 () ?
                           1600.0 : 1920.0 ); // the factor required to scale to the largest part of the pyramid
 
   bool bloom = false;
@@ -2085,7 +2062,7 @@ SK_FAR_CreateTexture2D (
             {
               // Scale the upper parts of the pyramid fully
               // and lower levels progressively less
-              double pyramidLevelFactor  = game_state.isSteam () ? (static_cast <double> (pDesc->Width) - 50.0) / 750.0
+              double pyramidLevelFactor  = game_state.is2017 () ? (static_cast <double> (pDesc->Width) - 50.0) / 750.0
                                                                  : (static_cast <double> (pDesc->Width) - 60.0) / 900.0;
               double scalingFactor       = 1.0 + (resFactor - 1.0) * pyramidLevelFactor;
 
@@ -2108,7 +2085,7 @@ SK_FAR_CreateTexture2D (
   //case DXGI_FORMAT_R8_UNORM: // ??
     case DXGI_FORMAT_D24_UNORM_S8_UINT:
     {
-      if (game_state.isSteam () && pDesc->Width == 800 && pDesc->Height == 450)
+      if (game_state.is2017 () && pDesc->Width == 800 && pDesc->Height == 450)
       {
         // Skip the first two textures that match this pattern, they are
         //   not related to AO.
@@ -2147,7 +2124,7 @@ SK_FAR_CreateTexture2D (
 
   // The sun shadow atlas (depth) and the R32_FLOAT target drawn with it
   static const UINT shadow_scale =
-    ( (! game_state.isSteam ()) && (__FAR_ShadowScale == 2 || __FAR_ShadowScale == 4) ) ?
+    ( (! game_state.is2017 ()) && (__FAR_ShadowScale == 2 || __FAR_ShadowScale == 4) ) ?
                                     static_cast <UINT> (__FAR_ShadowScale) : 1;
 
   bool shadow = false;
@@ -2365,7 +2342,7 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
     //  }
     //}
 
-    if (  (game_state.isSteam () &&
+    if (  (game_state.is2017 () &&
                           (vp.Width == 800.0f && vp.Height == 450.0f)
                        || (vp.Width == 400.0f && vp.Height == 225.0f)
                        || (vp.Width == 200.0f && vp.Height == 112.0f)
@@ -2392,7 +2369,7 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
         if ( desc.Format == DXGI_FORMAT_R11G11B10_FLOAT    || // Bloom
             (desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && __SK_HDR_16BitSwap)
                                                            ||
-            ( game_state.isSteam () &&
+            ( game_state.is2017 () &&
            ( desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM     || // AO
              desc.Format == DXGI_FORMAT_R32_FLOAT )           // AO
             )
@@ -2496,7 +2473,7 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
                 //
                 //   For hierarchical Z mips, the format is
                 //   [ W, H, LOD (Mip-1), 0.0f ]
-                else if (game_state.isSteam () && far_ao.width != -1)
+                else if (game_state.is2017 () && far_ao.width != -1)
                 {
                   static std::unordered_map <UINT, ID3D11Buffer*> mipBuffers;
 
@@ -2623,7 +2600,7 @@ SK_FAR_DrawIndexed (
       return;
   }
 
-  else if (IndexCount == 24 && __FAR_ShadowScaleUsed > 1 && (! game_state.isSteam ()))
+  else if (IndexCount == 24 && __FAR_ShadowScaleUsed > 1 && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawShaftShadowMin (This, IndexCount, StartIndexLocation, BaseVertexLocation))
       return;
@@ -4147,7 +4124,7 @@ SK_FAR_Dispatch (
 
   SK_ComPtr <ID3D11ComputeShader> pCS;
 
-  if (! game_state.isSteam ())
+  if (! game_state.is2017 ())
     This->CSGetShader (&pCS.p, nullptr, nullptr);
 
   bool encode = false;
@@ -4225,13 +4202,13 @@ SK_FAR_Draw (
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
 
-  if ((! cull) && __FAR_ShaftSteps > 1 && (! game_state.isSteam ()))
+  if ((! cull) && __FAR_ShaftSteps > 1 && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawSunShafts (This, VertexCount, StartVertexLocation))
       return;
   }
 
-  if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.isSteam ()))
+  if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawFullResSAO (This, VertexCount, StartVertexLocation))
       return;
@@ -4243,7 +4220,7 @@ SK_FAR_Draw (
       return;
   }
 
-  if ((! cull) && VertexCount == 4 && __FAR_HDRPeak != 0 && (! game_state.isSteam ()))
+  if ((! cull) && VertexCount == 4 && __FAR_HDRPeak != 0 && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawHDRToneMap (This, VertexCount, StartVertexLocation))
       return;
@@ -4400,14 +4377,20 @@ SK_FAR_MillisecondsSince (const LARGE_INTEGER& start)
                   static_cast <double> (freq.QuadPart);
 }
 
-// Save games of other Steam users.
+// Save games of other users.
 //
-//  Each save file holds the Steam ID of the user that wrote it (at +4 in SlotData_#.dat,
-//    at +0 in GameData.dat and SystemData.dat). After reading one, the game compares it to
-//      SteamUser ()->GetSteamID () and fails the read (error 7) if they differ, so the saves
-//        of another user are not shown.  Saving again stamps the current user's ID.
+//  Each save file holds the ID of the user that wrote it (at +4 in SlotData_#.dat,
+//    at +0 in GameData.dat and SystemData.dat). After reading a slot, the game compares it to
+//      the current user's and fails the read (error 7) if they differ, so the saves of another
+//        user are not shown.  Saving again stamps the current user's ID.
 //
+//  Steam: the Steam ID, from SteamUser ()->GetSteamID ()
 //   call [rax+10h] (GetSteamID) | mov rcx,[rax] | cmp [rdi],rcx | mov rcx,rbx | je ok | mov edx,7
+//
+//  Microsoft Store: the Xbox user ID (XUID, also the name of the save container folder),
+//    from the signed-in user object; the read also succeeds if [rbx+38h] is negative
+//   mov rcx,[rax+88h] | cmp [rdi],rcx | mov rdi,[rsp+178h] | je ok | cmp dword [rbx+38h],0 | jl ok
+//     | mov edx,7
 //
 //  The je becomes a jmp, so the read always succeeds.
 static uint8_t* far_save_owner_je = nullptr;
@@ -4451,6 +4434,22 @@ SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
 
   far_save_owner_je =
     pMatch != nullptr ? pMatch + 12 : nullptr;
+
+  if (far_save_owner_je == nullptr)
+  {
+    pMatch =
+      scan.find ( { 0x48, 0x8B, 0x88,   -1,   -1, 0x00, 0x00, // mov rcx,[rax+88h]  (XUID)
+                    0x48, 0x39, 0x0F,                         // cmp [rdi],rcx
+                    0x48, 0x8B, 0xBC, 0x24, -1, -1, -1, -1,   // mov rdi,[rsp+...]
+                    0x74,   -1,                               // je  ok
+                    0x83, 0x7B,   -1, 0x00,                   // cmp dword [rbx+38h],0
+                    0x7C,   -1,                               // jl  ok
+                    0xBA, 0x07, 0x00, 0x00, 0x00              // mov edx,7
+                  }, 1, true );
+
+    far_save_owner_je =
+      pMatch != nullptr ? pMatch + 18 : nullptr;
+  }
 
   if (far_save_owner_je != nullptr)
     dll_log->Log (L"[ FARSaves ]  Save owner check @ %p", far_save_owner_je);
@@ -4925,34 +4924,24 @@ SK_FAR_InitPlugin (void)
     SK_FAR_CodeScan { }.find ({ 0x73, 0x1C, 0xC7, 0x05 }, 4);
   pmax_tstep = pmin_tstep + 0x2c;
 
-  // The release is told apart by its code, not by the store: the Microsoft Store has sold
-  //   more than one build. The first Microsoft Store release (2021) has its own hard-coded
-  //     addresses, but the current one (a GDK build) has the same code as the 2021 and later
-  //       Steam releases.
-  //
-  //  test ecx,ecx | jle +6 | call [Sleep] in the framerate limiter of the 2021+ code
+  // The release is told apart by its code, not by the store. There are two codebases: the
+  //   original 2017 Steam release, and the 2021+ code of the Microsoft Store release (March
+  //     2021), which Steam moved to in July 2021. Features of the 2021+ code find their
+  //       addresses by pattern, and stay off in a build where a pattern is not found.
   const bool microsoft_store =
     (SK_Steam_GetAppID_NoAPI () == 0);
 
   if (pmin_tstep != nullptr)
-    game_state.initForSteam ();
-
-  else if ( microsoft_store &&
-            SK_FAR_CodeScan { }.find ({ 0x85, 0xC9, 0x7E, 0x06, 0xFF, 0x15 }, 1, true) == nullptr )
-    game_state.initForMicrosoft ();
-
+    game_state.initFor2017 ();
   else
-    game_state.initForSteam2021 ();
+    game_state.initFor2021 ();
 
   game_state.bMicrosoftStore = microsoft_store;
 
   dll_log->Log ( L"[ FARState ]  Release identified in %.1f ms: %s%s",
                    SK_FAR_MillisecondsSince (start),
-                     game_state.isSteam       () ? L"original 2017 Steam release" :
-                     game_state.isSteam2021   () ? L"2021+ code"                  :
-                                                   L"first Microsoft Store release",
-                     game_state.isMicrosoftStore () && game_state.isSteam2021 () ?
-                                                   L" (Microsoft Store)"          : L"" );
+                     game_state.is2017 () ? L"original 2017 Steam release" : L"2021+ code",
+                     game_state.isMicrosoftStore () ? L" (Microsoft Store)" : L"" );
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
 
@@ -5263,6 +5252,19 @@ SK_FAR_InitPlugin (void)
     if (far_bloom.width <= 0) {
       far_bloom.width =                     -1;
       far_bloom_width->store (far_bloom.width);
+    }
+
+    // Only the 2017 code has a fixed-size bloom pyramid. The 2021+ code (the March 2021
+    //   Microsoft Store release and everything since) sizes it to the render resolution
+    //     (half of it, measured at 1600x900 and 1920x1080), so the fix would rescale an
+    //       already correct pyramid. Its settings are not shown there either; FAR.ini is
+    //         left alone in case the same profile is used with the 2017 build.
+    if ((! game_state.is2017 ()) && far_bloom.width != -1)
+    {
+      dll_log->Log ( L"[FAR PlugIn]  BloomWidth=%d ignored: this release sizes its bloom to the resolution",
+                       far_bloom.width );
+
+      far_bloom.width = -1;
     }
 
 
@@ -5654,7 +5656,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.GIWorkgroups", SK_CreateVar (SK_IVariable::Int,     &__FAR_GlobalIllumWorkGroupSize));
     //SK_GetCommandProcessor ()->AddVariable ("FAR.BusyWait",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BusyWait));
 
-    if (game_state.isMicrosoft () || game_state.isSteam ())
+    if (game_state.is2017 ())
     {
       __SK_D3D11_PixelShader_CBuffer_Overrides->push_back (
         { 0x49a3eacf, 48, false, 1, 0, 48, { 0.0f, 1.0f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f } }
@@ -5698,7 +5700,8 @@ SK_FAR_PlugInCfg (void)
     ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.87f, 0.53f, 0.53f, 0.80f));
     ImGui::TreePush       ("");
 
-    if ((! game_state.isSteam2021 ()) && ImGui::CollapsingHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
+    // Bloom and AO size fixes for the 2017 code's fixed-size buffers; the 2021+ code sizes both to the resolution
+    if (game_state.is2017 () && ImGui::CollapsingHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
     {
 #if 0
       if (game_state.patchable)
@@ -5743,9 +5746,7 @@ SK_FAR_PlugInCfg (void)
 
         ImGui::BeginGroup ();
 
-        if (ImGui::RadioButton ( game_state.isSteam ()
-                                   ? "Default Bloom Res. (800x450)"
-                                   : "Default Bloom Res. (960x540)", &bloom_behavior, 0))
+        if (ImGui::RadioButton ("Default Bloom Res. (800x450)", &bloom_behavior, 0))
         {
           changed = true;
 
@@ -5778,7 +5779,7 @@ SK_FAR_PlugInCfg (void)
 
       bool ao = (! far_ao.disable);
 
-      if (game_state.isSteam ())
+      if (game_state.is2017 ())
       {
         if (ImGui::Checkbox ("Ambient Occlusion", &ao))
         {
@@ -5800,7 +5801,7 @@ SK_FAR_PlugInCfg (void)
           int ao_behavior = (far_ao_width->get_value () != -1) ? 3 : 2;
 
           ImGui::BeginGroup      ();
-          if (ImGui::RadioButton ( game_state.isSteam ()
+          if (ImGui::RadioButton ( game_state.is2017 ()
                                   ? "Default AO Res.    (800x450)"
                                   : "Default AO Res.    (960x540)", &ao_behavior, 2))
           {
@@ -5842,7 +5843,7 @@ SK_FAR_PlugInCfg (void)
     {
       ImGui::TreePush ("");
 
-      if (! game_state.isSteam ())
+      if (! game_state.is2017 ())
       {
         if (ImGui::Checkbox ("Full-Resolution Ambient Occlusion", &__FAR_FullResAO))
         {
@@ -5951,7 +5952,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Only the 2021 release has been looked at
-      if (! game_state.isSteam ())
+      if (! game_state.is2017 ())
       {
         int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
                           (__FAR_ShaftSteps >= 2) ? 1 : 0;
@@ -6039,7 +6040,6 @@ SK_FAR_PlugInCfg (void)
         //ImGui::Checkbox ("Compatibility Mode", &__FAR_GlobalIllumCompatMode);
       }
 
-      if (game_state.isSteam () || game_state.isSteam2021 ())
       {
         float extent = __FAR_MINIMUM_EXT * 100.0f;
 
@@ -6093,7 +6093,7 @@ SK_FAR_PlugInCfg (void)
         ImGui::Separator     ();
         ImGui::TreePush      ("");
 
-        if (game_state.isSteam ())
+        if (game_state.is2017 ())
         {
           ImGui::TextColored (ImVec4 (0.9f, 0.9f, 0.9f, 1.0f), "Two things to consider when enabling this");
           ImGui::TreePush    ("");
@@ -6112,7 +6112,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Not on newer builds with Faster Loading Screens (see useFastLoads)
-      if (remove_cap && (! game_state.isSteam ()) &&
+      if (remove_cap && (! game_state.is2017 ()) &&
           (! (game_state.isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ())))
       {
         ImGui::SameLine ();
@@ -6238,7 +6238,7 @@ SK_FAR_PlugInCfg (void)
     }
 
     // Shown once the game has written HDR10 output (it then uses FAR's, unless set to the game's)
-    if ((! game_state.isSteam ()) && far_hdr.game_cs.p != nullptr &&
+    if ((! game_state.is2017 ()) && far_hdr.game_cs.p != nullptr &&
         ImGui::CollapsingHeader ("HDR", ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::TreePush ("");
@@ -6303,7 +6303,7 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    if ((game_state.isSteam2021 () || game_state.pLODDistance != nullptr) &&
+    if ((game_state.is2021 () || game_state.pLODDistance != nullptr) &&
         ImGui::CollapsingHeader ("Level of Detail"))
     {
       ImGui::TreePush ("");
@@ -6357,7 +6357,7 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    if ((game_state.isSteam () /*|| game_state.isSteam2021 ()*/) && ImGui::CollapsingHeader ("Camera and HUD"))
+    if ((game_state.is2017 () /*|| game_state.is2021 ()*/) && ImGui::CollapsingHeader ("Camera and HUD"))
     {
       auto Keybinding = [](SK_Keybind* binding, sk::ParameterStringW* param) ->
         auto
@@ -6472,9 +6472,10 @@ SK_FAR_PlugInCfg (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game hides save games written by another Steam user, such as saves copied\n"
-                           "from a friend or from another account.  This shows and loads them anyway.\n\n"
-                           "Saving again makes them yours: the game writes your Steam ID into them.\n"
+        ImGui::SetTooltip ("The game hides save games written by another user, such as saves copied from\n"
+                           "a friend, from another account, or between the Steam and Microsoft Store\n"
+                           "versions.  This shows and loads them anyway.\n\n"
+                           "Saving again makes them yours: the game writes your user ID into them.\n"
                            "Takes effect the next time the game reads its saves (e.g. the Load menu).");
 
       ImGui::TreePop ();
@@ -6562,7 +6563,7 @@ far_game_state_s::uncapFPS (void)
   __target_fps =
     config.render.framerate.target_fps;
 
-  if (! game_state.isSteam2021 ())
+  if (game_state.is2017 ())
   {
     mbegin (pspinlock, 2)
     memset (pspinlock, 0x90, 2);
@@ -6577,7 +6578,7 @@ far_game_state_s::uncapFPS (void)
     mend   (pspinlock, 2)
   }
 
-  if (game_state.isSteam ())
+  if (game_state.is2017 ())
   {
     mbegin (pmin_tstep, 1)
     *pmin_tstep = 0xEB;
@@ -6612,12 +6613,12 @@ far_game_state_s::capFPS (void)
                              __target_fps = 60.0f;
   }
 
-  if (game_state.isSteam2021 ())
+  if (game_state.is2021 ())
     return;
 
   DWORD  old_protect_mask;
 
-  if (game_state.isSteam ())
+  if (game_state.is2017 ())
   {
     mbegin (pspinlock, 2)
     pspinlock [0] = 0x77;
@@ -6636,7 +6637,7 @@ far_game_state_s::capFPS (void)
 
   else
   {
-    if (! game_state.isSteam2021 ())
+    if (game_state.is2017 ())
     {
       mbegin (pspinlock, 2)
       pspinlock [0] = 0x77;
@@ -6663,10 +6664,10 @@ far_game_state_s::capFPS (void)
 
 
 
-void far_game_state_s::initForSteam2021 (void)
+void far_game_state_s::initFor2021 (void)
 {
-  bSteam          = false;
-  bSteam2021      = true;
+  b2017          = false;
+  b2021      = true;
   __FAR_FastLoads = true;
 
   uiBaseAddr =
@@ -6761,6 +6762,13 @@ void far_game_state_s::findAddresses2021 (void)
     uint8_t* pTimer =
       resolveRef ({ 0x8B, 0x05, X, X, X, X, 0x48, 0x8D, 0x0D, X, X, X, X, 0x33, 0xD2,
                     0x25, 0x00, 0x00, 0x00, 0x50, 0x3D, 0x00, 0x00, 0x00, 0x50 }, 9, 13);
+
+    // The Microsoft Store build orders it differently (verified live, timer at exe+10ADD90):
+    //   mov eax,[flags] | lea rcx,[object] | and eax,50000000h | mov edx,edi | cmp eax,50000000h
+    if (pTimer == nullptr)
+      pTimer =
+        resolveRef ({ 0x8B, 0x05, X, X, X, X, 0x48, 0x8D, 0x0D, X, X, X, X,
+                      0x25, 0x00, 0x00, 0x00, 0x50, 0x8B, X, 0x3D, 0x00, 0x00, 0x00, 0x50 }, 9, 13);
 
     // mov [loading],ebx | mov [...],ebx | mov [rbp-30h],rdi | test rcx,rcx | je  ; Load End
     uint8_t* pLoad =
