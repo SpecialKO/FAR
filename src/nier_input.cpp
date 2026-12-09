@@ -4020,6 +4020,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_beam      { "Shoot 'em up laser (owner state machine)" },
              rate_sway      { "Shoot 'em up camera sway" },
              rate_stgturn   { "Shoot 'em up camera turn (formation)" },
+             rate_stgslide  { "Shoot 'em up formation slide" },
+             rate_angleease { "Turns and camera eases (per-frame constants)" },
              rate_stop      { "Position jump input stop (stopFrame)" },
              rate_chase     { "Scripted camera chase" },
              rate_routemove { "hap RouteMove (hacking moving walls)" },
@@ -4208,6 +4210,38 @@ BuildRateDecayDouble (emitter_s& e, uint8_t* site)
   e.bytes ({ 0xF2, 0x0F, 0x58, 0x0D }); e.rip (&consts [1]);     // addsd    xmm1,[1.0]
   e.bytes ({ 0xF2, 0x0F, 0x5F, 0x0D }); e.rip (&consts [2]);     // maxsd    xmm1,[0.0]
   e.bytes ({ 0xF2, 0x0F, 0x59, 0xC1 });                           // mulsd    xmm0,xmm1
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// The same for a float:  mulss xmm0,[rip+k]  (8 bytes at 'site')  ->  xmm0 *= max (0, 1 + (k - 1) x step).
+//   xmm1 is kept.
+uint8_t*
+BuildRateDecayFloat (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x59 && site [3] == 0x05);
+
+  const float k = *reinterpret_cast <const float *> (DecodeRipTarget (site, 4, 8));
+
+  auto* consts = reinterpret_cast <float *> (e.p);
+  consts [0] = k - 1.0f;
+  consts [1] = 1.0f;
+  consts [2] = 0.0f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  SseRip  (e, sse_mulss, 1, &consts [0]);                         // xmm1 = (k - 1) x step
+  SseRip  (e, sse_addss, 1, &consts [1]);                         //      + 1
+  SseRip  (e, sse_maxss, 1, &consts [2]);                         //      max 0
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
 
   return stub;
@@ -4794,6 +4828,25 @@ BuildRateChaseAfter (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, st
   for (int x : xmms)
     EmitRateChase (e, chase, x);
   e.jmp   (site + len);
+
+  return stub;
+}
+
+// A call to the angle ease exe+262910 (xmm0 = cur, xmm1 = target, xmm2 = share, xmm3 = cap per frame)
+//   with per-frame constants, at 'site' (E8 rel32):  share chase-corrected, cap x step, then the call.
+uint8_t*
+BuildRateEaseCall (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xE8);
+
+  uint8_t* target = DecodeRipTarget (site, 1, 5);
+  uint8_t* stub   = e.p;
+
+  e.call  (rate_step_fn);
+  EmitRateChase (e, chase, 2);
+  SseRip  (e, sse_mulss, 3, &rate->step);
+  e.call  (target);
+  e.jmp   (site + 5);
 
   return stub;
 }
@@ -6405,6 +6458,80 @@ InstallRateFixes (void)
     finish (rate_stgturn, ok);
   }
 
+  // Shoot 'em up formation slide (Pl0000 shooting state, exe+4cefe0): the rig's offset +16A60
+  //   moves toward a point by speed [+1A74] x the time step, then speed *= 0.9 every frame
+  //     (starts at 0.8, ends with the animation).  At 120 FPS the slide went half as far.
+  //       Decay so the total distance stays the same.
+  {
+    auto decay = FindAll ("Formation slide decay", "F3 0F 10 83 74 1A 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 83 74 1A 00 00", 8);
+
+    const bool ok = all ({ &decay });
+
+    if (ok)
+      jumps.push_back ({ decay [0], BuildRateDecayFloat (e, decay [0]), 8 });
+
+    finish (rate_stgslide, ok);
+  }
+
+  // Angle ease exe+262910 (new = cur + clamp (wrap (target - cur) x min (share, 1), +-cap)) called
+  //   with per-frame constants: share 0.1-0.3 and caps of 1-45 degrees, every frame.  Player and
+  //     flight unit turns, enemy body and part turns, camera mode turns.  At 120 FPS they turned
+  //       up to twice as fast.  Callers that scale by the entity's time step are left alone.
+  {
+    std::vector <std::vector <uint8_t*>> sites = {
+      FindAll ("Angle ease: Player turn (0.3)", "0F 28 C6 41 0F 28 DD E8 ?? ?? ?? ??", 7),
+      FindAll ("Angle ease: Flight unit turn (0.2, x2)", "0F 28 DF F3 0F 10 15 ?? ?? ?? ?? F3 41 0F 10 86 84 00 00 00 E8 ?? ?? ?? ??", 20, 2),
+      FindAll ("Angle ease: Player state turn (0.2)", "F3 0F 10 15 ?? ?? ?? ?? 41 0F 28 C1 E8 ?? ?? ?? ??", 12),
+      FindAll ("Angle ease: Player state turn (0.3)", "F3 0F 10 15 ?? ?? ?? ?? 0F 28 C8 0F 28 C6 E8 ?? ?? ?? ??", 14),
+      FindAll ("Angle ease: Shoot 'em up facing (1 deg)", "41 0F 28 C8 F3 0F 10 87 7C 6A 01 00 E8 ?? ?? ?? ??", 12),
+      FindAll ("Angle ease: Part turn 546890", "F3 0F 10 15 ?? ?? ?? ?? 0F 28 CF 0F 28 C6 E8 ?? ?? ?? ??", 14),
+      FindAll ("Angle ease: Part turn (30 deg, x2)", "F3 0F 10 1D ?? ?? ?? ?? 0F 28 D6 F3 0F 10 83 94 00 00 00 E8 ?? ?? ?? ??", 19, 2),
+      FindAll ("Angle ease: Part turn 552780 (1)", "41 0F 28 D8 F3 0F 10 87 D8 75 02 00 E8 ?? ?? ?? ??", 12),
+      FindAll ("Angle ease: Part turn 552780 (2)", "0F 57 C9 F3 0F 10 87 D8 75 02 00 E8 ?? ?? ?? ??", 11),
+      FindAll ("Angle ease: Pod turn 597880 (2 deg)", "F3 0F 10 8B 90 0C 00 00 F3 0F 10 83 74 0C 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Part turn 5cbdf0", "0F 28 C6 41 0F 28 D0 E8 ?? ?? ?? ??", 7),
+      FindAll ("Angle ease: Part turn 5ed220 (45 deg)", "F3 0F 10 8E 88 0E 00 00 F3 0F 10 86 8C 0E 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 652db0 (x2)", "F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 86 84 00 00 00 E8 ?? ?? ?? ??", 24, 2),
+      FindAll ("Angle ease: Enemy turn 67cb80 (1)", "F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 86 80 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 67cb80 (2)", "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 86 80 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 67ff60 (x2)", "F3 0F 10 15 ?? ?? ?? ?? 0F 28 DF F3 0F 10 85 84 00 00 00 E8 ?? ?? ?? ??", 19, 2),
+      FindAll ("Angle ease: Enemy turn 682b30 (1)", "0F 28 D6 F3 0F 11 43 44 F3 0F 10 83 80 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 682b30 (2)", "0F 28 D6 F3 0F 11 83 80 00 00 00 0F 57 C9 F3 0F 10 83 84 00 00 00 E8 ?? ?? ?? ??", 22),
+      FindAll ("Angle ease: Enemy turn 6bc570", "F3 0F 10 44 24 34 F3 0F 51 C9 E8 ?? ?? ?? ?? 0F 57 05 ?? ?? ?? ?? 0F 28 D6 F3 0F 10 1D ?? ?? ?? ?? 0F 28 C8 F3 0F 10 83 80 00 00 00 E8 ?? ?? ?? ??", 44),
+      FindAll ("Angle ease: Enemy turn 6bd050", "F3 0F 10 44 24 54 F3 0F 51 C9 E8 ?? ?? ?? ?? 0F 57 05 ?? ?? ?? ?? 0F 28 D6 F3 0F 10 1D ?? ?? ?? ?? 0F 28 C8 F3 0F 10 83 80 00 00 00 E8 ?? ?? ?? ??", 44),
+      FindAll ("Angle ease: Enemy turn 6c9e30 (1)", "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 87 80 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 6c9e30 (2)", "F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 87 80 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 6c9e30 (3)", "F3 0F 10 87 80 00 00 00 F3 0F 10 15 ?? ?? ?? ?? E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Enemy turn 6dee40 (1)", "F3 0F 10 1D ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? F3 41 0F 10 86 84 00 00 00 E8 ?? ?? ?? ??", 25),
+      FindAll ("Angle ease: Enemy turn 6dee40 (2)", "F3 41 0F 11 86 84 00 00 00 F3 0F 10 85 84 00 00 00 E8 ?? ?? ?? ??", 17),
+      FindAll ("Angle ease: Enemy turn 6dee40 (3)", "F3 0F 11 85 84 00 00 00 F3 0F 10 86 84 00 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Camera turn 721df0 (1)", "F3 0F 10 83 F4 03 00 00 0F 28 D6 0F 28 CF E8 ?? ?? ?? ??", 14),
+      FindAll ("Angle ease: Camera turn 721df0 (2)", "0F 28 D6 F3 0F 10 83 F0 03 00 00 E8 ?? ?? ?? ??", 11),
+      FindAll ("Angle ease: Camera turn 721df0 (3)", "F3 0F 10 8E 94 00 00 00 F3 0F 5C 0D ?? ?? ?? ?? E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Camera turn 7260f0", "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 87 E0 07 00 00 E8 ?? ?? ?? ??", 16),
+      FindAll ("Angle ease: Camera turn 72bcd0", "F3 0F 10 87 F4 03 00 00 41 0F 28 D1 E8 ?? ?? ?? ??", 12),
+      FindAll ("Angle ease: Camera turn 72c4d0 (1)", "F3 0F 10 87 C0 03 00 00 0F 57 C9 E8 ?? ?? ?? ??", 11),
+      FindAll ("Angle ease: Camera turn 72c4d0 (2)", "0F 57 C9 F3 0F 10 87 C4 03 00 00 E8 ?? ?? ?? ??", 11),
+      FindAll ("Angle ease: Camera turn 72ccb0 (1)", "41 0F 28 DA 41 0F 28 D1 0F 57 C9 E8 ?? ?? ?? ??", 11),
+      FindAll ("Angle ease: Camera turn 72ccb0 (2)", "F3 0F 10 87 C4 03 00 00 41 0F 28 D1 0F 57 C9 E8 ?? ?? ?? ??", 15),
+    };
+
+    bool ok = true;
+    for (auto& s : sites)
+      ok &= ! s.empty ();
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      for (auto& s : sites)
+        for (uint8_t* site : s)
+          jumps.push_back ({ site, BuildRateEaseCall (e, chase, site), 5 });
+    }
+
+    finish (rate_angleease, ok);
+  }
+
   // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
   //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
   //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
@@ -7411,7 +7538,7 @@ SK_FAR_Input_RateFixesSummary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
-                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn,
+                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
                         &rate_menulist } )
