@@ -1922,6 +1922,10 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
   if (0 == InterlockedCompareExchange (&__FAR_init, 1, 0))
   {
+    // The game has loaded SystemData.dat and set up its display by now
+    extern void SK_FAR_SyncDisplayIndex (void);
+                SK_FAR_SyncDisplayIndex ();
+
     if (game_state.isSteam2021 ())
         game_state.findAddresses2021 ();
 
@@ -4677,6 +4681,108 @@ SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
   }
 }
 
+// Display choice kept in sync between Graphic.ini and SystemData.dat.
+//
+//  The game stores the display twice. Graphic.ini has the graphics card and monitor by
+//    name, and startup uses only that: the device, window and fullscreen go to the
+//      display it names (the first one if the name is not found). SystemData.dat has the
+//        same choice as a position in the game's list (card << 8 | monitor, at +18h), and
+//          only the options menu uses it: a new choice that equals it counts as unchanged
+//            and is ignored. Only confirming a change in the menu writes it.
+//
+//  When monitors are reconnected or the list order changes, Graphic.ini keeps finding
+//    the monitor by name while the position in SystemData.dat goes stale. From then on
+//      the display at that stale position cannot be chosen in the menu; the only way out
+//        was to choose some other display, then the wanted one, and restart.
+//
+//  Once at startup (first frame: SystemData.dat is loaded and the display is set up), the
+//    position is set to the display manager's selected pair (+120h card, +124h monitor),
+//      the display in use, which is also what is written back to Graphic.ini on exit.
+//
+//   options menu:  shl eax,8 | or eax,[rdi+78h] | cmp [SystemData+18h],eax
+//   renderer:      mov rcx,[renderer] | ... | mov rcx,[rcx+displayMgr] | ... | call [rax+190h]
+static int*      far_sysdata_display = nullptr;
+static uint8_t** far_renderer_ptr    = nullptr;
+static int32_t   far_display_mgr_ofs = 0;
+
+static void
+SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pCmp =
+    scan.find ( { 0xC1, 0xE0, 0x08,                         // shl eax,8
+                  0x0B, 0x47, 0x78,                         // or  eax,[rdi+78h]
+                  0x39, 0x05,   -1,   -1,   -1,   -1        // cmp [SystemData+18h],eax
+                }, 1, true );
+
+  uint8_t* pWrap =
+    scan.find ( { 0x48, 0x83, 0xEC, 0x28,                   // sub  rsp,28h
+                  0x48, 0x8B, 0xD1,                         // mov  rdx,rcx
+                  0x48, 0x8B, 0x0D,   -1,   -1,   -1,   -1, // mov  rcx,[renderer]
+                  0x48, 0x85, 0xC9,                         // test rcx,rcx
+                  0x75,   -1,                               // jne
+                  0x33, 0xC0,                               // xor  eax,eax
+                  0x48, 0x83, 0xC4, 0x28,                   // add  rsp,28h
+                  0xC3,                                     // ret
+                  0x48, 0x8B, 0x89,   -1,   -1,   -1,   -1, // mov  rcx,[rcx+displayMgr]
+                  0x48, 0x85, 0xC9,                         // test rcx,rcx
+                  0x74,   -1,                               // je
+                  0x48, 0x8B, 0x01,                         // mov  rax,[rcx]
+                  0xFF, 0x90, 0x90, 0x01, 0x00, 0x00        // call [rax+190h] (current pair)
+                }, 1, true );
+
+  if (pCmp == nullptr || pWrap == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Display index in SystemData not found; not kept in sync");
+    return;
+  }
+
+  far_sysdata_display =
+    reinterpret_cast <int *> (pCmp + 12 + *reinterpret_cast <int32_t *> (pCmp + 8));
+  far_renderer_ptr =
+    reinterpret_cast <uint8_t **> (pWrap + 14 + *reinterpret_cast <int32_t *> (pWrap + 10));
+  far_display_mgr_ofs =
+    *reinterpret_cast <int32_t *> (pWrap + 29);
+
+  dll_log->Log ( L"[FAR Window]  Display index in SystemData @ %p kept in sync "
+                 L"(renderer %p, display manager +%xh)",
+                   far_sysdata_display, far_renderer_ptr, far_display_mgr_ofs );
+}
+
+void
+SK_FAR_SyncDisplayIndex (void)
+{
+  if (far_sysdata_display == nullptr)
+    return;
+
+  const uint8_t* pRenderer = *far_renderer_ptr;
+
+  if (pRenderer == nullptr)
+    return;
+
+  const uint8_t* pDisplayMgr =
+    *reinterpret_cast <uint8_t * const *> (pRenderer + far_display_mgr_ofs);
+
+  if (pDisplayMgr == nullptr)
+    return;
+
+  const int adapter = *reinterpret_cast <const int *> (pDisplayMgr + 0x120);
+  const int output  = *reinterpret_cast <const int *> (pDisplayMgr + 0x124);
+
+  // Not set up yet (-1) or out of the menu's range
+  if (adapter < 0 || adapter > 0xFF || output < 0 || output > 0xFF)
+    return;
+
+  const int index = (adapter << 8) | output;
+
+  if (*far_sysdata_display != index)
+  {
+    dll_log->Log ( L"[FAR Window]  SystemData display index %d:%d -> %d:%d (display in use)",
+                     *far_sysdata_display >> 8, *far_sysdata_display & 0xFF, adapter, output );
+
+    *far_sysdata_display = index;
+  }
+}
+
 // Startup splash window (HW::StartupWindow): never started.
 //
 //  Early in its init the game starts a thread that looks for a random *.jpg in
@@ -4738,6 +4844,7 @@ SK_FAR_InitPlugin (void)
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
               SK_FAR_SkipStartupWindow    (SK_FAR_CodeScan { });
+              SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
 
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
