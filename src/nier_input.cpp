@@ -4019,6 +4019,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_laser     { "Shoot 'em up laser (ShootingLaserAction)" },
              rate_beam      { "Shoot 'em up laser (owner state machine)" },
              rate_sway      { "Shoot 'em up camera sway" },
+             rate_stgturn   { "Shoot 'em up camera turn (formation)" },
              rate_stop      { "Position jump input stop (stopFrame)" },
              rate_chase     { "Scripted camera chase" },
              rate_routemove { "hap RouteMove (hacking moving walls)" },
@@ -4881,6 +4882,41 @@ BuildRateChaseMul (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, int 
   SseRip  (e, sse_mulss, xmm, DecodeRipTarget (site, len - 4, len));
   EmitRateChase (e, chase, xmm);
   e.jmp   (site + len);
+
+  return stub;
+}
+
+// The argument loads of an angle ease  cur += clamp (wrap (target - cur) x min (t, 1), +-cap)
+//   (exe+262910: xmm3 = cap per frame, xmm2 = t), len bytes at 'site' (moved, not rip-relative):
+//     the cap x step and t chase-corrected, so the angle turns as fast per second at any rate.
+uint8_t*
+BuildRateEaseCap (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len)
+{
+  uint8_t* stub = e.p;
+  CopyCode (e, site, len);
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_mulss, 3, &rate->step);
+  EmitRateChase (e, chase, 2);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// minss xmm1,[rip+hi] | maxss xmm1,[rip+lo] (16 bytes): a step clamped to so much per frame,
+//   made  clamp (xmm1 / step, lo, hi) x step,  the same limit per second at any frame rate.
+uint8_t*
+BuildRateClampPerFrame (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2]  == 0x5D && site [3]  == 0x0D &&
+                    site [8] == 0xF3 && site [9] == 0x0F && site [10] == 0x5F && site [11] == 0x0D);
+
+  uint8_t* stub = e.p;
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_divss, 1, &rate->step);
+  SseRip  (e, sse_minss, 1, DecodeRipTarget (site,     4,  8));
+  SseRip  (e, sse_maxss, 1, DecodeRipTarget (site + 8, 4,  8));
+  SseRip  (e, sse_mulss, 1, &rate->step);
+  e.jmp   (site + 16);
 
   return stub;
 }
@@ -6343,6 +6379,32 @@ InstallRateFixes (void)
     finish (rate_sway, ok);
   }
 
+  // Shoot 'em up camera turn (the player's rig, hap CameraShooting): the rig's three angles
+  //   ease toward their targets by t (0.1) of the way every frame, at most cap (5 deg x t)
+  //     per frame, and the sway's strength moves 0.1 deg per frame.  The ships of the
+  //       formation are attached to an object that copies this rotation, so in the
+  //         prologue's turn (~95 s in) they swung around twice as fast at 120 FPS.
+  {
+    auto ease_x = FindAll ("Camera turn ease (x)",  "F3 0F 10 5D ?? F3 0F 10 55 ?? F3 0F 10 4D ?? F3 0F 10 87 70 6B 01 00 E8", 0);
+    auto ease_y = FindAll ("Camera turn ease (y)",  "F3 0F 10 5D ?? F3 0F 10 55 ?? F3 0F 10 4D ?? F3 0F 10 87 74 6B 01 00 E8", 0);
+    auto ease_z = FindAll ("Camera turn ease (z)",  "F3 0F 10 5D ?? F3 0F 10 55 ?? F3 0F 10 4D ?? F3 0F 10 87 78 6B 01 00 E8", 0);
+    auto ramp   = FindAll ("Camera sway strength",  "F3 0F 5C C8 F3 0F 5D 0D ?? ?? ?? ?? F3 0F 5F 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F B4 6B 01 00", 4);
+
+    const bool ok = all ({ &ease_x, &ease_y, &ease_z, &ramp });
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      for (auto* s : { ease_x [0], ease_y [0], ease_z [0] })
+        jumps.push_back ({ s, BuildRateEaseCap (e, chase, s, 10), 10 });
+
+      jumps.push_back ({ ramp [0], BuildRateClampPerFrame (e, ramp [0]), 16 });
+    }
+
+    finish (rate_stgturn, ok);
+  }
+
   // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
   //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
   //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
@@ -7349,7 +7411,7 @@ SK_FAR_Input_RateFixesSummary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
-                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
+                        &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
                         &rate_menulist } )
