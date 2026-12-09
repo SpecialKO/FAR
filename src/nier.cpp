@@ -4677,12 +4677,67 @@ SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
   }
 }
 
+// Startup splash window (HW::StartupWindow): never started.
+//
+//  Early in its init the game starts a thread that looks for a random *.jpg in
+//    D:\project\PRJ_028\p2\win32\data\startup (a folder on the developers' machines) and
+//      would show it in a centered borderless window until loading is done. On a player's
+//        PC the folder is missing and the thread quits; with an image there, the window
+//          still fails to be created (its window procedure cuts wParam and lParam to 32 bits)
+//            and the game shows an error box. Nothing useful can come of it.
+//
+//  The start function returns 1 at once without starting the thread (0 would send the
+//    game's init down its failure path). Its "started" flag stays 0, so the matching close
+//      function does nothing either.
+//
+//   push rbx | sub rsp,20h | cmp dword ptr [started],0 | mov rbx,rdx | jne |
+//     test rcx,rcx | je | test rdx,rdx | je | mov r8,rcx
+//
+//  becomes  mov eax,1 | ret  (6 bytes, the push and sub)
+static void
+SK_FAR_SkipStartupWindow (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pStart =
+    scan.find ( { 0x40, 0x53,                               // push rbx
+                  0x48, 0x83, 0xEC, 0x20,                   // sub  rsp,20h
+                  0x83, 0x3D,   -1,   -1,   -1,   -1, 0x00, // cmp  dword ptr [started],0
+                  0x48, 0x8B, 0xDA,                         // mov  rbx,rdx
+                  0x75,   -1,                               // jne  done
+                  0x48, 0x85, 0xC9,                         // test rcx,rcx
+                  0x74,   -1,                               // je   done
+                  0x48, 0x85, 0xD2,                         // test rdx,rdx
+                  0x74,   -1,                               // je   done
+                  0x4C, 0x8B, 0xC1                          // mov  r8,rcx
+                }, 1, true );
+
+  if (pStart == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Startup splash window start not found; not skipped");
+    return;
+  }
+
+  static constexpr uint8_t ret1 [] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 }; // mov eax,1 | ret
+
+  DWORD dwOldProt = 0;
+
+  if (VirtualProtect (pStart, sizeof (ret1), PAGE_EXECUTE_READWRITE, &dwOldProt))
+  {
+    memcpy (pStart, ret1, sizeof (ret1));
+
+    FlushInstructionCache (GetCurrentProcess (), pStart, sizeof (ret1));
+    VirtualProtect        (pStart, sizeof (ret1), dwOldProt, &dwOldProt);
+
+    dll_log->Log (L"[FAR Window]  Startup splash window skipped @ %p", pStart);
+  }
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
   // First, before the game can enumerate its display outputs
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
+              SK_FAR_SkipStartupWindow    (SK_FAR_CodeScan { });
 
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
