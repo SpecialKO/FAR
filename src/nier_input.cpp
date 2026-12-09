@@ -151,6 +151,7 @@ constexpr uint8_t cc_b  = 0x2;
 constexpr uint8_t cc_e  = 0x4;
 constexpr uint8_t cc_ne = 0x5;
 constexpr uint8_t cc_be = 0x6;
+constexpr uint8_t cc_le = 0xE;
 constexpr uint8_t cc_g  = 0xF;
 
 //////////////////////////////////////////////////////////////////////////////
@@ -4009,6 +4010,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_flyers    { "Et0005 sky flyers" },
              rate_bossgun   { "Engels gun stream (one shot per frame)" },
              rate_fxcache   { "Effect model cache (kept 5 frames)" },
+             rate_slowmo    { "Slow motion and hit-stop lengths (frames)" },
              rate_camsnap   { "Camera snap after a reset (frames)" },
              rate_turnsnap  { "Instant character turns (rate 1)" },
              rate_crossfade { "Lighting crossfades" },
@@ -4946,6 +4948,63 @@ BuildRateFramesEdx (emitter_s& e, uint8_t* site, size_t first, size_t total)
   e.bytes  ({ 0xF3, 0x0F, 0x2D, 0xD0 });                          // cvtss2si edx,xmm0
   CopyCode (e, site + first, total - first);
   e.jmp    (site + total);
+
+  return stub;
+}
+
+// <first bytes of the original> | reg = max (1, round (reg / step)) if reg > 0 | <rest>: a
+//   duration in 60 FPS frames, converted where it is stored.  reg is 0-15 (eax .. r15d).
+//     Keeps xmm0 and the flags.
+uint8_t*
+BuildRateFramesReg (emitter_s& e, uint8_t* site, size_t first, size_t total, int reg)
+{
+  uint8_t*      stub = e.p;
+  const uint8_t r    = static_cast <uint8_t> (reg & 7);
+
+  CopyCode (e, site, first);
+  e.bytes  ({ 0x9C });                                            // pushfq
+  e.bytes  ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                    // lea rsp,[rsp-10h]
+  e.bytes  ({ 0x0F, 0x11, 0x04, 0x24 });                          // movups [rsp],xmm0
+  e.call   (rate_step_fn);
+  if (reg >= 8) e.bytes ({ 0x45 });
+  e.bytes  ({ 0x85, static_cast <uint8_t> (0xC0 | (r << 3) | r) }); // test reg,reg
+  auto none = e.jcc8 (cc_le);
+  e.bytes  ({ 0xF3 }); if (reg >= 8) e.bytes ({ 0x41 });
+  e.bytes  ({ 0x0F, 0x2A, static_cast <uint8_t> (0xC0 | r) });  // cvtsi2ss xmm0,reg
+  SseRip   (e, sse_divss, 0, &rate->step);
+  SseRip   (e, sse_maxss, 0, &rate->one);
+  e.bytes  ({ 0xF3 }); if (reg >= 8) e.bytes ({ 0x44 });
+  e.bytes  ({ 0x0F, 0x2D, static_cast <uint8_t> (0xC0 | (r << 3)) }); // cvtss2si reg,xmm0
+  e.bind8  (none);
+  e.bytes  ({ 0x0F, 0x10, 0x04, 0x24 });                          // movups xmm0,[rsp]
+  e.bytes  ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                    // lea rsp,[rsp+10h]
+  e.bytes  ({ 0x9D });                                            // popfq
+  CopyCode (e, site + first, total - first);
+  e.jmp    (site + total);
+
+  return stub;
+}
+
+// movss [reg+disp8],xmmN (no REX) -> stores xmmN / step: a count in 60 FPS frames that the
+//   game counts down by 1.0 per frame.  Keeps xmm0, xmmN and the flags.
+uint8_t*
+BuildRateFramesStoreXmm (emitter_s& e, uint8_t* site)
+{
+  if (site [0] != 0xF3 || site [1] != 0x0F || site [2] != 0x11 || (site [3] & 0xC0) != 0x40)
+    return nullptr;
+
+  uint8_t*      stub = e.p;
+  const uint8_t n    = static_cast <uint8_t> ((site [3] >> 3) & 7);
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | n) });     // movaps xmm0,xmmN
+  SseRip  (e, sse_divss, 0, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x11, static_cast <uint8_t> (site [3] & 0xC7), site [4] }); // movss [reg+disp8],xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 5);
 
   return stub;
 }
@@ -6111,6 +6170,41 @@ InstallRateFixes (void)
     finish (rate_fxcache, ok);
   }
 
+  // Slow motion and hit-stops (static manager exe+12512E8, updated once per frame by
+  //   exe+832550): each time scale it sets lasts a number of frames, counted down by one
+  //     per frame ([+2C], [+38], [+40], [+50], [+60]; the [+68] delay before the main slow
+  //       motion by 1.0), so they end twice as fast at 120 FPS (measured: 120 frames at x0.5
+  //         lasted 2.0 s at 60 FPS, 1.0 s at 120).  The main slow motion [+18] already counts
+  //           with the frame time.  Each setter converts its length from 60 FPS frames.
+  {
+    auto s2c   = FindAll ("Slow motion length [+2C]",     "F3 0F 11 73 28 89 7B 2C 48 8B 5C 24 40",                       0);
+    auto s50   = FindAll ("Slow motion length [+50]",     "F3 0F 11 73 54 89 73 50 C7 43 58 00 00 70 42",                 0);
+    auto s60   = FindAll ("Slow motion length [+60]",     "F3 0F 11 77 5C 89 77 60 83 BF E8 00 00 00 00",                 0);
+    auto s38   = FindAll ("Slow motion length [+38]",     "F3 0F 11 7B 30 F3 0F 11 73 34 89 7B 38",                       5);
+    auto s40   = FindAll ("Slow motion length [+40]",     "F3 0F 11 49 3C 44 89 41 40 C3",                                0);
+    auto s68   = FindAll ("Slow motion delay [+68]",      "F3 0F 11 7B 70 F3 0F 11 73 68 EB",                             5);
+    auto set38 = FindAll ("Slow motion length [+38] set", "66 0F 6E C2 0F 57 C9 0F 5B C0 0F 2F C1 76 10 66 0F 6E 41 38", 0);
+
+    bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38 });
+
+    uint8_t* delay = ok ? BuildRateFramesStoreXmm (e, s68 [0]) : nullptr;
+
+    ok = ok && delay != nullptr;
+
+    if (ok)
+    {
+      jumps.push_back ({ s2c   [0], BuildRateFramesReg (e, s2c [0], 5, 8, 7), 8 }); // movss [rbx+28h],xmm6 | mov [rbx+2Ch],edi
+      jumps.push_back ({ s50   [0], BuildRateFramesReg (e, s50 [0], 5, 8, 6), 8 }); // movss [rbx+54h],xmm6 | mov [rbx+50h],esi
+      jumps.push_back ({ s60   [0], BuildRateFramesReg (e, s60 [0], 5, 8, 6), 8 }); // movss [rdi+5Ch],xmm6 | mov [rdi+60h],esi
+      jumps.push_back ({ s38   [0], BuildRateFramesReg (e, s38 [0], 5, 8, 7), 8 }); // movss [rbx+34h],xmm6 | mov [rbx+38h],edi
+      jumps.push_back ({ s40   [0], BuildRateFramesReg (e, s40 [0], 5, 9, 8), 9 }); // movss [rcx+3Ch],xmm1 | mov [rcx+40h],r8d
+      jumps.push_back ({ s68   [0], delay,                                     5 }); // movss [rbx+68h],xmm6
+      jumps.push_back ({ set38 [0], BuildRateFramesEdx (e, set38 [0], 0, 7),   7 }); // edx | movd xmm0,edx | xorps xmm1,xmm1
+    }
+
+    finish (rate_slowmo, ok);
+  }
+
   // Engels (boss, 1-3): gun mode 2 spawns a bullet every frame while its animation event is on
   {
     auto shot = FindAll ("Engels gun stream", "BA 10 00 00 00 48 8B CF E8 ?? ?? ?? ?? FF 87 30 C4 02 00 83 BF 30 C4 02 00 05", 8);
@@ -7254,7 +7348,7 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
