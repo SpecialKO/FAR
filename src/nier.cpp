@@ -4680,6 +4680,10 @@ SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
 void
 SK_FAR_InitPlugin (void)
 {
+  // First, before the game can enumerate its display outputs
+  extern void SK_FAR_Display_Init (void);
+              SK_FAR_Display_Init ();
+
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
 
