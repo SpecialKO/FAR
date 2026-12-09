@@ -49,8 +49,8 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_Freelook    = false;
          bool   __FAR_FastLoads   = false;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
-         bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (newer builds)
-         bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (newer builds)
+         bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (2021+ code)
+         bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
@@ -87,7 +87,6 @@ struct far_game_state_s
 
   DWORD* pMenu        = nullptr;
   DWORD* pLoading     = nullptr;
-  DWORD* pLoading2    = nullptr;
   DWORD* pHacking     = nullptr;
   DWORD* pShortcuts   = nullptr;
 
@@ -96,27 +95,26 @@ struct far_game_state_s
   // 2021+ code only; nullptr if the address could not be verified
   float* pTimeScale     = nullptr;
   DWORD* pCursorVisible = nullptr;
-  DWORD* pWorldActive   = nullptr; // Newer builds only
-  DWORD* pNotLoading    = nullptr; // Newer builds only: 0 from the start of a load until the game runs again
-  BYTE*  pFrameStepMin  = nullptr; // Newer builds only: jae (73h) that keeps the per-frame step >= 1.0
+  DWORD* pWorldActive   = nullptr; // 2021+ code only
+  DWORD* pNotLoading    = nullptr; // 2021+ code only: 0 from the start of a load until the game runs again
+  BYTE*  pFrameStepMin  = nullptr; // 2021+ code only: jae (73h) that keeps the per-frame step >= 1.0
   bool   step_unclamped = false;   // pFrameStepMin is patched to jmp (EBh)
-  BYTE*  pShadowBlurDiv = nullptr; // Newer builds only: mov eax,eax | xorps xmm0,xmm0 before the
+  BYTE*  pShadowBlurDiv = nullptr; // 2021+ code only: mov eax,eax | xorps xmm0,xmm0 before the
                                    //   shadow atlas size becomes the blur radius divisor
   UINT   shadow_blur_shift = 0;    // pShadowBlurDiv is patched to shl eax,n
-  BYTE*  pShadowFitDiag = nullptr; // Newer builds only: displacement (700h) of the lea that picks
+  BYTE*  pShadowFitDiag = nullptr; // 2021+ code only: displacement (700h) of the lea that picks
                                    //   the near corner each cascade's size is measured to
   bool   shadow_fit_fixed = false; // pShadowFitDiag is patched to 6C0h (the far corner)
-  BYTE*  pShadowFarSplit = nullptr;// Newer builds only: movss xmm1,[rcx+18h] that loads how far
+  BYTE*  pShadowFarSplit = nullptr;// 2021+ code only: movss xmm1,[rcx+18h] that loads how far
                                    //   the last sun shadow cascade reaches, then the two stores
                                    //     of the 3rd and 4th cascades' far distances
   int    shadow_far_stage = 0;     // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
-  BYTE*  pShadowNoCast  = nullptr; // Newer builds only: cmp [rsi+80h],0 | jne that keeps objects whose
+  BYTE*  pShadowNoCast  = nullptr; // 2021+ code only: cmp [rsi+80h],0 | jne that keeps objects whose
                                    //   material says so out of the sun shadow cascades
   int    shadow_nocast_stage = 0;  // 0: game's code, 1: check skipped while FAR writes its jump, 2: FAR's
-  BYTE*  pLODDistance   = nullptr; // Newer builds only: divss xmm1,xmm0 | maxss xmm1,xmm8 that computes an
+  BYTE*  pLODDistance   = nullptr; // 2021+ code only: divss xmm1,xmm0 | maxss xmm1,xmm8 that computes an
                                    //   object's size on screen (radius / distance) to pick its LOD
   int    lod_dist_stage = 0;       // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
-  void** ppHacking      = nullptr;
 
   int    present_rate = 1;     // VSYNC
   bool   fast_loading = false; // Limiter's suspended to make loads faster
@@ -128,20 +126,13 @@ struct far_game_state_s
   bool   b2021        = false; // 2021+ code: the Microsoft Store release (March 2021) and its
                                //   updates, and Steam since July 2021 (same code)
   bool   bMicrosoftStore = false; // Sold through the Microsoft Store, whatever the code
-  bool   bLegacy2021  = false; // The build that the hard-coded addresses are for
 
   bool isInMenu   (void) { return ( pMenu      != nullptr && (*pMenu      & 0x1) != 0 ); }
   bool isLoading  (void) { return ( pLoading   != nullptr && (*pLoading   & 0x1) != 0 ); }
-  bool isHacking  (void) { if   (is2017 ())
-                           return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 );
-                           return ( pHacking   != nullptr && (*pHacking   & 0x2) != 0 );
-    }
+  bool isHacking  (void) { return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 ); } // 2017 code only
   bool isShorting (void) { return ( pShortcuts != nullptr && (*pShortcuts & 0x1) != 0 ); }
 
-  // Is the executable newer than the one the hard-coded 2021 addresses are for?
-  bool isNewBuild (void) const { return is2021 () && (! bLegacy2021); }
-
-  // On newer builds the loading flag means resources are waiting to be processed, not a
+  // In the 2021+ code the loading flag means resources are waiting to be processed, not a
   //   loading screen: it stays set for seconds after a load, and the menu (the first time
   //   it is opened after a load) and the debug menu set it too. The flag that the game
   //   clears when it starts loading is used instead.
@@ -150,22 +141,22 @@ struct far_game_state_s
   //  * The menu also stays open while returning from the game to the main menu,
   //      but then the world is already gone, and that is a loading screen.
   bool isFastLoadable (void) {
-    if (isNewBuild () && pNotLoading != nullptr)
+    if (is2021 () && pNotLoading != nullptr)
       return *pNotLoading == 0;
 
-    return isLoading () && (! (isNewBuild () && isInMenu () && (! isOutsideWorld ())))
+    return isLoading () && (! (is2021 () && isInMenu () && (! isOutsideWorld ())))
                         && (! SK_FAR_Input_DebugMenuOpen ());
   }
 
-  // Newer builds speed up the loading screen itself (Faster Loading Screens, nier_input.cpp),
+  // The 2021+ code speeds up the loading screen itself (Faster Loading Screens, nier_input.cpp),
   //   which keeps the framerate limit: Fast Load Mode (no limit while loading) is not used there.
   bool useFastLoads (void) {
-    return __FAR_FastLoads && (! (isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ()));
+    return __FAR_FastLoads && (! (is2021 () && SK_FAR_Input_FastLoadScreensAvailable ()));
   }
 
   // The main menu sets none of the other flags when it is opened for the first time,
   //   and menus do not tolerate an uncapped framerate.
-  bool isOutsideWorld (void) { return isNewBuild () && pWorldActive != nullptr && *pWorldActive == 0; }
+  bool isOutsideWorld (void) { return is2021 () && pWorldActive != nullptr && *pWorldActive == 0; }
 
   bool needFPSCap (void) {
     if (! patchable)
@@ -183,22 +174,16 @@ struct far_game_state_s
       // Menus ran too fast uncapped because their key repeat counted frames; with it
       //   following the game's time step (nier_input.cpp), they can run uncapped too.
       const bool
-        menus_uncappable = isNewBuild () && SK_FAR_Input_MenuRepeatFixed () && (! __FAR_CapMenus);
+        menus_uncappable = is2021 () && SK_FAR_Input_MenuRepeatFixed () && (! __FAR_CapMenus);
 
       if (isOutsideWorld () && (! menus_uncappable))
         return true;
 
       if (game_state.is2021 ())
       {
-        if (ppHacking != nullptr)
-        {
-          pHacking =
-            (DWORD *)*ppHacking + 0x4B;
-        }
-
         __try
         {
-          if ((pCursorVisible != nullptr && *pCursorVisible && (! menus_uncappable)) || isHacking ())
+          if (pCursorVisible != nullptr && *pCursorVisible && (! menus_uncappable))
             return true;
         }
 
@@ -222,20 +207,8 @@ struct far_game_state_s
   void capFPS   (void);
   void uncapFPS (void);
 
-  void initFor2017 (void)
-  {
-    b2017          = true;
-    b2021      = false;
-    __FAR_FastLoads = false;
-
-    // Game state addresses courtesy of Francesco149
-    pMenu        = reinterpret_cast <DWORD *> (0x14190D494); //0x1418F39C4;
-    pLoading     = reinterpret_cast <DWORD *> (0x14198F0A0); //0x141975520;
-    pHacking     = reinterpret_cast <DWORD *> (0x1410FA090); //0x1410E0AB4;
-    pShortcuts   = reinterpret_cast <DWORD *> (0x141415AC4); //0x1413FC35C;
-
-    pHUDOpacity  = reinterpret_cast <float *> (0x1419861BC); //0x14196C63C;
-  }
+  // 2017 code: hard-coded addresses, for either 2017 Steam build (see SK_FAR_InitPlugin)
+  void initFor2017 (bool march_release);
 
   void initFor2021 (void);
 
@@ -257,170 +230,6 @@ struct far_game_state_s
     } enable, disable;
   } fps_limit;
 } static game_state;
-
-struct far_lod_patch_s {
-  typedef void*    (* sub_84CD60_Fn) (void* a1, void* a2, void* a3, void* a4,
-                                      void* a5, void* a6, void* a7, void* a8);
-  typedef uint32_t (* IsAOAllowed_Fn)(void* a1);
-
-  static constexpr uintptr_t HookAddr              = 0x084CD60;
-  static constexpr uintptr_t Hook2Addr             = 0x084D070;
-  static constexpr uintptr_t SettingAddr_AOEnabled = 0x1421F58;
-  static constexpr uintptr_t IsAOAllowedAddr       = 0x078BC20;
-
-  static sub_84CD60_Fn  sub_84CD60_Orig;
-  static sub_84CD60_Fn  sub_84D070_Orig;
-  static IsAOAllowed_Fn IsAOAllowed_Orig;
-
-#pragma pack(push, 1)
-  struct NA_Mesh
-  {
-    /* 0x000 */ uint8_t  Unk000 [0x390];
-    /* 0x390 */ void*    ShadowArray;             // some kind of array/vector related with shadows, "ShadowCast" flag affects something in the entries
-    /* 0x398 */ uint8_t  Unk398 [0x058];
-    /* 0x3F0 */ float*   DistRates;               // pointer to "DistRate0"-"DistRate3"
-    /* 0x3F8 */ uint32_t NumDistRates;
-    /* 0x3FC */ float    Unk3FC;
-    /* 0x400 */ uint32_t Unk400;                  // "UseLostLOD", gets set if using dist rates?
-    /* 0x404 */ uint32_t Unk404;                  // if set, Unk3FC = 0.05 ?
-    /* 0x408 */ uint8_t  Unk408 [0x118];
-    /* 0x520 */ uint32_t Unk520;                  // "UseCullAABB" sets/removes 0x10 flag
-    /* 0x524 */ float    Unk524;
-    /* 0x528 */ uint8_t  Unk528 [0x048];
-    /* 0x570 */ uint32_t Unk570;                  // "CamAlpha" sets to 1 or 0
-    /* 0x574 */ float    Unk574;
-    /* 0x578 */ float    Unk578;                  // "CamAlpha"
-    /* 0x57C */ float    Unk57C;
-    /* 0x580 */ uint32_t Unk580;
-    /* 0x584 */ uint32_t AmbientOcclusionAllowed; // "AO_OFF" sets to 0
-    /* 0x588 */ uint32_t Unk588;
-    /* 0x58C */ uint32_t Unk58C;
-    /* 0x590 */ uint8_t  Unk590 [0x058];
-    /* 0x5E8 */ float    BloomStrength;           // always 0 or 1 ?
-
-    void DisableLODs (void)
-    {
-      // Set all DistRates to 0
-      if (DistRates != nullptr)
-      {
-        DistRates [0] = 0.0f;
-        DistRates [1] = 0.0f;
-        DistRates [2] = 0.0f;
-        DistRates [3] = 0.0f;
-      }
-
-      // Set number of DistRates to 1 (0 causes weird issues)
-      NumDistRates = 1;
-
-      // Disable UseLostLOD
-      Unk400 = 0;
-      Unk404 = 0;
-
-      // Remove UseCullAABB flag
-      Unk520 &= 0xFFFFFFEF;
-    }
-  };
-  static_assert(sizeof(NA_Mesh) == 0x5EC); // not proper size lol
-#pragma pack(pop)
-
-  static volatile bool _ApplyPatch;
-
-  static void*
-  sub_84CD60 (NA_Mesh* a1, BYTE* a2, void* a3, void* a4,
-                 void* a5, void* a6, void* a7, void* a8)
-  {
-    // In case something in orig function depends on LOD details, disable first
-    if (_ApplyPatch) a1->DisableLODs ();
-
-    auto ret =
-      sub_84CD60_Orig (a1, a2, a3, a4, a5, a6, a7, a8);
-
-    // Make sure LOD data is disabled
-    if (_ApplyPatch) a1->DisableLODs ();
-
-    return ret;
-  }
-
-  static void*
-  sub_84D070 (NA_Mesh* a1, BYTE* a2, void* a3, void* a4,
-                 void* a5, void* a6, void* a7, void* a8)
-  {
-    // In case something in orig function depends on LOD details, disable first
-    if (_ApplyPatch) a1->DisableLODs ();
-
-    auto ret =
-      sub_84D070_Orig (a1, a2, a3, a4, a5, a6, a7, a8);
-
-    // Make sure LOD data is disabled
-    if (_ApplyPatch) a1->DisableLODs ();
-
-    return ret;
-  }
-
-  static uint32_t
-  IsAOAllowed (void* a1)
-  {
-    if (! IsAOAllowed_Orig (a1))
-      return 0;
-
-    else if (! _ApplyPatch)
-      return 1;
-
-    auto result =
-      *(uint32_t *)(game_state.uiBaseAddr + SettingAddr_AOEnabled) != 0;
-
-    return result;
-  }
-
-  static bool init (void)
-  {
-    // These addresses are only valid in one build of the game
-    if (! (game_state.is2021 () && game_state.bLegacy2021))
-      return false;
-
-    void *pHookTarget        = (void *)(game_state.uiBaseAddr +        HookAddr);
-    void *pHook2Target       = (void *)(game_state.uiBaseAddr +       Hook2Addr);
-    void *pIsAOAllowedTarget = (void *)(game_state.uiBaseAddr + IsAOAllowedAddr);
-
-    MH_STATUS status =
-      SK_CreateFuncHook  (                       L"sub_84CD60",
-                                                  pHookTarget,
-                                  far_lod_patch_s::sub_84CD60,
-         static_cast_p2p <void> (&far_lod_patch_s::sub_84CD60_Orig) );
-
-    if (status != MH_OK)
-      return false;
-
-    status =
-      SK_CreateFuncHook  (                       L"sub_84D070",
-                                                  pHook2Target,
-                                  far_lod_patch_s::sub_84D070,
-         static_cast_p2p <void> (&far_lod_patch_s::sub_84D070_Orig) );
-
-    if (status != MH_OK)
-      return false;
-
-    status =
-      SK_CreateFuncHook  (                       L"IsAOAllowed",
-                                                  pIsAOAllowedTarget,
-                                  far_lod_patch_s::IsAOAllowed,
-         static_cast_p2p <void> (&far_lod_patch_s::IsAOAllowed_Orig) );
-
-    if (status != MH_OK)
-      return false;
-
-    MH_QueueEnableHook (       pHookTarget);
-    MH_QueueEnableHook (      pHook2Target);
-    MH_QueueEnableHook (pIsAOAllowedTarget);
-
-    return true;
-  }
-};
-
-far_lod_patch_s::sub_84CD60_Fn  far_lod_patch_s::sub_84CD60_Orig  = nullptr;
-far_lod_patch_s::sub_84CD60_Fn  far_lod_patch_s::sub_84D070_Orig  = nullptr;
-far_lod_patch_s::IsAOAllowed_Fn far_lod_patch_s::IsAOAllowed_Orig = nullptr;
-volatile bool                   far_lod_patch_s::_ApplyPatch      = false;
 
 
 SK_LazyGlobal <sk::ParameterFactory>
@@ -452,7 +261,6 @@ sk::ParameterStringW* far_hudless_binding           = nullptr;
 sk::ParameterStringW* far_center_lock               = nullptr;
 sk::ParameterStringW* far_focus_lock                = nullptr;
 sk::ParameterStringW* far_free_look                 = nullptr;
-sk::ParameterBool*    far_lod_fix                   = nullptr;
 sk::ParameterBool*    far_ui_smooth_grid            = nullptr;
 
 // The faint grid drawn over menus and loading screens is authored for 1600x900
@@ -527,7 +335,7 @@ int                   __FAR_ShadowCasters           = 1;
 
 sk::ParameterInt*     far_hdr_peak                  = nullptr;
 
-// Newer builds, in HDR: the game tone maps and colour grades into 0-1 (SDR) and its HDR10 output
+// 2021+ code, in HDR: the game tone maps and colour grades into 0-1 (SDR) and its HDR10 output
 //   puts 1.0 at 200 nits, so highlights end there. FAR lets them reach this many nits instead.
 //     0 (or up to 200, its white): the game's own output.
 //    -1: the display's peak, as Special K knows it (its HDR calibration, or else the display's own).
@@ -535,7 +343,7 @@ int                   __FAR_HDRPeak                 = -1;
 
 sk::ParameterInt*     far_lod_dist                  = nullptr;
 
-// Newer builds: the game picks each object's level of detail from its size on screen (bounding
+// 2021+ code: the game picks each object's level of detail from its size on screen (bounding
 //   sphere radius / distance to the camera), so turning the camera, which moves it around the
 //     player, swaps nearby buildings between their detailed and simple models. FAR multiplies
 //       that size by this percent, so the detailed models are kept that much further away.
@@ -583,11 +391,10 @@ struct far_cam_state_s
       false, false, false, VK_NUMPAD5
   };
 
-  // Memory addresses courtesy of Idk31 and Smithfield
-  //  Ptr at  { F3 44 0F 11 88 74 02 00 00 89 88 84 02 00 00 }  +  4
-  vec3_t* pCamera    = reinterpret_cast <vec3_t *> (0x141605400);//0x1415EB950;
-  vec3_t* pLook      = reinterpret_cast <vec3_t *> (0x141605410);//0x1415EB960;
-  float*  pRoll      = reinterpret_cast <float  *> (0x141415B90);//1415EB990;
+  // Set by far_game_state_s::initFor2017 or findAddresses2021
+  vec3_t* pCamera    = nullptr;
+  vec3_t* pLook      = nullptr;
+  float*  pRoll      = nullptr;
 
   vec3_t  fwd   = { 0.0F, 0.0F, 0.0F },
           right = { 0.0F, 0.0F, 0.0F },
@@ -625,6 +432,31 @@ struct far_cam_state_s
     return (focus_lock = (! focus_lock));
   }
 } static far_cam;
+
+// The two 2017 Steam builds keep the same things at different addresses: the original release
+//   (March 2017) and the update that added the DLC (April 2017). The March ones were checked
+//     against that exe: each is used by its code, and none of the April ones is.
+void
+far_game_state_s::initFor2017 (bool march_release)
+{
+  b2017           = true;
+  b2021           = false;
+  __FAR_FastLoads = false;
+
+  // Game state addresses courtesy of Francesco149
+  pMenu        = reinterpret_cast <DWORD *> (march_release ? 0x1418F39C4 : 0x14190D494);
+  pLoading     = reinterpret_cast <DWORD *> (march_release ? 0x141975520 : 0x14198F0A0);
+  pHacking     = reinterpret_cast <DWORD *> (march_release ? 0x1410E0AB4 : 0x1410FA090);
+  pShortcuts   = reinterpret_cast <DWORD *> (march_release ? 0x1413FC35C : 0x141415AC4);
+
+  pHUDOpacity  = reinterpret_cast <float *> (march_release ? 0x14196C63C : 0x1419861BC);
+
+  // Camera addresses courtesy of Idk31 and Smithfield
+  //  Ptr at  { F3 44 0F 11 88 74 02 00 00 89 88 84 02 00 00 }  +  4
+  far_cam.pCamera = reinterpret_cast <vec3_t *> (march_release ? 0x1415EB950 : 0x141605400);
+  far_cam.pLook   = reinterpret_cast <vec3_t *> (march_release ? 0x1415EB960 : 0x141605410);
+  far_cam.pRoll   = reinterpret_cast <float  *> (march_release ? 0x1415EB990 : 0x141415B90);
+}
 
 // (Presumable) Size of compute shader workgroup
 UINT   __FAR_GlobalIllumWorkGroupSize =   128;
@@ -920,7 +752,7 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
 
 static SK_EndFrameEx_pfn SK_EndFrameEx_Original = nullptr;
 
-// Newer builds: the last sun shadow cascade reaches as far as the distance at +18h of the
+// 2021+ code: the last sun shadow cascade reaches as far as the distance at +18h of the
 //   shadow settings (+14h for the 2nd, the 1st halfway there, the 3rd halfway between the 2nd
 //     and the last). FAR jumps from the game's code to a copy of it that sets all four from
 //       factors in __FAR_ShadowSplits, which SK_FAR_SetShadowSplits works out every frame.
@@ -1123,7 +955,7 @@ SK_FAR_AllocNear (BYTE* pNear, size_t size)
   return nullptr;
 }
 
-// Newer builds: the game skips sun shadow casters whose object has +80h set, which its material
+// 2021+ code: the game skips sun shadow casters whose object has +80h set, which its material
 //   decides. FAR jumps from the check to a copy of it that also reads __FAR_ShadowCasters:
 //     0: skip them (the game), 1: skip them unless their model is map geometry (MapInstance,
 //       type 90001h at [[model+20h]+5B8h], rdi = model), 2: skip none.
@@ -1238,7 +1070,7 @@ SK_FAR_InstallShadowCasters (void)
   }
 }
 
-// Newer builds: the game computes an object's size on screen, radius / distance, clamped to
+// 2021+ code: the game computes an object's size on screen, radius / distance, clamped to
 //   [min, 1], and picks the first LOD whose threshold that size reaches. FAR jumps from the
 //     9 bytes divss xmm1,xmm0 | maxss xmm1,xmm8 to a copy that multiplies the size by
 //       __FAR_LODDistanceScale in between, so each LOD switches that much further away.
@@ -1431,7 +1263,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     }
 
 
-    // Newer builds: let the game's own per-frame step follow the framerate below 1.0. It
+    // 2021+ code: let the game's own per-frame step follow the framerate below 1.0. It
     //   moves everything at the right speed, the time scale would slow the player down twice.
     if (game_state.pFrameStepMin != nullptr)
     {
@@ -1462,7 +1294,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     }
 
 
-    // Newer builds: size each sun shadow cascade by the diagonal of the far plane of its slice
+    // 2021+ code: size each sun shadow cascade by the diagonal of the far plane of its slice
     //   of the view, which is longer than the far-to-near diagonal the game measures.
     if (game_state.pShadowFitDiag != nullptr && __FAR_ShadowFit != game_state.shadow_fit_fixed)
     {
@@ -1483,7 +1315,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       }
     }
 
-    // Newer builds: make the last sun shadow cascade reach further than the game's distance.
+    // 2021+ code: make the last sun shadow cascade reach further than the game's distance.
     __FAR_ShadowDistanceScale =
       static_cast <float> (__FAR_ShadowDistance) / 100.0f;
 
@@ -1495,21 +1327,21 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       SK_FAR_InstallShadowDistance ();
     }
 
-    // Newer builds: let objects the game keeps out of the sun shadows cast them anyway.
+    // 2021+ code: let objects the game keeps out of the sun shadows cast them anyway.
     if (game_state.pShadowNoCast != nullptr && game_state.shadow_nocast_stage < 2 &&
         __FAR_ShadowCasters != 0)
     {
       SK_FAR_InstallShadowCasters ();
     }
 
-    // Newer builds: keep the detailed models of objects further away.
+    // 2021+ code: keep the detailed models of objects further away.
     if (game_state.pLODDistance != nullptr && game_state.lod_dist_stage < 2 &&
         __FAR_LODDistance != 100)
     {
       SK_FAR_InstallLODDistance ();
     }
 
-    // Newer builds: divide the shadow blur radius by the size of the enlarged atlas, not by
+    // 2021+ code: divide the shadow blur radius by the size of the enlarged atlas, not by
     //   the 2048 the game keeps for it, so the blur stays as many texels wide as the game's.
     if (game_state.pShadowBlurDiv != nullptr)
     {
@@ -1904,7 +1736,7 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
         game_state.findAddresses2021 ();
 
     // Force VSYNC back on in case of a crash while fast loading; only where Fast Load Mode is
-    //   used (newer builds speed up the loading screen instead, and keep the user's settings)
+    //   used (the 2021+ code speeds up the loading screen instead, and keep the user's settings)
     if (game_state.useFastLoads ())
     {
 #ifdef WORKING_FPS_UNCAP
@@ -3861,7 +3693,7 @@ SK_FAR_DrawLeafShadow ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
-// HDR (newer builds). The game's tone mapper (pixel shader 26363039) writes two images: an SDR one,
+// HDR (2021+ code). The game's tone mapper (pixel shader 26363039) writes two images: an SDR one,
 //   and one for HDR output. Both are colour graded through lookup tables that clamp to 0-1; for
 //     bright pixels the HDR one only adds 20% of the scene's raw brightness on top. Its HDR10
 //       output (compute shader c539f3f2) then puts 1.0 at 200 nits, and squeezes 1-50 into
@@ -4931,8 +4763,14 @@ SK_FAR_InitPlugin (void)
   const bool microsoft_store =
     (SK_Steam_GetAppID_NoAPI () == 0);
 
+  // The two 2017 Steam builds: the time step check is at exe+805DEC in the March 2017
+  //   release, and at exe+81607C in the April 2017 update (DLC) that the addresses were found in
+  const bool march_2017 = pmin_tstep != nullptr &&
+    ( reinterpret_cast <uintptr_t> (pmin_tstep) -
+      reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr)) ) == 0x805DEC;
+
   if (pmin_tstep != nullptr)
-    game_state.initFor2017 ();
+    game_state.initFor2017 (march_2017);
   else
     game_state.initFor2021 ();
 
@@ -4940,7 +4778,9 @@ SK_FAR_InitPlugin (void)
 
   dll_log->Log ( L"[ FARState ]  Release identified in %.1f ms: %s%s",
                    SK_FAR_MillisecondsSince (start),
-                     game_state.is2017 () ? L"original 2017 Steam release" : L"2021+ code",
+                     game_state.is2017 () ? ( march_2017 ? L"2017 code (March 2017 Steam release)"
+                                                         : L"2017 code (April 2017 Steam update with the DLC)" )
+                                          : L"2021+ code",
                      game_state.isMicrosoftStore () ? L" (Microsoft Store)" : L"" );
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
@@ -5587,21 +5427,6 @@ SK_FAR_InitPlugin (void)
 
 
 
-    if (far_lod_patch_s::init ())
-    {
-      far_lod_fix =
-        dynamic_cast <sk::ParameterBool *>
-          (far_factory->create_parameter <bool> (L"Disable LOD"));
-
-      far_lod_fix->register_to_ini ( far_prefs,
-                                       L"FAR.LOD",
-                                         L"ApplyPatch" );
-
-      bool               patch = false;
-      far_lod_fix->load (patch);
-
-      far_lod_patch_s::_ApplyPatch = patch;
-    }
 
 
 
@@ -6111,9 +5936,9 @@ SK_FAR_PlugInCfg (void)
         ImGui::EndTooltip    ();
       }
 
-      // Not on newer builds with Faster Loading Screens (see useFastLoads)
+      // Not on the 2021+ code with Faster Loading Screens (see useFastLoads)
       if (remove_cap && (! game_state.is2017 ()) &&
-          (! (game_state.isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ())))
+          (! (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())))
       {
         ImGui::SameLine ();
 
@@ -6137,7 +5962,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Menus run uncapped once their key repeat follows the time step (nier_input.cpp)
-      if (remove_cap && game_state.isNewBuild () && SK_FAR_Input_MenuRepeatFixed ())
+      if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
       {
         if (ImGui::Checkbox ("Cap Menus to 60 FPS", &__FAR_CapMenus))
         {
@@ -6156,7 +5981,7 @@ SK_FAR_PlugInCfg (void)
 #endif
 
       // Loading screens wait for their animations, not only for the load (nier_input.cpp)
-      if (game_state.isNewBuild () && SK_FAR_Input_FastLoadScreensAvailable ())
+      if (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())
       {
         if (ImGui::Checkbox ("Faster Loading Screens", &__FAR_FastScreens))
         {
@@ -6175,7 +6000,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Animations and movement that step a fixed amount every frame (nier_input.cpp)
-      if (game_state.isNewBuild () && SK_FAR_Input_RateFixesAvailable ())
+      if (game_state.is2021 () && SK_FAR_Input_RateFixesAvailable ())
       {
         if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
         {
@@ -6339,20 +6164,6 @@ SK_FAR_PlugInCfg (void)
                              "Higher values draw more detailed models.");
       }
 
-      if (far_lod_patch_s::IsAOAllowed_Orig != nullptr)
-      {
-        bool patch =
-          far_lod_patch_s::_ApplyPatch;
-
-        if (ImGui::Checkbox ("Enable LOD Patch", &patch))
-        {
-          changed = true;
-
-          far_lod_fix->store (patch);
-
-          far_lod_patch_s::_ApplyPatch = patch;
-        }
-      }
 
       ImGui::TreePop ();
     }
@@ -6709,51 +6520,6 @@ void far_game_state_s::findAddresses2021 (void)
     return match + end_offset + disp;
   };
 
-  // Is this the build the hard-coded addresses are for?
-  //
-  //  NieRAutomata.exe+35CD68 - C7 05 [100D410] 01000000 ; Load Start
-  {
-    const uint8_t* pLoadStart =
-      reinterpret_cast <uint8_t *> (uiBaseAddr + 0x35CD68);
-
-    static constexpr int32_t disp = 0x100D410 - (0x35CD68 + 10);
-
-    uint8_t expected [10] = { 0xC7, 0x05, 0, 0, 0, 0, 0x01, 0, 0, 0 };
-    memcpy (expected + 2, &disp, sizeof (disp));
-
-    bLegacy2021 =
-      ( memcmp (pLoadStart, expected, sizeof (expected)) == 0 );
-  }
-
-  if (bLegacy2021)
-  {
-    // NieRAutomata.exe+278FE9   -    mov [NieRAutomata.exe+0F82E38],ebx      ; Mouse Cursor Vis
-    pCursorVisible = reinterpret_cast <DWORD *> (uiBaseAddr + 0x0F82E38);
-
-    // NieRAutomata.exe+8BEB8D - C7 83 E4010000 01000000 - mov [rbx+000001E4],00000001 { 1 }  ; Enter Menu
-    // NieRAutomata.exe+8CC7BA - 89 73 4C                - mov [rbx+4C],esi                   ; Leave Menu
-    pMenu          = reinterpret_cast <DWORD *> (uiBaseAddr + 0x0F68CD4);
-                                                          //  ^^^ Menu (whether gamepad or mouse)
-
-    // NieRAutomata.exe+35CD68   -    mov [NieRAutomata.exe+100D410],00000001 ; Load Start
-    // NieRAutomata.exe+3F3056   -    mov [NieRAutomata.exe+100D410],ebx      ; Load End
-    pLoading       = reinterpret_cast <DWORD *> (uiBaseAddr + 0x100D410);
-    pLoading2      = reinterpret_cast <DWORD *> (uiBaseAddr + 0x1251180);
-
-    // Shortcut
-    //NieRAutomata.exe+7521E9 - E8 92570A00           - call NieRAutomata.exe+7F7980
-    //NieRAutomata.exe+7521EE - 89 05 6C758D00        - mov [NieRAutomata.exe+1029760],eax { (0) }
-    pShortcuts     = reinterpret_cast <DWORD *> (uiBaseAddr + 0x1029760);
-
-    ppHacking      = reinterpret_cast <void **> (uiBaseAddr + 0x176D480);
-    pTimeScale     = reinterpret_cast <float *> (uiBaseAddr + 0x1029F88);
-
-    far_cam.pCamera = reinterpret_cast <vec3_t *> (uiBaseAddr + 0x1020960);
-    far_cam.pLook   = reinterpret_cast <vec3_t *> (uiBaseAddr + 0x1020970);
-    far_cam.pRoll   = reinterpret_cast <float  *> (uiBaseAddr + 0x10209A8);
-  }
-
-  else
   {
     constexpr int X = -1; // Wildcard
 
@@ -6868,13 +6634,7 @@ void far_game_state_s::findAddresses2021 (void)
     far_cam.pCamera = reinterpret_cast <vec3_t *> (pCam);
     far_cam.pLook   = pCam != nullptr ? reinterpret_cast <vec3_t *> (pCam + 0x10) : nullptr;
     far_cam.pRoll   = pCam != nullptr ? reinterpret_cast <float  *> (pCam + 0x48) : nullptr;
-
-    // Not known for newer builds: hacking minigame and the LOD patch
-    ppHacking = nullptr;
   }
-
-  // Cutscene
-  pHacking = nullptr;
 
   auto rva = [&](const void* ptr) -> uintptr_t
   {
@@ -6886,8 +6646,7 @@ void far_game_state_s::findAddresses2021 (void)
   dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX, LOD Distance: %08zX",
                    rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
                    rva (pShadowNoCast), rva (pLODDistance) );
-  dll_log->Log ( L"[ FARState ]  Executable: %s; Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
-                   bLegacy2021 ? L"2021" : L"newer than 2021",
+  dll_log->Log ( L"[ FARState ]  Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pNotLoading), rva (pShortcuts),
                      rva (pCursorVisible), rva (pWorldActive), rva (far_cam.pCamera) );
 }

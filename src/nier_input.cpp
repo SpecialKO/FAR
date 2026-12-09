@@ -365,7 +365,7 @@ patch_site_s site_podhud  { "Pod selector HUD",          "40 55 53 56 57 41 57 4
 //      found the same way; see RenderTargetSetup_Detour
 patch_site_s site_rtsetup { "Render target setup",       "48 89 5C 24 10 48 89 7C 24 18 55 48 8D 6C 24 A9 48 81 EC A0 00 00 00 33 FF C7 45 3F 01 00 00 00 4C 8B D2 48 8B D9", 0 };
 
-// Loading screens (newer builds): the loading screen plays its animation to the end, however soon
+// Loading screens (2021+ code): the loading screen plays its animation to the end, however soon
 //   the load is done.  Its text types one character every few frames (most of it, at 120 FPS),
 //     and the rest is timed.  While a load runs, the stubs speed up all three:
 //  * Text typing: inc [rsi+4CCh] (frame count) | cmp eax,[rsi+4CCh] | jg | ... | inc [rsi+4D4h] (characters shown)

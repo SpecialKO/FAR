@@ -2597,7 +2597,7 @@ SK_FAR_Debug_TimeScale (float& scale)
 {
   timectl.available = true;
 
-  // The game's own step is frame time x 60 (newer builds), the scale multiplies it
+  // The game's own step is frame time x 60 (2021+ code), the scale multiplies it
   static double last = 0.0;
   const  double now  = Now ();
   const  double dt   = last > 0.0 ? now - last : 1.0 / 60.0;
