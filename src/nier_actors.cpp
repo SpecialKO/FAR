@@ -5666,11 +5666,486 @@ EnemyModelFiles (void)
   return ids;
 }
 
+
+// The Debug Menu's own texts (enemy and variant names): not in the "core" text banks but in the
+//   UI part "dbg": ui\ui_dbg<suffix>.dat in data\*.cpk (CRILAYLA-compressed), file messdbg.mcd.
+//     MCD: header { messages, count, symbols, count, glyphs, count, fonts, count, events, count };
+//       event 0x28 { label hash, message index, char name [32] }; message 0x10 { paragraphs, count,
+//         .. }; paragraph 0x14 { lines, count, .. }; line 0x18 { letters (file offset), 0, u16 count,
+//           .. }; letters u16 pairs { symbol index, kerning }, 0x8001 = space (+ width), 0x8000 = end;
+//             symbol 8 bytes { font, UTF-16 character, glyph }.
+//   The suffix is the game's language: exe+86F440 (language id exe+F7314C): "" (Japanese), _us,
+//     _gb, _de, _fr, _es, ... There is no _gb file: English uses _us.
+constexpr const char* game_language_pattern =  // mov ecx,[language] | call suffix | lea r9,[rdi-50h] | mov [rsp+20h],rax
+  "8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 4F B0 48 89 44 24 20";
+
+using LanguageSuffix_pfn = const char* (__fastcall *)(int language);
+
+const char*
+CallLanguageSuffix (LanguageSuffix_pfn suffix, const int* language)
+{
+  __try
+  {
+    return suffix (*language);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return nullptr;
+  }
+}
+
+std::string
+GameLanguageSuffix (void)
+{
+  uint8_t* at = SK_FAR_Input_FindPattern ("Game language suffix", game_language_pattern);
+
+  if (at == nullptr)
+    return "_us";
+
+  int32_t d1 = 0, d2 = 0;
+  memcpy (&d1, at + 2, 4);
+  memcpy (&d2, at + 7, 4);
+
+  const int* language = reinterpret_cast <const int *>       (at + 6  + d1);
+  auto       suffix   = reinterpret_cast <LanguageSuffix_pfn> (at + 11 + d2);
+
+  const char* s = CallLanguageSuffix (suffix, language);
+
+  if (s == nullptr)
+    return "_us";
+
+  std::string out (s, strnlen (s, 4));
+
+  return out == "_gb" ? "_us" : out;
+}
+
+// CRI @UTF table (big-endian): the rows' numbers and strings by column name
+struct cri_value_s
+{
+  uint64_t    n = 0;
+  std::string s;
+};
+
+using cri_row_t = std::unordered_map <std::string, cri_value_s>;
+
+bool
+ReadCriUtf (const uint8_t* b, size_t len, std::vector <cri_row_t>& rows)
+{
+  auto be16 = [](const uint8_t* p) { return static_cast <uint32_t> (p [0] << 8 | p [1]); };
+  auto be32 = [](const uint8_t* p) { return static_cast <uint32_t> (p [0]) << 24 | static_cast <uint32_t> (p [1]) << 16 |
+                                            static_cast <uint32_t> (p [2]) << 8  | p [3]; };
+
+  if (len < 0x20 || memcmp (b, "@UTF", 4) != 0)
+    return false;
+
+  const uint32_t size = be32 (b + 4);
+
+  if (size + 8 > len)
+    return false;
+
+  const uint8_t* t = b + 8;
+
+  const uint32_t rows_at = be32 (t + 0), str_at = be32 (t + 4);
+  const uint32_t cols    = be16 (t + 0x10), row_len = be16 (t + 0x12), count = be32 (t + 0x14);
+
+  if (str_at >= size || rows_at >= size)
+    return false;
+
+  auto str = [&](uint32_t off) -> std::string
+  {
+    if (str_at + off >= size)
+      return { };
+
+    const char* s = reinterpret_cast <const char *> (t + str_at + off);
+    return std::string (s, strnlen (s, size - str_at - off));
+  };
+
+  // A value: number or string, and the bytes it takes
+  auto value = [&](const uint8_t* p, int type, cri_value_s& v) -> int
+  {
+    switch (type)
+    {
+      case 0: case 1: v.n = p [0];                                       return 1;
+      case 2: case 3: v.n = be16 (p);                                    return 2;
+      case 4: case 5: case 8: v.n = be32 (p);                            return 4;
+      case 6: case 7: v.n = static_cast <uint64_t> (be32 (p)) << 32 | be32 (p + 4); return 8;
+      case 0xA:       v.s = str (be32 (p));                              return 4;
+      case 0xB:                                                          return 8;
+      default:                                                           return -1;
+    }
+  };
+
+  struct column_s { std::string name; int type; int storage; cri_value_s constant; };
+  std::vector <column_s> columns;
+
+  const uint8_t* p = t + 0x18;
+
+  for (uint32_t i = 0; i < cols; ++i)
+  {
+    if (p + 5 > t + size)
+      return false;
+
+    column_s c;
+    c.type    = p [0] & 0x0F;
+    c.storage = p [0] & 0xF0;
+    c.name    = str (be32 (p + 1));
+    p += 5;
+
+    if (c.storage == 0x30)
+    {
+      const int n = value (p, c.type, c.constant);
+      if (n < 0) return false;
+      p += n;
+    }
+
+    columns.push_back (std::move (c));
+  }
+
+  for (uint32_t r = 0; r < count; ++r)
+  {
+    const uint8_t* q = t + rows_at + static_cast <size_t> (r) * row_len;
+
+    if (q + row_len > t + size)
+      return false;
+
+    cri_row_t row;
+
+    for (const auto& c : columns)
+    {
+      cri_value_s v;
+
+      if (c.storage == 0x50)
+      {
+        const int n = value (q, c.type, v);
+        if (n < 0) return false;
+        q += n;
+      }
+      else if (c.storage == 0x30)
+        v = c.constant;
+
+      row [c.name] = std::move (v);
+    }
+
+    rows.push_back (std::move (row));
+  }
+
+  return true;
+}
+
+// CRILAYLA: compressed backwards from the end, the first 0x100 bytes stored as is after the data
+bool
+DecompressCrilayla (const std::vector <uint8_t>& src, std::vector <uint8_t>& out)
+{
+  if (src.size () < 0x110 || memcmp (src.data (), "CRILAYLA", 8) != 0)
+    return false;
+
+  uint32_t size = 0, head = 0;
+  memcpy (&size, &src [8],  4);
+  memcpy (&head, &src [12], 4);
+
+  if (size > 64 * 1024 * 1024 || 0x10ull + head + 0x100 > src.size ())
+    return false;
+
+  out.assign (0x100 + static_cast <size_t> (size), 0);
+  memcpy (out.data (), &src [0x10 + head], 0x100);
+
+  intptr_t in   = static_cast <intptr_t> (src.size ()) - 0x100 - 1;
+  uint32_t pool = 0;
+  int      left = 0;
+  bool     bad  = false;
+
+  auto bits = [&](int n) -> uint32_t
+  {
+    uint32_t v = 0;
+
+    while (n > 0)
+    {
+      if (left == 0)
+      {
+        if (in < 0) { bad = true; return 0; }
+        pool = src [static_cast <size_t> (in--)];
+        left = 8;
+      }
+
+      const int take = std::min (left, n);
+      v     = v << take | ((pool >> (left - take)) & ((1u << take) - 1));
+      left -= take;
+      n    -= take;
+    }
+
+    return v;
+  };
+
+  intptr_t       o   = 0x100 + static_cast <intptr_t> (size) - 1;
+  const intptr_t end = 0x100;
+  constexpr int  lens [] = { 2, 3, 5, 8 };
+
+  while (o >= end && ! bad)
+  {
+    if (bits (1))
+    {
+      intptr_t back = o + 3 + bits (13);
+      uint32_t n    = 3;
+      bool     more = true;
+
+      for (int l : lens)
+      {
+        const uint32_t v = bits (l);
+        n += v;
+        if (v != (1u << l) - 1) { more = false; break; }
+      }
+
+      while (more && ! bad)
+      {
+        const uint32_t v = bits (8);
+        n += v;
+        more = v == 255;
+      }
+
+      for (uint32_t i = 0; i < n && o >= end; ++i)
+      {
+        if (back >= static_cast <intptr_t> (out.size ())) { bad = true; break; }
+        out [static_cast <size_t> (o--)] = out [static_cast <size_t> (back--)];
+      }
+    }
+    else
+      out [static_cast <size_t> (o--)] = static_cast <uint8_t> (bits (8));
+  }
+
+  return ! bad;
+}
+
+// A file from data\*.cpk (the last archive that has it: patches come later), decompressed
+bool
+ReadCpkFile (const char* dir, const char* name, std::vector <uint8_t>& out)
+{
+  wchar_t exe [MAX_PATH] = { };
+  GetModuleFileNameW (nullptr, exe, MAX_PATH);
+
+  std::vector <std::filesystem::path> cpks;
+  std::error_code                     ec;
+
+  for (const auto& file : std::filesystem::directory_iterator (std::filesystem::path (exe).parent_path () / L"data", ec))
+    if (file.path ().extension () == L".cpk")
+      cpks.push_back (file.path ());
+
+  std::sort (cpks.begin (), cpks.end ());
+
+  bool found = false;
+
+  for (const auto& path : cpks)
+  {
+    FILE* f = _wfopen (path.c_str (), L"rb");
+
+    if (f == nullptr)
+      continue;
+
+    std::vector <uint8_t>   head (0x800);
+    std::vector <cri_row_t> rows;
+
+    if (fread (head.data (), 1, head.size (), f) == head.size () &&
+        memcmp (head.data (), "CPK ", 4) == 0 && ReadCriUtf (head.data () + 0x10, head.size () - 0x10, rows) && ! rows.empty ())
+    {
+      const uint64_t toc_at   = rows [0]["TocOffset"].n;
+      const uint64_t toc_size = rows [0]["TocSize"].n;
+
+      std::vector <uint8_t> toc (static_cast <size_t> (std::min <uint64_t> (toc_size, 16 * 1024 * 1024)));
+      std::vector <cri_row_t> files;
+
+      if (toc_at != 0 && ! toc.empty () && _fseeki64 (f, static_cast <int64_t> (toc_at), SEEK_SET) == 0 &&
+          fread (toc.data (), 1, toc.size (), f) == toc.size () && memcmp (toc.data (), "TOC ", 4) == 0 &&
+          ReadCriUtf (toc.data () + 0x10, toc.size () - 0x10, files))
+      {
+        for (auto& file : files)
+        {
+          if (file ["FileName"].s != name || file ["DirName"].s != dir)
+            continue;
+
+          const uint64_t at   = toc_at + file ["FileOffset"].n;
+          const uint64_t size = file ["FileSize"].n;
+
+          std::vector <uint8_t> data (static_cast <size_t> (std::min <uint64_t> (size, 64 * 1024 * 1024)));
+
+          if (! data.empty () && _fseeki64 (f, static_cast <int64_t> (at), SEEK_SET) == 0 &&
+              fread (data.data (), 1, data.size (), f) == data.size ())
+          {
+            if (memcmp (data.data (), "CRILAYLA", 8) == 0)
+            {
+              std::vector <uint8_t> plain;
+
+              if (DecompressCrilayla (data, plain))
+              {
+                out   = std::move (plain);
+                found = true;
+              }
+            }
+            else
+            {
+              out   = std::move (data);
+              found = true;
+            }
+          }
+        }
+      }
+    }
+
+    fclose (f);
+  }
+
+  return found;
+}
+
+// A file inside a DAT archive: { "DAT", count, offsets, extensions, names, sizes }, names { length, ... }
+bool
+DatFile (const std::vector <uint8_t>& dat, const char* name, std::vector <uint8_t>& out)
+{
+  if (dat.size () < 0x18 || memcmp (dat.data (), "DAT", 4) != 0)
+    return false;
+
+  uint32_t h [5] = { };
+  memcpy (h, &dat [4], sizeof (h));
+
+  const uint32_t count = h [0], offsets = h [1], name_at = h [3], sizes = h [4];
+  uint32_t       name_len = 0;
+
+  if (name_at + 4 > dat.size ())
+    return false;
+
+  memcpy (&name_len, &dat [name_at], 4);
+
+  for (uint32_t i = 0; i < count && name_len > 0 && name_len < 256; ++i)
+  {
+    const size_t n_at = name_at + 4 + static_cast <size_t> (i) * name_len;
+
+    if (n_at + name_len > dat.size () || offsets + i * 4 + 4 > dat.size () || sizes + i * 4 + 4 > dat.size ())
+      return false;
+
+    if (strncmp (reinterpret_cast <const char *> (&dat [n_at]), name, name_len) != 0)
+      continue;
+
+    uint32_t at = 0, size = 0;
+    memcpy (&at,   &dat [offsets + i * 4], 4);
+    memcpy (&size, &dat [sizes   + i * 4], 4);
+
+    if (static_cast <size_t> (at) + size > dat.size ())
+      return false;
+
+    out.assign (dat.begin () + at, dat.begin () + at + size);
+    return true;
+  }
+
+  return false;
+}
+
+// MCD: every event's text (label -> UTF-8)
+void
+ReadMcd (const std::vector <uint8_t>& d, std::unordered_map <std::string, std::string>& texts)
+{
+  auto u32 = [&](size_t at) -> uint32_t { uint32_t v = 0; if (at + 4 <= d.size ()) memcpy (&v, &d [at], 4); return v; };
+  auto u16 = [&](size_t at) -> uint16_t { uint16_t v = 0; if (at + 2 <= d.size ()) memcpy (&v, &d [at], 2); return v; };
+
+  if (d.size () < 0x28)
+    return;
+
+  const uint32_t msgs = u32 (0x00), msg_count = u32 (0x04), syms = u32 (0x08), sym_count = u32 (0x0C);
+  const uint32_t evts = u32 (0x20), evt_count = u32 (0x24);
+
+  auto text = [&](uint32_t index) -> std::string
+  {
+    std::string out;
+
+    if (index >= msg_count)
+      return out;
+
+    const uint32_t paras = u32 (msgs + index * 16), para_count = u32 (msgs + index * 16 + 4);
+
+    for (uint32_t p = 0; p < para_count && p < 64; ++p)
+    {
+      const uint32_t lines = u32 (paras + p * 0x14), line_count = u32 (paras + p * 0x14 + 4);
+
+      for (uint32_t l = 0; l < line_count && l < 64; ++l)
+      {
+        const uint32_t letters = u32 (lines + l * 0x18), n = u32 (lines + l * 0x18 + 8);
+
+        if (! out.empty ())
+          out += ' ';
+
+        for (uint32_t k = 0; k < n && k < 4096; )
+        {
+          const uint16_t c = u16 (letters + k * 2);
+
+          if (c == 0x8000) break;
+          if (c == 0x8001) { out += ' '; k += 2; continue; }
+          if (c >  0x8000) { k += 1; continue; }
+
+          const uint16_t ch = c < sym_count ? u16 (syms + c * 8 + 2) : '?';
+
+          // UTF-16 code unit (BMP) to UTF-8
+          if      (ch < 0x80)  out += static_cast <char> (ch);
+          else if (ch < 0x800) { out += static_cast <char> (0xC0 | ch >> 6);  out += static_cast <char> (0x80 | (ch & 0x3F)); }
+          else                 { out += static_cast <char> (0xE0 | ch >> 12); out += static_cast <char> (0x80 | (ch >> 6 & 0x3F));
+                                 out += static_cast <char> (0x80 | (ch & 0x3F)); }
+          k += 2;
+        }
+      }
+    }
+
+    return out;
+  };
+
+  for (uint32_t i = 0; i < evt_count; ++i)
+  {
+    const size_t at = evts + static_cast <size_t> (i) * 0x28;
+
+    if (at + 0x28 > d.size ())
+      break;
+
+    const std::string label (reinterpret_cast <const char *> (&d [at + 8]), strnlen (reinterpret_cast <const char *> (&d [at + 8]), 32));
+
+    texts [label] = text (u32 (at + 4));
+  }
+}
+
+// The Debug Menu's texts in the game's language (English if that file is missing)
+std::unordered_map <std::string, std::string>
+LoadDebugMenuTexts (std::string& source)
+{
+  std::unordered_map <std::string, std::string> texts;
+
+  const std::string suffix = GameLanguageSuffix ();
+
+  for (const std::string& file : { "ui_dbg" + suffix + ".dat", std::string ("ui_dbg_us.dat") })
+  {
+    std::vector <uint8_t> dat, mcd;
+
+    if (ReadCpkFile ("ui", file.c_str (), dat) && DatFile (dat, "messdbg.mcd", mcd))
+    {
+      ReadMcd (mcd, texts);
+      source = file;
+      break;
+    }
+  }
+
+  return texts;
+}
+
 // Game thread: the tool's list, its texts, then the other model files
 void
 BuildEnemyList (void)
 {
   auto& s = enemy_spawn;
+
+  std::string text_file;
+  const auto  texts = LoadDebugMenuTexts (text_file);
+
+  // The Debug Menu's text, else the game's text banks
+  auto name_of = [&](const std::string& label) -> std::string
+  {
+    if (auto it = texts.find (label); it != texts.end ())
+      return it->second;
+
+    return GameText (label.c_str ());
+  };
 
   std::vector <enemy_entry_s> list;
   std::vector <uint8_t>       file;
@@ -5719,14 +6194,14 @@ BuildEnemyList (void)
       e.mes   = mes  != nullptr ? static_cast <int> (strtol (mes,  nullptr, 16)) : e.id;
       e.base  = type != nullptr ? static_cast <int> (strtol (type, nullptr, 16)) : 0;
       e.flags = flag != nullptr ? static_cast <uint32_t> (atoi (flag)) : 1;
-      e.name  = GameText (std::format ("DBG_EM_{:04x}", e.mes).c_str ());
+      e.name  = name_of (std::format ("DBG_EM_{:04x}", e.mes));
 
       for (int n = 0; n < 32; ++n)
       {
         if ((e.flags & (1u << n)) == 0 || (e.id == 0x42 && n == 1))
           continue;
 
-        e.variants.push_back ({ n, GameText (std::format ("DBG_SET_{:05x}", e.base + n).c_str ()) });
+        e.variants.push_back ({ n, name_of (std::format ("DBG_SET_{:05x}", e.base + n)) });
       }
 
       if (e.variants.empty ())
@@ -5748,6 +6223,7 @@ BuildEnemyList (void)
     e.id     = id;
     e.mes    = id;
     e.listed = false;
+    e.name   = name_of (std::format ("DBG_EM_{:04x}", id)); // a few have one (em0065, em1000, em2000, ...)
     e.variants.push_back ({ 0, "" });
 
     list.push_back (std::move (e));
@@ -5755,7 +6231,8 @@ BuildEnemyList (void)
 
   std::stable_sort (list.begin (), list.end (), [](const auto& a, const auto& b) { return a.id < b.id; });
 
-  SK_LOGi0 (L"Enemy list: %zu from %hs, %zu more model files", listed, s.list_file, list.size () - listed);
+  SK_LOGi0 ( L"Enemy list: %zu from %hs, %zu more model files; %zu Debug Menu texts from %hs", listed, s.list_file,
+               list.size () - listed, texts.size (), text_file.empty () ? "nowhere (not found)" : text_file.c_str () );
 
   std::scoped_lock lock (s.lock);
 
