@@ -54,6 +54,9 @@
 #include <SpecialK/plugin/nier.h>
 #include <SpecialK/render/backend.h>
 #include <SpecialK/render/screenshot.h>
+#include <SpecialK/input/xinput.h>
+#include <SpecialK/input/input.h>
+#include <SpecialK/input/dinput8_backend.h>
 
 #include <imgui/imgui.h>
 
@@ -93,7 +96,16 @@ struct watch_field_s
 {
   uint32_t     offset = 0;
   field_type_e type   = field_type_e::i32;
+  uint32_t     via    = UINT32_MAX; // "860>1A0": read through the pointer at +860
 };
+
+// "+670" or "+860>1A0"
+std::string
+FieldName (const watch_field_s& field)
+{
+  return field.via == UINT32_MAX ? std::format ("+{:X}",        field.offset)
+                                 : std::format ("+{:X}>{:X}", field.via, field.offset);
+}
 
 struct actor_s
 {
@@ -499,7 +511,8 @@ FieldTypeName (field_type_e type)
   return "?";
 }
 
-// "670:i32 674 94:f32" (offsets in hex, type defaults to i32)
+// "670:i32 674 94:f32" (offsets in hex, type defaults to i32); "860>1A0:f32" reads through the
+//   pointer at +860; ranges "50-200:f32" and "860>0-400:f32" expand to every field in them
 std::vector <watch_field_s>
 ParseFields (const char* text)
 {
@@ -530,6 +543,30 @@ ParseFields (const char* text)
 
     p = end;
 
+    // Through a pointer: via>offset
+    if (*p == '>')
+    {
+      const unsigned long inner = strtoul (p + 1, &end, 16);
+
+      if (end == p + 1)
+        continue;
+
+      field.via    = field.offset;
+      field.offset = static_cast <uint32_t> (inner);
+      p            = end;
+    }
+
+    const unsigned long first = field.offset;
+
+    // A range, start-end (end excluded): every field of the type in it, for finding a field
+    unsigned long last = first;
+
+    if (*p == '-')
+    {
+      last = strtoul (p + 1, &end, 16);
+      p    = end;
+    }
+
     if (*p == ':')
     {
       ++p;
@@ -543,7 +580,19 @@ ParseFields (const char* text)
       while (*p != '\0' && *p != ' ' && *p != ',' && *p != ';') ++p;
     }
 
-    if (field.offset < 0x100000)
+    if (last > first)
+    {
+      const uint32_t step = field.type == field_type_e::u8  ? 1 :
+                            field.type == field_type_e::ptr ? 8 : 4;
+
+      for (unsigned long at = first; at < last && at < 0x100000 && out.size () < 0x8000; at += step)
+      {
+        field.offset = static_cast <uint32_t> (at);
+        out.push_back (field);
+      }
+    }
+
+    else if (field.offset < 0x100000)
       out.push_back (field);
   }
 
@@ -693,7 +742,7 @@ StartRecording (void)
     fputs ("frame,time,handle,name,class,vtable,x,y,z,yaw,speed", tracker.csv);
 
     for (const auto& field : tracker.watch_fields)
-      fprintf (tracker.csv, ",+%X:%s", field.offset, FieldTypeName (field.type));
+      fprintf (tracker.csv, ",%s:%s", FieldName (field).c_str (), FieldTypeName (field.type));
 
     fputs ("\n", tracker.csv);
 
@@ -854,7 +903,12 @@ UpdateWatch (actor_s& actor)
   {
     uint64_t bits = 0;
 
-    if (! SafeRead (actor.obj + fields [i].offset, &bits, FieldSize (fields [i].type)))
+    uintptr_t base = actor.obj;
+
+    if (fields [i].via != UINT32_MAX && ((! SafeRead (actor.obj + fields [i].via, &base, sizeof (base))) || base < 0x10000))
+      continue;
+
+    if (! SafeRead (base + fields [i].offset, &bits, FieldSize (fields [i].type)))
       continue;
 
     const bool integer =
@@ -864,14 +918,14 @@ UpdateWatch (actor_s& actor)
 
     if (integer && actor.watch_ok && bits != actor.watch [i])
     {
-      changes += "  +" + std::format ("{:X}", fields [i].offset) + " " +
+      changes += "  " + FieldName (fields [i]) + " " +
         FormatField (fields [i].type, actor.watch [i]) + " -> " + FormatField (fields [i].type, bits);
 
       // How long it stayed in the old value (the first one's start is unknown)
       if (class_stat_s* stats = CaptureStats (actor); stats != nullptr && actor.watch_since [i] > tracker.captures [tracker.capturing].start)
       {
         auto& state =
-          stats->states [std::format ("+{:X} = {}", fields [i].offset, FormatField (fields [i].type, actor.watch [i]))];
+          stats->states [std::format ("{} = {}", FieldName (fields [i]), FormatField (fields [i].type, actor.watch [i]))];
 
         state.count++;
         state.time += tracker.time - actor.watch_since [i];
@@ -911,10 +965,14 @@ void ReportShortLived (void);
 void StartCapture     (int i);
 void StopCapture      (void);
 
+void AutoplayTrigger (int kind, const char* name);
+
 // An armed capture starts when this happens (kind trigger_kind_e, name of what did)
 void
 FireTrigger (int kind, const char* name)
 {
+  AutoplayTrigger (kind, name);
+
   auto matches = [&](const std::string& text)
   {
     return text.empty () || SK_FAR_StrStrI (name, text.c_str ()) != nullptr;
@@ -1613,7 +1671,7 @@ DumpSnapshot (void)
     if (actor->matches)
     {
       for (size_t i = 0; i < tracker.watch_fields.size () && i < actor->watch.size (); ++i)
-        line += " +" + std::format ("{:X}", tracker.watch_fields [i].offset) + "=" +
+        line += " " + FieldName (tracker.watch_fields [i]) + "=" +
                 FormatField (tracker.watch_fields [i].type, actor->watch [i]);
     }
 
@@ -2660,6 +2718,7 @@ struct ui_s
   bool follow       = true;
 
   bool     timeline        = false;  // FAR Timeline
+  bool     save_data       = false;  // FAR Save Data
   bool     timeline_follow = true;   // stay on the newest frame
   int      timeline_index  = 0;
   uint32_t timeline_sel    = 0;      // highlighted actor
@@ -2986,7 +3045,7 @@ DrawActorTable (void)
   ImGui::TableSetupColumn ("Spawned From");
 
   for (int i = 11; i < columns; ++i)
-    ImGui::TableSetupColumn (std::format ("+{:X}", tracker.watch_fields [i - 11].offset).c_str ());
+    ImGui::TableSetupColumn (FieldName (tracker.watch_fields [i - 11]).c_str ());
 
   ImGui::TableHeadersRow ();
 
@@ -3294,7 +3353,7 @@ DrawTimeline (void)
       ImGui::TableSetupColumn ("Yaw");
 
       for (const auto& field : tracker.watch_fields)
-        ImGui::TableSetupColumn (std::format ("+{:X}", field.offset).c_str ());
+        ImGui::TableSetupColumn (FieldName (field).c_str ());
 
       ImGui::TableHeadersRow ();
 
@@ -4144,11 +4203,214 @@ struct debug_room_s
   void*              mgr      = nullptr;
   const char*        label    = nullptr;
   std::atomic <bool> pending  = false;
+
+  // debugroom <1-3>: a save slot copied into the live save image first (the frame thread)
+  std::mutex             lock;
+  std::vector <uint8_t>  slot_data;
+  int                    slot     = -1;
 } debug_room;
+
+// Every sub-phase (start point) of the phases that have data in the retail game, from the
+//   game's own lists: core/coreph.dat :: PhaseInfo.bxm names them all (85 phases, most of them
+//     the developers' test phases without data), and each phase's ph*/p*.dat :: p*_sub.bxm
+//       has the ones it can start at. The debug build's Phase Jump menu (dbPhaseJump) read the
+//         same lists. A request keeps the save's route and character tokens, like the Debug Room.
+struct phase_entry_s
+{
+  uint16_t    phase;
+  const char* label;   // Sub-phase name, passed to the game as is (case matters)
+  const char* room;
+  bool        restart; // Restart point (the game can continue from it)
+  bool        unused;  // The developers' comment says it is unused
+};
+
+constexpr phase_entry_s phase_entries [] =
+{
+#include "nier_phases.inl"
+};
+
+std::atomic <int> phase_pending = -1; // Index into phase_entries, for the next frame
+
+// SlotData_#.dat is the live save image byte for byte (header included): the image starts 0x30570
+//   before inventory slot 0 (exe+145C2C4 in the Steam 2026 exe; slot 0 at exe+148C834), 0x399CC
+//     bytes. Checked against the save files: the phase at file +0x395F0 is the one the load path
+//       reads at exe+14958B4, and the item list starts at file +0x30570.
+//   The playable character and route are not taken from the image but from the hap tokens
+//     (exe+FC2680) the game loads from the save's text block ("PL/A2", "Route/C"): FAR sets the
+//       two the same way the Chapter Select confirm (exe+95D210) does.
+constexpr size_t save_file_size  = 0x399CC;
+constexpr size_t save_items_base = 0x30570;
+
+uint8_t* LiveSaveImage (void);
+
+// The game's save folder (with the trailing separator) from its own path function, which the
+//   save file code calls before formatting "%sSlotData_%d.dat" (Steam builds; exe+7A5B40 in
+//     Steam 2026). Documents\My Games\NieR_Automata\ when the function is not found.
+using SavePath_pfn = BOOL (__fastcall *)(char* buf, int size);
+
+bool
+CallSavePath (SavePath_pfn path, char* buf)
+{
+  __try
+  {
+    return path (buf, 0x104) && buf [0] != '\0';
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+std::wstring
+SaveFolder (void)
+{
+  static SavePath_pfn path     = nullptr;
+  static bool         searched = false;
+
+  if (! searched)
+  {
+    searched = true;
+
+    if (uint8_t* site = SK_FAR_Input_FindPattern ("Save folder",
+          "BA 04 01 00 00 48 8D 4C 24 30 E8 ?? ?? ?? ?? 85 C0 74 ?? 8B 47 38"); site != nullptr)
+      path = reinterpret_cast <SavePath_pfn> (site + 15 + *reinterpret_cast <int32_t *> (site + 11));
+  }
+
+  char buf [MAX_PATH + 4] = { };
+
+  if (path != nullptr && CallSavePath (path, buf))
+  {
+    std::wstring folder = SK_UTF8ToWideChar (buf);
+    folder.resize (wcslen (folder.c_str ()));   // the conversion can leave NUL padding
+    return folder;
+  }
+
+  return SK_GetDocumentsDir () + LR"(\My Games\NieR_Automata\)";
+}
+
+// One token-setting block of the Chapter Select confirm (3 alike, PL/9S, PL/2B, PL/A2):
+//   mov edx,len | lea rcx,[str] | call hash | mov r9d,len | lea r8,[str] | mov edx,eax |
+//   lea rcx,[pool] | call intern | mov [rbp+20h],rax | lea rdx,[rbp+20h] | lea rcx,[store] |
+//   call set | nop | lea rcx,[rbp+20h] | call release
+struct hap_tokens_s
+{
+  using Hash_pfn    = uint32_t (__fastcall *)(const char* s, int len);
+  using Intern_pfn  = void*    (__fastcall *)(void* pool, uint32_t hash, const char* s, int len);
+  using Set_pfn     = void     (__fastcall *)(void* store, void** token);
+  using Release_pfn = void     (__fastcall *)(void** token);
+
+  bool        searched = false;
+  Hash_pfn    hash     = nullptr;
+  Intern_pfn  intern   = nullptr;
+  Set_pfn     set      = nullptr;
+  Release_pfn release  = nullptr;
+  void*       pool     = nullptr;
+  void*       store    = nullptr;
+} hap_tokens;
+
+bool
+FindHapTokens (void)
+{
+  if (! hap_tokens.searched)
+  {
+    hap_tokens.searched = true;
+
+    // The PL/A2 block (followed by cmp ebx,2 | cmove ebx,edi), unique in every 2021+ exe
+    uint8_t* at = SK_FAR_Input_FindPattern ("Hap token set",
+      "BA 05 00 00 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 41 B9 05 00 00 00 4C 8D 05 ?? ?? ?? ?? "
+      "8B D0 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 89 45 20 48 8D 55 20 48 8D 0D ?? ?? ?? ?? "
+      "E8 ?? ?? ?? ?? 90 48 8D 4D 20 E8 ?? ?? ?? ?? 90 83 FB 02 0F 44 DF");
+
+    if (at != nullptr)
+    {
+      auto     rel = [at](int disp, int next) { return at + next + *reinterpret_cast <int32_t *> (at + disp); };
+
+      hap_tokens.hash    = reinterpret_cast <hap_tokens_s::Hash_pfn>    (rel (13, 17));
+      hap_tokens.pool    =                                                rel (35, 39);
+      hap_tokens.intern  = reinterpret_cast <hap_tokens_s::Intern_pfn>  (rel (40, 44));
+      hap_tokens.store   =                                                rel (55, 59);
+      hap_tokens.set     = reinterpret_cast <hap_tokens_s::Set_pfn>     (rel (60, 64));
+      hap_tokens.release = reinterpret_cast <hap_tokens_s::Release_pfn> (rel (70, 74));
+    }
+  }
+
+  return hap_tokens.set != nullptr;
+}
+
+bool
+SetHapToken (const char* name)
+{
+  if (! FindHapTokens ())
+    return false;
+
+  const int len = static_cast <int> (strlen (name));
+
+  __try
+  {
+    void* token = hap_tokens.intern (hap_tokens.pool, hap_tokens.hash (name, len), name, len);
+    hap_tokens.set     (hap_tokens.store, &token);
+    hap_tokens.release (&token);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+
+  return true;
+}
+
+// "\n PL/A2\n" in the save's text block -> "PL/A2"
+std::string
+SaveToken (const std::vector <uint8_t>& data, const char* prefix)
+{
+  const std::string key = std::string ("\n ") + prefix;
+  const auto        end = data.begin () + std::min (data.size (), static_cast <size_t> (0x10000));
+  const auto        at  = std::search (data.begin (), end, key.begin (), key.end ());
+
+  if (at == end)
+    return { };
+
+  std::string token;
+
+  for (auto c = at + 2; c != end && *c != '\n' && token.size () < 32; ++c)
+    token += static_cast <char> (*c);
+
+  return token;
+}
+
+void
+LoadSlotIntoImage (void)
+{
+  std::scoped_lock lock (debug_room.lock);
+
+  if (debug_room.slot_data.empty ())
+    return;
+
+  if (uint8_t* image = LiveSaveImage (); image != nullptr)
+  {
+    memcpy (image, debug_room.slot_data.data (), debug_room.slot_data.size ());
+
+    const std::string pl    = SaveToken (debug_room.slot_data, "PL/");
+    const std::string route = SaveToken (debug_room.slot_data, "Route/");
+
+    const bool pl_ok    = ! pl.empty    () && SetHapToken (pl.c_str    ());
+    const bool route_ok = ! route.empty () && SetHapToken (route.c_str ());
+
+    SK_LOGi0 (L"Save slot %d copied into the live save image @ %p; tokens %hs (%hs), %hs (%hs)",
+              debug_room.slot + 1, image, pl.c_str (), pl_ok ? "set" : "not set",
+                                          route.c_str (), route_ok ? "set" : "not set");
+  }
+
+  debug_room.slot_data.clear ();
+}
 
 void
 StartDebugRoom (void)
 {
+  LoadSlotIntoImage ();
+
   uint64_t params [3] = { 1, 0x78, 0 };
 
   __try
@@ -4165,8 +4427,30 @@ StartDebugRoom (void)
   SK_LOGi0 (L"Debug Room requested (phase FA0 START)");
 }
 
-std::string
-DebugRoomCommand (void)
+void
+StartPhase (int index)
+{
+  const phase_entry_s& entry = phase_entries [index];
+
+  uint64_t params [3] = { 1, 0x78, 0 };
+
+  __try
+  {
+    debug_room.request (debug_room.mgr, entry.phase, entry.label, params);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    SK_LOGi0 (L"Phase request failed (exception): p%03x %hs", entry.phase, entry.label);
+    return;
+  }
+
+  SK_LOGi0 (L"Phase requested: p%03x %hs (room %hs)", entry.phase, entry.label, entry.room);
+}
+
+// The phase request is taken from the Start Menu's Debug Room code
+bool
+FindPhaseRequest (void)
 {
   if (! debug_room.searched)
   {
@@ -4184,12 +4468,367 @@ DebugRoomCommand (void)
     }
   }
 
-  if (debug_room.request == nullptr || ! chapters.hooked)
+  return debug_room.request != nullptr && chapters.hooked;
+}
+
+std::string
+RequestPhase (int index)
+{
+  if (! FindPhaseRequest ())
+    return "The phase request was not found in this build";
+
+  if (index < 0 || index >= static_cast <int> (std::size (phase_entries)))
+    return std::format ("No phase entry {} (0-{})", index, std::size (phase_entries) - 1);
+
+  phase_pending = index;
+
+  return std::format ( "Phase p{:03x} {} (room {}) requested for the next frame",
+                         phase_entries [index].phase, phase_entries [index].label, phase_entries [index].room );
+}
+
+std::string
+DebugRoomCommand (const std::string& arg)
+{
+  if (! FindPhaseRequest ())
     return "The Debug Room start was not found in this build";
+
+  std::string from;
+
+  if (! arg.empty ())
+  {
+    const int slot = atoi (arg.c_str ());
+
+    if (slot < 1 || slot > 3)
+      return "debugroom [1-3]  (a save slot, as numbered in the game's Load menu)";
+
+    if (LiveSaveImage () == nullptr)
+      return "The live save image was not found in this build";
+
+    const std::wstring file = SaveFolder () + std::format (L"SlotData_{}.dat", slot - 1);
+
+    FILE* f = _wfopen (file.c_str (), L"rb");
+
+    if (f == nullptr)
+      return "Cannot open " + SK_WideCharToUTF8 (file);
+
+    std::vector <uint8_t> data (save_file_size + 1);
+    const size_t read = fread (data.data (), 1, data.size (), f);
+    fclose (f);
+
+    if (read != save_file_size)
+      return std::format ("{}: {} bytes, expected {}", SK_WideCharToUTF8 (file), read, save_file_size);
+
+    data.resize (save_file_size);
+
+    std::scoped_lock lock (debug_room.lock);
+    debug_room.slot_data = std::move (data);
+    debug_room.slot      = slot - 1;
+
+    from = " with save slot " + arg + " (" + SK_WideCharToUTF8 (file) + ")";
+  }
 
   debug_room.pending = true;
 
-  return std::format ("Debug Room requested (phase FA0 {}) for the next frame", debug_room.label);
+  return std::format ("Debug Room requested (phase FA0 {}){} for the next frame", debug_room.label, from);
+}
+
+// Save data editor: the debug build's dbSaveData tool (2017-03-22 debug exe, Item module) did its
+//   edits through the game's own item functions; FAR calls the same ones in the 2021+ code.
+//
+//   slot   exe+9CAAD0  item_slot_s* (int index): 0x1C8 inventory slots, 0-255 at save+0x30570
+//                        (12 bytes: id, -1, count), 256-455 in a second table. nullptr past the end.
+//   add    exe+7CA0B0  (void* unused, int id, int delta): finds or makes the item's slot in its
+//                        category, as picking an item up does (exe+800748). The first argument is
+//                        overwritten before use, the game passes the item manager exe+F56120.
+//   money  the int32 just before slot 0 (exe+148C830 Steam 2026, exe+1510440 MS Store 2026;
+//            10 references to it in each).
+//
+//   The live save image starts at exe+145C2C4 (Steam 2026): SlotData_#.dat as it will be written,
+//     player name at +0x34. Changes are made on the frame thread and saved by the game's next save.
+//     Not in the 2017 builds (other code; the patterns are not found there).
+constexpr const char* save_slot_pattern =
+  "81 F9 C7 01 00 00 77 ?? 81 F9 00 01 00 00 7D ?? 48 63 C1 48 8D 15 ?? ?? ?? ?? 48 8D 04 40 48 8D 80 ?? ?? ?? ?? 48 8D 04 82 C3";
+constexpr const char* save_add_pattern =    // function + 0x28
+  "45 8B F0 8B DA 83 FA FF 0F 84 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8D 2D ?? ?? ?? ?? 45 33 FF 83 F8 07";
+
+struct item_slot_s
+{
+  int32_t id;     // -1: empty
+  int32_t status;
+  int32_t count;
+};
+
+using ItemSlot_pfn = item_slot_s* (__fastcall *)(int index);
+using ItemAdd_pfn  = int64_t      (__fastcall *)(void* unused, int id, int delta);
+
+constexpr int item_slot_count = 0x1C8;
+
+struct save_edit_s
+{
+  bool          searched = false;
+  ItemSlot_pfn  slot     = nullptr;
+  ItemAdd_pfn   add      = nullptr;
+  int32_t*      money    = nullptr;
+
+  struct op_s { int id; int value; bool set; };
+
+  std::mutex          lock;    // the queue below
+  std::vector <op_s>  items;
+  int64_t             money_set = -1;
+
+  // UI
+  int  ui_id    = 0;
+  int  ui_count = 1;
+  int  ui_money = -1;
+} save_edit;
+
+bool
+FindSaveEditor (void)
+{
+  if (save_edit.searched)
+    return save_edit.slot != nullptr && save_edit.add != nullptr && chapters.hooked;
+
+  save_edit.searched = true;
+
+  uint8_t* slot = SK_FAR_Input_FindPattern ("Item slot",  save_slot_pattern);
+  uint8_t* add  = SK_FAR_Input_FindPattern ("Item add",   save_add_pattern);
+
+  if (slot == nullptr || add == nullptr)
+    return false;
+
+  add -= 0x28;
+
+  if (memcmp (add, "\x48\x8B\xC4\x57", 4) != 0)
+  {
+    SK_LOGi0 (L"Item add @ %p does not start as expected; save editor off", add);
+    return false;
+  }
+
+  save_edit.slot = reinterpret_cast <ItemSlot_pfn> (slot);
+  save_edit.add  = reinterpret_cast <ItemAdd_pfn>  (add);
+
+  __try
+  {
+    if (item_slot_s* first = save_edit.slot (0); first != nullptr)
+      save_edit.money = reinterpret_cast <int32_t *> (first) - 1;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    save_edit.slot = nullptr;
+  }
+
+  SK_LOGi0 (L"Save editor: item slot @ %p, item add @ %p, money @ %p", slot, add, save_edit.money);
+
+  return save_edit.slot != nullptr && save_edit.money != nullptr && chapters.hooked;
+}
+
+uint8_t*
+LiveSaveImage (void)
+{
+  if (! FindSaveEditor ())
+    return nullptr;
+
+  __try
+  {
+    if (auto* first = save_edit.slot (0); first != nullptr)
+      return reinterpret_cast <uint8_t *> (first) - save_items_base;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  return nullptr;
+}
+
+int
+ItemCount (int id)
+{
+  int count = 0;
+
+  for (int i = 0; i < item_slot_count; ++i)
+  {
+    const item_slot_s* s = save_edit.slot (i);
+
+    if (s != nullptr && s->id == id)
+      count += s->count;
+  }
+
+  return count;
+}
+
+bool
+ApplySaveEdit (const save_edit_s::op_s* op, int64_t money)
+{
+  __try
+  {
+    if (money >= 0 && save_edit.money != nullptr)
+      *save_edit.money = static_cast <int32_t> (money);
+
+    if (op != nullptr)
+    {
+      const int delta = op->set ? op->value - ItemCount (op->id) : op->value;
+
+      if (delta != 0)
+        save_edit.add (nullptr, op->id, delta);
+
+      SK_LOGi0 (L"Save editor: item %d %+d -> %d", op->id, delta, ItemCount (op->id));
+    }
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    SK_LOGi0 (L"Save editor: exception while applying changes");
+    return false;
+  }
+
+  return true;
+}
+
+// Frame thread
+void
+ApplySaveEdits (void)
+{
+  std::vector <save_edit_s::op_s> ops;
+  int64_t                         money = -1;
+
+  {
+    std::scoped_lock lock (save_edit.lock);
+
+    if (save_edit.items.empty () && save_edit.money_set < 0)
+      return;
+
+    ops.swap (save_edit.items);
+    std::swap (money, save_edit.money_set);
+  }
+
+  if (money >= 0)
+    ApplySaveEdit (nullptr, money);
+
+  for (const auto& op : ops)
+    ApplySaveEdit (&op, -1);
+}
+
+std::string
+QueueItem (int id, int value, bool set)
+{
+  if (! FindSaveEditor ())
+    return "The save editor's item functions were not found in this build";
+
+  if (id < 0 || (set && value < 0))
+    return "item ids and counts are >= 0";
+
+  std::scoped_lock lock (save_edit.lock);
+  save_edit.items.push_back ({ id, value, set });
+
+  return set ? std::format ("Item {}: count set to {} on the next frame (now {})", id, value, ItemCount (id))
+             : std::format ("Item {}: {:+} on the next frame (now {})",            id, value, ItemCount (id));
+}
+
+std::string
+QueueMoney (int64_t value)
+{
+  if (! FindSaveEditor ())
+    return "The save editor's item functions were not found in this build";
+
+  if (value < 0 || value > 99999999)
+    return "money: 0-99999999";
+
+  std::scoped_lock lock (save_edit.lock);
+  save_edit.money_set = value;
+
+  return std::format ("Money set to {} on the next frame (now {})", value, *save_edit.money);
+}
+
+std::string
+ListItems (void)
+{
+  if (! FindSaveEditor ())
+    return "The save editor's item functions were not found in this build";
+
+  std::string out = std::format ("Money {}\n", *save_edit.money);
+
+  for (int i = 0; i < item_slot_count; ++i)
+  {
+    const item_slot_s* s = save_edit.slot (i);
+
+    if (s != nullptr && s->id >= 0)
+      out += std::format ("slot {:3}  id {:5}  count {}\n", i, s->id, s->count);
+  }
+
+  return out;
+}
+
+void
+DrawSaveData (void)
+{
+  if (! FindSaveEditor ())
+  {
+    ImGui::TextDisabled ("The save editor's item functions were not found in this build.");
+    return;
+  }
+
+  ImGui::TextDisabled ("Edits the live save data, as the debug build's Save Data tool did.");
+  ImGui::TextDisabled ("The game writes it to the save file at its next save.");
+  ImGui::Separator ();
+
+  if (save_edit.ui_money < 0)
+    save_edit.ui_money = *save_edit.money;
+
+  ImGui::Text ("Money: %d", *save_edit.money);
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (120.0f);
+  ImGui::InputInt ("##Money", &save_edit.ui_money, 1000, 10000);
+  ImGui::SameLine ();
+  if (ImGui::Button ("Set##Money"))
+    QueueMoney (std::clamp (save_edit.ui_money, 0, 99999999));
+
+  ImGui::Separator ();
+
+  ImGui::SetNextItemWidth (100.0f);
+  ImGui::InputInt ("Item id", &save_edit.ui_id);
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (100.0f);
+  ImGui::InputInt ("Count", &save_edit.ui_count);
+  ImGui::SameLine ();
+  if (ImGui::Button ("Add"))
+    QueueItem (save_edit.ui_id, save_edit.ui_count, false);
+  ImGui::SameLine ();
+  if (ImGui::Button ("Set"))
+    QueueItem (save_edit.ui_id, std::max (save_edit.ui_count, 0), true);
+
+  if (! ImGui::BeginTable ("##FAR_Items", 4, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
+    return;
+
+  ImGui::TableSetupScrollFreeze (0, 1);
+  ImGui::TableSetupColumn ("Slot");
+  ImGui::TableSetupColumn ("Id");
+  ImGui::TableSetupColumn ("Count");
+  ImGui::TableSetupColumn ("");
+  ImGui::TableHeadersRow ();
+
+  for (int i = 0; i < item_slot_count; ++i)
+  {
+    const item_slot_s* s = save_edit.slot (i);
+
+    if (s == nullptr || s->id < 0)
+      continue;
+
+    ImGui::TableNextRow ();
+    ImGui::TableNextColumn (); ImGui::Text ("%d", i);
+    ImGui::TableNextColumn (); ImGui::Text ("%d", s->id);
+    ImGui::TableNextColumn (); ImGui::Text ("%d", s->count);
+    ImGui::TableNextColumn ();
+
+    ImGui::PushID (i);
+    if (ImGui::SmallButton ("-")) QueueItem (s->id, -1, false);
+    ImGui::SameLine ();
+    if (ImGui::SmallButton ("+")) QueueItem (s->id,  1, false);
+    ImGui::SameLine ();
+    if (ImGui::SmallButton ("Pick")) save_edit.ui_id = s->id;
+    ImGui::PopID ();
+  }
+
+  ImGui::EndTable ();
 }
 
 // The Debug Menu's second tool, "SIMPLE MODEL SETTING TOOLS (LIMIT 20)" (enemy spawner, exe+87D090),
@@ -4321,12 +4960,1984 @@ SpawnerCommand (const std::string& arg)
             : "Enemy spawner restored (Debug Room only)";
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Test scripts (FAR.Debug test run <file>)
+//
+//  The debug build's dbTest::AutoPlay (2017-03-22 debug exe) played a phase from a BXM list of
+//    points (Pos, Rot, SubPhase), each with actions: Move, Pad, Wait, WaitPlKey, Flag, WaitFlag,
+//      PhaseJump, SubPhase, WaitSubPhase, Event, WaitMovie, FileRead, ActionLoop, and logged each
+//        round to logs/unit_test/autoPlay. Retail has none of that code or data, so FAR reads a
+//          text script instead, one command per line, run on a thread of its own:
+//
+//   # comment
+//   wait <seconds> | wait frames <n> | wait phase <pXXX>
+//   wait loaded (the next load finishes) | wait gameplay (not loading, no menu or pause)
+//   wait event <script|signal|spawn|loaded> [<text>]          (any wait: ... timeout <seconds>;
+//                                                                 events need tracking: track on)
+//   hold <key> [<key> ...] for <seconds> | press <key> [<key> ...] | release   (the game's key arrays:
+//                                                                 menus and the Debug Menu, not 2B)
+//   pad <button> [<button> ...] [for <seconds>]                 (a b x y lb rb lt rt back start ls rs
+//                                                                 up down left right; default 0.1 s)
+//   stick <x> <y> [for <seconds>] | rstick <x> <y> [for <seconds>]  (-1..1, y up; kept without 'for')
+//   moveto <x> <z> [<radius>] [timeout <seconds>]               (runs there with the left stick)
+//   expect money|item <id>|phase|gameplay|loading <op> <value>  (op: == != < <= > >=)
+//   expect near <x> <z> <radius> | log <text> | stop
+//   record [<file>]          (ends the script and records the player's input; the lines before it
+//                             become the recording's setup. Pause, Scroll Lock or "test record stop"
+//                             saves it)
+//   replay ... end <seconds> (a recording: plays its @ lines back by time, see below)
+//   anything else is a FAR.Debug command (phase, chapter, save, screenshot, capture, key, ...)
+//
+//  Keys: a-z 0-9 space enter esc lmb rmb mmb, or the game's key index (ASCII, 145 Esc, 182-184 mouse).
+//  Gameplay reads the keyboard through DirectInput, so the player is driven with a virtual gamepad:
+//    XInput slot 0 through Special K's SK_XInput_VirtualPad, connected while a script runs.
+//  The script file is looked up as given, then under <profile>\FAR Tests\ (.txt added if missing).
+//
+//  Input recording: what the game reads is captured where Special K hands it over: GetKeyboardState
+//    (k: virtual keys held), DirectInput keyboards (d: scan codes), the DirectInput mouse (m: summed
+//      counts x y z and buttons) and XInput slot 0 (p: buttons lt rt lx ly rx ry), each time it
+//        changes, by seconds from the start; plus the player's position twice a second (pos).
+//  A replay gives the game the recorded state for the current time, whatever the frame rate (mouse
+//    counts as the change in the summed counts since the last read), replacing the real input,
+//      and compares the position with each recorded one: <script>-replay-<time>.csv, and the
+//        largest drift in the log.  The pad is only connected if the recording used it.
+//////////////////////////////////////////////////////////////////////////////
+using PhaseGet_pfn = int (__fastcall *)(void* mgr);
+
+struct autoplay_s
+{
+  std::mutex              lock;          // the strings and lists below
+  std::wstring            file;
+  std::string             current;       // the line being run
+  std::vector <std::string> log;         // results, newest last
+  int                     line    = 0;
+  int                     passed  = 0;
+  int                     failed  = 0;
+
+  std::atomic <bool>      running = false;
+  std::atomic <bool>      stop    = false;
+  std::atomic <uint64_t>  frames  = 0;   // game frames (time step calls)
+
+  // Waiting on a FireTrigger event
+  std::atomic <int>       wait_kind = -1;
+  std::string             wait_text;
+  std::atomic <bool>      wait_hit  = false;
+
+  // Story phase, read on the frame thread while a script runs
+  bool                    searched   = false;
+  PhaseGet_pfn            phase_get  = nullptr;
+  void*                   phase_mgr  = nullptr;
+  std::atomic <int>       phase      = -1;
+
+  const float*            camera     = nullptr; // camera position (x, y, z), its look target 16 bytes on
+
+  // Virtual gamepad (XInput slot 0) while a script runs
+  std::atomic <bool>      pad_on     = false;
+  std::atomic <uint32_t>  buttons    = 0;       // XINPUT_GAMEPAD_*, LT 0x10000, RT 0x20000
+  std::atomic <int32_t>   lx = 0, ly = 0, rx = 0, ry = 0;
+} autoplay;
+
+// One recorded input state (or position)
+struct input_event_s
+{
+  double                 t    = 0.0;
+  char                   kind = 0;     // k (virtual keys), d (DirectInput keys), m (mouse), p (pad), c (position)
+  std::vector <uint8_t>  codes;        // k, d: the keys held
+  double                 v [7] = { };  // m: x y z buttons | p: buttons lt rt lx ly rx ry | c: x y z
+};
+
+using input_clock = std::chrono::steady_clock;
+
+double
+InputSeconds (input_clock::time_point t0)
+{
+  return std::chrono::duration <double> (input_clock::now () - t0).count ();
+}
+
+struct recorder_s
+{
+  std::mutex                  lock;        // events, setup, path
+  std::atomic <bool>          on       = false;
+  std::atomic <bool>          stopping = false;
+  std::wstring                path;
+  std::vector <std::string>   setup;       // script lines before "record"
+  std::vector <input_event_s> events;
+  input_clock::time_point     t0;
+
+  // Last states (each written by its own input thread)
+  std::array <uint8_t, 256>   vk   = { }, dik = { };
+  bool                        have_vk  = false, have_dik = false;
+  double                      mouse [3] = { };
+  uint32_t                    mbuttons = 0;
+  XINPUT_GAMEPAD              pad      = { };
+  bool                        have_pad = false;
+  double                      next_pos = 0.0;
+
+  float                       start [3] = { };
+  bool                        have_start = false;
+
+  std::atomic <uint64_t>      polls [4] = { };  // GetKeyboardState, DirectInput keyboard, mouse, XInput
+} recorder;
+
+struct replay_s
+{
+  std::atomic <bool>          on      = false;
+  std::vector <input_event_s> events;            // unchanged while on
+  input_clock::time_point     t0;
+  bool                        use_pad = false;
+  size_t                      scan [4] = { };    // per source (k d m p), owned by its input thread
+  ptrdiff_t                   last [4] = { -1, -1, -1, -1 };
+  double                      given [3] = { };   // mouse counts handed out so far
+  std::atomic <uint64_t>      polls [4] = { };
+
+  // What the replay currently holds, for FAR's own key reads (SK_FAR_Replay_KeyHeld)
+  volatile uint8_t            dik [256] = { };
+  volatile uint32_t           mouse_buttons = 0;
+
+  // One row per frame while on: <script>-frames-<time>.csv
+  struct frame_s
+  {
+    double   t;
+    float    step;
+    float    pos [3], cam [3], look [3];
+    uint32_t state, sub;
+  };
+
+  SRWLOCK                     frames_lock = SRWLOCK_INIT;
+  std::vector <frame_s>       frames;
+} replay;
+
+bool
+ReplayActive (void)
+{
+  return replay.on.load ();
+}
+
+// Virtual key -> DirectInput scan code(s) (0 = none)
+void
+VKeyToDIK (int vKey, uint8_t (&dik) [2])
+{
+  dik [0] = dik [1] = 0;
+
+  switch (vKey)
+  {
+    case VK_SHIFT:    dik [0] = 0x2A; dik [1] = 0x36; return;
+    case VK_LSHIFT:   dik [0] = 0x2A;                 return;
+    case VK_RSHIFT:   dik [0] = 0x36;                 return;
+    case VK_CONTROL:  dik [0] = 0x1D; dik [1] = 0x9D; return;
+    case VK_LCONTROL: dik [0] = 0x1D;                 return;
+    case VK_RCONTROL: dik [0] = 0x9D;                 return;
+    case VK_MENU:     dik [0] = 0x38; dik [1] = 0xB8; return;
+    case VK_LMENU:    dik [0] = 0x38;                 return;
+    case VK_RMENU:    dik [0] = 0xB8;                 return;
+  }
+
+  const UINT sc = MapVirtualKeyW (static_cast <UINT> (vKey), MAPVK_VK_TO_VSC);
+
+  // Keys whose scan codes are extended (E0 prefix): DIK = scan code | 80h
+  static constexpr int extended [] = { VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_INSERT, VK_DELETE, VK_HOME, VK_END,
+                                       VK_PRIOR, VK_NEXT, VK_DIVIDE, VK_LWIN, VK_RWIN, VK_APPS, VK_NUMLOCK };
+
+  const bool ext = std::find (std::begin (extended), std::end (extended), vKey) != std::end (extended);
+
+  dik [0] = static_cast <uint8_t> ((sc & 0x7F) | (ext ? 0x80 : 0x00));
+}
+
+bool
+ReplayKeyHeld (int vKey)
+{
+  switch (vKey)
+  {
+    case VK_LBUTTON:  return (replay.mouse_buttons & 0x01) != 0;
+    case VK_RBUTTON:  return (replay.mouse_buttons & 0x02) != 0;
+    case VK_MBUTTON:  return (replay.mouse_buttons & 0x04) != 0;
+    case VK_XBUTTON1: return (replay.mouse_buttons & 0x08) != 0;
+    case VK_XBUTTON2: return (replay.mouse_buttons & 0x10) != 0;
+  }
+
+  uint8_t dik [2];
+  VKeyToDIK (vKey, dik);
+
+  return (dik [0] != 0 && replay.dik [dik [0]] != 0) ||
+         (dik [1] != 0 && replay.dik [dik [1]] != 0);
+}
+
+// The latest event of a kind at or before now, for one input source.  Events carry the time of the
+//   read that saw them, and a replay's reads fall anywhere within a frame of those times: looking
+//     half a frame (at 60 FPS) ahead gives each event the nearest read, not the next one.
+constexpr double replay_lookahead = 0.5 / 60.0;
+
+const input_event_s*
+ReplayLatest (char kind, int source)
+{
+  const double now    = InputSeconds (replay.t0) + replay_lookahead;
+  auto&        events = replay.events;
+  size_t&      scan   = replay.scan [source];
+  ptrdiff_t&   last   = replay.last [source];
+
+  for (; scan < events.size () && events [scan].t <= now; ++scan)
+    if (events [scan].kind == kind)
+      last = static_cast <ptrdiff_t> (scan);
+
+  return last >= 0 ? &events [last] : nullptr;
+}
+
+void
+RecorderAdd (input_event_s&& e)
+{
+  std::scoped_lock lock (recorder.lock);
+  recorder.events.push_back (std::move (e));
+}
+
+void RecorderStopAsync (void);
+
+void
+InputKeyboardFilter (BYTE* keys, bool dinput)
+{
+  const int source = dinput ? 1 : 0;
+
+  if (replay.on.load ())
+  {
+    replay.polls [source]++;
+
+    const input_event_s* e = ReplayLatest (dinput ? 'd' : 'k', source);
+
+    // Toggle states (Caps Lock ...) stay, nothing else of the real keyboard does
+    for (int i = 0; i < 256; ++i)
+      keys [i] &= dinput ? 0x00 : 0x01;
+
+    if (e != nullptr)
+      for (const uint8_t code : e->codes)
+        keys [code] |= 0x80;
+
+    if (dinput)
+      for (int i = 0; i < 256; ++i)
+        replay.dik [i] = keys [i] & 0x80;
+
+    return;
+  }
+
+  if (! recorder.on.load ())
+    return;
+
+  recorder.polls [source]++;
+
+  const int pause  = dinput ? 0xC5 /* DIK_PAUSE  */ : VK_PAUSE;
+  const int scroll = dinput ? 0x46 /* DIK_SCROLL */ : VK_SCROLL;
+
+  // Pause or Scroll Lock ends the recording (and isn't recorded; Pause doesn't arrive over RDP)
+  if ((keys [pause] & 0x80) || (keys [scroll] & 0x80))
+  {
+    RecorderStopAsync ();
+    return;
+  }
+
+  std::array <uint8_t, 256> held;
+
+  for (int i = 0; i < 256; ++i)
+    held [i] = (keys [i] & 0x80) ? 1 : 0;
+
+  auto& last = dinput ? recorder.dik      : recorder.vk;
+  bool& have = dinput ? recorder.have_dik : recorder.have_vk;
+
+  if (have && held == last)
+    return;
+
+  last = held;
+  have = true;
+
+  input_event_s e;
+  e.t    = InputSeconds (recorder.t0);
+  e.kind = dinput ? 'd' : 'k';
+
+  for (int i = 0; i < 256; ++i)
+    if (held [i])
+      e.codes.push_back (static_cast <uint8_t> (i));
+
+  RecorderAdd (std::move (e));
+}
+
+// DIMOUSESTATE / DIMOUSESTATE2: lX lY lZ, then 4 or 8 buttons
+bool
+InputMouseFilter (DWORD cbData, void* data)
+{
+  auto*     m       = static_cast <DIMOUSESTATE2 *> (data);
+  const int buttons = cbData == sizeof (DIMOUSESTATE2) ? 8 : 4;
+
+  if (replay.on.load ())
+  {
+    replay.polls [2]++;
+
+    const input_event_s* e = ReplayLatest ('m', 2);
+
+    LONG* axes [3] = { &m->lX, &m->lY, &m->lZ };
+
+    for (int i = 0; i < 3; ++i)
+    {
+      const double target = e != nullptr ? e->v [i] : 0.0;
+
+      *axes [i]        = static_cast <LONG> (target - replay.given [i]);
+      replay.given [i] = target;
+    }
+
+    const uint32_t b = e != nullptr ? static_cast <uint32_t> (e->v [3]) : 0;
+
+    replay.mouse_buttons = b;
+
+    for (int i = 0; i < buttons; ++i)
+      m->rgbButtons [i] = (b >> i & 1) ? 0x80 : 0x00;
+
+    return true;
+  }
+
+  if (! recorder.on.load ())
+    return false;
+
+  recorder.polls [2]++;
+
+  uint32_t b = 0;
+
+  for (int i = 0; i < buttons; ++i)
+    if (m->rgbButtons [i] & 0x80)
+      b |= 1u << i;
+
+  if (m->lX == 0 && m->lY == 0 && m->lZ == 0 && b == recorder.mbuttons)
+    return false;
+
+  recorder.mouse [0] += m->lX;
+  recorder.mouse [1] += m->lY;
+  recorder.mouse [2] += m->lZ;
+  recorder.mbuttons   = b;
+
+  input_event_s e;
+  e.t    = InputSeconds (recorder.t0);
+  e.kind = 'm';
+  e.v [0] = recorder.mouse [0]; e.v [1] = recorder.mouse [1]; e.v [2] = recorder.mouse [2]; e.v [3] = b;
+
+  RecorderAdd (std::move (e));
+
+  return false;
+}
+
+bool
+AutoplayPad (XINPUT_STATE* state)
+{
+  if (replay.on.load ())
+  {
+    if (! replay.use_pad)
+      return false;
+
+    replay.polls [3]++;
+
+    const input_event_s* e = ReplayLatest ('p', 3);
+    XINPUT_GAMEPAD       g = { };
+
+    if (e != nullptr)
+    {
+      g.wButtons      = static_cast <WORD>  (e->v [0]);
+      g.bLeftTrigger  = static_cast <BYTE>  (e->v [1]);
+      g.bRightTrigger = static_cast <BYTE>  (e->v [2]);
+      g.sThumbLX      = static_cast <SHORT> (e->v [3]);
+      g.sThumbLY      = static_cast <SHORT> (e->v [4]);
+      g.sThumbRX      = static_cast <SHORT> (e->v [5]);
+      g.sThumbRY      = static_cast <SHORT> (e->v [6]);
+    }
+
+    state->Gamepad = g;
+
+    return true;
+  }
+
+  // A test script's virtual pad
+  const bool ours = autoplay.pad_on.load ();
+
+  if (ours)
+  {
+    const uint32_t b = autoplay.buttons.load ();
+
+    state->Gamepad.wButtons      = static_cast <WORD>  (b & 0xFFFF);
+    state->Gamepad.bLeftTrigger  = (b & 0x10000) ? 255 : 0;
+    state->Gamepad.bRightTrigger = (b & 0x20000) ? 255 : 0;
+    state->Gamepad.sThumbLX      = static_cast <SHORT> (autoplay.lx.load ());
+    state->Gamepad.sThumbLY      = static_cast <SHORT> (autoplay.ly.load ());
+    state->Gamepad.sThumbRX      = static_cast <SHORT> (autoplay.rx.load ());
+    state->Gamepad.sThumbRY      = static_cast <SHORT> (autoplay.ry.load ());
+  }
+
+  // What the game gets
+  if (recorder.on.load ())
+  {
+    recorder.polls [3]++;
+
+    const XINPUT_GAMEPAD& g = state->Gamepad;
+
+    if ((! recorder.have_pad) || memcmp (&g, &recorder.pad, sizeof (g)) != 0)
+    {
+      recorder.pad      = g;
+      recorder.have_pad = true;
+
+      input_event_s e;
+      e.t    = InputSeconds (recorder.t0);
+      e.kind = 'p';
+      e.v [0] = g.wButtons; e.v [1] = g.bLeftTrigger; e.v [2] = g.bRightTrigger;
+      e.v [3] = g.sThumbLX; e.v [4] = g.sThumbLY;     e.v [5] = g.sThumbRX; e.v [6] = g.sThumbRY;
+
+      RecorderAdd (std::move (e));
+    }
+  }
+
+  return ours;
+}
+
+int32_t
+AutoplayAxis (double v)
+{
+  return static_cast <int32_t> (std::clamp (v, -1.0, 1.0) * 32767.0);
+}
+
+uint32_t
+AutoplayButton (const std::string& name)
+{
+  static const std::pair <const char*, uint32_t> buttons [] =
+  {
+    { "a",  XINPUT_GAMEPAD_A },  { "b",  XINPUT_GAMEPAD_B },  { "x", XINPUT_GAMEPAD_X }, { "y", XINPUT_GAMEPAD_Y },
+    { "lb", XINPUT_GAMEPAD_LEFT_SHOULDER }, { "rb", XINPUT_GAMEPAD_RIGHT_SHOULDER },
+    { "lt", 0x10000 }, { "rt", 0x20000 },
+    { "back", XINPUT_GAMEPAD_BACK }, { "start", XINPUT_GAMEPAD_START },
+    { "ls", XINPUT_GAMEPAD_LEFT_THUMB }, { "rs", XINPUT_GAMEPAD_RIGHT_THUMB },
+    { "up", XINPUT_GAMEPAD_DPAD_UP }, { "down", XINPUT_GAMEPAD_DPAD_DOWN },
+    { "left", XINPUT_GAMEPAD_DPAD_LEFT }, { "right", XINPUT_GAMEPAD_DPAD_RIGHT }
+  };
+
+  for (const auto& [n, bit] : buttons)
+    if (_stricmp (name.c_str (), n) == 0)
+      return bit;
+
+  return 0;
+}
+
+void
+AutoplayFind (void)
+{
+  if (autoplay.searched)
+    return;
+
+  autoplay.searched = true;
+
+  auto rel = [](uint8_t* at, int disp, int next) { return at + next + *reinterpret_cast <int32_t *> (at + disp); };
+
+  // lea rcx,[mgr] | call get | ... | cmp eax,0FA0h (the Debug Menu's item filter)
+  if (uint8_t* filter = SK_FAR_Input_FindPattern ("Current phase", spawner_filter_pattern); filter != nullptr)
+  {
+    autoplay.phase_mgr =                                rel (filter, 3, 7);
+    autoplay.phase_get = reinterpret_cast <PhaseGet_pfn> (rel (filter, 8, 12));
+  }
+
+  // The camera's look target Y (the model tool's "SET" floor height), x at -4, the camera at -0x14
+  if (uint8_t* base = SK_FAR_Input_FindPattern ("Camera look target", spawner_base_pattern); base != nullptr)
+    autoplay.camera = reinterpret_cast <const float *> (rel (base, 69, 73) - 0x14);
+
+  SK_LOGi0 (L"Test scripts: phase getter @ %p (manager %p), camera @ %p", autoplay.phase_get, autoplay.phase_mgr, autoplay.camera);
+}
+
+struct autoplay_game_s;
+autoplay_game_s AutoplayGame (void);
+bool            AutoplayLoading (void);
+
+bool AutoplayPlayerPos (float& x, float& y, float& z);
+
+// The player's position twice a second while recording
+void
+RecorderFrame (void)
+{
+  {
+    const double t = InputSeconds (recorder.t0);
+    float        x, y, z;
+
+    if (t >= recorder.next_pos && AutoplayPlayerPos (x, y, z))
+    {
+      recorder.next_pos = t + 0.5;
+
+      input_event_s e;
+      e.t    = t;
+      e.kind = 'c';
+      e.v [0] = x; e.v [1] = y; e.v [2] = z;
+
+      RecorderAdd (std::move (e));
+    }
+  }
+}
+
+// Frame thread
+bool AutoplayCamera (float cam [3], float look [3]);
+
+void
+ReplayFrame (void)
+{
+  replay_s::frame_s f = { };
+
+  f.t = InputSeconds (replay.t0);
+
+  const auto& g = SK_FAR_Input_GameGlobals ();
+
+  if (g.ready && g.timer != nullptr && g.timer_get != nullptr)
+    f.step = g.timer_get (g.timer);
+
+  AutoplayPlayerPos (f.pos [0], f.pos [1], f.pos [2]);
+  AutoplayCamera    (f.cam, f.look);
+
+  if (auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ()); player != nullptr)
+  {
+    SafeRead (reinterpret_cast <uintptr_t> (player + 0x670), &f.state, 4);
+    SafeRead (reinterpret_cast <uintptr_t> (player + 0x674), &f.sub,   4);
+  }
+
+  AcquireSRWLockExclusive (&replay.frames_lock);
+
+  if (replay.on.load () && replay.frames.size () < 1000000)
+    replay.frames.push_back (f);
+
+  ReleaseSRWLockExclusive (&replay.frames_lock);
+}
+
+void
+AutoplayFrame (void)
+{
+  autoplay.frames++;
+
+  if (recorder.on.load ())
+    RecorderFrame ();
+
+  if (replay.on.load ())
+    ReplayFrame ();
+
+  if (! autoplay.running.load ())
+    return;
+
+  // A load finishing, for "wait loaded" (the tracker's own event needs tracking on). The game's
+  //   time step doesn't run while a phase loads, so a gap of over 0.5 s between frames or a player
+  //   whose input hasn't updated for 0.5 s counts as loading too.
+  static bool      was_loading = false;
+  static ULONGLONG last_frame  = 0;
+
+  const ULONGLONG now     = GetTickCount64 ();
+  const bool      gap     = last_frame != 0 && now - last_frame > 500;
+  const bool      loading = gap || AutoplayLoading () || SK_FAR_Input_Player () == nullptr;
+
+  last_frame = now;
+
+  if (gap)
+    was_loading = true;
+
+  if (was_loading && ! loading && autoplay.wait_kind.load () == trigger_kind_e::loaded)
+    autoplay.wait_hit = true;
+
+  was_loading = loading;
+
+  if (autoplay.phase_get == nullptr)
+    return;
+
+  __try
+  {
+    autoplay.phase = autoplay.phase_get (autoplay.phase_mgr);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    autoplay.phase = -1;
+  }
+}
+
+// From FireTrigger (tracker locked)
+void
+AutoplayTrigger (int kind, const char* name)
+{
+  if (autoplay.wait_kind.load () != kind)
+    return;
+
+  std::scoped_lock lock (autoplay.lock);
+
+  if (autoplay.wait_text.empty () || SK_FAR_StrStrI (name, autoplay.wait_text.c_str ()) != nullptr)
+    autoplay.wait_hit = true;
+}
+
+void
+AutoplayLog (const std::string& text)
+{
+  SK_LOGi0 (L"[Test] %hs", text.c_str ());
+
+  std::scoped_lock lock (autoplay.lock);
+
+  autoplay.log.push_back (text);
+
+  if (autoplay.log.size () > 200)
+    autoplay.log.erase (autoplay.log.begin ());
+}
+
+int
+AutoplayKey (const std::string& name)
+{
+  if (name.size () == 1 && isalnum (static_cast <unsigned char> (name [0])))
+    return toupper (static_cast <unsigned char> (name [0]));
+
+  if (name == "space")                   return ' ';
+  if (name == "enter")                   return 10;
+  if (name == "esc" || name == "escape") return 145;
+  if (name == "lmb")                     return 182;
+  if (name == "rmb")                     return 183;
+  if (name == "mmb")                     return 184;
+
+  if (! name.empty () && isdigit (static_cast <unsigned char> (name [0])))
+  {
+    const int index = atoi (name.c_str ());
+    return index < 192 ? index : -1;
+  }
+
+  return -1;
+}
+
+void
+AutoplayHold (const std::vector <int>& keys)
+{
+  uint32_t mask [6] = { };
+
+  for (int k : keys)
+    if (k >= 0 && k < 192)
+      mask [k >> 5] |= 0x80000000U >> (k & 31);
+
+  SK_FAR_Input_HoldKeys (keys.empty () ? nullptr : mask);
+}
+
+// Sleeps up to 'seconds' in small steps; false if the script was stopped
+bool
+AutoplaySleep (double seconds)
+{
+  const ULONGLONG end = GetTickCount64 () + static_cast <ULONGLONG> (seconds * 1000.0);
+
+  while (GetTickCount64 () < end)
+  {
+    if (autoplay.stop.load ())
+      return false;
+
+    SK_Sleep (5);
+  }
+
+  return true;
+}
+
+// Waits until 'done' is true; false on timeout or stop
+template <typename F>
+bool
+AutoplayWait (double timeout, F done)
+{
+  const ULONGLONG end = GetTickCount64 () + static_cast <ULONGLONG> (timeout * 1000.0);
+
+  while (! done ())
+  {
+    if (autoplay.stop.load () || GetTickCount64 () >= end)
+      return false;
+
+    SK_Sleep (5);
+  }
+
+  return true;
+}
+
+struct autoplay_game_s
+{
+  bool  ok       = false;
+  bool  loading  = false;
+  bool  gameplay = false;  // pause phase 1, not loading
+};
+
+autoplay_game_s
+AutoplayGame (void)
+{
+  autoplay_game_s out;
+
+  const auto& g = SK_FAR_Input_GameGlobals ();
+
+  if (! g.ready)
+    return out;
+
+  uint32_t phase = 0, not_loading = 1;
+
+  if (g.pause_phase != nullptr) Read (reinterpret_cast <uintptr_t> (g.pause_phase), phase);
+  if (g.not_loading != nullptr) Read (reinterpret_cast <uintptr_t> (g.not_loading), not_loading);
+
+  out.ok       = true;
+  out.loading  = (not_loading == 0);
+  out.gameplay = (! out.loading) && phase == 1;
+
+  return out;
+}
+
+bool
+AutoplayLoading (void)
+{
+  return AutoplayGame ().loading;
+}
+
+// The player's position, or the camera's look target outside the player's input updates
+bool
+AutoplayPlayerPos (float& x, float& y, float& z)
+{
+  float pos [3] = { };
+
+  if (void* player = SK_FAR_Input_Player (); player != nullptr &&
+        SafeRead (reinterpret_cast <uintptr_t> (player) + 0x50, pos, sizeof (pos)))
+  {
+    x = pos [0]; y = pos [1]; z = pos [2];
+    return true;
+  }
+
+  return false;
+}
+
+bool
+AutoplayCamera (float cam [3], float look [3])
+{
+  return autoplay.camera != nullptr &&
+         SafeRead (reinterpret_cast <uintptr_t> (autoplay.camera),        cam,  sizeof (float) * 3) &&
+         SafeRead (reinterpret_cast <uintptr_t> (autoplay.camera + 4),    look, sizeof (float) * 3);
+}
+
+bool
+AutoplayCompare (double a, const std::string& op, double b)
+{
+  if (op == "==") return a == b;
+  if (op == "!=") return a != b;
+  if (op == "<")  return a <  b;
+  if (op == "<=") return a <= b;
+  if (op == ">")  return a >  b;
+  if (op == ">=") return a >= b;
+  return false;
+}
+
+std::string
+RunDebugCommand (const std::string& line)
+{
+  return SK_GetCommandProcessor ()->ProcessCommandLine (("FAR.Debug " + line).c_str ()).getResult ();
+}
+
+// One script line; false ends the script
+bool
+AutoplayLine (const std::string& raw)
+{
+  std::vector <std::string> w;
+
+  {
+    std::string word;
+
+    for (char c : raw)
+    {
+      if (c == ' ' || c == '\t') { if (! word.empty ()) w.push_back (std::exchange (word, { })); }
+      else                         word += c;
+    }
+
+    if (! word.empty ())
+      w.push_back (word);
+  }
+
+  if (w.empty () || w [0][0] == '#')
+    return true;
+
+  std::string cmd = w [0];
+
+  for (char& c : cmd)
+    c = static_cast <char> (tolower (static_cast <unsigned char> (c)));
+
+  // "... timeout <s>" at the end of a wait or moveto
+  double timeout = 60.0;
+
+  if (w.size () >= 3 && _stricmp (w [w.size () - 2].c_str (), "timeout") == 0)
+  {
+    timeout = atof (w.back ().c_str ());
+    w.resize (w.size () - 2);
+  }
+
+  auto result = [&](bool ok, const std::string& what)
+  {
+    ok ? autoplay.passed++ : autoplay.failed++;
+    AutoplayLog (std::format ("{} line {}: {}", ok ? "PASS" : "FAIL", autoplay.line, what));
+    return true;
+  };
+
+  auto arg = [&](size_t i) -> std::string { return i < w.size () ? w [i] : std::string (); };
+
+  if (cmd == "stop")
+    return false;
+
+  if (cmd == "log")
+  {
+    AutoplayLog (raw.substr (raw.find ("log") + 3));
+    return true;
+  }
+
+  if (cmd == "wait")
+  {
+    const std::string what = arg (1);
+
+    if (! what.empty () && (isdigit (static_cast <unsigned char> (what [0])) || what [0] == '.'))
+      return AutoplaySleep (atof (what.c_str ()));
+
+    bool ok = false;
+
+    if (what == "frames")
+    {
+      const uint64_t until = autoplay.frames.load () + std::max (0, atoi (arg (2).c_str ()));
+      ok = AutoplayWait (timeout, [&] { return autoplay.frames.load () >= until; });
+    }
+
+    // The next load to finish (a phase or chapter request only starts loading a few frames later)
+    //   A load: the loading flag, or no player input for 1.5 s (the frame step stops while a phase
+    //     loads; the request's own hitch is shorter), then the player back for a whole second
+    else if (what == "loaded")
+    {
+      bool      seen       = false;
+      ULONGLONG null_since = 0,
+                ok_since   = 0;
+
+      ok = AutoplayWait (timeout, [&]
+      {
+        const ULONGLONG now     = GetTickCount64 ();
+        const bool      loading = AutoplayLoading ();
+        const bool      player  = SK_FAR_Input_Player () != nullptr;
+
+        null_since = player ? 0 : (null_since != 0 ? null_since : now);
+
+        if (loading || (null_since != 0 && now - null_since >= 1500))
+          seen = true;
+
+        ok_since = (seen && player && ! loading) ? (ok_since != 0 ? ok_since : now) : 0;
+
+        return ok_since != 0 && now - ok_since >= 1000;
+      });
+    }
+
+    else if (what == "gameplay")
+      ok = AutoplayWait (timeout, [] { return AutoplayGame ().gameplay; });
+
+    else if (what == "phase")
+    {
+      const int phase = static_cast <int> (strtol (arg (2).c_str () + (arg (2).empty () ? 0 : 1), nullptr, 16));
+      ok = AutoplayWait (timeout, [&] { return autoplay.phase.load () == phase; });
+    }
+
+    else if (what == "event")
+    {
+      const std::string kind = arg (2);
+      int k = -1;
+
+      for (int i = 0; i < static_cast <int> (std::size (trigger_kind_names)); ++i)
+        if (kind == trigger_kind_names [i])
+          k = i;
+
+      if (k < 0)
+        return result (false, "wait event <script|signal|spawn|loaded> [<text>]");
+
+      std::string text;
+
+      for (size_t i = 3; i < w.size (); ++i)
+        text += (text.empty () ? "" : " ") + w [i];
+
+      {
+        std::scoped_lock lock (autoplay.lock);
+        autoplay.wait_text = text;
+      }
+
+      autoplay.wait_hit  = false;
+      autoplay.wait_kind = k;
+
+      ok = AutoplayWait (timeout, [] { return autoplay.wait_hit.load (); });
+
+      autoplay.wait_kind = -1;
+    }
+
+    else
+      return result (false, "wait <seconds> | frames <n> | loaded | gameplay | phase <pXXX> | event <kind> [<text>]");
+
+    // A wait that times out ends the script: what follows assumes it happened (a replay in the
+    //   wrong place, or in a menu, would only do harm)
+    if (! ok && ! autoplay.stop.load ())
+    {
+      result (false, std::format ("timed out ({} s), script ended: {}", timeout, raw));
+      return false;
+    }
+
+    return ! autoplay.stop.load ();
+  }
+
+  if (cmd == "hold" || cmd == "press")
+  {
+    std::vector <int> keys;
+    double seconds = 0.1;
+
+    for (size_t i = 1; i < w.size (); ++i)
+    {
+      if (w [i] == "for" && i + 1 < w.size ())
+      {
+        seconds = atof (w [i + 1].c_str ());
+        break;
+      }
+
+      const int k = AutoplayKey (w [i]);
+
+      if (k < 0)
+        return result (false, "unknown key: " + w [i]);
+
+      keys.push_back (k);
+    }
+
+    AutoplayHold (keys);
+    const bool ok = AutoplaySleep (seconds);
+    AutoplayHold ({ });
+
+    // A key-up frame before the next press
+    AutoplayWait (1.0, [f = autoplay.frames.load ()] { return autoplay.frames.load () >= f + 2; });
+
+    return ok;
+  }
+
+  if (cmd == "release")
+  {
+    AutoplayHold ({ });
+    autoplay.buttons = 0;
+    autoplay.lx = autoplay.ly = autoplay.rx = autoplay.ry = 0;
+    return true;
+  }
+
+  // "... for <seconds>" at the end, removed from w; fallback without it
+  auto for_seconds = [&](double fallback) -> double
+  {
+    for (size_t i = 1; i + 1 < w.size (); ++i)
+      if (w [i] == "for")
+      {
+        const double v = atof (w [i + 1].c_str ());
+        w.resize (i);
+        return v;
+      }
+
+    return fallback;
+  };
+
+  if (cmd == "pad")
+  {
+    const double seconds = for_seconds (0.1);
+    uint32_t     bits    = 0;
+
+    for (size_t i = 1; i < w.size (); ++i)
+    {
+      const uint32_t bit = AutoplayButton (w [i]);
+
+      if (bit == 0)
+        return result (false, "unknown button: " + w [i]);
+
+      bits |= bit;
+    }
+
+    autoplay.buttons |= bits;
+    const bool ok = AutoplaySleep (seconds);
+    autoplay.buttons &= ~bits;
+
+    AutoplayWait (1.0, [f = autoplay.frames.load ()] { return autoplay.frames.load () >= f + 2; });
+
+    return ok;
+  }
+
+  if (cmd == "stick" || cmd == "rstick")
+  {
+    const double seconds = for_seconds (-1.0);
+    auto& x = cmd == "stick" ? autoplay.lx : autoplay.rx;
+    auto& y = cmd == "stick" ? autoplay.ly : autoplay.ry;
+
+    x = AutoplayAxis (atof (arg (1).c_str ()));
+    y = AutoplayAxis (atof (arg (2).c_str ()));
+
+    if (seconds < 0.0)
+      return true;
+
+    const bool ok = AutoplaySleep (seconds);
+    x = 0; y = 0;
+    return ok;
+  }
+
+  if (cmd == "moveto")
+  {
+    const float tx     = static_cast <float> (atof (arg (1).c_str ()));
+    const float tz     = static_cast <float> (atof (arg (2).c_str ()));
+    const float radius = w.size () > 3 ? static_cast <float> (atof (arg (3).c_str ())) : 1.5f;
+
+    if (autoplay.camera == nullptr)
+      return result (false, "moveto: the camera was not found in this build");
+
+    float dist   = -1.0f;
+    bool  ok     = AutoplayWait (timeout, [&]
+    {
+      float px, py, pz, cam [3], look [3];
+
+      if (! AutoplayPlayerPos (px, py, pz) || ! AutoplayCamera (cam, look))
+      {
+        autoplay.lx = 0; autoplay.ly = 0;
+        return false;
+      }
+
+      const float dx = tx - px, dz = tz - pz;
+      dist = sqrtf (dx * dx + dz * dz);
+
+      if (dist <= radius)
+        return true;
+
+      // Camera forward on the ground; right is forward turned a quarter clockwise seen from above
+      float fx = look [0] - cam [0], fz = look [2] - cam [2];
+      const float fl = sqrtf (fx * fx + fz * fz);
+
+      if (fl < 1e-4f)
+        return false;
+
+      fx /= fl; fz /= fl;
+
+      const float along = (dx * fx + dz * fz)  / dist;
+      // Stick right moves along (-fz, fx) (measured in p100)
+      const float side  = (dz * fx - dx * fz)  / dist;
+
+      // Full stick, easing off over the last 3 m so it stops near the point
+      const double push = std::clamp (dist / 3.0, 0.4, 1.0);
+
+      autoplay.lx = AutoplayAxis (side  * push);
+      autoplay.ly = AutoplayAxis (along * push);
+
+      if (static ULONGLONG next = 0; GetTickCount64 () >= next)
+      {
+        next = GetTickCount64 () + 2000;
+        AutoplayLog (std::format ("  moveto: at ({:.1f}, {:.1f}) {:.1f} m, camera fwd ({:.2f}, {:.2f}), stick ({:.2f}, {:.2f})",
+                                    px, pz, dist, fx, fz, side * push, along * push));
+      }
+
+      return false;
+    });
+
+    autoplay.lx = 0; autoplay.ly = 0;
+
+    if (autoplay.stop.load ())
+      return false;
+
+    return result (ok, std::format ("moveto {} {} (radius {}): {}", tx, tz, radius,
+                                      ok ? "reached" : std::format ("{:.1f} m away after {} s", dist, timeout)));
+  }
+
+  if (cmd == "expect")
+  {
+    const std::string what = arg (1);
+    double            have = 0.0;
+    size_t            at   = 2;
+    bool              ok   = false;
+
+    if (what == "near")
+    {
+      float px, py, pz;
+      const float x = static_cast <float> (atof (arg (2).c_str ()));
+      const float z = static_cast <float> (atof (arg (3).c_str ()));
+      const float r = static_cast <float> (atof (arg (4).c_str ()));
+
+      if (! AutoplayPlayerPos (px, py, pz))
+        return result (false, "expect near: no player");
+
+      const float d = sqrtf ((x - px) * (x - px) + (z - pz) * (z - pz));
+
+      return result (d <= r, std::format ("player {:.1f} m from ({}, {}), limit {}", d, x, z, r));
+    }
+
+    if      (what == "money"   && FindSaveEditor ()) have = *save_edit.money;
+    else if (what == "item"    && FindSaveEditor ()) { have = ItemCount (atoi (arg (2).c_str ())); at = 3; }
+    else if (what == "phase")    have = autoplay.phase.load ();
+    else if (what == "gameplay") have = AutoplayGame ().gameplay ? 1 : 0;
+    else if (what == "loading")  have = AutoplayGame ().loading  ? 1 : 0;
+    else
+      return result (false, "expect money|item <id>|phase|gameplay|loading <op> <value> | expect near <x> <z> <r>");
+
+    std::string value = arg (at + 1);
+    const double want = (what == "phase" && ! value.empty () && (value [0] == 'p' || value [0] == 'P'))
+                      ? static_cast <double> (strtol (value.c_str () + 1, nullptr, 16))
+                      : atof (value.c_str ());
+
+    ok = AutoplayCompare (have, arg (at), want);
+
+    return result (ok, std::format ("{}{} = {} (expected {} {})", what, at == 3 ? " " + arg (2) : std::string (),
+                                      have, arg (at), value));
+  }
+
+  // Anything else: a FAR.Debug command
+  AutoplayLog (std::format ("line {}: {} -> {}", autoplay.line, raw, RunDebugCommand (raw).substr (0, 200)));
+
+  return true;
+}
+
+// The game's DirectInput keyboard and mouse: Special K's device hooks don't see them, so FAR hooks
+//   IDirectInputDevice8 GetDeviceState itself (slot 9 of the A and W device vtables, found on a
+//     mouse device of its own)
+using DI8GetDeviceState_pfn = HRESULT (STDMETHODCALLTYPE *)(void* This, DWORD cbData, LPVOID data);
+DI8GetDeviceState_pfn DI8GetDeviceState_Original [3] = { };   // dinput8 W, A, the game's keyboard device
+bool                  di8_hooked                     = false;
+
+template <int N>
+HRESULT
+STDMETHODCALLTYPE
+DI8GetDeviceState_Detour (void* This, DWORD cbData, LPVOID data)
+{
+  HRESULT hr = DI8GetDeviceState_Original [N] (This, cbData, data);
+
+  if (data == nullptr || ! (replay.on.load () || (recorder.on.load () && SUCCEEDED (hr))))
+    return hr;
+
+  if (cbData == sizeof (DIMOUSESTATE) || cbData == sizeof (DIMOUSESTATE2))
+  {
+    if (InputMouseFilter (cbData, data))
+      hr = DI_OK;
+  }
+
+  else if (cbData == 256)
+  {
+    InputKeyboardFilter (static_cast <BYTE *> (data), true);
+
+    if (replay.on.load ())
+      hr = DI_OK;
+  }
+
+  return hr;
+}
+
+// Buffered keyboard input (the game's keyboard): key down / up events by DIK scan code
+using DI8GetDeviceData_pfn = HRESULT (STDMETHODCALLTYPE *)(void* This, DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags);
+DI8GetDeviceData_pfn DI8GetDeviceData_Original = nullptr;
+
+std::array <uint8_t, 256> di_keys_now   = { };  // recording: what the game's events add up to
+std::array <uint8_t, 256> di_keys_given = { };  // replay: what the events handed out add up to
+DWORD                     di_sequence   = 0;
+
+bool
+IsKeyboardDevice (void* dev)
+{
+  static void* known    [16] = { };
+  static bool  keyboard [16] = { };
+  static int   count         = 0;
+
+  for (int i = 0; i < count; ++i)
+    if (known [i] == dev)
+      return keyboard [i];
+
+  // A or W device (same slot, same dwDevType offset; the size tells them apart)
+  DIDEVICEINSTANCEW inst = { };
+  inst.dwSize = sizeof (DIDEVICEINSTANCEW);
+
+  bool ok = SUCCEEDED (static_cast <IDirectInputDevice8W *> (dev)->GetDeviceInfo (&inst));
+
+  if (! ok)
+  {
+    inst        = { };
+    inst.dwSize = sizeof (DIDEVICEINSTANCEA);
+    ok = SUCCEEDED (static_cast <IDirectInputDevice8W *> (dev)->GetDeviceInfo (&inst));
+  }
+
+  const bool k = ok && GET_DIDEVICE_TYPE (inst.dwDevType) == DI8DEVTYPE_KEYBOARD;
+
+  SK_LOGi0 (L"Input recorder: DirectInput device %p: type %08x (%hs)", dev, ok ? inst.dwDevType : 0, k ? "keyboard" : "not the keyboard");
+
+  if (count < 16)
+  {
+    known    [count] = dev;
+    keyboard [count] = k;
+    count++;
+  }
+
+  return k;
+}
+
+HRESULT
+STDMETHODCALLTYPE
+DI8GetDeviceData_Detour (void* This, DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags)
+{
+  const DWORD capacity = pdwInOut != nullptr ? *pdwInOut : 0;
+
+  HRESULT hr = DI8GetDeviceData_Original (This, cbObjectData, rgdod, pdwInOut, dwFlags);
+
+  // After a replay: key ups for what it still held
+  static std::atomic <bool> releasing = false;
+
+  const bool replaying = replay.on.load ();
+
+  if (replaying)
+    releasing = true;
+
+  if (rgdod == nullptr || pdwInOut == nullptr || cbObjectData < sizeof (DIDEVICEOBJECTDATA_DX3) ||
+      (dwFlags & DIGDD_PEEK) != 0 || ! (replaying || releasing.load () || recorder.on.load ()) || ! IsKeyboardDevice (This))
+    return hr;
+
+  auto event = [&](DWORD i) { return reinterpret_cast <DIDEVICEOBJECTDATA *> (reinterpret_cast <uint8_t *> (rgdod) + static_cast <size_t> (i) * cbObjectData); };
+
+  if (replaying || releasing.load ())
+  {
+    replay.polls [1]++;
+
+    const input_event_s* e = replaying ? ReplayLatest ('d', 1) : nullptr;
+
+    if (! replaying)
+      releasing = false;
+
+    std::array <uint8_t, 256> want = { };
+
+    if (e != nullptr)
+      for (const uint8_t code : e->codes)
+        want [code] = 1;
+
+    DWORD n = 0;
+
+    for (int code = 0; code < 256 && n < capacity; ++code)
+    {
+      if (want [code] == di_keys_given [code])
+        continue;
+
+      DIDEVICEOBJECTDATA* out = event (n++);
+      memset (out, 0, cbObjectData);
+
+      out->dwOfs       = static_cast <DWORD> (code);
+      out->dwData      = want [code] ? 0x80 : 0x00;
+      out->dwTimeStamp = GetTickCount ();
+      out->dwSequence  = ++di_sequence;
+
+      di_keys_given [code] = want [code];
+    }
+
+    for (int i = 0; i < 256; ++i)
+      replay.dik [i] = want [i];
+
+    *pdwInOut = n;
+
+    return DI_OK;
+  }
+
+  if (FAILED (hr))
+    return hr;
+
+  for (DWORD i = 0; i < *pdwInOut; ++i)
+  {
+    const DIDEVICEOBJECTDATA* in = event (i);
+
+    if (in->dwOfs < 256)
+      di_keys_now [in->dwOfs] = (in->dwData & 0x80) ? 0x80 : 0x00;
+  }
+
+  // The state as GetDeviceState would give it: recorded on changes, Pause stops
+  std::array <uint8_t, 256> keys = di_keys_now;
+  InputKeyboardFilter (keys.data (), true);
+
+  return hr;
+}
+
+bool
+InstallDirectInputHook (void)
+{
+  static int state = 0;   // 1 hooked, -1 failed
+
+  if (state != 0)
+    return state > 0;
+
+  state = -1;
+
+  using DirectInput8Create_pfn = HRESULT (WINAPI *)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
+
+  HMODULE hMod = GetModuleHandleW (L"dinput8.dll");
+  auto    create = hMod != nullptr ? reinterpret_cast <DirectInput8Create_pfn> (GetProcAddress (hMod, "DirectInput8Create")) : nullptr;
+
+  if (create == nullptr)
+  {
+    SK_LOGi0 (L"Input recorder: dinput8.dll is not loaded");
+    return false;
+  }
+
+  static const GUID SysMouse = { 0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+
+  void* fns [2] = { };
+  void* data    = nullptr;   // GetDeviceData (W)
+
+  IDirectInput8W* diw = nullptr;
+
+  if (SUCCEEDED (create (GetModuleHandleW (nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8W, reinterpret_cast <void **> (&diw), nullptr)) && diw != nullptr)
+  {
+    IDirectInputDevice8W* dev = nullptr;
+
+    if (SUCCEEDED (diw->CreateDevice (SysMouse, &dev, nullptr)) && dev != nullptr)
+    {
+      fns [0] = (*reinterpret_cast <void ***> (dev)) [9];
+      data    = (*reinterpret_cast <void ***> (dev)) [10];
+      dev->Release ();
+    }
+
+    diw->Release ();
+  }
+
+  IDirectInput8A* dia = nullptr;
+
+  if (SUCCEEDED (create (GetModuleHandleW (nullptr), DIRECTINPUT_VERSION, IID_IDirectInput8A, reinterpret_cast <void **> (&dia), nullptr)) && dia != nullptr)
+  {
+    IDirectInputDevice8A* dev = nullptr;
+
+    if (SUCCEEDED (dia->CreateDevice (SysMouse, &dev, nullptr)) && dev != nullptr)
+    {
+      fns [1] = (*reinterpret_cast <void ***> (dev)) [9];
+      dev->Release ();
+    }
+
+    dia->Release ();
+  }
+
+  if (fns [1] == fns [0])
+    fns [1] = nullptr;
+
+  void* detours [2] = { reinterpret_cast <void *> (&DI8GetDeviceState_Detour <0>),
+                        reinterpret_cast <void *> (&DI8GetDeviceState_Detour <1>) };
+  int   hooked      = 0;
+
+  for (int i = 0; i < 2; ++i)
+  {
+    if (fns [i] == nullptr)
+      continue;
+
+    if (MH_OK == SK_CreateFuncHook (i == 0 ? L"FAR DirectInput8 GetDeviceState (W)" : L"FAR DirectInput8 GetDeviceState (A)",
+                                      fns [i], detours [i], reinterpret_cast <void **> (&DI8GetDeviceState_Original [i])) &&
+        MH_OK == MH_QueueEnableHook (fns [i]))
+      hooked++;
+  }
+
+  // The game's keyboard device can be another DLL's wrapper (the Steam overlay's): its own
+  //   GetDeviceState, found through the game's keyboard read:
+  //     mov rcx,[keyboard] | lea r8,[rsp+50h] | mov edx,100h | mov rax,[rcx] | call [rax+48h]
+  bool keyboard_hooked = false;
+
+  if (uint8_t* read = SK_FAR_Input_FindPattern ("Keyboard read", "48 8B 0D ?? ?? ?? ?? 4C 8D 44 24 ?? BA 00 01 00 00 48 8B 01 FF 50 48"); read != nullptr)
+  {
+    void** device = reinterpret_cast <void **> (read + 7 + *reinterpret_cast <int32_t *> (read + 3));
+    void*  fn     = nullptr;
+
+    if (void* dev = nullptr; SafeRead (reinterpret_cast <uintptr_t> (device), &dev, sizeof (dev)) && dev != nullptr)
+    {
+      void** vtable = nullptr;
+
+      if (SafeRead (reinterpret_cast <uintptr_t> (dev), &vtable, sizeof (vtable)) && vtable != nullptr)
+        SafeRead (reinterpret_cast <uintptr_t> (vtable + 9), &fn, sizeof (fn));
+    }
+
+    if (fn != nullptr && fn != fns [0] && fn != fns [1])
+    {
+      keyboard_hooked =
+        MH_OK == SK_CreateFuncHook (L"FAR Keyboard GetDeviceState", fn, reinterpret_cast <void *> (&DI8GetDeviceState_Detour <2>),
+                                      reinterpret_cast <void **> (&DI8GetDeviceState_Original [2])) &&
+        MH_OK == MH_QueueEnableHook (fn);
+
+      if (keyboard_hooked)
+        hooked++;
+    }
+
+    SK_LOGi0 (L"Input recorder: the game's keyboard device @ %p, GetDeviceState %p (%hs)", device, fn,
+                keyboard_hooked ? "hooked" : fn == nullptr ? "no device" : "dinput8's own");
+  }
+
+  const bool data_hooked =
+    data != nullptr &&
+    MH_OK == SK_CreateFuncHook (L"FAR DirectInput8 GetDeviceData", data, DI8GetDeviceData_Detour,
+                                  reinterpret_cast <void **> (&DI8GetDeviceData_Original)) &&
+    MH_OK == MH_QueueEnableHook (data);
+
+  if (hooked > 0 || data_hooked)
+    SK_ApplyQueuedHooks ();
+
+  SK_LOGi0 (L"Input recorder: DirectInput8 GetDeviceState W @ %p, A @ %p, %d hooked; GetDeviceData @ %p, %hs",
+              fns [0], fns [1], hooked, data, data_hooked ? "hooked" : "not hooked");
+
+  state      = hooked > 0 ? 1 : -1;
+  di8_hooked = hooked > 0;
+
+  return di8_hooked;
+}
+
+void
+InstallInputFilters (void)
+{
+  InstallDirectInputHook ();
+
+  SK_Input_KeyboardFilter = InputKeyboardFilter;
+  SK_Input_DI8MouseFilter = di8_hooked ? nullptr : InputMouseFilter;  // not twice per read
+  SK_XInput_VirtualPad    = AutoplayPad;
+}
+
+// A file name under <profile>\FAR Tests\ unless it has a folder; .txt added without an extension
+std::wstring
+AutoplayPath (const std::string& name)
+{
+  std::wstring path = SK_UTF8ToWideChar (name);
+
+  path.resize (wcslen (path.c_str ()));   // the conversion pads with NULs
+
+  if (path.find_first_of (L"\\/:") == std::wstring::npos)
+  {
+    const std::wstring folder = std::wstring (SK_GetConfigPath ()) + L"FAR Tests\\";
+    CreateDirectoryW (folder.c_str (), nullptr);
+    path = folder + path;
+  }
+
+  if (path.find (L'.', path.find_last_of (L"\\/") + 1) == std::wstring::npos)
+    path += L".txt";
+
+  return path;
+}
+
+std::string
+RecorderStart (std::string name, std::vector <std::string> setup)
+{
+  if (recorder.on.load ())
+    return "Already recording (Pause, Scroll Lock or test record stop saves it)";
+
+  if (replay.on.load ())
+    return "A replay is running";
+
+  if (name.empty ())
+  {
+    SYSTEMTIME st;
+    GetLocalTime (&st);
+    name = std::format ("recording-{:04}{:02}{:02}-{:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  }
+
+  AutoplayFind ();
+
+  {
+    std::scoped_lock lock (recorder.lock);
+
+    recorder.path  = AutoplayPath (name);
+    recorder.setup = std::move (setup);
+    recorder.events.clear ();
+    recorder.events.reserve (65536);
+  }
+
+  recorder.have_vk  = recorder.have_dik = recorder.have_pad = false;
+  di_keys_now.fill (0);
+  recorder.mouse [0] = recorder.mouse [1] = recorder.mouse [2] = 0.0;
+  recorder.mbuttons = 0;
+  recorder.next_pos = 0.0;
+
+  for (auto& n : recorder.polls)
+    n = 0;
+
+  recorder.have_start = AutoplayPlayerPos (recorder.start [0], recorder.start [1], recorder.start [2]);
+  recorder.t0         = input_clock::now ();
+  recorder.stopping   = false;
+
+  InstallInputFilters ();
+
+  recorder.on = true;
+
+  return std::format ("Recording input to {}: press Pause or Scroll Lock (or test record stop) to save it",
+                        SK_WideCharToUTF8 (recorder.path).c_str ());
+}
+
+std::string
+RecorderStop (void)
+{
+  if (! recorder.on.exchange (false))
+    return "Not recording";
+
+  const double duration = InputSeconds (recorder.t0);
+
+  std::vector <input_event_s> events;
+  std::vector <std::string>   setup;
+  std::wstring                path;
+
+  {
+    std::scoped_lock lock (recorder.lock);
+
+    events = std::move (recorder.events);
+    setup  = std::move (recorder.setup);
+    path   = recorder.path;
+  }
+
+  float end [3] = { };
+  const bool have_end = AutoplayPlayerPos (end [0], end [1], end [2]);
+
+  size_t count [5] = { };  // k d m p c
+
+  for (const auto& e : events)
+    count [std::string_view ("kdmpc").find (e.kind)]++;
+
+  SYSTEMTIME st;
+  GetLocalTime (&st);
+
+  std::string out;
+
+  out += std::format ("# FAR input recording {:04}-{:02}-{:02} {:02}:{:02}:{:02}, {:.1f} s\n",
+                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, duration);
+  out += std::format ("# changes: keys {}, DirectInput keys {}, mouse {}, pad {}; positions {}\n",
+                        count [0], count [1], count [2], count [3], count [4]);
+  out += std::format ("# reads: GetKeyboardState {}, DirectInput keyboard {}, DirectInput mouse {}, XInput {}\n",
+                        recorder.polls [0].load (), recorder.polls [1].load (), recorder.polls [2].load (), recorder.polls [3].load ());
+
+  for (const auto& line : setup)
+    out += line + "\n";
+
+  if (recorder.have_start)
+  {
+    if (setup.empty ())
+      out += std::format ("# recorded from ({:.2f}, {:.2f}, {:.2f}): start the replay there\n",
+                            recorder.start [0], recorder.start [1], recorder.start [2]);
+
+    out += std::format ("expect near {:.2f} {:.2f} 2\n", recorder.start [0], recorder.start [2]);
+  }
+
+  out += "replay\n";
+
+  for (const auto& e : events)
+  {
+    out += std::format ("@{:.4f} ", e.t);
+
+    switch (e.kind)
+    {
+      case 'k':
+      case 'd':
+        out += e.kind;
+        for (const uint8_t c : e.codes)
+          out += std::format (" {:02X}", c);
+        break;
+
+      case 'm':
+        out += std::format ("m {:.0f} {:.0f} {:.0f} {:X}", e.v [0], e.v [1], e.v [2], static_cast <uint32_t> (e.v [3]));
+        break;
+
+      case 'p':
+        out += std::format ("p {:04X} {:.0f} {:.0f} {:.0f} {:.0f} {:.0f} {:.0f}",
+                              static_cast <uint32_t> (e.v [0]), e.v [1], e.v [2], e.v [3], e.v [4], e.v [5], e.v [6]);
+        break;
+
+      case 'c':
+        out += std::format ("pos {:.3f} {:.3f} {:.3f}", e.v [0], e.v [1], e.v [2]);
+        break;
+    }
+
+    out += "\n";
+  }
+
+  out += std::format ("end {:.3f}\n", duration);
+
+  if (have_end)
+    out += std::format ("expect near {:.2f} {:.2f} 3\n", end [0], end [2]);
+
+  FILE* f = _wfopen (path.c_str (), L"wb");
+
+  if (f == nullptr)
+    return std::format ("Recording stopped, but {} could not be written", SK_WideCharToUTF8 (path).c_str ());
+
+  fwrite (out.data (), 1, out.size (), f);
+  fclose (f);
+
+  return std::format ("Recording saved: {} ({:.1f} s; keys {}, DirectInput keys {}, mouse {}, pad {}, positions {})",
+                        SK_WideCharToUTF8 (path).c_str (), duration, count [0], count [1], count [2], count [3], count [4]);
+}
+
+// From an input thread (the Pause key): save on a thread of its own
+void
+RecorderStopAsync (void)
+{
+  if (recorder.stopping.exchange (true))
+    return;
+
+  std::thread ([]
+  {
+    SetCurrentThreadDescription (L"[FAR] Input Recorder");
+    AutoplayLog (RecorderStop ());
+  }).detach ();
+}
+
+bool
+ParseInputEvent (const std::string& line, input_event_s& e)
+{
+  std::vector <std::string> w;
+  std::string               word;
+
+  for (char c : line)
+  {
+    if (c == ' ' || c == '\t') { if (! word.empty ()) w.push_back (std::exchange (word, { })); }
+    else                         word += c;
+  }
+
+  if (! word.empty ())
+    w.push_back (word);
+
+  if (w.size () < 2 || w [0][0] != '@')
+    return false;
+
+  e.t = atof (w [0].c_str () + 1);
+
+  auto num = [&](size_t i, int base = 10) -> double
+  {
+    return i < w.size () ? (base == 16 ? static_cast <double> (strtoul (w [i].c_str (), nullptr, 16)) : atof (w [i].c_str ())) : 0.0;
+  };
+
+  if (w [1] == "k" || w [1] == "d")
+  {
+    e.kind = w [1][0];
+
+    for (size_t i = 2; i < w.size (); ++i)
+      e.codes.push_back (static_cast <uint8_t> (strtoul (w [i].c_str (), nullptr, 16)));
+  }
+
+  else if (w [1] == "m")
+  {
+    e.kind = 'm';
+    e.v [0] = num (2); e.v [1] = num (3); e.v [2] = num (4); e.v [3] = num (5, 16);
+  }
+
+  else if (w [1] == "p")
+  {
+    e.kind = 'p';
+    e.v [0] = num (2, 16);
+
+    for (int i = 1; i < 7; ++i)
+      e.v [i] = num (2 + i);
+  }
+
+  else if (w [1] == "pos")
+  {
+    e.kind = 'c';
+    e.v [0] = num (2); e.v [1] = num (3); e.v [2] = num (4);
+  }
+
+  else
+    return false;
+
+  return true;
+}
+
+// "replay" at lines [i]: plays the @ lines up to "end <seconds>" back; i ends on the "end" line
+void
+AutoplayReplay (const std::vector <std::string>& lines, size_t& i)
+{
+  std::vector <input_event_s> events;
+  double                      end_t = 0.0;
+
+  for (++i; i < lines.size (); ++i)
+  {
+    const std::string& line = lines [i];
+    const size_t       at   = line.find_first_not_of (" \t");
+
+    if (at == std::string::npos || line [at] == '#')
+      continue;
+
+    if (line.compare (at, 3, "end") == 0)
+    {
+      end_t = atof (line.c_str () + at + 3);
+      break;
+    }
+
+    if (input_event_s e; ParseInputEvent (line.substr (at), e))
+      events.push_back (std::move (e));
+  }
+
+  std::stable_sort (events.begin (), events.end (), [](const auto& a, const auto& b) { return a.t < b.t; });
+
+  if (! events.empty ())
+    end_t = std::max (end_t, events.back ().t);
+
+  bool use_pad = false;
+
+  for (const auto& e : events)
+    if (e.kind == 'p' && (e.v [0] != 0 || e.v [1] > 30 || e.v [2] > 30 ||
+                          fabs (e.v [3]) > 8000 || fabs (e.v [4]) > 8000 || fabs (e.v [5]) > 8000 || fabs (e.v [6]) > 8000))
+      use_pad = true;
+
+  // Positions to compare, and a CSV beside the script
+  std::vector <const input_event_s *> checks;
+
+  for (const auto& e : events)
+    if (e.kind == 'c')
+      checks.push_back (&e);
+
+  SYSTEMTIME st;
+  GetLocalTime (&st);
+
+  std::wstring csv_path;
+
+  {
+    std::scoped_lock lock (autoplay.lock);
+    csv_path = autoplay.file;
+  }
+
+  if (const size_t dot = csv_path.rfind (L'.'); dot != std::wstring::npos && dot > csv_path.find_last_of (L"\\/") + 0)
+    csv_path.resize (dot);
+
+  csv_path += std::format (L"-replay-{:02}{:02}{:02}.csv", st.wHour, st.wMinute, st.wSecond);
+
+  FILE* csv = _wfopen (csv_path.c_str (), L"wb");
+
+  if (csv != nullptr)
+    fputs ("t,rec_x,rec_y,rec_z,x,y,z,drift\r\n", csv);
+
+  replay.on = false;
+  replay.events  = std::move (events);
+  replay.use_pad = use_pad;
+
+  for (int s = 0; s < 4; ++s)
+  {
+    replay.scan  [s] = 0;
+    replay.last  [s] = -1;
+    replay.polls [s] = 0;
+  }
+
+  replay.given [0] = replay.given [1] = replay.given [2] = 0.0;
+  di_keys_given.fill (0);
+
+  for (auto& k : replay.dik)
+    k = 0;
+
+  replay.mouse_buttons = 0;
+
+  AcquireSRWLockExclusive (&replay.frames_lock);
+  replay.frames.clear ();
+  replay.frames.reserve (static_cast <size_t> (end_t * 300.0) + 1000);
+  ReleaseSRWLockExclusive (&replay.frames_lock);
+
+  InstallInputFilters ();
+
+  autoplay.pad_on = false;
+
+  AutoplayLog (std::format ("REPLAY {} events over {:.1f} s{}", replay.events.size (), end_t, use_pad ? " (pad connected)" : ""));
+
+  replay.t0 = input_clock::now ();
+  replay.on = true;
+
+  double max_drift = 0.0, max_at = 0.0, last_drift = 0.0;
+  int    shown     = 0;   // 0.5, 1, 2, 5 m thresholds logged
+
+  for (const input_event_s* c : checks)
+  {
+    if (! AutoplayWait (end_t + 60.0, [&] { return InputSeconds (replay.t0) >= c->t; }))
+      break;
+
+    float x, y, z;
+
+    if (! AutoplayPlayerPos (x, y, z))
+      continue;
+
+    const double dx    = x - c->v [0];
+    const double dz    = z - c->v [2];
+    const double drift = sqrt (dx * dx + dz * dz);
+
+    last_drift = drift;
+
+    if (drift > max_drift)
+    {
+      max_drift = drift;
+      max_at    = c->t;
+    }
+
+    static constexpr double thresholds [] = { 0.5, 1.0, 2.0, 5.0 };
+
+    if (shown < 4 && drift >= thresholds [shown])
+    {
+      AutoplayLog (std::format ("  replay: drift {:.2f} m at {:.1f} s (recorded {:.1f} {:.1f}, now {:.1f} {:.1f})",
+                                  drift, c->t, c->v [0], c->v [2], x, z));
+
+      while (shown < 4 && drift >= thresholds [shown])
+        shown++;
+    }
+
+    if (csv != nullptr)
+      fprintf (csv, "%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\r\n", c->t, c->v [0], c->v [1], c->v [2], x, y, z, drift);
+  }
+
+  AutoplayWait (end_t + 60.0, [&] { return InputSeconds (replay.t0) >= end_t; });
+
+  replay.on = false;
+
+  if (csv != nullptr)
+    fclose (csv);
+
+  // Every frame: time, game step, player, camera, player state
+  std::wstring frames_path = csv_path;
+
+  if (const size_t at = frames_path.rfind (L"-replay-"); at != std::wstring::npos)
+    frames_path.replace (at, 8, L"-frames-");
+
+  AcquireSRWLockExclusive (&replay.frames_lock);
+  std::vector <replay_s::frame_s> frames = std::move (replay.frames);
+  replay.frames = { };
+  ReleaseSRWLockExclusive (&replay.frames_lock);
+
+  if (FILE* fcsv = _wfopen (frames_path.c_str (), L"wb"); fcsv != nullptr)
+  {
+    fputs ("t,step,x,y,z,cam_x,cam_y,cam_z,look_x,look_y,look_z,state,sub\r\n", fcsv);
+
+    for (const auto& f : frames)
+      fprintf (fcsv, "%.5f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,%u\r\n",
+               f.t, f.step, f.pos [0], f.pos [1], f.pos [2], f.cam [0], f.cam [1], f.cam [2],
+               f.look [0], f.look [1], f.look [2], f.state, f.sub);
+
+    fclose (fcsv);
+  }
+
+  AutoplayLog (std::format ("REPLAY end: largest drift {:.2f} m at {:.1f} s, last {:.2f} m; reads: keys {}, DirectInput keys {}, mouse {}, pad {}; {}",
+                              max_drift, max_at, last_drift,
+                              replay.polls [0].load (), replay.polls [1].load (), replay.polls [2].load (), replay.polls [3].load (),
+                              SK_WideCharToUTF8 (csv_path).c_str ()));
+}
+
+void
+AutoplayThread (std::vector <std::string> lines)
+{
+  SetCurrentThreadDescription (L"[FAR] Test Script");
+
+  AutoplayLog ("START");
+
+  for (size_t i = 0; i < lines.size () && ! autoplay.stop.load (); ++i)
+  {
+    {
+      std::scoped_lock lock (autoplay.lock);
+      autoplay.line    = static_cast <int> (i + 1);
+      autoplay.current = lines [i];
+    }
+
+    // replay ... end, and record (ends the script; the lines so far are the recording's setup)
+    std::string first;
+
+    if (const size_t a = lines [i].find_first_not_of (" \t"); a != std::string::npos)
+      first = lines [i].substr (a, lines [i].find_first_of (" \t", a) - a);
+
+    if (first == "replay")
+    {
+      AutoplayReplay (lines, i);
+      continue;
+    }
+
+    if (first == "record")
+    {
+      std::string name = lines [i].substr (lines [i].find ("record") + 6);
+
+      name.erase (0, name.find_first_not_of (" \t"));
+      name.erase (name.find_last_not_of (" \t") + 1);
+
+      autoplay.pad_on = false;
+
+      AutoplayLog (RecorderStart (name, std::vector <std::string> (lines.begin (), lines.begin () + i)));
+      break;
+    }
+
+    if (! AutoplayLine (lines [i]))
+      break;
+  }
+
+  AutoplayHold ({ });
+
+  autoplay.pad_on = false;
+  replay.on       = false;
+
+  AutoplayLog (std::format ("END{}: {} passed, {} failed", autoplay.stop.load () ? " (stopped)" : "", autoplay.passed, autoplay.failed));
+
+  autoplay.running = false;
+}
+
+std::string
+AutoplayRun (const std::string& name)
+{
+  if (autoplay.running.load ())
+    return "A test script is running (test stop)";
+
+  AutoplayFind ();
+
+  std::wstring path = SK_UTF8ToWideChar (name);
+
+  path.resize (wcslen (path.c_str ()));   // the conversion pads with NULs
+
+  if (GetFileAttributesW (path.c_str ()) == INVALID_FILE_ATTRIBUTES)
+  {
+    path = std::wstring (SK_GetConfigPath ()) + L"FAR Tests\\" + path;
+
+    if (GetFileAttributesW (path.c_str ()) == INVALID_FILE_ATTRIBUTES && path.find (L'.', path.rfind (L'\\')) == std::wstring::npos)
+      path += L".txt";
+  }
+
+  FILE* f = _wfopen (path.c_str (), L"rb");
+
+  if (f == nullptr)
+    return std::string ("Test script not found: ") + SK_WideCharToUTF8 (path).c_str ();
+
+  std::vector <std::string> lines;
+  std::string               line;
+
+  for (int c; (c = fgetc (f)) != EOF; )
+  {
+    if (c == '\n') { lines.push_back (std::exchange (line, { })); continue; }
+    if (c != '\r') line += static_cast <char> (c);
+  }
+
+  if (! line.empty ())
+    lines.push_back (line);
+
+  fclose (f);
+
+  {
+    std::scoped_lock lock (autoplay.lock);
+
+    autoplay.file   = path;
+    autoplay.line   = 0;
+    autoplay.passed = 0;
+    autoplay.failed = 0;
+    autoplay.log.clear ();
+  }
+
+  autoplay.stop    = false;
+  autoplay.running = true;
+
+  autoplay.buttons = 0;
+  autoplay.lx = autoplay.ly = autoplay.rx = autoplay.ry = 0;
+
+  SK_XInput_VirtualPad = AutoplayPad;
+  autoplay.pad_on      = true;
+
+  const size_t count = lines.size ();
+
+  std::thread (AutoplayThread, std::move (lines)).detach ();
+
+  return std::format ("Test script started: {} ({} lines)", SK_WideCharToUTF8 (path).c_str (), count);
+}
+
+std::string
+AutoplayStatus (void)
+{
+  std::scoped_lock lock (autoplay.lock);
+
+  std::string out =
+    std::format ( "{} {}: line {} ({}), {} passed, {} failed\n",
+                    autoplay.running.load () ? "Running" : "Last", SK_WideCharToUTF8 (autoplay.file).c_str (),
+                      autoplay.line, autoplay.current, autoplay.passed, autoplay.failed );
+
+  const size_t from = autoplay.log.size () > 30 ? autoplay.log.size () - 30 : 0;
+
+  for (size_t i = from; i < autoplay.log.size (); ++i)
+    out += autoplay.log [i] + "\n";
+
+  return out;
+}
+
 void
 __fastcall
 TimeStep_Detour (void* time)
 {
+  AutoplayFrame ();
+
   if (debug_room.pending.exchange (false))
     StartDebugRoom ();
+
+  if (const int index = phase_pending.exchange (-1); index >= 0)
+    StartPhase (index);
+
+  if (save_edit.slot != nullptr)
+    ApplySaveEdits ();
 
   if (const int index = chapters.pending.exchange (-1); index >= 0)
   {
@@ -4434,6 +7045,56 @@ DrawChapterMenu (void)
   ImGui::EndMenu ();
 }
 
+// Debug > Phases: a submenu per phase, one item per sub-phase (start point)
+void
+DrawPhaseMenu (void)
+{
+  const bool available = FindPhaseRequest ();
+
+  if (! ImGui::BeginMenu ("Phases", available))
+  {
+    if (! available && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ("The phase request was not found in this build.");
+    return;
+  }
+
+  ImGui::TextDisabled ("Starts a phase at one of its start points, as the debug build's Phase Jump did.");
+  ImGui::TextDisabled ("Story progress, route and character stay as they are: start points of another");
+  ImGui::TextDisabled ("route or character may not work. Restart points are marked with *.");
+  ImGui::Separator ();
+
+  int  phase = -1;
+  bool open  = false;
+
+  for (int i = 0; i < static_cast <int> (std::size (phase_entries)); ++i)
+  {
+    const phase_entry_s& entry = phase_entries [i];
+
+    if (entry.phase != phase)
+    {
+      if (open)
+        ImGui::EndMenu ();
+
+      phase = entry.phase;
+      open  = ImGui::BeginMenu (std::format ("p{:03x}", phase).c_str ());
+    }
+
+    if (! open)
+      continue;
+
+    const std::string name =
+      std::format ("{}{}{}##{}", entry.label, entry.restart ? " *" : "", entry.unused ? " (unused)" : "", i);
+
+    if (ImGui::MenuItem (name.c_str (), entry.room))
+      RequestPhase (i);
+  }
+
+  if (open)
+    ImGui::EndMenu ();
+
+  ImGui::EndMenu ();
+}
+
 // A menu bar across the top of the game window: View opens and closes the
 // windows, Debug holds the actions; the right side shows what is running.
 void
@@ -4452,6 +7113,7 @@ DrawMenuBar (void)
     ImGui::MenuItem ("Scripts",            nullptr, &ui.scripts);
     ImGui::MenuItem ("Frame-Rate Compare", nullptr, &ui.compare);
     ImGui::MenuItem ("Timeline",           nullptr, &ui.timeline);
+    ImGui::MenuItem ("Save Data",          nullptr, &ui.save_data);
     ImGui::MenuItem ("Spawn Sources",      nullptr, &ui.sources, tracker.hooked);
 
     if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
@@ -4554,6 +7216,7 @@ DrawMenuBar (void)
 
     ImGui::Separator ();
     DrawChapterMenu ();
+    DrawPhaseMenu   ();
 
     ImGui::EndMenu ();
   }
@@ -4593,7 +7256,141 @@ DrawMenuBar (void)
   ImGui::EndMainMenuBar ();
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Motion log (debug): the animation blend's root motion sum (Steam 2026 exe+1AA5C0) for one blend
+//   object, with each layer's frame, previous frame and weight, to logs\far_motion.csv.
+//     Blend = [[player+860]+1C0], or [[player+860]+1A0] when that is 0.
+//////////////////////////////////////////////////////////////////////////////
+using BlendMotion_pfn = int (__fastcall *)(uintptr_t blend, float* out, void* arg);
+      BlendMotion_pfn BlendMotion_Original = nullptr;
+
+struct motion_log_s
+{
+  SRWLOCK                 lock   = SRWLOCK_INIT;
+  FILE*                   csv    = nullptr;
+  std::atomic <uintptr_t> blend  = 0;
+  input_clock::time_point t0;
+  double                  until  = 0.0;
+  bool                    hooked = false;
+} motion_log;
+
+int
+__fastcall
+BlendMotion_Detour (uintptr_t blend, float* out, void* arg)
+{
+  const int ret = BlendMotion_Original (blend, out, arg);
+
+  if (blend != motion_log.blend.load ())
+    return ret;
+
+  AcquireSRWLockExclusive (&motion_log.lock);
+
+  if (motion_log.csv != nullptr)
+  {
+    const double t = InputSeconds (motion_log.t0);
+
+    if (t > motion_log.until)
+    {
+      fclose (motion_log.csv);
+      motion_log.csv   = nullptr;
+      motion_log.blend = 0;
+    }
+
+    else
+    {
+      fprintf (motion_log.csv, "%.5f,%llu,%d,%.5f,%.5f,%.5f,%.4f", t,
+               static_cast <unsigned long long> (SK_GetFramesDrawn ()), ret, out [0], out [1], out [2], out [12]);
+
+      uintptr_t child = 0;
+      SafeRead (blend + 0x10, &child, sizeof (child));
+
+      for (int n = 0; child > 0x10000 && n < 6; ++n)
+      {
+        uintptr_t vtable = 0, motion = 0;
+        float     weight = 0, frame = 0, prev = 0, length = 0;
+        uint32_t  flags  = 0;
+
+        SafeRead (child,         &vtable, sizeof (vtable));
+        SafeRead (child + 0x150, &weight, sizeof (weight));
+        SafeRead (child + 0x158, &flags,  sizeof (flags));
+        SafeRead (child + 0x160, &frame,  sizeof (frame));
+        SafeRead (child + 0x164, &prev,   sizeof (prev));
+        SafeRead (child + 0x174, &length, sizeof (length));
+        SafeRead (child + 0x118, &motion, sizeof (motion));
+
+        float blend_in [4] = { };                                // blend-in weight, elapsed, -, step
+        SafeRead (child + 0x184, blend_in, sizeof (blend_in));
+
+        fprintf (motion_log.csv, ",%llX,%llX,%.4f,%X,%.4f,%.4f,%.3f,%.4f,%.4f,%.5f",
+                 static_cast <unsigned long long> (child  & 0xFFFFFF),
+                 static_cast <unsigned long long> (vtable - tracker.exe_base),
+                 weight, flags, frame, prev, length, blend_in [0], blend_in [1], blend_in [3]);
+
+        (void)motion;
+
+        uintptr_t next = 0;
+        SafeRead (child + 0x28, &next, sizeof (next));
+        child = next;
+      }
+
+      fputc ('\n', motion_log.csv);
+    }
+  }
+
+  ReleaseSRWLockExclusive (&motion_log.lock);
+
+  return ret;
+}
+
+std::string
+StartMotionLog (uintptr_t blend, double seconds)
+{
+  static const uint8_t head [] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
+                                   0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x70 };
+
+  auto* fn = reinterpret_cast <uint8_t *> (tracker.exe_base + 0x1AA5C0);
+
+  if (! motion_log.hooked)
+  {
+    if (tracker.exe_base == 0 || memcmp (fn, head, sizeof (head)) != 0)
+      return "motion log: the blend function is not at exe+1AA5C0 (Steam 2026 only)";
+
+    if (MH_OK != SK_CreateFuncHook ( L"NieR:Automata Blend Motion (debug)", fn, BlendMotion_Detour,
+                                       static_cast_p2p <void> (&BlendMotion_Original) ))
+      return "motion log: hook failed";
+
+    MH_QueueEnableHook (fn);
+    SK_ApplyQueuedHooks ();
+
+    motion_log.hooked = true;
+  }
+
+  AcquireSRWLockExclusive (&motion_log.lock);
+
+  if (motion_log.csv != nullptr)
+    fclose (motion_log.csv);
+
+  const std::wstring path =
+    std::wstring (SK_GetConfigPath ()) + LR"(logs\far_motion.csv)";
+
+  motion_log.csv   = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
+  motion_log.t0    = input_clock::now ();
+  motion_log.until = seconds;
+  motion_log.blend = blend;
+
+  if (motion_log.csv != nullptr)
+    fputs ("t,frame,ret,dx,dy,dz,wsum,layers (child,vtable,weight,flags,frame,prev,length,blend-in weight,elapsed,step)...\n", motion_log.csv);
+
+  ReleaseSRWLockExclusive (&motion_log.lock);
+
+  return motion_log.csv != nullptr ? std::format ("motion log: blend {:X} for {:.0f} s to logs\\far_motion.csv", blend, seconds)
+                                   : "motion log: could not open logs\\far_motion.csv";
+}
+
 } // namespace
+
+bool SK_FAR_Replay_Active  (void)     { return ReplayActive  ();     }
+bool SK_FAR_Replay_KeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 
 
 bool
@@ -4708,6 +7505,16 @@ SK_FAR_Actors_DrawWindows (bool control_panel_open)
 
     if (ImGui::Begin ("FAR Timeline", &ui.timeline, flags))
       DrawTimeline ();
+
+    ImGui::End ();
+  }
+
+  if (ui.save_data)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (520.0f, 460.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Save Data", &ui.save_data, flags))
+      DrawSaveData ();
 
     ImGui::End ();
   }
@@ -5440,15 +8247,15 @@ HackCommand (const std::string& which, const std::string& option)
 
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
-  "record on/off | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
-  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] (hardware write breakpoint) | writes stop | "
+  "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
+  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] (hardware write breakpoint) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom (as the Start Menu's Debug Room) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -5516,6 +8323,17 @@ public:
 
       else if (cmd == "record")
         SetRecording (ParseOnOff (take (), tracker.recording));
+
+      else if (cmd == "statetiming")
+      {
+        // For A/B tests only: the setting itself (FAR.FrameRate/PlayerStateTiming) is not changed
+        if (std::string arg = take (); arg == "sub")
+          SK_FAR_Input_SetStateTimingSub (ParseOnOff (take (), true));
+        else if (! arg.empty ())
+          SK_FAR_Input_SetStateTiming (ParseOnOff (arg, true));
+
+        result = SK_FAR_Input_StateTimingStatus ();
+      }
 
       else if (cmd == "log")
       {
@@ -5649,6 +8467,17 @@ public:
           result = "writes <handle> [<offset hex, default 50>] [for <s>] | writes stop";
       }
 
+      // motionlog <blend hex> [<s>]
+      else if (cmd == "motionlog")
+      {
+        const std::string what = take ();
+        const std::string secs = take ();
+
+        result = what.empty () ? "motionlog <blend hex> [<seconds, default 5>]"
+                               : StartMotionLog (static_cast <uintptr_t> (strtoull (what.c_str (), nullptr, 16)),
+                                                 secs.empty () ? 5.0 : atof (secs.c_str ()));
+      }
+
       // chapter list | chapter <n> [2b|9s|a2]
       else if (cmd == "chapter")
       {
@@ -5691,6 +8520,104 @@ public:
         else
           result = std::format ("chapter list | chapter <n> [2b|9s|a2]  (last started: {}{})",
                                   chapters.started.load (), chapters.failed ? ", failed" : "");
+      }
+
+      // phase list [pXXX] | phase <index> | phase <pXXX> <label>
+      else if (cmd == "phase")
+      {
+        const std::string what = take ();
+
+        auto parse_phase = [](const std::string& w) -> int
+        {
+          if (w.size () != 4 || w [0] != 'p')
+            return -1;
+          char* end = nullptr;
+          const long v = strtol (w.c_str () + 1, &end, 16);
+          return (end != nullptr && *end == '\0') ? static_cast <int> (v) : -1;
+        };
+
+        if (what == "list")
+        {
+          const int only = parse_phase (take ());
+
+          for (int i = 0; i < static_cast <int> (std::size (phase_entries)); ++i)
+          {
+            const phase_entry_s& e = phase_entries [i];
+
+            if (only < 0 || e.phase == only)
+              result += std::format ( "{} p{:03x} {} ({}){}{}\n", i, e.phase, e.label, e.room,
+                                        e.restart ? " restart" : "", e.unused ? " unused" : "" );
+          }
+
+          if (result.empty ())
+            result = "No such phase; phases: p100 p200 p300 p400 pf00 pf10 pf20 pf30 pf31 pf40 pf50 pf60 pfa0";
+        }
+
+        else if (! what.empty () && isdigit (static_cast <unsigned char> (what [0])))
+          result = RequestPhase (atoi (what.c_str ()));
+
+        else if (const int phase = parse_phase (what); phase >= 0)
+        {
+          const std::string label = rest ();
+          int index = -1;
+
+          for (int i = 0; i < static_cast <int> (std::size (phase_entries)); ++i)
+            if (phase_entries [i].phase == phase && (label.empty () ? true : _stricmp (phase_entries [i].label, label.c_str ()) == 0))
+            {
+              index = i;
+              break;
+            }
+
+          result = index >= 0 ? RequestPhase (index)
+                              : std::format ("p{:03x} has no start point '{}' (phase list p{:03x})", phase, label, phase);
+        }
+
+        else
+          result = "phase list [pXXX] | phase <index> | phase <pXXX> [<label>]  (labels: phase list)";
+      }
+
+      // test run <file> | test stop | test status
+      else if (cmd == "test")
+      {
+        const std::string what = take ();
+
+        if (what == "run" && ! rest ().empty ())
+          result = AutoplayRun (rest ());
+        else if (what == "stop")
+        {
+          autoplay.stop = true;
+          result = autoplay.running.load () ? "Stopping the test script" : "No test script is running";
+        }
+        else if (what == "record")
+        {
+          if (rest () == "stop")
+            result = RecorderStop ();
+          else
+            result = RecorderStart (rest (), { });
+        }
+        else if (what == "status" || what.empty ())
+          result = AutoplayStatus () + (recorder.on.load () ? std::format ("Recording: {:.1f} s\n", InputSeconds (recorder.t0)) : std::string ());
+        else
+          result = "test run <file> | test stop | test status | test record [<file>] | test record stop";
+      }
+
+      // save items | save money <n> | save item <id> <count> | save give <id> [n]
+      else if (cmd == "save")
+      {
+        const std::string what = take ();
+        const std::string a    = take ();
+        const std::string b    = take ();
+
+        if (what == "items" || what.empty ())
+          result = ListItems ();
+        else if (what == "money" && ! a.empty ())
+          result = QueueMoney (atoll (a.c_str ()));
+        else if (what == "item" && ! a.empty () && ! b.empty ())
+          result = QueueItem (atoi (a.c_str ()), atoi (b.c_str ()), true);
+        else if (what == "give" && ! a.empty ())
+          result = QueueItem (atoi (a.c_str ()), b.empty () ? 1 : atoi (b.c_str ()), false);
+        else
+          result = "save [items] | save money <n> | save item <id> <count> | save give <id> [n]";
       }
 
       // pause [on|off] | step [n] | scripts hold|run
@@ -5768,7 +8695,7 @@ public:
         result = Screenshot (take ());
 
       else if (cmd == "debugroom")
-        result = DebugRoomCommand ();
+        result = DebugRoomCommand (take ());
 
       else if (cmd == "debugmenu")
         result = SK_FAR_Input_OpenDebugMenu () ? "Debug Menu key pressed for the next frame"

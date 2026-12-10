@@ -58,6 +58,8 @@ extern iSK_INI*                             far_prefs;
 #define __SK_SUBSYSTEM__ L"NieR Input"
 #endif
 
+extern float __target_fps;   // Special K's frame rate limit (framerate.h)
+
 namespace
 {
 
@@ -562,6 +564,14 @@ uint32_t* keys_repeat    = nullptr;
 std::atomic <int> inject_key    = -1;
 std::atomic <int> inject_frames =  0;
 
+// Keys held by FAR.Debug test scripts (192 bits as the game's arrays), pressed when they first appear
+std::atomic <uint32_t> hold_mask [6] = { };
+
+// The controlled player's input (player + 0xCA0) and when its update last ran (GetTickCount64)
+std::atomic <void *>   player_input      = nullptr;
+std::atomic <uint64_t> player_input_tick = 0;
+std::atomic <bool>     player_input_seen = false; // The player input update ran since the last frame tick
+
 // FAR.Debug debugmenu: open the game's Debug Menu at the next input update
 std::atomic <bool> debug_menu_request = false;
 
@@ -886,18 +896,29 @@ MessageEventId (const char* name)
   return (~crc) & 0x7FFFFFFFU;
 }
 
+// A key FAR reads itself (its own key bindings): from the replayed input while a test script
+//   replays a recording, so FAR's keys (Dodge, Taunt, Mouse 4/5 ...) replay as the game's do
+bool
+IsVKeyDown (int vKey)
+{
+  if (SK_FAR_Replay_Active ())
+    return SK_FAR_Replay_KeyHeld (vKey);
+
+  return (SK_GetAsyncKeyState (vKey) & 0x8000) != 0;
+}
+
 bool
 IsKeyHeld (const SK_Keybind& kb)
 {
   if (kb.vKey == 0)
     return false;
 
-  if ((SK_GetAsyncKeyState (kb.vKey) & 0x8000) == 0)
+  if (! IsVKeyDown (kb.vKey))
     return false;
 
-  if (kb.ctrl  && (SK_GetAsyncKeyState (VK_CONTROL) & 0x8000) == 0) return false;
-  if (kb.shift && (SK_GetAsyncKeyState (VK_SHIFT)   & 0x8000) == 0) return false;
-  if (kb.alt   && (SK_GetAsyncKeyState (VK_MENU)    & 0x8000) == 0) return false;
+  if (kb.ctrl  && ! IsVKeyDown (VK_CONTROL)) return false;
+  if (kb.shift && ! IsVKeyDown (VK_SHIFT))   return false;
+  if (kb.alt   && ! IsVKeyDown (VK_MENU))    return false;
 
   return true;
 }
@@ -905,8 +926,8 @@ IsKeyHeld (const SK_Keybind& kb)
 bool
 CanReadKeys (void)
 {
-  return
-    SK_IsGameWindowActive () && (! SK_ImGui_WantKeyboardCapture ());
+  return SK_FAR_Replay_Active () ||
+    (SK_IsGameWindowActive () && (! SK_ImGui_WantKeyboardCapture ()));
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1941,6 +1962,13 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
   const int64_t ret =
     PlayerInputUpdate_Original (input, ctx, a, b);
 
+  if (input != nullptr)
+  {
+    player_input      = input;
+    player_input_tick = GetTickCount64 ();
+    player_input_seen = true;
+  }
+
   UpdateHackingAim (input);
   UpdatePodAim     (input);
 
@@ -2786,6 +2814,24 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
       step = 0;
   }
 
+  // Keys held by a test script
+  if (keys_pressed != nullptr)
+  {
+    static uint32_t prev [6] = { };
+
+    for (int i = 0; i < 6; ++i)
+    {
+      const uint32_t held = hold_mask [i].load (std::memory_order_relaxed);
+      const uint32_t edge = held & ~prev [i];
+
+      keys_held    [i] |= held;
+      keys_pressed [i] |= edge;
+      keys_repeat  [i] |= edge;
+
+      prev [i] = held;
+    }
+  }
+
   UpdateCustomCursor ();
 
   // One frame's worth of "debug menu key pressed", until the next input update
@@ -2825,8 +2871,8 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
   {
     static bool prev [std::size (mouse_buttons)] = { };
 
-    const bool mouse =
-      SK_IsGameWindowActive () && (! SK_ImGui_WantMouseCapture ());
+    const bool mouse = SK_FAR_Replay_Active () ||
+      (SK_IsGameWindowActive () && (! SK_ImGui_WantMouseCapture ()));
 
     for (size_t i = 0; i < std::size (mouse_buttons); ++i)
     {
@@ -2835,7 +2881,7 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
       if (button.vkey == 0)
         continue;
 
-      const bool held    = mouse && (SK_GetAsyncKeyState (button.vkey) & 0x8000) != 0;
+      const bool held    = mouse && IsVKeyDown (button.vkey);
       const bool pressed = held  && (! prev [i]);
 
       SetKeyBit (keys_held,    button.index, held);
@@ -4031,6 +4077,13 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
              rate_signals   { "Script signals (history)" },
              rate_triggers  { "Script event triggers (kept signals)" },
+             rate_inputbuf  { "Button press buffers (20 frames)" },
+             rate_rootblend { "Root motion blend-in weight" },
+             rate_dodgeend  { "Dodge end countdown" },
+             rate_countdown { "Player state countdowns" },
+             rate_steplock  { "Frame step rounding" },
+             rate_airhover  { "Air hover, drift and jump hold" },
+             rate_matclock  { "Material clock (long play times)" },
              rate_menulist  { "Menu list scrolling" },
              rate_marquee   { "Settings text scrolling (long values)" },
              rate_marqueepp { "Settings text scrolling (back and forth, delays)" };
@@ -5890,6 +5943,463 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
   return hit;
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Button press buffers
+//
+//  A press (light / heavy attack, ...) loads one of eight per-button buffers in the player's input
+//    data (+770 .. +78C) from +790 (20), and the attack code takes the press while its buffer is
+//      above 0.  exe+52B220 counts them all down by one per frame, so above 60 FPS a press made a
+//        little early is forgotten sooner: at 120 FPS a combo's next hit had to be pressed ~0.12 s
+//          later than at 60 (measured in the Debug Room: 4th light attack accepted from 0.27 s after
+//            the 3rd at 60, from 0.39 s at 120).  This counts them down by whole 60 FPS frames of
+//              elapsed time instead; at 60 FPS and below it is the game's own countdown.
+//////////////////////////////////////////////////////////////////////////////
+using InputCountdown_pfn = void (__fastcall *)(uint8_t* input);
+      InputCountdown_pfn InputCountdown_Original = nullptr;
+
+constexpr ptrdiff_t Input_Buffers     = 0x770;
+constexpr int       Input_BufferCount = 8;
+
+struct input_countdown_s
+{
+  uint8_t* input = nullptr;
+  float    acc   = 0.0f;   // 60 FPS frames of time not yet counted down
+};
+
+input_countdown_s input_countdown [8];
+
+void
+__fastcall
+InputCountdown_Detour (uint8_t* input)
+{
+  const auto& g = game_globals;
+
+  float step = 1.0f;
+
+  if (rate != nullptr && rate->enabled && g.timer != nullptr && g.timer_get != nullptr)
+    step = std::clamp (g.timer_get (g.timer), rate->step_min, rate->step_max);
+
+  // The game's own countdown at 60 FPS and below (a frame's step jitters around 1)
+  if (step >= 0.95f)
+    return InputCountdown_Original (input);
+
+  // Each input object keeps its own unspent time (the player's, plus any NPC that has one)
+  input_countdown_s* slot = nullptr;
+
+  for (auto& c : input_countdown)
+  {
+    if (c.input == input) { slot = &c; break; }
+    if (c.input == nullptr && slot == nullptr) slot = &c;
+  }
+
+  if (slot == nullptr)
+  {
+    slot = &input_countdown [reinterpret_cast <uintptr_t> (input) % std::size (input_countdown)];
+    slot->acc = 0.0f;
+  }
+
+  if (slot->input != input)
+  {
+    slot->input = input;
+    slot->acc   = 0.0f;
+  }
+
+  slot->acc += step;
+
+  const int frames = static_cast <int> (slot->acc);
+
+  if (frames <= 0)
+    return;
+
+  slot->acc -= static_cast <float> (frames);
+
+  auto* buffers = reinterpret_cast <int32_t *> (input + Input_Buffers);
+
+  for (int i = 0; i < Input_BufferCount; ++i)
+  {
+    if (buffers [i] > 0)
+      buffers [i] = std::max (0, buffers [i] - frames);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Root motion blend-in weight
+//
+//  When an animation starts, it blends in from the previous pose over a set time (0.2 s for a light
+//    attack), and its root motion (the distance 2B moves) is scaled by the blend weight.  The weight
+//      (layer +A4) is computed after the frame's step is added to the elapsed blend time (+A8), so
+//        it runs one frame ahead of the motion it scales: 1/60 s ahead at 60 FPS, 1/120 s at 120.
+//          Moves that start fast (attack lunges, dodges) went less far above 60 FPS: a light
+//            attack's lunge 1.28 m at 60, 1.19 m at 120, 1.14 m at 240.  The stub gives the weight
+//              the lead it has at 60 FPS, relative to the middle of the frame:
+//
+//                weight' = min (1, weight * (1 + (1/40 - 1.5 * step) / elapsed))
+//
+//                  (step = +B0, this frame's seconds), so the weight is unchanged at 60 FPS.
+//
+//  Site: movss xmm1,[rdi+A4h] (8 bytes), in both root motion functions; xmm0 and the flags are
+//    free at both.
+//////////////////////////////////////////////////////////////////////////////
+uint8_t*
+BuildRootBlendWeight (emitter_s& e, uint8_t* site)
+{
+  int32_t weight_at = 0;
+  memcpy (&weight_at, site + 4, sizeof (weight_at));
+
+  auto* k = reinterpret_cast <float *> (e.p);
+  k [0] =  1.0f;          // one
+  k [1] = -1.5f;          // step factor
+  k [2] =  1.0f / 40.0f;  // 60 FPS lead, from the middle of a frame (1.5 frames)
+  k [3] =  0.95f / 60.0f; // steps this long and longer (60 FPS and below) are left alone
+  k [4] =  0.0f;
+  e.p += 32;
+
+  auto rdi_disp = [&](uint8_t prefix, uint8_t op, int32_t disp)  // op xmm0,[rdi+disp32]
+  {
+    if (prefix != 0)
+      e.bytes ({ prefix });
+    e.bytes ({ 0x0F, op, 0x87 });
+    e.i32   (disp);
+  };
+
+  auto comiss_rip = [&](int xmm, const float* x)
+  {
+    e.bytes ({ 0x0F, 0x2F, static_cast <uint8_t> (0x05 | (xmm << 3)) });
+    e.rip   (x);
+  };
+
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, 8);                                           // movss xmm1,[rdi+A4h] (weight)
+
+  std::vector <uint8_t *> done;
+
+  e.cmp_byte0 (&rate->enabled);
+  done.push_back (e.jcc32 (cc_e));
+
+  comiss_rip (1, &k [4]);  done.push_back (e.jcc32 (cc_be));        // weight <= 0
+  comiss_rip (1, &k [0]);  done.push_back (e.jcc32 (cc_ae));        // weight >= 1
+
+  rdi_disp (0xF3, 0x10, weight_at + 0xC);                          // xmm0 = step
+  comiss_rip (0, &k [4]);  done.push_back (e.jcc32 (cc_be));        // step <= 0
+  comiss_rip (0, &k [3]);  done.push_back (e.jcc32 (cc_ae));        // 60 FPS or below
+
+  rdi_disp (0xF3, 0x10, weight_at + 0x4);                          // xmm0 = elapsed
+  comiss_rip (0, &k [4]);  done.push_back (e.jcc32 (cc_be));        // elapsed <= 0
+
+  rdi_disp (0xF3, 0x10, weight_at + 0xC);                          // xmm0 = step
+  SseRip   (e, sse_mulss, 0, &k [1]);                              //  * -1.5
+  SseRip   (e, sse_addss, 0, &k [2]);                              //  + 1/40
+  rdi_disp (0xF3, sse_divss, weight_at + 0x4);                     //  / elapsed
+  SseRip   (e, sse_addss, 0, &k [0]);                              //  + 1
+  e.bytes  ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  SseRip   (e, sse_minss, 0, &k [0]);                              // min 1
+  e.bytes  ({ 0x0F, 0x28, 0xC8 });                                 // movaps xmm1,xmm0
+
+  for (auto* j : done)
+    e.bind32 (j);
+
+  e.jmp (site + 8);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Dodge end countdown
+//
+//  A dodge holds until a countdown in 60 FPS frames (player +1A80, about 12) runs out: each frame
+//    subtracts the frame step (+1470) and the dodge goes on while it is above 0.  At 60 FPS the step
+//      is 1 and it lands on 0; at 120 it jitters around 0.5 (0.495 - 0.506), and after 24 frames a
+//        remainder like 0.03 is often left, so the dodge lasts one more frame.  By then its animation
+//          is past the cancel point and plays at double speed, so that frame moved 2B a 60 FPS
+//            frame's distance: dodges went up to 0.16 m further at 120 (2 of 3 runs).  A remainder
+//              under 0.05 frames (under 1 ms) now counts as run out.
+//
+//  Site: subss xmm0,[rbx+1470h] (8 bytes) in the dodge state; the next instruction sets the flags.
+//////////////////////////////////////////////////////////////////////////////
+uint8_t*
+BuildCountdownSnap (emitter_s& e, uint8_t* site)
+{
+  auto* eps = reinterpret_cast <float *> (e.p);
+  *eps = 0.05f;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, 8);                                           // subss xmm0,[rbx+1470h]
+
+  e.cmp_byte0 (&rate->enabled);
+  auto* off = e.jcc8 (cc_e);
+
+  e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (eps);                     // comiss xmm0,[eps]
+  auto* big = e.jcc8 (cc_ae);
+  e.bytes ({ 0x0F, 0x57, 0xC0 });                                  // xorps xmm0,xmm0
+
+  e.bind8 (off);
+  e.bind8 (big);
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Air attack hover
+//
+//  While 2B attacks in the air (two states: exe+4A65F9 and exe+4B61D1 in the Steam 2026 exe),
+//    the game sets her vertical speed (player +1494) to 0 every frame, then the usual gravity
+//      step adds  v -= g x step  and moves her by  v x step:  she sinks g x step^2 per frame.
+//        At 60 FPS that is g per frame (0.6 m/s); at 120 a quarter of it per frame, half as fast,
+//          so after a spear air combo 2B was 0.8 m higher at 120.  Starting from
+//            v = -g x (1 - step)  instead of 0 makes the move  -g x step  per frame: the same speed
+//              at any rate (and 0 at 60 FPS, as before).
+//
+//  Both states also slow her sideways speed by x 0.8 per frame (BuildRateDecayFloat).
+//
+//  The air drift helper (exe+471960, 11 callers: falls, air dodges, air attacks) eases her
+//    sideways speed to the stick's  v = k x v + (1 - k) x target  once per frame (k = 0.9,
+//      0.5 or 0.93): after an air dodge 2B drifted 1.0 m at 120 FPS instead of 1.8 m.
+//        BuildAirDriftKeep makes k  k^step.
+//
+//  Jumps hold the same way: while the countdown +1A74 runs, four jump states set the vertical
+//    speed to the jump speed [+1A78] every frame (6 sites), so 2B rose at  V - g x step  per
+//      frame: 0.163 at 120 FPS instead of 0.156, 0.16 m higher.  BuildJumpHold adds
+//        g x (step - 1) after the store, as above.  The one-frame launches are left alone.
+//
+//  Site: mov [rdi+1494h],r13d (7 bytes, r13d = 0).  Flags are kept.
+//////////////////////////////////////////////////////////////////////////////
+uint8_t*
+BuildHoverReset (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x9C });                                              // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                      // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                            // movups [rsp],xmm0
+  CopyCode (e, site, 7);                                           // mov [rdi+1494h],r13d
+
+  e.cmp_byte0 (&rate->enabled);
+  auto* off = e.jcc8 (cc_e);
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x87 }); e.i32 (0x1470);            // movss xmm0,[rdi+1470h]  step
+  SseRip  (e, sse_subss, 0, &rate->one);                           // step - 1
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x87 }); e.i32 (0x10484);           // mulss xmm0,[rdi+10484h] x g
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x87 }); e.i32 (0x1494);            // movss [rdi+1494h],xmm0
+
+  e.bind8 (off);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                            // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                      // lea rsp,[rsp+10h]
+  e.bytes ({ 0x9D });                                              // popfq
+  e.jmp   (site + 7);
+
+  return stub;
+}
+
+// mov [rbx|rdi+1494h],eax  (6 bytes, a vertical speed set every frame)
+//   -> then  [+1494] += g [+10484] x (step [+1470] - 1).  Flags and xmm0 are kept.
+uint8_t*
+BuildJumpHold (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0x89 && (site [1] == 0x83 || site [1] == 0x87));
+
+  const uint8_t m = static_cast <uint8_t> (0x80 | (site [1] & 7));  // [base+disp32], xmm0
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x9C });                                              // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                      // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                            // movups [rsp],xmm0
+  CopyCode (e, site, 6);
+
+  e.cmp_byte0 (&rate->enabled);
+  auto* off = e.jcc8 (cc_e);
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, m }); e.i32 (0x1470);               // movss xmm0,[base+1470h]  step
+  SseRip  (e, sse_subss, 0, &rate->one);                           // step - 1
+  e.bytes ({ 0xF3, 0x0F, 0x59, m }); e.i32 (0x10484);              // mulss xmm0,[base+10484h] x g
+  e.bytes ({ 0xF3, 0x0F, 0x58, m }); e.i32 (0x1494);               // addss xmm0,[base+1494h]  + V
+  e.bytes ({ 0xF3, 0x0F, 0x11, m }); e.i32 (0x1494);               // movss [base+1494h],xmm0
+
+  e.bind8 (off);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                            // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                      // lea rsp,[rsp+10h]
+  e.bytes ({ 0x9D });                                              // popfq
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+// subss xmm6,xmm2 | movaps xmm0,xmm2  (7 bytes; xmm2 = k, the share of the old speed kept):
+//   xmm2 = 1 - chase (1 - xmm2) = k^step first.  Flags are kept (chase keeps them).
+uint8_t*
+BuildAirDriftKeep (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                      // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                            // movups [rsp],xmm0
+  SseRip  (e, sse_movss, 0, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC2 });                            // subss xmm0,xmm2   t = 1 - k
+  e.call  (chase);
+  SseRip  (e, sse_movss, 2, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xD0 });                            // subss xmm2,xmm0   k^step
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                            // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                      // lea rsp,[rsp+10h]
+  CopyCode (e, site, 7);
+  e.jmp   (site + 7);
+
+  return stub;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Frame step rounding
+//
+//  The game's time step (frame time x 60: 1.0 at 60 FPS) is measured every frame (exe+14BEA0,
+//    written to +B0 of the global timer; slow motion layers multiply it into +A4).  Under a
+//      frame rate limit it still varies a little: 0.995 - 1.004 at 60 FPS, 0.495 - 0.506 at 120.
+//        Many timers count 60 FPS frames down by the step (x -= step, done at <= 0: ~100 places
+//          in the player code alone), so a sum of uneven steps often leaves a tiny remainder and
+//            a state lasts one frame longer than it should.  At 60 FPS that frame rarely matters;
+//              at 120 the dodge's extra frame plays its animation at double speed and moves 2B a
+//                60 FPS frame's distance.
+//
+//  When the measured step is within 5% of 60 / Special K's frame rate limit (5/12 at 144 FPS),
+//    or else of 1/k (k = 1..8: 60, 120, 180 ... 480 FPS, for a limit set elsewhere), it is
+//      replaced with exactly that, and the difference is kept.  While the kept difference stays
+//      within a quarter of a step, nothing more happens (a limiter's jitter, about 1%, cancels
+//        out).  Past that (a limit a little off a multiple of 60), up to 5% of a step is paid
+//          back per frame, so game time keeps up with real time.  Other, uneven or uncapped frame
+//            rates are left as they are, and so is anything the payback can not catch up with.
+//////////////////////////////////////////////////////////////////////////////
+using FrameTime_pfn = void (__fastcall *)(uint8_t* timer, int measure, float fixed);
+FrameTime_pfn FrameTime_Original = nullptr;
+
+struct {
+  float residual = 0.0f;
+  float unit     = 0.0f;
+} step_lock;
+
+float
+RoundFrameStep (float r)
+{
+  const auto reset = [&](void) { step_lock.residual = 0.0f; step_lock.unit = 0.0f; return r; };
+
+  if (! (r > 0.1f && r < 1.6f))
+    return reset ();
+
+  const auto fits = [r](float unit) { return fabsf (r / unit - 1.0f) <= 0.05f; };
+
+  float unit = 0.0f;
+
+  const float target = ::__target_fps;
+
+  if (target >= 30.0f && fits (60.0f / target))
+    unit = 60.0f / target;
+
+  else
+  {
+    const int k = static_cast <int> (lrintf (1.0f / r));
+
+    if (k >= 1 && k <= 8 && fits (1.0f / static_cast <float> (k)))
+      unit = 1.0f / static_cast <float> (k);
+  }
+
+  if (unit == 0.0f)
+    return reset ();
+
+  if (unit != step_lock.unit)
+  {
+    step_lock.unit     = unit;
+    step_lock.residual = 0.0f;
+  }
+
+  step_lock.residual += r - unit;
+
+  if (fabsf (step_lock.residual) > unit)
+    return reset ();
+
+  float step = unit;
+
+  if (fabsf (step_lock.residual) > 0.25f * unit)
+  {
+    const float pay =
+      std::clamp (step_lock.residual, -0.05f * unit, 0.05f * unit);
+
+    step               += pay;
+    step_lock.residual -= pay;
+  }
+
+  return step;
+}
+
+void
+__fastcall
+FrameTime_Detour (uint8_t* timer, int measure, float fixed)
+{
+  FrameTime_Original (timer, measure, fixed);
+
+  if (measure != 0 && rate != nullptr && rate->enabled && rate_steplock.installed)
+  {
+    auto* step = reinterpret_cast <float *> (timer + 0xB0);
+         *step = RoundFrameStep (*step);
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Material clock (grass, trees, other material animations)
+//
+//  exe+7609B0 (2021+ code, one caller, exe+2F445D) returns the play time in 1/60 s as a float:
+//    hours (u16) x 216000 + the frames of the current hour.  It goes to exe+1780FD0 / FE0, and the
+//      wind and sway constants are that times a speed.  A float counts single frames only up to
+//        2^24 (77.7 h): past that the clock moves in steps of 2 frames (sway at 30 Hz), past 155 h
+//          4 frames, 311 h 8 frames...  Long saves get stuttering grass and trees (checked live
+//            with the hours set to 100 and 300).
+//
+//  This returns a clock of its own instead: it starts at 0 and adds what the play time adds each
+//    frame, so it runs exactly as the original (stops when play time stops) but stays small.  It
+//      only ever counts up: objects keep the clock as a start time (obj+8A8: exe+74D8BA, 74E200,
+//        759386) and measure from it.  Jumps of the play time (loading a save) are not followed.
+//////////////////////////////////////////////////////////////////////////////
+using MaterialClock_pfn = float (__fastcall *)(void);
+MaterialClock_pfn MaterialClock_Original = nullptr;
+
+struct material_clock_s
+{
+  const uint16_t* hours   = nullptr;
+  const float*    frames  = nullptr;
+  double          last    = 0.0;
+  double          clock   = 0.0;
+  bool            started = false;
+} material_clock;
+
+float
+__fastcall
+MaterialClock_Detour (void)
+{
+  auto& c = material_clock;
+
+  if (rate == nullptr || (! rate->enabled) || (! rate_matclock.installed))
+  {
+    c.started = false;
+    return MaterialClock_Original ();
+  }
+
+  const double now = static_cast <double> (*c.hours) * 216000.0 + static_cast <double> (*c.frames);
+
+  if (c.started)
+  {
+    const double delta = now - c.last;
+
+    // Up to a minute per frame; anything else is a load or a new game
+    if (delta > 0.0 && delta < 3600.0)
+      c.clock += delta;
+  }
+
+  c.last    = now;
+  c.started = true;
+
+  return static_cast <float> (c.clock);
+}
+
 void
 InstallRateFixes (void)
 {
@@ -6865,6 +7375,182 @@ InstallRateFixes (void)
     finish (rate_sleep, ok);
   }
 
+  // Button press buffers: see InputCountdown_Detour
+  {
+    auto count = FindAll ("Input buffer countdown",
+      "8B 81 70 07 00 00 85 C0 7E 08 FF C8 89 81 70 07 00 00 8B 81 74 07 00 00 85 C0 7E 08 FF C8 89 81 74 07 00 00 8B 81 78 07 00 00", 0);
+
+    bool ok = all ({ &count });
+
+    if (ok)
+    {
+      ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Buffer Countdown",
+                                          count [0],
+                                          InputCountdown_Detour,
+                 static_cast_p2p <void> (&InputCountdown_Original) );
+
+      if (ok)
+        MH_QueueEnableHook (count [0]);
+    }
+
+    finish (rate_inputbuf, ok);
+  }
+
+  // Root motion blend-in weight: see BuildRootBlendWeight (2021+ code)
+  {
+    auto layer  = FindAll ("Root motion weight",          "F3 0F 10 8F A4 00 00 00 0F 28 C6 48 8B 9C 24 ?? ?? 00 00 0F C6 D6 55", 0);
+    auto matrix = FindAll ("Root motion weight (matrix)", "F3 0F 10 8F A4 00 00 00 0F BA E0 0F 73 09 C7 45 ?? 00 00 80 3F",    0);
+
+    bool ok = all ({ &layer, &matrix });
+
+    if (ok)
+    {
+      for (auto* site : { layer [0], matrix [0] })
+        jumps.push_back ({ site, BuildRootBlendWeight (e, site), 8 });
+    }
+
+    finish (rate_rootblend, ok);
+  }
+
+  // Dodge end countdown: see BuildCountdownSnap (2021+ code)
+  {
+    auto dodge = FindAll ("Dodge end countdown",
+      "F3 0F 10 83 80 1A 00 00 33 FF 0F 29 ?? 24 B0 00 00 00 0F 57 ?? 0F 2F ?? 76 2B F3 0F 5C 83 70 14 00 00", 0x1A);
+
+    bool ok = all ({ &dodge });
+
+    if (ok)
+      jumps.push_back ({ dodge [0], BuildCountdownSnap (e, dodge [0]), 8 });
+
+    finish (rate_dodgeend, ok);
+  }
+
+  // The same 60 FPS frame countdown (x -= step, done at <= 0) in 13 more player states and
+  //   timers: same remainder, same snap.  Names are the Steam 2026 addresses of each subss.
+  //     Each pattern starts at the subss and is unique in every 2021+ exe (Compat too).
+  {
+    static const struct { const char* name; const char* pattern; } sites [] = {
+      { "Countdown 430E3C", "F3 0F 5C 83 70 14 00 00 F3 0F 11 83 14 79 ?? 00 39 AB C8 13 00 00 74 ??" },
+      { "Countdown 4AD3A3", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 74 ?? 00 00 0F 87 ?? ?? ??" },
+      { "Countdown 4B1EFC", "F3 0F 5C 83 70 14 00 00 ?? 0F 2F ?? F3 0F 11 83 78 ?? 00 00 77 ?? FF 83" },
+      { "Countdown 4B2F9F", "F3 0F 5C 83 70 14 00 00 F3 0F 11 83 78 ?? 00 00 EB 6C 4C 8D 43 50 48 8D" },
+      { "Countdown 4BAFE6", "F3 0F 5C 83 70 14 00 00 C7 83 EC 1A 00 00 00 00 00 40 F3 0F 11 83 74 ??" },
+      { "Countdown 4BB032", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 78 ?? 00 00 0F 87 ?? ?? ?? ?? 48 8D 8B" },
+      { "Countdown 4BF37A", "F3 0F 5C 83 70 14 00 00 ?? 0F 2F ?? F3 0F 11 83 80 1A 00 00 0F 87 ?? ??" },
+      { "Countdown 4CF7D7", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 78 ?? 00 00 0F 87 ?? ?? ?? ?? 33 D2 48" },
+      { "Countdown 4E104B", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 80 1A 00 00 77 ?? 8B 83 78" },
+      { "Countdown 4FEE9F", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 DC 6F 01 00 0F 87 ?? ?? ??" },
+      { "Countdown 50E634", "F3 0F 5C 83 70 14 00 00 44 0F 29 ?? 24 50 01 00 00 45 0F 57 ?? ?? 0F 2F" },
+      { "Countdown 512825", "F3 0F 5C 83 70 14 00 00 0F 2F ?? F3 0F 11 83 C8 2A 01 00 0F 87 ?? ?? ??" },
+      { "Countdown 51EF2B", "F3 0F 5C 83 70 14 00 00 F3 0F 11 83 E0 64 01 00 EB 0C 48 8D 8B DC 64 01" },
+    };
+
+    std::vector <std::vector <uint8_t *>> found;
+
+    bool ok = true;
+
+    for (auto& site : sites)
+    {
+      found.push_back (FindAll (site.name, site.pattern, 0));
+      ok &= (found.back ().size () == 1);
+    }
+
+    if (ok)
+      for (auto& f : found)
+        jumps.push_back ({ f [0], BuildCountdownSnap (e, f [0]), 8 });
+
+    finish (rate_countdown, ok);
+  }
+
+  // Air attack hover: see BuildHoverReset (2021+ code; the 2017 code differs)
+  {
+    auto reset = FindAll ("Air hover speed reset",
+      "F7 86 AC 26 00 00 00 10 00 00 75 ?? 44 39 AF A4 14 00 00 75 ?? 44 89 AF 94 14 00 00", 21, 2);
+    auto drift = FindAll ("Air hover drift",
+      "F3 0F 10 87 90 14 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 87 90 14 00 00 "
+      "F3 0F 10 87 98 14 00 00 F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 87 98 14 00 00", 8, 2);
+    auto keep  = FindAll ("Air drift ease",
+      "85 FF 74 03 0F 57 D2 F3 0F 5C F2 0F 28 C2 F3 0F 59 83 90 14 00 00", 7);
+
+    auto hold1 = FindAll ("Jump hold (a)",
+      "8B 83 78 1A 00 00 F3 0F 5C C1 89 83 94 14 00 00 F3 0F 11 83 74 1A 00 00", 10, 2);
+    auto hold2 = FindAll ("Jump hold (b)",
+      "8B 87 78 1A 00 00 FF 87 74 06 00 00 89 87 94 14 00 00 F3 0F 11 87 74 1A 00 00", 12, 2);
+    auto hold3 = FindAll ("Jump hold (c)",
+      "8B 87 78 1A 00 00 89 87 94 14 00 00 F3 0F 11 87 74 1A 00 00", 6, 2);
+
+    bool ok = all ({ &reset, &drift, &keep, &hold1, &hold2, &hold3 });
+
+    if (ok)
+    {
+      for (auto* site : reset)
+        jumps.push_back ({ site, BuildHoverReset (e, site), 7 });
+
+      for (auto* site : drift)
+      {
+        jumps.push_back ({ site,      BuildRateDecayFloat (e, site),      8 });
+        jumps.push_back ({ site + 24, BuildRateDecayFloat (e, site + 24), 8 });
+      }
+
+      uint8_t* chase = BuildRateChase (e);
+      jumps.push_back ({ keep [0], BuildAirDriftKeep (e, chase, keep [0]), 7 });
+
+      for (auto* holds : { &hold1, &hold2, &hold3 })
+        for (auto* site : *holds)
+          jumps.push_back ({ site, BuildJumpHold (e, site), 6 });
+    }
+
+    finish (rate_airhover, ok);
+  }
+
+  // Frame step rounding: see RoundFrameStep (2021+ code).  A function hook, not a stub.
+  {
+    auto fn = FindAll ("Frame time measure",
+      "48 89 5C 24 10 57 48 83 EC 30 48 8B D9 0F 29 74 24 20 48 8D 4C 24 40 0F 28 F2 8B FA FF 15", 0);
+
+    bool ok = all ({ &fn });
+
+    if (ok)
+    {
+      ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Frame Time", fn [0], FrameTime_Detour,
+                                          static_cast_p2p <void> (&FrameTime_Original) );
+      if (ok)
+      {
+        MH_QueueEnableHook (fn [0]);
+        SK_ApplyQueuedHooks ();
+      }
+    }
+
+    finish (rate_steplock, ok);
+  }
+
+  // Material clock: see MaterialClock_Detour (2021+ code).  A function hook, not a stub.
+  {
+    auto fn = FindAll ("Material clock",
+      "0F B7 05 ?? ?? ?? ?? 69 C8 10 0E 00 00 66 0F 6E C1 0F 5B C0 F3 0F 59 05 ?? ?? ?? ?? "
+      "F3 0F 58 05 ?? ?? ?? ?? C3", 0);
+
+    bool ok = all ({ &fn });
+
+    if (ok)
+    {
+      uint8_t* at = fn [0];
+
+      material_clock.hours  = reinterpret_cast <const uint16_t *> (at +  7 + *reinterpret_cast <int32_t *> (at +  3));
+      material_clock.frames = reinterpret_cast <const float    *> (at + 36 + *reinterpret_cast <int32_t *> (at + 32));
+
+      ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Material Clock", at, MaterialClock_Detour,
+                                          static_cast_p2p <void> (&MaterialClock_Original) );
+      if (ok)
+      {
+        MH_QueueEnableHook (at);
+        SK_ApplyQueuedHooks ();
+      }
+    }
+
+    finish (rate_matclock, ok);
+  }
+
   // Script signals: signal history, see SignalListRotate
   {
     auto clear  = FindAll ("Signal list clear",   "48 8B 4B 28 E8 ?? ?? ?? ?? 90 48 8B CB", 4);
@@ -7770,7 +8456,7 @@ SK_FAR_Input_RateFixesSummary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_matclock,
                         &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
@@ -7824,6 +8510,220 @@ SK_FAR_Input_InjectKey (int index, int frames)
   inject_frames = frames;
 
   return true;
+}
+
+bool
+SK_FAR_Input_HoldKeys (const uint32_t* mask)
+{
+  if (keys_pressed == nullptr || InputUpdate_Original == nullptr)
+    return false;
+
+  for (int i = 0; i < 6; ++i)
+    hold_mask [i] = mask != nullptr ? mask [i] : 0;
+
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Player state change timing (FAR.FrameRate/PlayerStateTiming)
+//
+//  The frame on which the player's action state (Pl0000 +670) changes moves her not at all, and
+//    the new state's timers count from the next frame: each change costs one whole frame.  Sub-
+//      state changes (+674, the phases of a dodge...) cost a frame of their timers as well.  At 60
+//      FPS that is 1/60 s; at 120 FPS only half of it, so dodges, falls and attack chains run a
+//        little ahead (measured: ~0.05 s and 0.3-1 m after a dodge and a ledge drop).
+//
+//  After a change, this slows the player's own game timer ("Player", [player+610] -> timer,
+//    scale +14, step +1C = global step x scale; movement, animation and her state timers follow
+//      it) until the rest of that 1/60 s has passed, so each change costs what it does at 60 FPS.
+//        The scale is set at the end of a frame for the next one, and put back as soon as the
+//          time is spent.  Below 60 FPS a change costs more than 1/60 s, which is left alone.
+//
+//  Measured (dodge + ledge drop from chapter 1-2.3, 120 vs 60 FPS): state times match to a frame;
+//    where she stops is 0.22 m from the 60 FPS spot (0.3 m with main states only, 0.95 m off).
+//
+//  Left over: one-frame phases.  The standing dodge (no direction) counts its sub-state up in the
+//    move code (1 -> 2 -> 3, exe+4B14D8 / 4B1CE0) and keeps moving on those frames; phase 2 lasts
+//      one frame at any rate, so at 120 FPS it takes half the time and the faster phase 3 the
+//        other half: 9S ends ~0.2 m farther and 0.025 s later (the holds stop his dodge countdown
+//          +1A80).  Not holding on such changes fixes the time but not the distance, and makes
+//            2B's dodge 0.2 m longer (tried 2026-12-10), so it stays as it is.
+//////////////////////////////////////////////////////////////////////////////
+constexpr ptrdiff_t Player_Timer     = 0x610; // -> { timer*, name "Player" }
+constexpr ptrdiff_t Timer_Scale      = 0x14;
+constexpr ptrdiff_t Timer_Step       = 0x1C;
+
+bool state_timing     = true;  // Set by nier.cpp
+bool state_timing_sub = true;  // Also sub-state changes (+674); FAR.Debug statetiming sub on/off
+
+struct state_timing_s
+{
+  uint8_t* player  = nullptr;
+  uint32_t state   = 0,
+           sub     = 0;
+  float    debt    = 0.0f;    // 60 FPS frames the player still has to stand still
+  float*   scale   = nullptr; // Timer scale we changed ...
+  float    base    = 1.0f;    // ... its value before
+  float    written = 1.0f;    // ... what we wrote
+  bool     holding = false;
+  uint64_t changes = 0,       // Diagnostics: state changes seen above 60 FPS
+           frames  = 0;       // ... frames held back
+} st_timing;
+
+void
+StateTimingRelease (void)
+{
+  auto& s = st_timing;
+
+  __try
+  {
+    // Unless the game set its own scale meanwhile (slow motion)
+    if (s.holding && s.scale != nullptr && *s.scale == s.written)
+      *s.scale = s.base;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  s.holding = false;
+  s.scale   = nullptr;
+  s.debt    = 0.0f;
+}
+
+void
+StateTimingStep (uint8_t* player, float global_step)
+{
+  auto& s = st_timing;
+
+  uint8_t* timer = nullptr;
+
+  if (auto** holder = *reinterpret_cast <uint8_t ***> (player + Player_Timer); holder != nullptr)
+    timer = *holder;
+
+  if (timer == nullptr)
+    return StateTimingRelease ();
+
+  float* scale = reinterpret_cast <float *> (timer + Timer_Scale);
+  float  step  = *reinterpret_cast <float *> (timer + Timer_Step);
+
+  if (s.holding && (scale != s.scale || *scale != s.written))
+  {
+    // The game changed the scale (or the timer): it owns it again
+    s.holding = false;
+    s.scale   = nullptr;
+    s.debt    = 0.0f;
+  }
+
+  const float base = s.holding ? s.base : *scale;
+
+  // Time spent standing still this frame (in 60 FPS frames), against what it should have cost
+  if (s.holding && base > 0.0f)
+  {
+    s.debt -= std::max (0.0f, global_step - step / base);
+    ++s.frames;
+  }
+
+  const uint32_t state = *reinterpret_cast <uint32_t *> (player + PlayerState);
+  const uint32_t sub   = *reinterpret_cast <uint32_t *> (player + PlayerState + 4);
+
+  const bool changed = state != s.state || (state_timing_sub && sub != s.sub);
+
+  if (player != s.player)
+    s.player = player;
+
+  else if (changed && global_step > 0.0f && global_step < 0.95f)
+  {
+    // This frame (the change) stood still for global_step: the rest of a 60 FPS frame to go
+    s.debt = std::min (2.0f, std::max (0.0f, s.debt) + (1.0f - global_step));
+    ++s.changes;
+  }
+
+  s.state = state;
+  s.sub   = sub;
+
+  if (s.debt > 0.001f && global_step > 0.0f && global_step < 0.95f)
+  {
+    // Next frame: progress max (0, step - debt), assuming the same frame time
+    const float factor  = std::max (0.0f, 1.0f - s.debt / global_step);
+
+    s.base    = base;
+    s.scale   = scale;
+    s.written = base * std::max (0.001f, factor);
+    s.holding = true;
+
+    *scale = s.written;
+  }
+
+  else if (s.holding)
+    StateTimingRelease ();
+}
+
+void
+SK_FAR_Input_SetStateTiming (bool enable)
+{
+  state_timing = enable;
+}
+
+void
+SK_FAR_Input_SetStateTimingSub (bool enable)
+{
+  state_timing_sub = enable;
+}
+
+std::string
+SK_FAR_Input_StateTimingStatus (void)
+{
+  return std::format ( "player state timing {}{}: {} state changes above 60 FPS, {} frames held back{}",
+                         state_timing ? "on" : "off", state_timing_sub ? " (with sub-states)" : "", st_timing.changes, st_timing.frames,
+                           st_timing.holding ? " (holding now)" : "" );
+}
+
+void
+SK_FAR_Input_StateTimingTick (void)
+{
+  const bool seen = player_input_seen.exchange (false);
+
+  const auto& g = game_globals;
+
+  const bool gameplay =
+    g.ready && g.pause_phase != nullptr && *g.pause_phase == 1 &&
+               g.timer       != nullptr && g.timer_get   != nullptr;
+
+  uint8_t* player = seen ? static_cast <uint8_t *> (player_input.load ()) : nullptr;
+
+  if ((! state_timing) || (! gameplay) || player == nullptr)
+  {
+    if (st_timing.holding)
+      StateTimingRelease ();
+
+    st_timing.player = nullptr;
+    return;
+  }
+
+  player -= PlayerFromInput;
+
+  __try
+  {
+    StateTimingStep (player, g.timer_get (g.timer));
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    st_timing.holding = false;
+    st_timing.scale   = nullptr;
+    st_timing.player  = nullptr;
+  }
+}
+
+void*
+SK_FAR_Input_Player (void)
+{
+  // The player input update stops in menus, loading and cutscenes; a stale pointer is not reported
+  if (GetTickCount64 () - player_input_tick.load () > 500)
+    return nullptr;
+
+  void* input = player_input.load ();
+
+  return input != nullptr ? static_cast <uint8_t *> (input) - PlayerFromInput : nullptr;
 }
 
 uint8_t*

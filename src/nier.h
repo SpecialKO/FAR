@@ -331,12 +331,20 @@ void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse 
 float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (nier.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
+void SK_FAR_Input_SetStateTiming           (bool enable); // Player state changes cost 1/60 s above 60 FPS
+void SK_FAR_Input_StateTimingTick          (void);        // Once per frame, after the game's update
+std::string SK_FAR_Input_StateTimingStatus (void);
+void SK_FAR_Input_SetStateTimingSub        (bool enable); // ... also for sub-state changes (test only)        // On/off, changes seen, frames held back
 bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes for animations that count frames
 void        SK_FAR_Input_SetRateFixes       (bool enable);
 std::string SK_FAR_Input_RateFixesSummary   (void);        // One line per fix, + installed / - not found
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
 bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
 bool        SK_FAR_Input_RunOnGameThread    (void (*call)(void));                    // Once, at the next input update (game thread)
+bool        SK_FAR_Input_HoldKeys           (const uint32_t* mask);                  // Hold the game's key indexes in mask (192 bits, MSB first as the game's arrays) until changed; nullptr releases
+void*       SK_FAR_Input_Player             (void);                                  // The controlled player (position at +50h), nullptr outside its input updates
+bool        SK_FAR_Replay_Active            (void);                                  // A test script is replaying recorded input
+bool        SK_FAR_Replay_KeyHeld           (int vKey);                              // ... and this virtual key (or mouse button) is held in it
 bool        SK_FAR_Input_InjectKey          (int index, int frames);                 // Hold the game's key index for N input updates (pressed on the first)
 
 // Game globals found by the input patches (on their own thread: ready once they are done)

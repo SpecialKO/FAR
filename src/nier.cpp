@@ -50,6 +50,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastLoads   = false;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (2021+ code)
+         bool   __FAR_StateTiming = true;  // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
@@ -250,6 +251,7 @@ sk::ParameterBool*    far_uncap_fps                 = nullptr;
 sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
+sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
 sk::ParameterBool*    far_skip_logos                = nullptr;
@@ -1178,6 +1180,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_EndFrameEx_Original (bWaitOnFail);
 
   SK_FAR_Actors_Tick ();
+
+  SK_FAR_Input_StateTimingTick ();
 
   if (far_osd_disclaimer->get_value ())
     SK_DrawExternalOSD ( "FAR", "  Press Ctrl + Shift + O         to toggle In-Game OSD\n"
@@ -5005,6 +5009,22 @@ SK_FAR_InitPlugin (void)
 
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
 
+    far_state_timing =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Player state changes take 1/60 s at any framerate") );
+
+    far_state_timing->register_to_ini ( far_prefs,
+                                          L"FAR.FrameRate",
+                                            L"PlayerStateTiming" );
+
+    if (! far_state_timing->load (__FAR_StateTiming))
+    {
+      far_state_timing->store (__FAR_StateTiming = true);
+    }
+
+    SK_FAR_Input_SetStateTiming (__FAR_StateTiming);
+
     far_fix_rates =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -5996,6 +6016,26 @@ SK_FAR_PlugInCfg (void)
           ImGui::SetTooltip ( "Loading screens play their whole animation however soon the load is done; "
                               "its text types one character every few frames.  This plays it faster while "
                               "loading, so loads are quick without lifting the framerate limit." );
+        }
+      }
+
+      // Each change of the player's action state costs one whole frame (nier_input.cpp)
+      if (game_state.is2021 ())
+      {
+        if (ImGui::Checkbox ("60 FPS Action Timing", &__FAR_StateTiming))
+        {
+          changed = true;
+
+          far_state_timing->store     (__FAR_StateTiming);
+          SK_FAR_Input_SetStateTiming (__FAR_StateTiming);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Each time the player's action changes (dodge, fall, landing, attacks...) the game "
+                              "spends one whole frame on it, so above 60 FPS action chains run a little ahead "
+                              "and dodges carry slightly farther.  This holds the player still for the rest of "
+                              "1/60 s after each change, as at 60 FPS." );
         }
       }
 
