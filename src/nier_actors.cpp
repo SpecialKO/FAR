@@ -68,6 +68,9 @@
 #include <deque>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
+
+extern float __target_fps;   // Special K's frame limit
 
 namespace
 {
@@ -8590,6 +8593,8 @@ AutoplayStatus (void)
   return out;
 }
 
+void EnemySweepFrame (void);
+
 void
 __fastcall
 TimeStep_Detour (void* time)
@@ -8600,6 +8605,7 @@ TimeStep_Detour (void* time)
     StartDebugRoom ();
 
   EnemySpawnFrame ();
+  EnemySweepFrame ();
 
   if (const int index = phase_pending.exchange (-1); index >= 0)
     StartPhase (index);
@@ -9629,6 +9635,750 @@ SetTargetFPS (int fps)
   SK_GetCommandProcessor ()->ProcessCommandLine (std::format ("TargetFPS {}", fps).c_str ());
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Enemy frame-rate sweep (debug): every enemy variant of the Debug Menu's list, spawned a few at a time in
+//   front of the player, while the frame limit switches between 60 and 120 FPS every few seconds.
+//     On a fixed 20 Hz real-time grid, every 4-byte field of every actor that appeared with them (the enemies,
+//       their weapons, bullets, effects) is compared with its last sample: the summed change per second, per
+//         class and offset, at each rate. A field that changes about twice as fast at 120 FPS (or half as fast)
+//           in both halves of the run is counted per frame. Results: logs\far_enemy_sweep.log.
+//////////////////////////////////////////////////////////////////////////////
+
+struct sweep_class_s
+{
+  size_t                words = 0;
+  std::vector <double>  fsum [2][2];   // [rate][half]: summed |change| as float
+  std::vector <double>  isum [2][2];   // ... as integer
+  std::vector <uint16_t> changes [2][2]; // samples that changed
+  double                time [2][2] = { };
+  uint32_t              actors      = 0;
+  std::vector <uint32_t> last;         // last sample seen (for the value column)
+};
+
+struct sweep_actor_s
+{
+  uintptr_t              obj    = 0;
+  std::string            cls;
+  std::vector <uint32_t> data;
+  std::vector <uint8_t>  page_ok;
+  double                 time   = 0.0;
+  int                    bucket = -1;
+  bool                   seen   = false;
+};
+
+struct sweep_job_s
+{
+  int id      = 0;
+  int variant = 0;
+};
+
+struct enemy_sweep_s
+{
+  enum step_e { off, despawn, spawn, settle, measure };
+
+  std::atomic <bool> start_wanted = false;
+  std::atomic <bool> stop_wanted  = false;
+
+  step_e   step      = off;
+  std::vector <sweep_job_s> jobs;
+  size_t   job       = 0;
+
+  // Settings
+  double   period    = 3.0;     // seconds per rate
+  int      periods   = 8;       // rate switches per variant (even)
+  int      copies    = 3;
+  float    dist      = 8.0f;
+  bool     models    = false;   // also the model files outside the tool's list
+  int      from_id   = -1;
+  int      only_id   = -1;
+
+  // Running
+  double   wait      = 0.0;
+  double   deadline  = 0.0;
+  double   next_sample = 0.0;
+  double   period_end  = 0.0;
+  double   settle_until = 0.0;
+  int      period_n  = 0;
+  int      rate      = 0;       // 0 = 60, 1 = 120
+  int      spawned_before = 0;
+  uint64_t frames    [2] = { };
+  double   frame_time [2] = { };
+  double   last_frame = 0.0;
+
+  std::unordered_set <uint32_t>                 baseline;
+  std::unordered_map <uint32_t, sweep_actor_s>  actors;
+  std::map           <std::string, sweep_class_s> classes;
+  std::map           <std::string, int>         totals;    // "class +offset kind" -> variants flagged
+  std::map           <std::string, std::string> examples;  // ... first variant
+
+  float    saved_fps = 0.0f;
+  bool     saved_invulnerable = false;
+  double   started   = 0.0;
+  int      flagged_variants = 0;
+  std::string last;
+
+  FILE*    log = nullptr;
+} enemy_sweep;
+
+void
+SweepLog (const std::string& line)
+{
+  auto& w = enemy_sweep;
+
+  if (w.log != nullptr)
+  {
+    fputs (line.c_str (), w.log);
+    fputc ('\n', w.log);
+    fflush (w.log);
+  }
+}
+
+// The actors' memory: page by page (an object's end can run into memory that isn't mapped)
+void
+SweepRead (uintptr_t obj, size_t bytes, std::vector <uint32_t>& data, std::vector <uint8_t>& ok)
+{
+  constexpr size_t page = 0x1000;
+
+  data.resize (bytes / 4);
+  ok.resize   (bytes / page);
+
+  for (size_t p = 0; p < ok.size (); ++p)
+    ok [p] = SafeRead (obj + p * page, data.data () + p * page / 4, page) ? 1 : 0;
+}
+
+void
+SweepAccumulate (sweep_class_s& c, const sweep_actor_s& a, const std::vector <uint32_t>& now_data,
+                 const std::vector <uint8_t>& now_ok, int rate, int half, double dt)
+{
+  const size_t words = std::min ({ c.words, a.data.size (), now_data.size () });
+
+  auto& fs = c.fsum    [rate][half];
+  auto& is = c.isum    [rate][half];
+  auto& ch = c.changes [rate][half];
+
+  for (size_t i = 0; i < words; ++i)
+  {
+    const size_t p = i / 1024;
+
+    if (! (a.page_ok [p] && now_ok [p]))
+    {
+      i = (p + 1) * 1024 - 1;
+      continue;
+    }
+
+    const uint32_t x = a.data [i], y = now_data [i];
+
+    if (x == y)
+      continue;
+
+    if (ch [i] < 0xFFFF)
+      ch [i]++;
+
+    const uint32_t ex = x >> 23 & 0xFF, ey = y >> 23 & 0xFF;
+
+    // A float: normal or zero, not huge
+    const bool fx = (ex != 0 || (x & 0x7FFFFFFF) == 0) && ex < 0x7F + 20;
+    const bool fy = (ey != 0 || (y & 0x7FFFFFFF) == 0) && ey < 0x7F + 20;
+
+    if (fx && fy)
+    {
+      float a1, b1;
+      memcpy (&a1, &x, 4);
+      memcpy (&b1, &y, 4);
+      fs [i] += fabs (static_cast <double> (b1) - a1);
+    }
+
+    else
+    {
+      const int32_t xi = static_cast <int32_t> (x), yi = static_cast <int32_t> (y);
+      const int64_t d  = static_cast <int64_t> (yi) - xi;
+
+      // Not the low half of a pointer (a buffer flip looks like a small step)
+      if (d > -65536 && d < 65536 && std::abs (static_cast <int64_t> (xi)) < 0x1000000)
+        is [i] += static_cast <double> (d < 0 ? -d : d);
+    }
+  }
+
+  c.time [rate][half] += dt;
+}
+
+// Game thread, every 50 ms of measuring: every actor that appeared with the enemies
+void
+SweepSample (double now, bool count)
+{
+  auto& w = enemy_sweep;
+
+  uint32_t  capacity = 0;
+  uintptr_t table    = 0;
+
+  if ((! Read (reinterpret_cast <uintptr_t> (tracker.capacity), capacity)) ||
+      (! Read (reinterpret_cast <uintptr_t> (tracker.table),    table)) || table == 0)
+    return;
+
+  capacity = std::min (capacity, max_slots);
+
+  for (auto& [handle, a] : w.actors)
+    a.seen = false;
+
+  const int half = w.period_n < w.periods / 2 ? 0 : 1;
+
+  std::vector <uint32_t> data;
+  std::vector <uint8_t>  ok;
+
+  for (uint32_t slot = 0; slot < capacity; ++slot)
+  {
+    struct { uint32_t handle; uint32_t pad; uintptr_t info; } entry;
+
+    if (! Read (table + static_cast <uintptr_t> (slot) * 16, entry))
+      break;
+
+    if (entry.handle == 0 || entry.info == 0 || w.baseline.contains (entry.handle))
+      continue;
+
+    uint8_t   flags = 0;
+    uintptr_t obj48 = 0, obj60 = 0, vtable = 0;
+
+    if (! (Read (entry.info + 0x2C, flags) && Read (entry.info + 0x48, obj48) && Read (entry.info + 0x60, obj60)) || (flags & 3) != 0)
+      continue;
+
+    const uintptr_t obj = obj60 != 0 ? obj60 : obj48;
+
+    if (obj == 0 || ! Read (obj, vtable))
+      continue;
+
+    auto it = w.actors.find (entry.handle);
+
+    if (it == w.actors.end () || it->second.obj != obj)
+    {
+      char type [64];
+      ClassName (vtable, type, sizeof (type));
+
+      sweep_actor_s a;
+      a.obj = obj;
+      a.cls = type [0] != '\0' ? std::string (type) : std::format ("vtable exe+{:X}", vtable - tracker.exe_base);
+
+      it = w.actors.insert_or_assign (entry.handle, std::move (a)).first;
+
+      auto& c = w.classes [it->second.cls];
+
+      if (c.words == 0)
+      {
+        c.words = (it->second.cls.starts_with ("Em") ? 0x30000 : 0x8000) / 4;
+
+        for (int r = 0; r < 2; ++r)
+          for (int h = 0; h < 2; ++h)
+          {
+            c.fsum    [r][h].assign (c.words, 0.0);
+            c.isum    [r][h].assign (c.words, 0.0);
+            c.changes [r][h].assign (c.words, 0);
+          }
+      }
+
+      c.actors++;
+    }
+
+    auto& a = it->second;
+    auto& c = w.classes [a.cls];
+
+    a.seen = true;
+
+    SweepRead (obj, c.words * 4, data, ok);
+
+    const double dt = now - a.time;
+
+    if (count && a.bucket == w.rate && dt > 0.0 && dt < 0.12 && ! a.data.empty ())
+      SweepAccumulate (c, a, data, ok, w.rate, half, dt);
+
+    a.data.swap    (data);
+    a.page_ok.swap (ok);
+    a.time   = now;
+    a.bucket = count ? w.rate : -1;
+
+    c.last = a.data;
+  }
+
+  std::erase_if (w.actors, [](const auto& kv) { return ! kv.second.seen; });
+}
+
+// One variant's results
+void
+SweepReport (const sweep_job_s& job)
+{
+  auto& w = enemy_sweep;
+
+  const double fps60  = w.frame_time [0] > 0.0 ? w.frames [0] / w.frame_time [0] : 0.0;
+  const double fps120 = w.frame_time [1] > 0.0 ? w.frames [1] / w.frame_time [1] : 0.0;
+  const double k      = fps60 > 0.0 ? fps120 / fps60 : 2.0;
+
+  // Per frame: the change rate follows the frame rate (k), at least 60 % of the way
+  const double hi = 1.0 + 0.6 * (k - 1.0), hi_half = 1.0 + 0.4 * (k - 1.0);
+
+  std::string name;
+  {
+    std::scoped_lock lock (enemy_spawn.lock);
+
+    if (const enemy_entry_s* e = FindEnemyEntry (job.id); e != nullptr)
+    {
+      name = EnemyLabel (*e);
+
+      for (const auto& v : e->variants)
+        if (v.n == job.variant && ! v.name.empty ())
+          name += " / " + v.name;
+    }
+  }
+
+  SweepLog (std::format ("== em{:04x} variant {}  {}  ({:.1f} vs {:.1f} FPS, ratio {:.2f}; {} classes)",
+                           job.id, job.variant, name, fps60, fps120, k, w.classes.size ()));
+
+  int flagged = 0;
+
+  for (auto& [cls, c] : w.classes)
+  {
+    const double t [2] = { c.time [0][0] + c.time [0][1], c.time [1][0] + c.time [1][1] };
+
+    if (std::min ({ c.time [0][0], c.time [0][1], c.time [1][0], c.time [1][1] }) < 0.8)
+    {
+      if (t [0] + t [1] > 0.0)
+        SweepLog (std::format ("   {:<34} {} actors, too short ({:.1f} s at 60, {:.1f} s at 120)", cls, c.actors, t [0], t [1]));
+      continue;
+    }
+
+    int class_flags = 0;
+
+    for (int kind = 0; kind < 2; ++kind)
+    {
+      for (size_t i = 0; i < c.words; ++i)
+      {
+        const auto& s = kind == 0 ? c.fsum : c.isum;
+
+        const double a0 = s [0][0][i] / c.time [0][0], a1 = s [0][1][i] / c.time [0][1];
+        const double b0 = s [1][0][i] / c.time [1][0], b1 = s [1][1][i] / c.time [1][1];
+        const double a  = (s [0][0][i] + s [0][1][i]) / t [0];
+        const double b  = (s [1][0][i] + s [1][1][i]) / t [1];
+
+        const double floor = kind == 0 ? 1e-3 : 0.5;
+
+        if (std::max (a, b) < floor)
+          continue;
+
+        // Enough changes at both rates, in both halves (one-off events say nothing about the rate)
+        const auto& n = c.changes;
+
+        if (std::min ({ n [0][0][i], n [0][1][i], n [1][0][i], n [1][1][i] }) < 3 ||
+            n [0][0][i] + n [0][1][i] < 8 || n [1][0][i] + n [1][1][i] < 8)
+          continue;
+
+        auto ratio = [](double x, double y) { return x > 0.0 ? y / x : 1e9; };
+
+        const double r = ratio (a, b), r0 = ratio (a0, b0), r1 = ratio (a1, b1);
+
+        const bool faster = r >= hi       && r0 >= hi_half       && r1 >= hi_half;
+        const bool slower = r <= 1.0 / hi && r0 <= 1.0 / hi_half && r1 <= 1.0 / hi_half;
+
+        if (! (faster || slower))
+          continue;
+
+        uint32_t raw = i < c.last.size () ? c.last [i] : 0;
+        float    f;
+        memcpy (&f, &raw, 4);
+
+        const std::string value = kind == 0 ? std::format ("{:.4g}", f) : std::format ("{}", static_cast <int32_t> (raw));
+
+        if (++class_flags <= 40)
+          SweepLog (std::format ("   {:<34} +{:05X} {}  60: {:<10.4g} 120: {:<10.4g} x{:<5.2f} (halves {:.2f} {:.2f})  now {}",
+                                   cls, i * 4, kind == 0 ? "f" : "i", a, b, r > 1e8 ? 99.0 : r, r0 > 1e8 ? 99.0 : r0,
+                                   r1 > 1e8 ? 99.0 : r1, value));
+
+        const std::string key = std::format ("{} +{:05X} {} {}", cls, i * 4, kind == 0 ? "f" : "i", faster ? "faster" : "slower");
+
+        if (w.totals [key]++ == 0)
+          w.examples [key] = std::format ("em{:04x} v{}", job.id, job.variant);
+      }
+    }
+
+    if (class_flags > 40)
+      SweepLog (std::format ("   {:<34} ... {} flagged fields in all", cls, class_flags));
+
+    flagged += class_flags;
+  }
+
+  if (flagged > 0)
+    w.flagged_variants++;
+
+  w.last = std::format ("em{:04x} v{}: {} fields flagged ({:.0f}/{:.0f} FPS)", job.id, job.variant, flagged, fps60, fps120);
+
+  SweepLog (std::format ("   {} fields flagged", flagged));
+  SK_LOGi0 (L"Enemy sweep: %hs", w.last.c_str ());
+}
+
+void
+StopEnemySweep (const std::string& why)
+{
+  auto& w = enemy_sweep;
+
+  if (w.step == enemy_sweep_s::off)
+    return;
+
+  w.step = enemy_sweep_s::off;
+  enemy_spawn.despawn = true;
+
+  SetTargetFPS     (static_cast <int> (w.saved_fps));
+  SetInvulnerable  (w.saved_invulnerable);
+
+  SweepLog (std::format ("\n== Stopped: {} ({} of {} variants, {:.0f} min); {} variants had flagged fields", why,
+                           w.job, w.jobs.size (), (Now () - w.started) / 60.0, w.flagged_variants));
+
+  // Fields flagged most often over all variants
+  std::vector <std::pair <int, std::string>> top;
+
+  for (const auto& [key, n] : w.totals)
+    top.emplace_back (n, key);
+
+  std::sort (top.begin (), top.end (), [](const auto& x, const auto& y) { return x.first > y.first; });
+
+  SweepLog ("== Fields flagged, by how many variants (first seen in):");
+
+  for (const auto& [n, key] : top)
+    SweepLog (std::format ("   {:4}  {:<60} {}", n, key, w.examples [key]));
+
+  if (w.log != nullptr)
+  {
+    fclose (w.log);
+    w.log = nullptr;
+  }
+
+  w.actors.clear  ();
+  w.classes.clear ();
+
+  w.last = "stopped: " + why;
+  SK_LOGi0 (L"Enemy sweep %hs", w.last.c_str ());
+}
+
+void
+StartEnemySweep (void)
+{
+  auto& w = enemy_sweep;
+
+  w.jobs.clear ();
+  {
+    std::scoped_lock lock (enemy_spawn.lock);
+
+    bool started = w.from_id < 0;
+
+    for (const auto& e : enemy_spawn.list)
+    {
+      if (e.id == w.from_id)
+        started = true;
+
+      if (! started || (w.only_id >= 0 && e.id != w.only_id) || (! e.listed && ! w.models))
+        continue;
+
+      for (const auto& v : e.variants)
+        w.jobs.push_back ({ e.id, v.n });
+    }
+  }
+
+  if (w.jobs.empty ())
+  {
+    w.last = "nothing to test";
+    return;
+  }
+
+  const std::wstring path = std::wstring (SK_GetConfigPath ()) + LR"(logs\far_enemy_sweep.log)";
+
+  w.log = _wfopen (path.c_str (), L"a");
+
+  w.saved_fps          = __target_fps;
+  w.saved_invulnerable = false;
+
+  if (const auto& g = SK_FAR_Input_GameGlobals (); g.flags != nullptr)
+    w.saved_invulnerable = (g.flags [1] & 0x4000) != 0;
+
+  SetInvulnerable (true);
+
+  w.job      = 0;
+  w.started  = Now ();
+  w.flagged_variants = 0;
+  w.totals.clear   ();
+  w.examples.clear ();
+
+  SweepLog (std::format ("\n==== Enemy sweep: {} variants, {} x {:.1f} s per variant, {} copies, {:.0f} m away",
+                           w.jobs.size (), w.periods, w.period, w.copies, w.dist));
+
+  w.step     = enemy_sweep_s::despawn;
+  w.wait     = 0.0;
+  w.deadline = Now () + 15.0;
+
+  enemy_spawn.despawn = true;
+}
+
+// Game thread, every frame
+void
+EnemySweepFrame (void)
+{
+  auto& w = enemy_sweep;
+
+  if (w.stop_wanted.exchange (false))
+    StopEnemySweep ("stopped by command");
+
+  if (w.start_wanted.exchange (false) && w.step == enemy_sweep_s::off)
+    StartEnemySweep ();
+
+  if (w.step == enemy_sweep_s::off)
+    return;
+
+  const double now = Now ();
+
+  if (SK_FAR_Input_Player () == nullptr)
+  {
+    StopEnemySweep ("no player (left the Debug Room or loading)");
+    return;
+  }
+
+  if (now < w.wait)
+    return;
+
+  const sweep_job_s& job = w.jobs [w.job];
+
+  switch (w.step)
+  {
+    case enemy_sweep_s::despawn:
+    {
+      int in_use = 0;
+      bool busy  = true;
+      {
+        std::scoped_lock lock (enemy_spawn.lock);
+        in_use = enemy_spawn.in_use;
+        busy   = enemy_spawn.busy;
+      }
+
+      // A despawn still to come would also clear the queue
+      if (in_use > 0 || busy || enemy_spawn.despawn)
+      {
+        if (now > w.deadline)
+        {
+          StopEnemySweep (std::format ("{} enemies would not go away", in_use));
+          return;
+        }
+
+        if (static_cast <int> (now * 2.0) % 6 == 0) // ask again every 3 s
+          enemy_spawn.despawn = true;
+
+        w.wait = now + 0.5;
+        return;
+      }
+
+      // Everything there now is not part of the test
+      w.baseline.clear ();
+      w.actors.clear   ();
+      w.classes.clear  ();
+
+      uint32_t  capacity = 0;
+      uintptr_t table    = 0;
+
+      if (Read (reinterpret_cast <uintptr_t> (tracker.capacity), capacity) &&
+          Read (reinterpret_cast <uintptr_t> (tracker.table),    table) && table != 0)
+      {
+        capacity = std::min (capacity, max_slots);
+
+        for (uint32_t slot = 0; slot < capacity; ++slot)
+        {
+          struct { uint32_t handle; uint32_t pad; uintptr_t info; } entry;
+
+          if (! Read (table + static_cast <uintptr_t> (slot) * 16, entry))
+            break;
+
+          if (entry.handle != 0)
+            w.baseline.insert (entry.handle);
+        }
+      }
+
+      {
+        std::scoped_lock lock (enemy_spawn.lock);
+        w.spawned_before = enemy_spawn.spawned;
+      }
+
+      SetTargetFPS (60);
+
+      const std::string queued = QueueEnemy (job.id, job.variant, 1, w.copies, w.dist);
+
+      SK_LOGi0 (L"Enemy sweep %zu/%zu: %hs", w.job + 1, w.jobs.size (), queued.c_str ());
+
+      w.step     = enemy_sweep_s::spawn;
+      w.deadline = now + 20.0;
+      w.wait     = now + 0.5;
+      break;
+    }
+
+    case enemy_sweep_s::spawn:
+    {
+      int  spawned = 0, in_use = 0;
+      bool idle    = false;
+      {
+        std::scoped_lock lock (enemy_spawn.lock);
+        spawned = enemy_spawn.spawned - w.spawned_before;
+        in_use  = enemy_spawn.in_use;
+        idle    = enemy_spawn.queue.empty () && ! enemy_spawn.busy;
+      }
+
+      if (! (idle && spawned >= w.copies && in_use >= w.copies))
+      {
+        if (now > w.deadline)
+        {
+          SweepLog (std::format ("== em{:04x} variant {}: did not spawn ({} set, {} in use)", job.id, job.variant, spawned, in_use));
+          w.step = enemy_sweep_s::measure;   // move on through the report path
+          w.period_n = w.periods;
+          w.classes.clear ();
+          w.wait = 0.0;
+          return;
+        }
+
+        w.wait = now + 0.25;
+        return;
+      }
+
+      w.step = enemy_sweep_s::settle;
+      w.wait = now + 2.5;  // the model loads and the enemy wakes up
+      break;
+    }
+
+    case enemy_sweep_s::settle:
+      w.rate         = static_cast <int> (w.job % 2);  // alternate which rate goes first
+      w.period_n     = 0;
+      w.period_end   = now + w.period;
+      w.settle_until = now + 0.6;
+      w.next_sample  = now;
+      w.last_frame   = now;
+      w.frames [0]   = w.frames [1] = 0;
+      w.frame_time [0] = w.frame_time [1] = 0.0;
+
+      SetTargetFPS (w.rate == 0 ? 60 : 120);
+
+      w.step = enemy_sweep_s::measure;
+      break;
+
+    case enemy_sweep_s::measure:
+    {
+      if (w.period_n < w.periods)
+      {
+        const bool count = now >= w.settle_until;
+
+        if (count)
+        {
+          w.frames     [w.rate]++;
+          w.frame_time [w.rate] += now - w.last_frame;
+        }
+
+        w.last_frame = now;
+
+        if (now >= w.next_sample)
+        {
+          SweepSample (now, count);
+          // 40-60 ms apart at random: a fixed step is a whole number of frames at both rates,
+          //   and fields that flip every frame would look different at each rate
+          w.next_sample = std::max (w.next_sample + 0.04 + 0.02 * (rand () / static_cast <double> (RAND_MAX)), now - 0.05);
+        }
+
+        if (now >= w.period_end)
+        {
+          w.period_n++;
+          w.rate        ^= 1;
+          w.period_end   = now + w.period;
+          w.settle_until = now + 0.6;
+
+          SetTargetFPS (w.rate == 0 ? 60 : 120);
+        }
+
+        return;
+      }
+
+      if (! w.classes.empty ())
+        SweepReport (job);
+
+      w.classes.clear ();
+      w.actors.clear  ();
+
+      if (++w.job >= w.jobs.size ())
+      {
+        StopEnemySweep ("done");
+        return;
+      }
+
+      enemy_spawn.despawn = true;
+
+      w.step     = enemy_sweep_s::despawn;
+      w.deadline = now + 15.0;
+      w.wait     = now + 1.0;
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+std::string
+EnemySweepCommand (const std::vector <std::string>& words)
+{
+  auto& w = enemy_sweep;
+
+  const std::string what = words.empty () ? "status" : words [0];
+
+  if (what == "stop")
+  {
+    w.stop_wanted = true;
+    return "Stopping the enemy sweep on the next frame";
+  }
+
+  if (what == "status")
+  {
+    if (w.step == enemy_sweep_s::off)
+      return "Enemy sweep: off" + (w.last.empty () ? std::string () : "; last: " + w.last);
+
+    const double per = w.periods * w.period + 6.0;
+    const sweep_job_s& job = w.jobs [w.job];
+
+    return std::format ("Enemy sweep: {} of {} (em{:04x} variant {}), step {}, period {}/{}, {:.0f} min left; last: {}",
+                          w.job + 1, w.jobs.size (), job.id, job.variant, static_cast <int> (w.step), w.period_n, w.periods,
+                          (w.jobs.size () - w.job) * per / 60.0, w.last);
+  }
+
+  if (what != "start")
+    return "enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models] | stop | status";
+
+  if (w.step != enemy_sweep_s::off)
+    return "The enemy sweep is already running";
+
+  std::string why;
+
+  if (! EnemyListReady (why))
+    return why;
+
+  auto id_of = [](const std::string& s) { return static_cast <int> (strtol (s.c_str () + (s.starts_with ("em") ? 2 : 0), nullptr, 16)); };
+
+  w.from_id = w.only_id = -1;
+  w.models  = false;
+
+  for (size_t i = 1; i < words.size (); ++i)
+  {
+    const std::string& k = words [i];
+    const std::string  v = i + 1 < words.size () ? words [i + 1] : std::string ();
+
+    if      (k == "from")    { w.from_id = id_of (v); ++i; }
+    else if (k == "only")    { w.only_id = id_of (v); ++i; }
+    else if (k == "secs")    { w.period  = std::clamp (atof (v.c_str ()), 1.0, 30.0); ++i; }
+    else if (k == "periods") { w.periods = std::clamp (atoi (v.c_str ()) & ~1, 2, 40); ++i; }
+    else if (k == "copies")  { w.copies  = std::clamp (atoi (v.c_str ()), 1, 6); ++i; }
+    else if (k == "models")  { w.models  = true; }
+    else return "Unknown option: " + k;
+  }
+
+  w.start_wanted = true;
+
+  return std::format ("Enemy sweep starts on the next frame ({} x {:.1f} s per variant, {} copies); results in logs\\far_enemy_sweep.log",
+                        w.periods, w.period, w.copies);
+}
+
 void
 StopArcadeSweep (const std::string& why)
 {
@@ -10041,7 +10791,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -10504,6 +11254,16 @@ public:
           words.push_back (word);
 
         result = SpawnCommand (words);
+      }
+
+      else if (cmd == "enemysweep")
+      {
+        std::vector <std::string> words;
+
+        for (std::string word = take (); ! word.empty (); word = take ())
+          words.push_back (word);
+
+        result = EnemySweepCommand (words);
       }
 
       else if (cmd == "hack")
