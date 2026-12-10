@@ -4026,7 +4026,7 @@ struct alignas (16) rate_data_s
 
 static_assert (sizeof (rate_data_s) == 64);
 
-constexpr size_t rate_mem_size = 16384; // Rate data and stubs
+constexpr size_t rate_mem_size = 65536; // Rate data and stubs (one allocation granule)
 
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
@@ -4084,6 +4084,10 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_steplock  { "Frame step rounding" },
              rate_airhover  { "Air hover, drift and jump hold" },
              rate_matclock  { "Material clock (long play times)" },
+             rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
+             rate_objtimers { "Object timers (1/60 s per frame)" },
+             rate_enemyramp { "Enemy walk blend, turn limits and spins" },
+             rate_eases     { "Per-frame eases, ramps and spins (actors)" },
              rate_menulist  { "Menu list scrolling" },
              rate_marquee   { "Settings text scrolling (long values)" },
              rate_marqueepp { "Settings text scrolling (back and forth, delays)" };
@@ -4398,12 +4402,15 @@ BuildRateDecayDouble (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// The same for a float:  mulss xmm0,[rip+k]  (8 bytes at 'site')  ->  xmm0 *= max (0, 1 + (k - 1) x step).
-//   xmm1 is kept.
+// The same for a float:  mulss xmmN,[rip+k]  (8 bytes at 'site', N != 1)  ->  xmmN *= max (0, 1 + (k - 1) x step).
+//   xmm1 is kept.  Also for growth (k > 1).
 uint8_t*
 BuildRateDecayFloat (emitter_s& e, uint8_t* site)
 {
-  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x59 && site [3] == 0x05);
+  const uint8_t dst = (site [3] >> 3) & 7;
+
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x59 &&
+                   (site [3] & 0xC7) == 0x05 && dst != 1);
 
   const float k = *reinterpret_cast <const float *> (DecodeRipTarget (site, 4, 8));
 
@@ -4422,7 +4429,7 @@ BuildRateDecayFloat (emitter_s& e, uint8_t* site)
   SseRip  (e, sse_mulss, 1, &consts [0]);                         // xmm1 = (k - 1) x step
   SseRip  (e, sse_addss, 1, &consts [1]);                         //      + 1
   SseRip  (e, sse_maxss, 1, &consts [2]);                         //      max 0
-  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x59, static_cast <uint8_t> (0xC1 | (dst << 3)) }); // mulss xmmN,xmm1
   e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
@@ -4535,13 +4542,16 @@ BuildRateAddScaledRip (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// addss xmmN,[rip+x] (8 bytes, N = 0-7)  ->  xmmN += [x] * step, with xmm0 or xmm1 (whichever
-//   N is not) kept as scratch.  nullptr if the instruction is not of that form.
+// addss / subss xmmN,[rip+x] (8 bytes, N = 0-7)  ->  xmmN +/-= [x] * step, with xmm0 or xmm1
+//   (whichever N is not) kept as scratch.  nullptr if the instruction is not of that form.
 uint8_t*
 BuildRateAddScaledRipAny (emitter_s& e, uint8_t* site)
 {
-  if (site [0] != 0xF3 || site [1] != 0x0F || site [2] != 0x58 || (site [3] & 0xC7) != 0x05)
+  if (site [0] != 0xF3 || site [1] != 0x0F || (site [2] != 0x58 && site [2] != 0x5C) ||
+     (site [3] & 0xC7) != 0x05)
     return nullptr;
+
+  const uint8_t op  = site [2];
 
   const uint8_t dst = (site [3] >> 3) & 7;
   const uint8_t tmp = dst == 0 ? 1 : 0;
@@ -4553,7 +4563,7 @@ BuildRateAddScaledRipAny (emitter_s& e, uint8_t* site)
   SseRip  (e, sse_movss, tmp, DecodeRipTarget (site, 4, 8));
   e.call  (rate_step_fn);
   SseRip  (e, sse_mulss, tmp, &rate->step);
-  e.bytes ({ 0xF3, 0x0F, 0x58, static_cast <uint8_t> (0xC0 | (dst << 3) | tmp) }); // addss xmmN,xmmT
+  e.bytes ({ 0xF3, 0x0F, op,   static_cast <uint8_t> (0xC0 | (dst << 3) | tmp) }); // addss/subss xmmN,xmmT
   e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (0x04 | (tmp << 3)), 0x24 }); // movups xmmT,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
@@ -7503,6 +7513,299 @@ InstallRateFixes (void)
     finish (rate_airhover, ok);
   }
 
+  // Animals (boar, moose: Baa000 and kin, state code exe+466000-471000 and exe+502xxx): the run
+  //   and charge states ramp two values by a constant every frame, capped:
+  //     +C60  turn ramp: turn rate = C60 x 0.02 rad (0.010-0.016 per frame)
+  //     +C5C  motion speed for the charge (vfunc +0x260): 0.006 (boar, up to 1.6), 0.008
+  //           (up to 1.4), 0.04 (up to 1.0), 0.022 per frame
+  //   The charge reached full speed in half the time at 120 FPS and went ~10% further
+  //     (boar, 2 s charge: 27.5 m at 60, 30.3 m at 120); turns ramped twice as fast.
+  //       Each add becomes constant x step.  Ten sites, same in every 2021+ build.
+  //     +C58  turn share of the other run states (Baa000 exe+501F3D/5032AA, kin 4689A5/46DD5C):
+  //           += 0.003 or 0.00025 per frame; two more grow 0.0003 -> 0.035 by x1.01 per frame
+  //           or += 0.0002 (exe+5020FA, 46DA1F)
+  //     +C5C  slows by 0.016 per frame when a run ends (exe+465685)
+  //   Turning itself (exe+4FE750) already scales by the time step (measured 17 vs 16 degrees).
+  {
+    auto c60  = FindAll ("Animal turn ramp (+C60)",
+      "F3 0F 10 93 60 0C 00 00 F3 0F 58 15 ?? ?? ?? ?? F3 0F 11 93 60 0C 00 00", 8, 5);
+    auto c60b = FindAll ("Animal charge turn ramp (+C60)",
+      "F3 0F 10 83 60 0C 00 00 F3 0F 58 05 ?? ?? ?? ?? 41 0F 2F C1", 8);
+    auto c5c  = FindAll ("Animal charge speed ramp (+C5C)",
+      "F3 0F 10 83 5C 0C 00 00 F3 0F 58 05 ?? ?? ?? ??", 8, 3);
+    auto c5cb = FindAll ("Animal speed ramp (+C5C, Baa000)",
+      "F3 0F 10 93 5C 0C 00 00 F3 0F 58 15 ?? ?? ?? ?? F3 0F 11 93", 8);
+
+    auto c58  = FindAll ("Animal run turn share ramp (+C58)",
+      "F3 0F 58 15 ?? ?? ?? ?? F3 0F 11 93 58 0C 00 00", 0, 4);
+    auto c58g = FindAll ("Animal run turn share growth (+C58)",
+      "F3 0F 58 15 ?? ?? ?? ?? EB ?? F3 0F 59 15 ?? ?? ?? ?? F3 0F 11 ?? 58 0C 00 00", 0, 2);
+    auto c5cd = FindAll ("Animal run slow-down (+C5C)",
+      "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 5C 0C 00 00", 0);
+
+    const bool ok = all ({ &c60, &c60b, &c5c, &c5cb, &c58, &c58g, &c5cd });
+
+    if (ok)
+    {
+      for (auto* sites : { &c60, &c60b, &c5c, &c5cb, &c58, &c58g, &c5cd })
+        for (auto* site : *sites)
+          jumps.push_back ({ site, BuildRateAddScaledRipAny (e, site), 8 });
+
+      for (auto* site : c58g)                                     // x1.01 -> x(1 + 0.01 step)
+        jumps.push_back ({ site + 10, BuildRateDecayFloat (e, site + 10), 8 });
+    }
+
+    finish (rate_animals, ok);
+  }
+
+  // Object timers that count seconds by a fixed 1/60 every frame:  t -= 1/60 (clamped at 0) or
+  //   t += 1/60 (capped).  Doors and elevators (Ba0104, Ba1005, Ba2018, Ba3010, Ba0210,
+  //     BehaviorManualAutoDoor/ElevDoor), steam pipes, transporters, BgAccess, Bg6001/Bga201,
+  //       It0004, hacking floor/enemies (+870), Em0101 (+2CF9C/+2CFA4), A2 (Em1050 +2D17C), NPC
+  //         (+848) and the mount's own +2DD8/+2DF4.  Ran out twice as fast at 120 FPS; each
+  //           1/60 becomes 1/60 x step.  Patterns unique in every 2021+ build (two pairs are
+  //             byte-identical copies, hence count 2).  Menu/UI and hap timers are not included.
+  {
+    static const struct { const char* pattern; size_t count; } list [] = {
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 E4 0A 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 FC 0A 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 44 08 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 8C 09 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 C4 11 00 00", 2 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 94 0D 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 7C 0E 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 24 0F 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 74 0E 00 00", 1 },
+      { "F3 0F 58 0D ?? ?? ?? ?? 0F 2F 0D ?? ?? ?? ?? F3 0F 11 8F F4 2D 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 D8 2D 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 4C 3F 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 54 3F 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 3C 3F 00 00 73 ?? 89 B7 3C 3F 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 00 0B 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 81 84 0B 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 8C 0B 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 86 D4 08 00 00", 1 },
+      { "F3 0F 58 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 86 30 43 00 00 76 ?? C7 86 30 43 00 00 00 00 80 3F F3 0F 10 3D", 1 },
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 F8 0A 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 48 08 00 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 9C CF 02 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 A4 CF 02 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 83 70 08 00 00", 2 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 48 08 00 00", 1 },
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 7C D1 02 00", 1 },
+    };
+
+    std::vector <uint8_t *> sites;
+    bool                    ok = true;
+
+    for (const auto& t : list)
+    {
+      auto found = FindAll ("Object timer (1/60 s)", t.pattern, 0, t.count);
+      ok        &= ! found.empty ();
+      sites.insert (sites.end (), found.begin (), found.end ());
+    }
+
+    if (ok)
+      for (auto* site : sites)
+        jumps.push_back ({ site, BuildRateAddScaledRipAny (e, site), 8 });
+
+    finish (rate_objtimers, ok);
+  }
+
+  // Enemies:
+  //   - Walk blend (WalkStateEnemy and kin, 18 copies): +3A1C += +CA0 x 0.01 per frame up to
+  //       1.0, the weight of the walk direction blend (exe+266080 -> move exe+471B20).
+  //   - Turn limit ramps (+275BC, Em1050 / Em5000 / Em8000 / Em8002 / Em2000 kin, 10 copies right
+  //       after a call): the cap handed to the turn function exe+4FE750 grows 0.5 degree per
+  //         frame up to 5; the turn scales by the time step, its cap ramp did not.
+  //   - Spins: Em1050 +275BC 2 degrees per frame (exe+5B784F), Em2000 +275BC 2 degrees and yaw
+  //       1.5 degrees per frame (exe+6A1C7B, 6A1D67).
+  //   Each constant becomes constant x step.
+  {
+    auto walk  = FindAll ("Enemy walk blend ramp (+3A1C)",
+      "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 ?? 1C 3A 00 00", 0, 18);
+    auto cap   = FindAll ("Enemy turn limit ramp (+275BC)",
+      "E8 ?? ?? ?? ?? F3 0F 10 ?? BC 75 02 00 F3 0F 58 05", 13, 10);
+    auto spin1 = FindAll ("Enemy spin (Em1050 +275BC)",
+      "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 BC 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 BF C0 75 02 00", 0);
+    auto spin2 = FindAll ("Enemy spin (Em2000 +275BC)",
+      "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 BC 75 02 00 E8 ?? ?? ?? ??", 0);
+    auto spin3 = FindAll ("Enemy spin (Em2000 yaw)",
+      "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00 E8 ?? ?? ?? ?? F3 0F 10 83 BC 75 02 00", 0);
+
+    const bool ok = all ({ &walk, &cap, &spin1, &spin2, &spin3 });
+
+    if (ok)
+    {
+      for (auto* site : walk)
+        jumps.push_back ({ site, BuildRateRipScale (e, site, 0), 8 });
+
+      for (auto* sites : { &cap, &spin1, &spin2, &spin3 })
+        for (auto* site : *sites)
+          jumps.push_back ({ site, BuildRateAddScaledRipAny (e, site), 8 });
+    }
+
+    finish (rate_enemyramp, ok);
+  }
+
+  // Actor eases, ramps and spins that step by a constant each frame (static audit 2026-12-10 of the
+  //   whole exe, shapes found by data flow, not by class):
+  //     add    x += c        (member loaded, rip constant added, stored back)  ->  c x step
+  //     decay  x *= k        (k 0.5-1, loaded, multiplied, stored back)        ->  1 + (k - 1) x step
+  //     share  x += d x k    (k multiplied, then the member added and stored)   ->  k x step
+  //   Kept out: menus/UI and hap scripts (other clock), sites whose multiplied value is the time
+  //     step itself (already in seconds), stack temporaries, event setters, unit conversions.
+  //   Covers Pl0000 blends (+1A74/+1A7C/+1494/+54 ground ease), animals (+C54/+C58), Em8000-kin
+  //     tilts (+90/+94 x4 copies), Em1050 parts, Em2000/Em3000 spins, item pickups (+830),
+  //       fish (+868), drops, hacking enemies (+E04 ...), WalkStateEnemy (+3A00/+3A04/+3A10),
+  //         NPC follow/jet/warp/death eases, Pod (BehaviorFunnel +423C), camera shake (+3A0).
+  //   Every pattern matches the listed number of times in all 2021+ builds; entries that are not
+  //     found or whose instruction is not the expected form are skipped one by one.
+  {
+    enum ease_kind_e { ease_add, ease_decay, ease_share };
+
+    static const struct { const char* pattern; int offset; size_t count; ease_kind_e kind; int xmm; } list [] = {
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 54 0C 00 00", 0, 1, ease_add, 0 }, // exe+465DAF animal +C54 addss 0.001745
+      { "F3 0F 59 05 ?? ?? ?? ?? 48 8B 07 F3 0F 58 87 54 0C 00 00", 0, 1, ease_share, 0 }, // exe+465FAA animal +C54 mulss 0.01667
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 0F 2F C2 F3 0F 11 87 58 0C 00 00", 0, 2, ease_add, 0 }, // exe+46621B animal +C58 addss 0.001
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 87 74 1A 00 00 F3 0F 11 87 74 1A 00 00 F3 0F 10 8F 78 1A 00 00", 0, 1, ease_share, 0 }, // exe+4A826F Pl0000 +1A74 mulss 0.005556
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 8F 98 14 00 00", 0, 1, ease_add, 0 }, // exe+4B6591 Pl0000 +1494 subss 0.1
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 87 74 1A 00 00 F3 0F 11 87 74 1A 00 00 0F 2F C6", 0, 1, ease_share, 0 }, // exe+4BD125 Pl0000 +1A74 mulss 0.02222
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4E 54 F3 0F 11 4E 54 0F 28 DE", 0, 1, ease_share, 1 }, // exe+4C1286 Pl0000 +54 mulss 0.05
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4E 54 F3 0F 11 4E 54 4C 8D 9C 24 D0 00 00 00", 0, 1, ease_share, 1 }, // exe+4C7B20 Pl0000 +54 mulss 0.05
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 83 7C 1A 00 00", 0, 1, ease_add, 0 }, // exe+4C83E1 Pl0000 +1A7C subss 0.025
+      { "F3 0F 59 15 ?? ?? ?? ?? F3 0F 11 97 74 1A 00 00", 0, 1, ease_decay, 2 }, // exe+4CE52E Pl0000 +1A74 mulss 0.9
+      { "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8F 7C 1A 00 00", 0, 1, ease_add, 1 }, // exe+4D82C9 Pl0000 +1A7C subss 0.01
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4B 50", 0, 1, ease_share, 1 }, // exe+4E33DB Baa010 +50 mulss 0.1
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 84 6D 01 00", 0, 1, ease_add, 0 }, // exe+4FFD2B BehaviorScr +16D84 subss 0.002778
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 81 E8 5B 01 00", 0, 1, ease_decay, 0 }, // exe+518735 Baa010 +15BE8 mulss 0.95
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 14 6B 01 00", 0, 1, ease_add, 0 }, // exe+526D3E cModel +16B14 addss 0.005
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 C0 75 02 00", 0, 1, ease_add, 0 }, // exe+53E8EC Em0061 +275C0 addss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 0F 2F C2 F3 0F 11 87 C0 75 02 00", 0, 1, ease_add, 0 }, // exe+542A59 Em0061 +275C0 addss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 CC 75 02 00", 0, 1, ease_add, 0 }, // exe+553015 Em0030 +275CC addss 0.001
+      { "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 B7 BC 75 02 00", 0, 1, ease_share, 6 }, // exe+555556 Em0061 +275BC mulss 0.01
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 43 54", 0, 1, ease_share, 0 }, // exe+566A88 Em0030 +54 mulss 0.05
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 90 00 00 00", 0, 1, ease_add, 0 }, // exe+5682A2 Em0061 +90 subss 0.03491
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 94 00 00 00", 0, 1, ease_add, 0 }, // exe+5682CD Em0061 +94 subss 0.1047
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 90 00 00 00", 0, 1, ease_add, 0 }, // exe+56839E Em0061 +90 addss 0.03491
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 94 00 00 00 E8 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ??", 0, 1, ease_add, 0 }, // exe+5683C2 Em0061 +94 addss 0.01745
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 90 00 00 00", 0, 4, ease_add, 0 }, // exe+56A940 Em0061 +90 subss 0.03491
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00", 0, 4, ease_add, 0 }, // exe+56A96B Em0061 +94 subss 0.1047
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 90 00 00 00 76 ?? 44 89 BB 90 00 00 00", 0, 1, ease_add, 0 }, // exe+56AA29 Em0061 +90 addss 0.03491
+      { "44 89 BB 90 00 00 00 F3 0F 10 83 94 00 00 00 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00", 15, 1, ease_add, 0 }, // exe+56AA4D Em0061 +94 addss 0.01745
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 90 00 00 00 76 ?? 44 89 B3 90 00 00 00", 0, 1, ease_add, 0 }, // exe+56C63E Em0061 +90 addss 0.03491
+      { "44 89 B3 90 00 00 00 F3 0F 10 83 94 00 00 00 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00", 15, 1, ease_add, 0 }, // exe+56C662 Em0061 +94 addss 0.01745
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 90 00 00 00 76 ?? 89 B3 90 00 00 00", 0, 1, ease_add, 0 }, // exe+56D202 Em0061 +90 addss 0.03491
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00 E8 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 48 8D 4D F7", 0, 1, ease_add, 0 }, // exe+56D225 Em0061 +94 addss 0.01745
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 40 54", 0, 1, ease_add, 0 }, // exe+571DAB Em0061 +54 addss 0.1
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 87 A0 0C 00 00", 0, 1, ease_decay, 0 }, // exe+572E15 Em0061 +CA0 mulss 0.8
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 87 A8 0C 00 00", 0, 1, ease_decay, 0 }, // exe+572E2D Em0061 +CA8 mulss 0.8
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 81 80 00 00 00", 0, 1, ease_share, 0 }, // exe+573B11 Et0021 +80 mulss 0.01
+      { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 0F 2F C8 0F 28 7C 24 50 F3 0F 11 8F 5C 0C 00 00", 0, 1, ease_add, 1 }, // exe+5751D8 Em2000Parts +C5C addss 0.1
+      { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 0F 2F C8 0F 28 7C 24 50 F3 0F 11 8B BC 13 00 00", 0, 1, ease_add, 1 }, // exe+57532A Em2100Parts +13BC addss 0.1
+      { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 0F 2F C8 0F 28 7C 24 50 F3 0F 11 8B E4 15 00 00", 0, 1, ease_add, 1 }, // exe+57601A Em8800Parts +15E4 addss 0.1
+      { "F3 0F 58 35 ?? ?? ?? ?? 0F 2F 35 ?? ?? ?? ??", 0, 1, ease_add, 6 }, // exe+58A3C0 Em0061 +CA4 addss 0.015
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 FC 17 00 00", 0, 1, ease_add, 0 }, // exe+5960B5 EmBaseManagerImplement +17FC addss 0.2094
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 83 60 18 00 00", 0, 1, ease_share, 0 }, // exe+59614F EmBaseManagerImplement +1860 mulss 0.1
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 C0 75 02 00", 0, 1, ease_add, 0 }, // exe+5AC453 Em0061 +275C0 addss 0.1
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 83 94 00 00 00 F3 0F 11 83 94 00 00 00", 0, 1, ease_share, 0 }, // exe+5ADAB4 Em0061 +94 mulss 0.004363
+      { "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 B6 BC 75 02 00", 0, 1, ease_share, 6 }, // exe+5B57D0 Em1050 +275BC mulss 0.01
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 28 BC 24 80 00 00 00", 0, 1, ease_add, 0 }, // exe+5B6EF3 Em1050 +275D0 subss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 94 00 00 00 E8 ?? ?? ?? ?? F3 44 0F 10 87 BC 75 02 00", 0, 1, ease_add, 0 }, // exe+5B782D Em1050 +94 addss 0.01745
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 18 2D 00 00", 0, 1, ease_add, 0 }, // exe+5BE67D Em1050 +2D18 addss 0.1745
+      { "F3 0F 58 05 ?? ?? ?? ?? C1 E8 08", 0, 1, ease_add, 0 }, // exe+5BE6BA Em1050 +2D1C addss 0.2618
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 70 1A 00 00", 0, 1, ease_add, 0 }, // exe+5BF601 Em1050 +1A70 addss 0.03491
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 74 1A 00 00", 0, 1, ease_add, 0 }, // exe+5C1C73 Em1050 +1A74 addss 0.004363
+      { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CAA24 Em1050 +275C4 subss 0.05
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CB1CD Em1050 +275C4 addss 0.003333
+      { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 11 8E 8C 14 00 00", 0, 1, ease_add, 1 }, // exe+5CDE4A Em1050 +148C addss 0.01745
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C7 0F 28 BC 24 C0 01 00 00", 0, 1, ease_add, 0 }, // exe+5CF008 Em1050 +275C8 addss 0.003333
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 47 58", 0, 1, ease_decay, 0 }, // exe+5D248E Em0061 +58 mulss 0.98
+      { "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 8B A8 5E 00 00", 0, 1, ease_add, 1 }, // exe+5EE5EF Em0061 +5EA8 subss 0.1
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 30 08 00 00", 0, 1, ease_add, 0 }, // exe+5EE991 BehaviorDrop +830 addss 0.005
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 0F 28 74 24 70", 0, 2, ease_add, 0 }, // exe+5EEA85 BehaviorHackingItem +830 addss 0.005
+      { "F3 0F 58 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 54 C0 02 00", 0, 1, ease_add, 0 }, // exe+5EF594 BehaviorItem +2C054 addss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 68 08 00 00 E8 ?? ?? ?? ?? 0F 28 C8 F3 0F 10 83 6C 08 00 00 F3 0F 58 05 ?? ?? ?? ?? E9 ?? ?? ?? ??", 0, 1, ease_add, 0 }, // exe+5F629F BehaviorFish +868 addss 0.03665
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 68 08 00 00 E8 ?? ?? ?? ?? 0F 28 C8 F3 0F 10 83 6C 08 00 00 F3 0F 58 05 ?? ?? ?? ?? EB ??", 0, 1, ease_add, 0 }, // exe+5F62F4 BehaviorFish +868 addss 0.0733
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 68 08 00 00 E8 ?? ?? ?? ?? 0F 28 C8 F3 0F 10 83 6C 08 00 00 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 6C 08 00 00", 0, 1, ease_add, 0 }, // exe+5F6346 BehaviorFish +868 addss 0.1222
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 58 0D ?? ?? ?? ??", 0, 1, ease_add, 0 }, // exe+60CF6C Et2000 +2CEF8 subss 0.08727
+      { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 11 83 F8 CE 02 00", 0, 1, ease_add, 1 }, // exe+60CF74 Et2000 +2CEFC addss 0.08727
+      { "F3 0F 58 05 ?? ?? ?? ?? 48 8B D6", 0, 1, ease_add, 0 }, // exe+6448B2 BehaviorCommunChara +884 addss 0.05
+      { "F3 0F 58 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 86 30 43 00 00 76 ?? C7 86 30 43 00 00 00 00 80 3F F3 0F 10 86 90 0C 00 00", 0, 1, ease_add, 0 }, // exe+67361F BehaviorTransporterBa +4330 addss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 86 60 43 00 00 E8 ?? ?? ?? ?? 41 0F 28 D8", 0, 1, ease_add, 0 }, // exe+673C7E BehaviorTransporterBa +4360 addss 0.1396
+      { "F3 0F 58 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 86 30 43 00 00 76 ?? C7 86 30 43 00 00 00 00 80 3F F3 0F 10 86 60 43 00 00", 0, 1, ease_add, 0 }, // exe+673F7C BehaviorTransporterBa +4330 addss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 86 60 43 00 00 E8 ?? ?? ?? ?? F3 0F 10 8E 28 43 00 00", 0, 1, ease_add, 0 }, // exe+673FA4 BehaviorTransporterBa +4360 addss 0.1047
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 77 54", 0, 1, ease_add, 0 }, // exe+676737 BehaviorFunnel +423C addss 0.05
+      { "F3 0F 59 05 ?? ?? ?? ?? 48 8B F9", 0, 1, ease_share, 0 }, // exe+678030 BehaviorWeapon +4374 mulss 0.01396
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4B 48 F3 0F 11 4B 48", 0, 1, ease_share, 1 }, // exe+67CD7A Em0040 +48 mulss 0.15
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 88 00 00 00", 0, 1, ease_add, 0 }, // exe+6820EC Em2000 +88 addss 0.2094
+      { "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 71 44", 0, 1, ease_share, 6 }, // exe+682D20 Em2100Parts +44 mulss 0.3
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 60 C6 02 00", 0, 1, ease_add, 0 }, // exe+683675 Em3000 +2C660 addss 0.2618
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 81 84 00 00 00", 0, 1, ease_add, 0 }, // exe+68DA3E HackingEnemy +84 addss 0.005
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 94 00 00 00 E8 ?? ?? ?? ?? F3 0F 11 87 94 00 00 00", 0, 1, ease_add, 0 }, // exe+691E7F Em8001 +94 addss 0.03491
+      { "F3 0F 5C 05 ?? ?? ?? ?? 48 8D 93 00 0E 00 00 48 8D 8B F0 0D 00 00 F3 0F 11 83 04 0E 00 00 E8 ?? ?? ?? ?? 48 8B CB", 0, 1, ease_add, 0 }, // exe+6C0036 Em0061 +E04 subss 0.01
+      { "F3 0F 5C 05 ?? ?? ?? ?? 48 8D 93 00 0E 00 00 48 8D 8B F0 0D 00 00 F3 0F 11 83 04 0E 00 00 E8 ?? ?? ?? ?? F3 0F 10 83 80 12 00 00", 0, 1, ease_add, 0 }, // exe+6C026D Em0061 +E04 subss 0.01
+      { "0F 8C ?? ?? ?? ?? F3 0F 10 87 04 0E 00 00 4C 8D 87 C0 00 00 00 F3 0F 5C 05 ?? ?? ?? ?? 48 8D 97 00 0E 00 00", 21, 1, ease_add, 0 }, // exe+6C0671 Em0061 +E04 subss 0.01
+      { "0F 85 ?? ?? ?? ?? F3 0F 10 87 04 0E 00 00 4C 8D 87 C0 00 00 00 F3 0F 5C 05 ?? ?? ?? ?? 48 8D 97 00 0E 00 00", 21, 1, ease_add, 0 }, // exe+6C0DB8 Em0061 +E04 subss 0.01
+      { "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 87 88 3E 00 00", 0, 1, ease_add, 1 }, // exe+6C1F83 Em0061 +3E8C subss 0.01
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 A4 0C 00 00", 0, 1, ease_add, 0 }, // exe+6C49A0 Em0061 +CA4 addss 0.02
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 46 48", 0, 1, ease_share, 0 }, // exe+6CA0EE HackingEnemy +48 mulss 0.15
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 E0 C3 02 00", 0, 1, ease_add, 0 }, // exe+6D9568 Em0110 +2C3E0 addss 0.01745
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 86 04 0E 00 00", 0, 1, ease_add, 0 }, // exe+6E4F20 WalkStateEnemy +E04 subss 0.005
+      { "F3 0F 58 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8B 04 3A 00 00", 0, 1, ease_add, 1 }, // exe+6EDCAC WalkStateEnemy +3A04 addss 0.2
+      { "F3 0F 58 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8B 00 3A 00 00", 0, 1, ease_add, 1 }, // exe+6EFCD5 WalkStateEnemy +3A00 addss 0.2
+      { "F3 0F 58 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8F 10 3A 00 00", 0, 1, ease_add, 1 }, // exe+6F83C8 WalkStateEnemy +3A10 addss 0.2
+      { "F3 0F 59 15 ?? ?? ?? ?? F3 0F 11 91 98 47 02 00", 0, 1, ease_decay, 2 }, // exe+6FF47C NPCManagerImplement +24798 mulss 0.9
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00 F3 0F 11 8B 90 00 00 00 FF 90 ?? ?? ?? ??", 0, 1, ease_decay, 0 }, // exe+71309F Pl0013 +94 mulss 0.98
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 83 94 00 00 00 F3 0F 11 8B 90 00 00 00 E8 ?? ?? ?? ??", 0, 1, ease_decay, 0 }, // exe+713169 Pl0013 +94 mulss 0.9
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 81 80 00 00 00 F3 0F 10 81 84 00 00 00", 0, 1, ease_decay, 0 }, // exe+71329A Pl0013 +80 mulss 0.9
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 81 84 00 00 00", 0, 1, ease_decay, 0 }, // exe+7132B2 Pl0013 +84 mulss 0.9
+      { "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 54", 0, 1, ease_add, 1 }, // exe+714470 Pl1000JetComeInStateNP +54 subss 0.1
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 43 70", 0, 1, ease_add, 0 }, // exe+714551 Pl1000JetComeInStateNP +70 addss 0.02
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4F 60", 0, 1, ease_share, 1 }, // exe+714732 Pl1000JetComeOutStateN +60 mulss 0.01
+      { "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4B 54 83 BB 94 12 00 00 00", 0, 1, ease_add, 1 }, // exe+714945 Pl1000JetComeOutStateN +54 subss 0.1
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4B 60", 0, 1, ease_share, 1 }, // exe+71570B Pl1001ComeOutStateNPC +60 mulss 0.01
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 43 4C", 0, 1, ease_add, 0 }, // exe+719A47 WarpStateNPC +4C subss 0.05
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 43 4C", 0, 1, ease_add, 0 }, // exe+719A66 WarpStateNPC +4C addss 0.05
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? 0F 2F C1 F3 0F 11 87 88 00 00 00", 0, 1, ease_add, 0 }, // exe+71AED2 WarpStateNPC +88 addss 0.01
+      { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C1 F3 0F 11 83 A0 03 00 00", 0, 1, ease_add, 0 }, // exe+736FE5 cCameraShakeAxis +3A0 subss 0.005
+    };
+
+    size_t found = 0, used = 0;
+
+    for (const auto& t : list)
+    {
+      auto sites = FindAll ("Actor ease", t.pattern, t.offset, t.count);
+
+      found += sites.empty () ? 0 : 1;
+
+      for (auto* site : sites)
+      {
+        uint8_t* stub = nullptr;
+
+        const bool rip = site [0] == 0xF3 && site [1] == 0x0F && (site [3] & 0xC7) == 0x05 &&
+                         ((site [3] >> 3) & 7) == t.xmm;
+
+        if (rip)
+        {
+          switch (t.kind)
+          {
+            case ease_add:   stub = BuildRateAddScaledRipAny (e, site);                            break;
+            case ease_decay: stub = site [2] == 0x59 && t.xmm != 1 ? BuildRateDecayFloat (e, site)  : nullptr; break;
+            case ease_share: stub = site [2] == 0x59               ? BuildRateRipScale (e, site, t.xmm) : nullptr; break;
+          }
+        }
+
+        if (stub != nullptr) { jumps.push_back ({ site, stub, 8 }); ++used; }
+        else SK_LOGi0 (L"Actor ease %hs: unexpected instruction, skipped", t.pattern);
+      }
+    }
+
+    SK_LOGi0 (L"Actor eases: %zu of %zu patterns found, %zu sites", found, std::size (list), used);
+
+    finish (rate_eases, used > 0);
+  }
+
   // Frame step rounding: see RoundFrameStep (2021+ code).  A function hook, not a stub.
   {
     auto fn = FindAll ("Frame time measure",
@@ -8456,7 +8759,7 @@ SK_FAR_Input_RateFixesSummary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_matclock,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";

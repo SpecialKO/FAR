@@ -2719,6 +2719,7 @@ struct ui_s
 
   bool     timeline        = false;  // FAR Timeline
   bool     save_data       = false;  // FAR Save Data
+  bool     enemies         = false;  // FAR Enemies
   bool     timeline_follow = true;   // stay on the newest frame
   int      timeline_index  = 0;
   uint32_t timeline_sel    = 0;      // highlighted actor
@@ -4577,8 +4578,6 @@ struct save_edit_s
   int64_t             money_set = -1;
 
   // UI
-  int  ui_id    = 0;
-  int  ui_count = 1;
   int  ui_money = -1;
 } save_edit;
 
@@ -4739,11 +4738,16 @@ QueueMoney (int64_t value)
   return std::format ("Money set to {} on the next frame (now {})", value, *save_edit.money);
 }
 
+void        BuildItemCatalog (void);   // below
+std::string ItemName         (int id);
+
 std::string
 ListItems (void)
 {
   if (! FindSaveEditor ())
     return "The save editor's item functions were not found in this build";
+
+  BuildItemCatalog ();
 
   std::string out = std::format ("Money {}\n", *save_edit.money);
 
@@ -4752,10 +4756,362 @@ ListItems (void)
     const item_slot_s* s = save_edit.slot (i);
 
     if (s != nullptr && s->id >= 0)
-      out += std::format ("slot {:3}  id {:5}  count {}\n", i, s->id, s->count);
+      out += std::format ("slot {:3}  id {:5}  count {:3}  {}\n", i, s->id, s->count, ItemName (s->id));
   }
 
   return out;
+}
+
+// Item catalogue and names
+//
+//   Inventory: item_slot_count slots of { id, status, count } in the live save image (see above).
+//     Ids are sparse; the category comes from the id (exe+7EDE20): 0-999 items, 1000-1999
+//     weapons, 2000s skills, 3000s chips, 4000-4015 capacity, 4016-5999 achievements, 7000s
+//     pictures, 8000+ fish and 1000000+ archives.  Only items (0-999) use the slots.
+//
+//   Item manager exe+133B890 (Steam 2026): one table per category, sorted by id, binary-searched
+//     by exe+7B9260; the name lookup exe+7E39E0 (mgr, id) picks the table by category and returns
+//     entry +0x10.  Table: +8 entries, +0x10 count (int); entries 0x1A0 bytes, id at +0, internal
+//     name (item_feed_S ...) inline at +0x10.  Category 0's table is at mgr+0x1B0 in every 2021+ build.
+//
+//   Display names: text label CORE_ITEM_NAME_%03d (items), CORE_WP_NAME_%04d (weapons; 1875 and 1876
+//     use CORE_WP_NAME_00f0 / 00f1), CORE_FISH_%02d (8000 + n); label -> exe+7E9530.  The label's
+//     hash is crc32 (lowercase label) & 0x7FFFFFFF (exe+14C5B0).  The texts are in banks of the
+//     group "core": a static list of 0x58-byte slots { group record, bank, ... } (38 in Steam 2026,
+//     exe+1420B50, about half loaded); the group record ("core", then "core_2") is in the exe's
+//     data.  The item names are in one bank of 1728 texts.  Bank: +8 entries, +0x10 count; entries
+//     0x28 bytes sorted by hash: +0 hash, +0x18 length (characters, with the NUL), +0x20 wchar_t*
+//     text, in the game's language.
+constexpr const char* item_mgr_pattern =      // mov esi,[..] | lea rcx,[mgr] | mov edx,edi | call name
+  "8B 35 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 8B D7 E8";
+constexpr const char* item_name_pattern =     // exe+7E39E0: category switch, then entry + 0x10
+  "48 89 5C 24 08 57 48 83 EC 20 8B FA 48 8B D9 E8 ?? ?? ?? ?? 83 F8 07 0F 87 ?? ?? ?? ?? "
+  "48 8D 0D ?? ?? ?? ?? 48 98 44 8B 84 81 ?? ?? ?? ?? 4C 03 C1 41 FF E0 48 8D 93 ?? ?? ?? ?? "
+  "44 8B C7 48 8B CB E8 ?? ?? ?? ?? 48 83 C0 10";
+
+constexpr uint8_t core_text_record [] = {     // "core" record, then "core_2"'s id
+  0x00, 0x00, 0x00, 0x00, 'c',  'o',  'r',  'e',  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 'c',  'o',  'r',  'e',  '_',  '2',  0x00 };
+
+struct item_info_s
+{
+  int         id = 0;
+  std::string internal;   // item_feed_S
+  std::string name;       // Animal Bait (UTF-8), empty if the text was not found
+};
+
+struct item_catalog_s
+{
+  bool       searched  = false;
+  uintptr_t  mgr       = 0;
+  uint32_t   items_off = 0;      // category 0's table in the manager
+  std::vector <uintptr_t> core_slots; // { group record*, bank* }: every data qword pointing to "core"
+
+  std::vector <item_info_s>            items;
+  std::unordered_map <int, size_t>     by_id;
+  uintptr_t                            built_text = 0;  // text entries the names came from
+  bool                                 built      = false;
+
+  // UI
+  char filter [64] = { };
+  int  give        = 10;
+} item_catalog;
+
+uint32_t
+LabelHash (const char* label)
+{
+  static uint32_t table [256] = { };
+
+  if (table [1] == 0)
+  {
+    for (uint32_t i = 0; i < 256; ++i)
+    {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k)
+        c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+      table [i] = c;
+    }
+  }
+
+  uint32_t crc = 0xFFFFFFFFu;
+
+  for (const char* p = label; *p != '\0'; ++p)
+    crc = table [(crc ^ static_cast <uint8_t> (tolower (static_cast <uint8_t> (*p)))) & 0xFF] ^ (crc >> 8);
+
+  return (crc ^ 0xFFFFFFFFu) & 0x7FFFFFFFu;
+}
+
+// The exe's image sections: [begin, end) of each, writable ones only if asked
+template <typename Fn>
+void
+ForEachSection (bool writable_only, Fn fn)
+{
+  auto* base = reinterpret_cast <uint8_t *> (tracker.exe_base);
+  auto* dos  = reinterpret_cast <IMAGE_DOS_HEADER *> (base);
+  auto* nt   = reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
+
+  IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION (nt);
+
+  for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+  {
+    if (writable_only && (sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0)
+      continue;
+
+    fn (base + sec->VirtualAddress, base + sec->VirtualAddress + sec->Misc.VirtualSize);
+  }
+}
+
+bool
+FindItemCatalog (void)
+{
+  auto& c = item_catalog;
+
+  if (c.searched)
+    return c.mgr != 0;
+
+  c.searched = true;
+
+  if (tracker.exe_base == 0)
+    return false;
+
+  uint8_t* mgr  = SK_FAR_Input_FindPattern ("Item manager",     item_mgr_pattern);
+  uint8_t* name = SK_FAR_Input_FindPattern ("Item name lookup", item_name_pattern);
+
+  if (mgr != nullptr && name != nullptr)
+  {
+    int32_t  disp = 0;
+    uint32_t off  = 0;
+
+    memcpy (&disp, mgr  + 9,    4);
+    memcpy (&off,  name + 0x37, 4);
+
+    if (off >= 0x100 && off < 0x1000)
+    {
+      c.mgr       = reinterpret_cast <uintptr_t> (mgr + 13 + disp);
+      c.items_off = off;
+    }
+  }
+
+  // The "core" text bank's slot: the one data qword that points to its name record
+  uintptr_t record = 0;
+
+  ForEachSection (false, [&](uint8_t* begin, uint8_t* end)
+  {
+    for (uint8_t* p = begin; record == 0 && p + sizeof (core_text_record) <= end; p += 4)
+    {
+      if (*p == 0 && memcmp (p, core_text_record, sizeof (core_text_record)) == 0)
+        record = reinterpret_cast <uintptr_t> (p);
+    }
+  });
+
+  if (record != 0)
+  {
+    ForEachSection (true, [&](uint8_t* begin, uint8_t* end)
+    {
+      for (uint8_t* p = begin; c.core_slots.size () < 256 && p + 16 <= end; p += 8)
+      {
+        if (*reinterpret_cast <uintptr_t *> (p) == record)
+          c.core_slots.push_back (reinterpret_cast <uintptr_t> (p));
+      }
+    });
+  }
+
+  SK_LOGi0 ( L"Item catalogue: manager @ %p (items +%X), %zu text bank slots from %p",
+               reinterpret_cast <void *> (c.mgr), c.items_off, c.core_slots.size (),
+               reinterpret_cast <void *> (c.core_slots.empty () ? 0 : c.core_slots [0]) );
+
+  return c.mgr != 0;
+}
+
+// A text bank's entries and count, if loaded
+bool
+TextBank (uintptr_t slot, uintptr_t& entries, uint64_t& count)
+{
+  uintptr_t bank = 0;
+
+  return Read (slot + 8, bank)                   && bank != 0     &&
+         Read (bank + 0x08, entries)             && entries != 0  &&
+         Read (bank + 0x10, count)               && count > 0 && count < 200000;
+}
+
+// A text in the game's language, UTF-8; empty if not found
+std::string
+GameText (const char* label)
+{
+  const uint32_t hash = LabelHash (label);
+
+  for (uintptr_t slot : item_catalog.core_slots)
+  {
+    uintptr_t entries = 0;
+    uint64_t  count   = 0;
+
+    if (! TextBank (slot, entries, count))
+      continue;
+
+    uint64_t lo = 0,
+             hi = count;
+
+    while (lo < hi)
+    {
+      const uint64_t  mid   = (lo + hi) / 2;
+      const uintptr_t entry = entries + mid * 0x28;
+      uint32_t        h     = 0;
+
+      if (! Read (entry, h))
+        break;
+
+      if (h < hash) { lo = mid + 1; continue; }
+      if (h > hash) { hi = mid;     continue; }
+
+      uint64_t  len  = 0;
+      uintptr_t text = 0;
+
+      if ((! Read (entry + 0x18, len)) || (! Read (entry + 0x20, text)) || len == 0 || len > 4096)
+        break;
+
+      std::wstring wide (static_cast <size_t> (len), L'\0');
+
+      if (! SafeRead (text, wide.data (), wide.size () * sizeof (wchar_t)))
+        break;
+
+      wide.resize (wcsnlen (wide.c_str (), wide.size ()));
+
+      // One text can hold line breaks (descriptions); names do not
+      std::string utf8 (wide.size () * 4, '\0');
+      utf8.resize (WideCharToMultiByte (CP_UTF8, 0, wide.c_str (), static_cast <int> (wide.size ()),
+                                        utf8.data (), static_cast <int> (utf8.size ()), nullptr, nullptr));
+      return utf8;
+    }
+  }
+
+  return { };
+}
+
+// Which banks are loaded (they come and go with the game's state): for rebuilding the names
+uintptr_t
+TextBanksKey (void)
+{
+  uintptr_t key = 0;
+
+  for (uintptr_t slot : item_catalog.core_slots)
+  {
+    uintptr_t entries = 0;
+    uint64_t  count   = 0;
+
+    if (TextBank (slot, entries, count))
+      key = key * 31 + entries + count;
+  }
+
+  return key;
+}
+
+std::string
+ItemTextLabel (int id)
+{
+  if (id >= 0    && id < 1000) return std::format ("CORE_ITEM_NAME_{:03}", id);
+  if (id == 1875)              return "CORE_WP_NAME_00f0";
+  if (id == 1876)              return "CORE_WP_NAME_00f1";
+  if (id >= 1000 && id < 2000) return std::format ("CORE_WP_NAME_{:04}", id);
+  if (id >= 8000 && id < 9000) return std::format ("CORE_FISH_{:02}", id - 8000);
+  return { };
+}
+
+// Category 0 (items) with names; again when the game's texts change (language, reload)
+void
+BuildItemCatalog (void)
+{
+  auto& c = item_catalog;
+
+  if (! FindItemCatalog ())
+    return;
+
+  const uintptr_t text = TextBanksKey ();
+
+  if (c.built && text == c.built_text)
+    return;
+
+  uintptr_t entries = 0;
+  int32_t   count   = 0;
+
+  if ((! Read (c.mgr + c.items_off + 0x08, entries)) ||
+      (! Read (c.mgr + c.items_off + 0x10, count))   || entries == 0 || count <= 0 || count > 4096)
+    return;
+
+  c.items.clear ();
+  c.by_id.clear ();
+
+  for (int32_t i = 0; i < count; ++i)
+  {
+    const uintptr_t entry = entries + static_cast <uintptr_t> (i) * 0x1A0;
+
+    item_info_s info;
+    char        internal [48] = { };
+
+    if ((! Read (entry, info.id)) || (! SafeRead (entry + 0x10, internal, sizeof (internal) - 1)))
+      break;
+
+    info.internal = internal;
+    info.name     = GameText (ItemTextLabel (info.id).c_str ());
+
+    c.by_id [info.id] = c.items.size ();
+    c.items.push_back (std::move (info));
+  }
+
+  c.built      = ! c.items.empty ();
+  c.built_text = text;
+}
+
+// "Animal Bait" (or the internal name, or "?")
+std::string
+ItemName (int id)
+{
+  auto& c = item_catalog;
+
+  if (auto it = c.by_id.find (id); it != c.by_id.end ())
+  {
+    const auto& info = c.items [it->second];
+    return ! info.name.empty () ? info.name : info.internal;
+  }
+
+  if (std::string name = GameText (ItemTextLabel (id).c_str ()); ! name.empty ())
+    return name;
+
+  return "?";
+}
+
+bool
+ContainsNoCase (const std::string& text, const std::string& part)
+{
+  return std::search ( text.begin (), text.end (), part.begin (), part.end (),
+                       [](char a, char b) { return tolower (static_cast <uint8_t> (a)) ==
+                                                   tolower (static_cast <uint8_t> (b)); } ) != text.end ();
+}
+
+// save find <text>: items whose name, internal name or id contains the text
+std::string
+FindItems (const std::string& text)
+{
+  BuildItemCatalog ();
+
+  if (item_catalog.items.empty ())
+    return "The item tables were not found in this build";
+
+  std::string out;
+  int         shown = 0;
+
+  for (const auto& info : item_catalog.items)
+  {
+    if (! text.empty () && ! ContainsNoCase (info.name, text) && ! ContainsNoCase (info.internal, text) &&
+        std::to_string (info.id).find (text) == std::string::npos)
+      continue;
+
+    out += std::format ("id {:4}  {:30}  {:22}  have {}\n", info.id, info.name, info.internal,
+                        save_edit.slot != nullptr ? ItemCount (info.id) : 0);
+    shown++;
+  }
+
+  return shown > 0 ? out : "No item matches '" + text + "'";
 }
 
 void
@@ -4766,6 +5122,8 @@ DrawSaveData (void)
     ImGui::TextDisabled ("The save editor's item functions were not found in this build.");
     return;
   }
+
+  BuildItemCatalog ();
 
   ImGui::TextDisabled ("Edits the live save data, as the debug build's Save Data tool did.");
   ImGui::TextDisabled ("The game writes it to the save file at its next save.");
@@ -4784,51 +5142,110 @@ DrawSaveData (void)
 
   ImGui::Separator ();
 
-  ImGui::SetNextItemWidth (100.0f);
-  ImGui::InputInt ("Item id", &save_edit.ui_id);
-  ImGui::SameLine ();
-  ImGui::SetNextItemWidth (100.0f);
-  ImGui::InputInt ("Count", &save_edit.ui_count);
-  ImGui::SameLine ();
-  if (ImGui::Button ("Add"))
-    QueueItem (save_edit.ui_id, save_edit.ui_count, false);
-  ImGui::SameLine ();
-  if (ImGui::Button ("Set"))
-    QueueItem (save_edit.ui_id, std::max (save_edit.ui_count, 0), true);
-
-  if (! ImGui::BeginTable ("##FAR_Items", 4, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
-    return;
-
-  ImGui::TableSetupScrollFreeze (0, 1);
-  ImGui::TableSetupColumn ("Slot");
-  ImGui::TableSetupColumn ("Id");
-  ImGui::TableSetupColumn ("Count");
-  ImGui::TableSetupColumn ("");
-  ImGui::TableHeadersRow ();
+  // Inventory: what the slots hold
+  int used = 0;
 
   for (int i = 0; i < item_slot_count; ++i)
+    if (const item_slot_s* s = save_edit.slot (i); s != nullptr && s->id >= 0)
+      used++;
+
+  if (ImGui::CollapsingHeader (std::format ("Inventory ({} of {} slots)###FAR_Inventory", used, item_slot_count).c_str (),
+                               ImGuiTreeNodeFlags_DefaultOpen))
   {
-    const item_slot_s* s = save_edit.slot (i);
+    if (ImGui::BeginTable ("##FAR_Items", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                             ImGuiTableFlags_Resizable, ImVec2 (0.0f, ImGui::GetTextLineHeightWithSpacing () * 12.0f)))
+    {
+      ImGui::TableSetupScrollFreeze (0, 1);
+      ImGui::TableSetupColumn ("Slot",  ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn ("Id",    ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn ("Item",  ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn ("Count", ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn ("",      ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableHeadersRow ();
 
-    if (s == nullptr || s->id < 0)
-      continue;
+      for (int i = 0; i < item_slot_count; ++i)
+      {
+        const item_slot_s* s = save_edit.slot (i);
 
-    ImGui::TableNextRow ();
-    ImGui::TableNextColumn (); ImGui::Text ("%d", i);
-    ImGui::TableNextColumn (); ImGui::Text ("%d", s->id);
-    ImGui::TableNextColumn (); ImGui::Text ("%d", s->count);
-    ImGui::TableNextColumn ();
+        if (s == nullptr || s->id < 0)
+          continue;
 
-    ImGui::PushID (i);
-    if (ImGui::SmallButton ("-")) QueueItem (s->id, -1, false);
-    ImGui::SameLine ();
-    if (ImGui::SmallButton ("+")) QueueItem (s->id,  1, false);
-    ImGui::SameLine ();
-    if (ImGui::SmallButton ("Pick")) save_edit.ui_id = s->id;
-    ImGui::PopID ();
+        ImGui::TableNextRow ();
+        ImGui::TableNextColumn (); ImGui::Text ("%d", i);
+        ImGui::TableNextColumn (); ImGui::Text ("%d", s->id);
+        ImGui::TableNextColumn (); ImGui::TextUnformatted (ItemName (s->id).c_str ());
+        ImGui::TableNextColumn (); ImGui::Text ("%d", s->count);
+        ImGui::TableNextColumn ();
+
+        ImGui::PushID (i);
+        if (ImGui::SmallButton ("-"))      QueueItem (s->id, -1, false);
+        ImGui::SameLine ();
+        if (ImGui::SmallButton ("+"))      QueueItem (s->id,  1, false);
+        ImGui::SameLine ();
+        if (ImGui::SmallButton ("+10"))    QueueItem (s->id, 10, false);
+        ImGui::SameLine ();
+        if (ImGui::SmallButton ("Remove")) QueueItem (s->id,  0, true);
+        ImGui::PopID ();
+      }
+
+      ImGui::EndTable ();
+    }
   }
 
-  ImGui::EndTable ();
+  // Catalogue: every item the game knows, to give any of them
+  auto& c = item_catalog;
+
+  if (ImGui::CollapsingHeader (std::format ("All items ({})###FAR_ItemCatalog", c.items.size ()).c_str (),
+                               ImGuiTreeNodeFlags_DefaultOpen))
+  {
+    if (c.items.empty ())
+    {
+      ImGui::TextDisabled ("The item tables were not found in this build.");
+      return;
+    }
+
+    ImGui::SetNextItemWidth (220.0f);
+    ImGui::InputTextWithHint ("##FAR_ItemFilter", "Search: name, internal name or id", c.filter, sizeof (c.filter));
+    ImGui::SameLine ();
+    ImGui::SetNextItemWidth (100.0f);
+    ImGui::InputInt ("Count to give", &c.give);
+    c.give = std::clamp (c.give, -999, 999);
+
+    if (ImGui::BeginTable ("##FAR_ItemCatalogTable", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                                        ImGuiTableFlags_Resizable))
+    {
+      ImGui::TableSetupScrollFreeze (0, 1);
+      ImGui::TableSetupColumn ("Id",       ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn ("Item",     ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn ("Internal", ImGuiTableColumnFlags_WidthStretch);
+      ImGui::TableSetupColumn ("Have",     ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableSetupColumn ("",         ImGuiTableColumnFlags_WidthFixed);
+      ImGui::TableHeadersRow ();
+
+      const std::string filter = c.filter;
+
+      for (const auto& info : c.items)
+      {
+        if (! filter.empty () && ! ContainsNoCase (info.name, filter) && ! ContainsNoCase (info.internal, filter) &&
+            std::to_string (info.id).find (filter) == std::string::npos)
+          continue;
+
+        ImGui::TableNextRow ();
+        ImGui::TableNextColumn (); ImGui::Text ("%d", info.id);
+        ImGui::TableNextColumn (); ImGui::TextUnformatted (info.name.empty () ? "?" : info.name.c_str ());
+        ImGui::TableNextColumn (); ImGui::TextDisabled ("%s", info.internal.c_str ());
+        ImGui::TableNextColumn (); ImGui::Text ("%d", ItemCount (info.id));
+        ImGui::TableNextColumn ();
+
+        ImGui::PushID (info.id);
+        if (ImGui::SmallButton ("Give"))
+          QueueItem (info.id, c.give, false);
+        ImGui::PopID ();
+      }
+
+      ImGui::EndTable ();
+    }
+  }
 }
 
 // The Debug Menu's second tool, "SIMPLE MODEL SETTING TOOLS (LIMIT 20)" (enemy spawner, exe+87D090),
@@ -4958,6 +5375,778 @@ SpawnerCommand (const std::string& arg)
 
   return on ? "Enemy spawner unlocked: Debug Menu > SIMPLE MODEL SETTING TOOLS, SET spawns near the player when the menu closes"
             : "Enemy spawner restored (Debug Room only)";
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Enemy spawner without the Debug Menu (FAR.Debug spawn, the FAR Enemies window)
+//
+//  The model tool's SET (exe+8BA6F0, Steam 2026) does three things:
+//    1. exe+7E02F0 (spawner exe+13E5E80) counts the records in use: SET only below 20 ("LIMIT 20").
+//    2. exe+806BE0 (spawner, 0x20000 | ID, vec4* pos, float angle, int variant, int flag, int level)
+//         fills a free 0xB0-byte record (+A0 object id, +F0 position, +104 angle, +120 variant,
+//           +124 level, +12C flag) and sets spawner+E64. While +E64 is set the next call does nothing.
+//    3. The game's own per-frame job (exe+856EF0 -> exe+82B190) loads the model (em*.dat), spawns a
+//         FreeEnemy actor from the record and clears +E64. That job runs in every phase.
+//  The tool's list is AcdbEnemySet.bxm (exe+26AE30 on the archive exe+1029F38): a root with one node
+//    per enemy, each with child nodes ID (hex), MesId (hex; name text DBG_EM_%04x), setType (hex;
+//      variant n is text DBG_SET_%05x with setType + n) and setFlag (decimal; bit n = variant n).
+//        The tool refuses variant 1 for ID 0x42.
+//  Every other enemy model the game has (em*.dat in the data\*.cpk tables of contents) can be
+//    spawned the same way with variant 0: FAR lists them too, marked as not in the tool's list.
+constexpr const char* enemy_list_pattern =   // xor r8d,r8d | lea rdx,["AcdbEnemySet.bxm"] | lea rcx,[archive] | call find ...
+  "45 33 C0 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 85 C0 74 ?? 48 8B D0 48 8B CB E8 "
+  "?? ?? ?? ?? 90 48 8B C3 48 8B 5C 24 48";
+constexpr const char* enemy_count_pattern =  // lea rcx,[spawner] | call count | cmp eax,14h | jge
+  "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 F8 14 0F 8D";
+constexpr const char* enemy_set_pattern =    // lea rcx,[spawner] | level, flag, variant to the stack | call set
+  "48 8D 0D ?? ?? ?? ?? 8B 47 1C 89 44 24 30 8B 47 20 89 44 24 28 8B 47 18 89 44 24 20 E8";
+//  Despawn: each record's actor handle is at +0x140 (spawner + 0x140 + i * 0xB0). The spawner's own
+//    clear-all (exe+7D0FF0) gets the actor with exe+745F20 (&handle) and deletes it with exe+746690;
+//      FAR does only that, and the per-frame job then frees the record and the model as it does
+//        for an enemy that was killed.
+constexpr const char* enemy_delete_pattern = // mov rcx,rbx | call actor | test rax,rax | je | mov rcx,rax | call delete
+  "48 8B CB E8 ?? ?? ?? ?? 48 85 C0 74 08 48 8B C8 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 89 7B 04";
+
+using EnemyArchiveFind_pfn = const uint8_t* (__fastcall *)(void* archive, const char* name, void* unused);
+using EnemyCount_pfn       = int            (__fastcall *)(void* spawner);
+using EnemySet_pfn         = int            (__fastcall *)(void* spawner, uint32_t object, const float* pos, float angle,
+                                                           int variant, int flag, int level);
+using EnemyActor_pfn       = void*          (__fastcall *)(const void* handle);
+using EnemyDelete_pfn      = void           (__fastcall *)(void* actor);
+
+constexpr int enemy_record_limit = 20;
+
+struct enemy_variant_s
+{
+  int         n = 0;
+  std::string name;   // DBG_SET_ text, empty if not found
+};
+
+struct enemy_entry_s
+{
+  int         id      = 0;      // em<id>
+  int         mes     = 0;
+  int         base    = 0;      // setType
+  uint32_t    flags   = 0;      // setFlag
+  bool        listed  = true;   // in AcdbEnemySet.bxm (false: a model file only)
+  std::string name;
+  std::vector <enemy_variant_s> variants;
+};
+
+struct enemy_request_s
+{
+  int   id      = 0;
+  int   variant = 0;
+  int   level   = 1;
+  float dist    = 6.0f;
+  float side    = 0.0f;   // metres to the right of the line ahead
+};
+
+struct enemy_spawn_s
+{
+  bool                 searched = false;
+  bool                 found    = false;
+  uint8_t*             spawner  = nullptr;
+  EnemyCount_pfn       count    = nullptr;
+  EnemySet_pfn         set      = nullptr;
+  void*                archive  = nullptr;
+  const char*          list_file= nullptr;
+  EnemyArchiveFind_pfn find     = nullptr;
+  EnemyActor_pfn       actor    = nullptr;
+  EnemyDelete_pfn      remove   = nullptr;
+
+  std::atomic <bool>   list_wanted = false;
+  std::atomic <bool>   despawn     = false;
+  std::atomic <bool>   list_built  = false;
+
+  std::mutex                     lock;     // list, queue, last
+  std::vector <enemy_entry_s>    list;
+  std::deque  <enemy_request_s>  queue;
+  std::string                    last;
+  int                            spawned  = 0;
+  int                            in_use   = 0;
+  int                            wait     = 0;  // frames the current SET has been loading
+  bool                           busy     = false;
+
+  // UI
+  char  filter [64] = { };
+  int   level       = 1;
+  int   copies      = 1;
+  float dist        = 6.0f;
+  bool  show_models = true;
+} enemy_spawn;
+
+bool
+FindEnemySpawner (void)
+{
+  auto& s = enemy_spawn;
+
+  if (s.searched)
+    return s.found;
+
+  s.searched = true;
+
+  uint8_t* list  = SK_FAR_Input_FindPattern ("Enemy list (AcdbEnemySet)", enemy_list_pattern);
+  uint8_t* count = SK_FAR_Input_FindPattern ("Enemy spawner count",       enemy_count_pattern);
+  uint8_t* set   = SK_FAR_Input_FindPattern ("Enemy spawner set",         enemy_set_pattern);
+  uint8_t* del   = SK_FAR_Input_FindPattern ("Enemy spawner delete",      enemy_delete_pattern);
+
+  if (list == nullptr || count == nullptr || set == nullptr)
+    return false;
+
+  auto rel = [](uint8_t* at, int disp_at, int next) -> uint8_t*
+  {
+    int32_t disp = 0;
+    memcpy (&disp, at + disp_at, 4);
+    return at + next + disp;
+  };
+
+  s.list_file = reinterpret_cast <const char *>       (rel (list,  6, 10));
+  s.archive   =                                        rel (list, 13, 17);
+  s.find      = reinterpret_cast <EnemyArchiveFind_pfn> (rel (list, 18, 22));
+  s.spawner   =                                        rel (count, 3, 7);
+  s.count     = reinterpret_cast <EnemyCount_pfn>       (rel (count, 8, 12));
+  s.set       = reinterpret_cast <EnemySet_pfn>         (rel (set,  29, 33));
+
+  if (del != nullptr)
+  {
+    s.actor  = reinterpret_cast <EnemyActor_pfn>  (rel (del,  4,  8));
+    s.remove = reinterpret_cast <EnemyDelete_pfn> (rel (del, 17, 21));
+  }
+
+  char name [16] = { };
+
+  s.found = rel (set, 3, 7) == s.spawner &&
+            SafeRead (reinterpret_cast <uintptr_t> (s.list_file), name, 12) &&
+            strncmp (name, "AcdbEnemySet", 12) == 0;
+
+  SK_LOGi0 ( L"Enemy spawner: %hs (spawner %p, list %hs)", s.found ? "found" : "patterns disagree",
+               s.spawner, s.found ? s.list_file : "?" );
+
+  return s.found;
+}
+
+// BXM (big-endian): +8 node count, +0xA data count, +0xC string bytes; nodes { children, first child,
+//   attributes, data } at +0x10, then data { name, value } string offsets (4 bytes each while the
+//     strings are under 64 KB, else 8), then the strings
+struct bxm_s
+{
+  const uint8_t* base    = nullptr;
+  uint16_t       nodes   = 0;
+  uint16_t       datas   = 0;
+  uint32_t       strings = 0;
+
+  static uint16_t be16 (const uint8_t* p) { return static_cast <uint16_t> (p [0] << 8 | p [1]); }
+  static uint32_t be32 (const uint8_t* p) { return static_cast <uint32_t> (p [0] << 24 | p [1] << 16 | p [2] << 8 | p [3]); }
+
+  bool open (const uint8_t* p)
+  {
+    if (p == nullptr || ! (memcmp (p, "BXM", 4) == 0 || memcmp (p, "XML", 4) == 0))
+      return false;
+
+    nodes   = be16 (p + 8);
+    datas   = be16 (p + 0xA);
+    strings = be32 (p + 0xC);
+
+    if (strings >= 0xFFFF) // 8-byte data entries: not needed for this list
+      return false;
+
+    base = p;
+    return true;
+  }
+
+  const uint8_t* node (int i) const { return base + 0x10 + i * 8; }
+  int children (int i) const { return be16 (node (i));     }
+  int first    (int i) const { return be16 (node (i) + 2); }
+  int data     (int i) const { return be16 (node (i) + 6); }
+
+  const char* text (int d, int which) const
+  {
+    if (d < 0 || d >= datas)
+      return "";
+
+    const uint8_t* entry = base + 0x10 + nodes * 8 + d * 4;
+    const uint16_t off   = be16 (entry + which * 2);
+
+    return off == 0xFFFF || off >= strings ? "" : reinterpret_cast <const char *> (base + 0x10 + nodes * 8 + datas * 4 + off);
+  }
+
+  const char* name  (int i) const { return text (data (i), 0); }
+  const char* value (int i) const { return text (data (i), 1); }
+
+  // A child node's value by name
+  const char* child (int i, const char* what) const
+  {
+    for (int c = 0; c < children (i) && first (i) + c < nodes; ++c)
+      if (strcmp (name (first (i) + c), what) == 0)
+        return value (first (i) + c);
+
+    return nullptr;
+  }
+};
+
+const uint8_t*
+EnemyListFile (void)
+{
+  __try
+  {
+    return enemy_spawn.find (enemy_spawn.archive, enemy_spawn.list_file, nullptr);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return nullptr;
+  }
+}
+
+// em<id>.dat in the tables of contents of data\*.cpk (CRI "TOC " chunk at 0x800, size at +8)
+std::vector <int>
+EnemyModelFiles (void)
+{
+  std::vector <int> ids;
+
+  wchar_t exe [MAX_PATH] = { };
+  GetModuleFileNameW (nullptr, exe, MAX_PATH);
+
+  std::filesystem::path dir = std::filesystem::path (exe).parent_path () / L"data";
+  std::error_code       ec;
+
+  for (const auto& file : std::filesystem::directory_iterator (dir, ec))
+  {
+    if (file.path ().extension () != L".cpk")
+      continue;
+
+    FILE* f = _wfopen (file.path ().c_str (), L"rb");
+
+    if (f == nullptr)
+      continue;
+
+    uint8_t  head [16] = { };
+    uint64_t size      = 0;
+
+    if (_fseeki64 (f, 0x800, SEEK_SET) == 0 && fread (head, 1, 16, f) == 16 && memcmp (head, "TOC ", 4) == 0)
+    {
+      memcpy (&size, head + 8, 8);
+
+      if (size > 0 && size < 16 * 1024 * 1024)
+      {
+        std::vector <char> toc (static_cast <size_t> (size));
+
+        if (fread (toc.data (), 1, toc.size (), f) == toc.size ())
+        {
+          // "em1000.dat": a name of its own (not part of a longer one)
+          for (size_t i = 0; i + 10 <= toc.size (); ++i)
+          {
+            if (toc [i] != 'e' || toc [i + 1] != 'm' || memcmp (&toc [i + 6], ".dat", 4) != 0 ||
+                (i > 0 && (isalnum (static_cast <uint8_t> (toc [i - 1])) || toc [i - 1] == '_')))
+              continue;
+
+            int id = 0;
+            bool hex = true;
+
+            for (int k = 2; k < 6 && hex; ++k)
+            {
+              const char ch = toc [i + k];
+              hex = isdigit (static_cast <uint8_t> (ch)) || (ch >= 'a' && ch <= 'f');
+              id  = id * 16 + (isdigit (static_cast <uint8_t> (ch)) ? ch - '0' : ch - 'a' + 10);
+            }
+
+            if (hex)
+              ids.push_back (id);
+          }
+        }
+      }
+    }
+
+    fclose (f);
+  }
+
+  std::sort (ids.begin (), ids.end ());
+  ids.erase (std::unique (ids.begin (), ids.end ()), ids.end ());
+
+  return ids;
+}
+
+// Game thread: the tool's list, its texts, then the other model files
+void
+BuildEnemyList (void)
+{
+  auto& s = enemy_spawn;
+
+  std::vector <enemy_entry_s> list;
+  std::vector <uint8_t>       file;
+  bxm_s                       bxm;
+
+  // A copy of the file: its size from the header
+  if (const uint8_t* p = EnemyListFile (); p != nullptr)
+  {
+    uint8_t head [16] = { };
+
+    if (SafeRead (reinterpret_cast <uintptr_t> (p), head, sizeof (head)))
+    {
+      const size_t size = 0x10 + bxm_s::be16 (head + 8) * 8u + bxm_s::be16 (head + 0xA) * 4u + bxm_s::be32 (head + 0xC);
+
+      file.resize (size);
+
+      if (size > 0x10 && size < 4 * 1024 * 1024 && SafeRead (reinterpret_cast <uintptr_t> (p), file.data (), size))
+        bxm.open (file.data ());
+    }
+  }
+
+  if (bxm.base != nullptr)
+  {
+    FindItemCatalog (); // the "core" text banks, for GameText
+
+    const int count = bxm.children (0);
+
+    for (int i = 0; i < count; ++i)
+    {
+      const int node = bxm.first (0) + i;
+
+      if (node >= bxm.nodes)
+        break;
+
+      const char* id    = bxm.child (node, "ID");
+      const char* mes   = bxm.child (node, "MesId");
+      const char* type  = bxm.child (node, "setType");
+      const char* flag  = bxm.child (node, "setFlag");
+
+      if (id == nullptr)
+        continue;
+
+      enemy_entry_s e;
+
+      e.id    = static_cast <int>      (strtol (id, nullptr, 16));
+      e.mes   = mes  != nullptr ? static_cast <int> (strtol (mes,  nullptr, 16)) : e.id;
+      e.base  = type != nullptr ? static_cast <int> (strtol (type, nullptr, 16)) : 0;
+      e.flags = flag != nullptr ? static_cast <uint32_t> (atoi (flag)) : 1;
+      e.name  = GameText (std::format ("DBG_EM_{:04x}", e.mes).c_str ());
+
+      for (int n = 0; n < 32; ++n)
+      {
+        if ((e.flags & (1u << n)) == 0 || (e.id == 0x42 && n == 1))
+          continue;
+
+        e.variants.push_back ({ n, GameText (std::format ("DBG_SET_{:05x}", e.base + n).c_str ()) });
+      }
+
+      if (e.variants.empty ())
+        e.variants.push_back ({ 0, "" });
+
+      list.push_back (std::move (e));
+    }
+  }
+
+  const size_t listed = list.size ();
+
+  for (int id : EnemyModelFiles ())
+  {
+    if (std::any_of (list.begin (), list.end (), [&](const auto& e) { return e.id == id; }))
+      continue;
+
+    enemy_entry_s e;
+
+    e.id     = id;
+    e.mes    = id;
+    e.listed = false;
+    e.variants.push_back ({ 0, "" });
+
+    list.push_back (std::move (e));
+  }
+
+  std::stable_sort (list.begin (), list.end (), [](const auto& a, const auto& b) { return a.id < b.id; });
+
+  SK_LOGi0 (L"Enemy list: %zu from %hs, %zu more model files", listed, s.list_file, list.size () - listed);
+
+  std::scoped_lock lock (s.lock);
+
+  s.list = std::move (list);
+  s.list_built = true;
+}
+
+int
+EnemyCountInUse (void)
+{
+  __try
+  {
+    return enemy_spawn.count (enemy_spawn.spawner);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return enemy_record_limit;
+  }
+}
+
+bool
+EnemySet (uint32_t object, const float* pos, float angle, int variant, int level)
+{
+  __try
+  {
+    enemy_spawn.set (enemy_spawn.spawner, object, pos, angle, variant, 0, level);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// Game thread: delete the actors of all 20 records; returns how many
+int
+EnemyDespawnAll (void)
+{
+  auto& s = enemy_spawn;
+  int   n = 0;
+
+  if (s.actor == nullptr || s.remove == nullptr)
+    return -1;
+
+  for (int i = 0; i < enemy_record_limit; ++i)
+  {
+    __try
+    {
+      if (void* actor = s.actor (s.spawner + 0x140 + i * 0xB0); actor != nullptr)
+      {
+        s.remove (actor);
+        n++;
+      }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+  }
+
+  return n;
+}
+
+// Game thread, every frame: one SET at a time, the next once the game has spawned the last one
+void
+EnemySpawnFrame (void)
+{
+  auto& s = enemy_spawn;
+
+  if (s.list_wanted.exchange (false))
+    BuildEnemyList ();
+
+  if (! s.found)
+    return;
+
+  if (s.despawn.exchange (false))
+  {
+    const int n = EnemyDespawnAll ();
+
+    std::scoped_lock lock (s.lock);
+
+    s.queue.clear ();
+    s.last = n < 0 ? "despawn: not found in this build" : std::format ("despawned {} enemies", n);
+
+    SK_LOGi0 (L"Enemy spawn: %hs", s.last.c_str ());
+  }
+
+  int busy = 0;
+  Read (reinterpret_cast <uintptr_t> (s.spawner + 0xE64), busy);
+
+  std::scoped_lock lock (s.lock);
+
+  s.busy   = busy != 0;
+  s.in_use = EnemyCountInUse ();
+
+  if (s.busy)
+  {
+    s.wait++;
+    return;
+  }
+
+  s.wait = 0;
+
+  if (s.queue.empty ())
+    return;
+
+  auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ());
+  float p [4]  = { };
+  float yaw    = 0.0f;
+
+  if (player == nullptr || ! SafeRead (reinterpret_cast <uintptr_t> (player) + 0x50, p, sizeof (p)) ||
+                           ! Read     (reinterpret_cast <uintptr_t> (player) + 0x94, yaw))
+    return; // no player yet (loading): try again next frame
+
+  const enemy_request_s r = s.queue.front ();
+  s.queue.pop_front ();
+
+  if (s.in_use >= enemy_record_limit)
+  {
+    s.last = std::format ("em{:04x}: the spawner is full ({} of {}); the game frees a record when its enemy is gone",
+                            r.id, s.in_use, enemy_record_limit);
+    s.queue.clear ();
+    return;
+  }
+
+  // Ahead of the player (heading +0x94: forward = sin, cos), facing the player
+  const float fx = sinf (yaw), fz = cosf (yaw);
+
+  const float pos [4] = { p [0] + fx * r.dist + fz * r.side, p [1] + 1.0f,
+                          p [2] + fz * r.dist - fx * r.side, 1.0f };
+
+  float face = yaw + 3.14159265f;
+  if (face > 3.14159265f) face -= 6.28318531f;
+
+  const bool ok = EnemySet (0x20000u | static_cast <uint32_t> (r.id), pos, face, r.variant, r.level);
+
+  if (ok)
+    s.spawned++;
+
+  s.last = std::format ("em{:04x} variant {} level {} at ({:.1f} {:.1f} {:.1f}){}", r.id, r.variant, r.level,
+                          pos [0], pos [1], pos [2], ok ? "" : ": failed (exception)");
+
+  SK_LOGi0 (L"Enemy spawn: %hs", s.last.c_str ());
+}
+
+const enemy_entry_s*
+FindEnemyEntry (int id)   // s.lock held
+{
+  for (const auto& e : enemy_spawn.list)
+    if (e.id == id)
+      return &e;
+
+  return nullptr;
+}
+
+std::string
+EnemyLabel (const enemy_entry_s& e)
+{
+  return std::format ("em{:04x}{}{}{}", e.id, e.name.empty () ? "" : " ", e.name, e.listed ? "" : " (model file, not in the tool's list)");
+}
+
+std::string
+QueueEnemy (int id, int variant, int level, int copies, float dist)
+{
+  auto& s = enemy_spawn;
+
+  std::scoped_lock lock (s.lock);
+
+  const enemy_entry_s* e = FindEnemyEntry (id);
+
+  if (e == nullptr)
+    return std::format ("em{:04x} is not an enemy model of this game", id);
+
+  if (std::none_of (e->variants.begin (), e->variants.end (), [&](const auto& v) { return v.n == variant; }))
+    return std::format ("em{:04x} has no variant {}", id, variant);
+
+  copies = std::clamp (copies, 1, enemy_record_limit);
+
+  for (int i = 0; i < copies; ++i)
+  {
+    // Copies side by side, 2.5 m apart, centred on the line ahead
+    const float side = (static_cast <float> (i) - static_cast <float> (copies - 1) * 0.5f) * 2.5f;
+
+    s.queue.push_back ({ id, variant, std::clamp (level, 1, 99), dist, side });
+  }
+
+  return std::format ("Queued {} x {} variant {} level {}", copies, EnemyLabel (*e), variant, level);
+}
+
+bool
+EnemyListReady (std::string& why)
+{
+  if (! FindEnemySpawner ())
+  {
+    why = "The enemy spawner was not found in this build";
+    return false;
+  }
+
+  if (! enemy_spawn.list_built)
+  {
+    enemy_spawn.list_wanted = true;
+    why = "Reading the enemy list on the next frame (the game must be running); try again";
+    return false;
+  }
+
+  return true;
+}
+
+// spawn list [text] | spawn <em id|text> [variant] [level] [count] [distance] | spawn status | spawn clear | spawn despawn
+std::string
+SpawnCommand (const std::vector <std::string>& words)
+{
+  auto& s = enemy_spawn;
+
+  std::string why;
+
+  if (! EnemyListReady (why))
+    return why;
+
+  const std::string what = words.empty () ? "status" : words [0];
+
+  if (what == "status")
+  {
+    std::scoped_lock lock (s.lock);
+
+    return std::format ("{} enemies ({} in the tool's list), {} of {} spawner records in use, {} queued, {}{} spawned; last: {}",
+                          s.list.size (), std::count_if (s.list.begin (), s.list.end (), [](const auto& e) { return e.listed; }),
+                          s.in_use, enemy_record_limit, s.queue.size (),
+                          s.busy ? std::format ("loading for {} frames, ", s.wait) : "", s.spawned,
+                          s.last.empty () ? "none" : s.last.c_str ());
+  }
+
+  if (what == "clear")
+  {
+    std::scoped_lock lock (s.lock);
+    s.queue.clear ();
+    return "Spawn queue cleared";
+  }
+
+  if (what == "despawn")
+  {
+    s.despawn = true;
+    return "Despawning every enemy the spawner made, on the next frame (spawn status shows the count)";
+  }
+
+  if (what == "list")
+  {
+    const std::string filter = words.size () > 1 ? words [1] : "";
+
+    std::scoped_lock lock (s.lock);
+    std::string      out;
+
+    for (const auto& e : s.list)
+    {
+      const std::string label = EnemyLabel (e);
+
+      if (! filter.empty () && ! ContainsNoCase (label, filter))
+        continue;
+
+      out += label;
+
+      for (const auto& v : e.variants)
+        out += std::format (" | {}{}{}", v.n, v.name.empty () ? "" : " ", v.name);
+
+      out += "\n";
+    }
+
+    return out.empty () ? "No enemy matches" : out;
+  }
+
+  // An id (em1000, 1000) or a part of a name
+  std::string key = what;
+
+  if (key.size () > 2 && (key [0] == 'e' || key [0] == 'E') && (key [1] == 'm' || key [1] == 'M'))
+    key = key.substr (2);
+
+  int id = -1;
+
+  if (key.size () == 4 && key.find_first_not_of ("0123456789abcdefABCDEF") == std::string::npos)
+    id = static_cast <int> (strtol (key.c_str (), nullptr, 16));
+  else
+  {
+    std::scoped_lock lock (s.lock);
+
+    for (const auto& e : s.list)
+      if (ContainsNoCase (e.name, what)) { id = e.id; break; }
+  }
+
+  if (id < 0)
+    return std::format ("No enemy '{}': spawn list [text] shows them", what);
+
+  auto num = [&](size_t i, int def) { return words.size () > i ? atoi (words [i].c_str ()) : def; };
+
+  const float dist = words.size () > 5 ? static_cast <float> (atof (words [5].c_str ())) : 6.0f;
+
+  return QueueEnemy (id, num (1, 0), num (2, 1), num (3, 1), std::clamp (dist, 1.0f, 50.0f));
+}
+
+void
+DrawEnemies (void)
+{
+  auto& s = enemy_spawn;
+
+  std::string why;
+
+  if (! EnemyListReady (why))
+  {
+    ImGui::TextDisabled ("%s", why.c_str ());
+    return;
+  }
+
+  std::scoped_lock lock (s.lock);
+
+  ImGui::TextDisabled ("Spawns as the Debug Menu's SIMPLE MODEL SETTING TOOLS do, in front of the player, facing them.");
+  ImGui::Text ("Spawner: %d of %d records in use, %zu queued%s", s.in_use, enemy_record_limit, s.queue.size (),
+                 s.busy ? ", loading" : "");
+  ImGui::SameLine ();
+  if (ImGui::SmallButton ("Despawn all"))
+    s.despawn = true;
+  if (! s.last.empty ())
+    ImGui::TextDisabled ("Last: %s", s.last.c_str ());
+
+  ImGui::SetNextItemWidth (200.0f);
+  ImGui::InputTextWithHint ("##FAR_EnemyFilter", "Search: name or id", s.filter, sizeof (s.filter));
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (90.0f);
+  ImGui::InputInt ("Level", &s.level);
+  s.level = std::clamp (s.level, 1, 99);
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (90.0f);
+  ImGui::InputInt ("Count", &s.copies);
+  s.copies = std::clamp (s.copies, 1, enemy_record_limit);
+  ImGui::SameLine ();
+  ImGui::SetNextItemWidth (90.0f);
+  ImGui::SliderFloat ("Distance", &s.dist, 2.0f, 30.0f, "%.0f m");
+  ImGui::SameLine ();
+  ImGui::Checkbox ("Model files", &s.show_models);
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Also list the em*.dat models that are not in the tool's list (bosses, parts, test models).\n"
+                       "They spawn without the setup their story scenes give them: some may not move or may crash the game.");
+
+  if (ImGui::BeginTable ("##FAR_EnemyTable", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                                ImGuiTableFlags_Resizable))
+  {
+    ImGui::TableSetupScrollFreeze (0, 1);
+    ImGui::TableSetupColumn ("Id",       ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn ("Enemy",    ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn ("Variants", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableHeadersRow ();
+
+    const std::string filter = s.filter;
+
+    for (const auto& e : s.list)
+    {
+      if (! e.listed && ! s.show_models)
+        continue;
+
+      const std::string id = std::format ("em{:04x}", e.id);
+
+      if (! filter.empty () && ! ContainsNoCase (e.name, filter) && ! ContainsNoCase (id, filter))
+        continue;
+
+      ImGui::TableNextRow ();
+      ImGui::TableNextColumn ();
+      ImGui::TextUnformatted (id.c_str ());
+      ImGui::TableNextColumn ();
+      if (e.listed)
+        ImGui::TextUnformatted (e.name.c_str ());
+      else
+        ImGui::TextDisabled ("(model file)");
+      ImGui::TableNextColumn ();
+
+      ImGui::PushID (e.id);
+      for (size_t i = 0; i < e.variants.size (); ++i)
+      {
+        const auto& v = e.variants [i];
+
+        if (i > 0)
+          ImGui::SameLine ();
+
+        ImGui::PushID (v.n);
+        if (ImGui::SmallButton (v.name.empty () ? std::format ("{}", v.n).c_str () : std::format ("{}: {}", v.n, v.name).c_str ()))
+        {
+          for (int c = 0; c < s.copies; ++c)
+            s.queue.push_back ({ e.id, v.n, s.level, s.dist,
+                                 (static_cast <float> (c) - static_cast <float> (s.copies - 1) * 0.5f) * 2.5f });
+        }
+        ImGui::PopID ();
+      }
+      ImGui::PopID ();
+    }
+
+    ImGui::EndTable ();
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -6933,6 +8122,8 @@ TimeStep_Detour (void* time)
   if (debug_room.pending.exchange (false))
     StartDebugRoom ();
 
+  EnemySpawnFrame ();
+
   if (const int index = phase_pending.exchange (-1); index >= 0)
     StartPhase (index);
 
@@ -7114,6 +8305,7 @@ DrawMenuBar (void)
     ImGui::MenuItem ("Frame-Rate Compare", nullptr, &ui.compare);
     ImGui::MenuItem ("Timeline",           nullptr, &ui.timeline);
     ImGui::MenuItem ("Save Data",          nullptr, &ui.save_data);
+    ImGui::MenuItem ("Enemies",            nullptr, &ui.enemies);
     ImGui::MenuItem ("Spawn Sources",      nullptr, &ui.sources, tracker.hooked);
 
     if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
@@ -7515,6 +8707,16 @@ SK_FAR_Actors_DrawWindows (bool control_panel_open)
 
     if (ImGui::Begin ("FAR Save Data", &ui.save_data, flags))
       DrawSaveData ();
+
+    ImGui::End ();
+  }
+
+  if (ui.enemies)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (720.0f, 520.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Enemies", &ui.enemies, flags))
+      DrawEnemies ();
 
     ImGui::End ();
   }
@@ -8245,6 +9447,113 @@ HackCommand (const std::string& which, const std::string& option)
   return std::format ("Starting hacking game #{:02} (stage {:X}){}", n, hack.id.load (), hack.arcade ? " as the Arcade does" : "");
 }
 
+// home set | home: a test start point.  Puts the player, or the animal the player rides (class
+//   Baa*, within 3 m: the rider follows it), back at the saved position and heading.
+struct home_s
+{
+  bool        set      = false;
+  float       pos [3]  = { };
+  float       yaw      = 0.0f;
+  std::string what;
+} home;
+
+uintptr_t
+HomeTarget (std::string& what)
+{
+  auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ());
+  float p [4]  = { };
+
+  if (player == nullptr || ! SafeRead (reinterpret_cast <uintptr_t> (player) + 0x50, p, sizeof (p)))
+    return 0;
+
+  uint32_t  capacity = 0;
+  uintptr_t table    = 0;
+
+  if (tracker.found &&
+      Read (reinterpret_cast <uintptr_t> (tracker.capacity), capacity) &&
+      Read (reinterpret_cast <uintptr_t> (tracker.table),    table) && table != 0)
+  {
+    capacity = std::min (capacity, max_slots);
+
+    for (uint32_t slot = 0; slot < capacity; ++slot)
+    {
+      struct { uint32_t handle; uint32_t pad; uintptr_t info; } entry;
+
+      if (! Read (table + static_cast <uintptr_t> (slot) * 16, entry))
+        break;
+
+      actor_s actor;
+
+      if (entry.handle == 0 || entry.info == 0 || ! ReadActor (slot, entry.handle, entry.info, actor) ||
+          actor.obj == 0 || strncmp (actor.type, "Baa", 3) != 0)
+        continue;
+
+      float q [4] = { };
+
+      if (SafeRead (actor.obj + 0x50, q, sizeof (q)) &&
+          (q [0] - p [0]) * (q [0] - p [0]) + (q [2] - p [2]) * (q [2] - p [2]) < 9.0f)
+      {
+        what = actor.type;
+        return actor.obj;
+      }
+    }
+  }
+
+  what = "player";
+  return reinterpret_cast <uintptr_t> (player);
+}
+
+void
+HomeWrite (uintptr_t obj)
+{
+  __try
+  {
+    memcpy (reinterpret_cast <void *> (obj + 0x50), home.pos, sizeof (home.pos));
+    memcpy (reinterpret_cast <void *> (obj + 0x94), &home.yaw, sizeof (home.yaw));
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+// Game thread
+void
+HomeApply (void)
+{
+  std::string what;
+  uintptr_t   obj = HomeTarget (what);
+
+  if (obj != 0 && home.set)
+    HomeWrite (obj);
+}
+
+std::string
+HomeCommand (const std::string& what)
+{
+  if (what == "set")
+  {
+    std::string target;
+    uintptr_t   obj = HomeTarget (target);
+
+    if (obj == 0 || ! SafeRead (obj + 0x50, home.pos, sizeof (home.pos)) || ! Read (obj + 0x94, home.yaw))
+      return "home set: no player";
+
+    home.set  = true;
+    home.what = target;
+
+    return std::format ("Home: {} at ({:.2f} {:.2f} {:.2f}), heading {:.3f}", target, home.pos [0], home.pos [1], home.pos [2], home.yaw);
+  }
+
+  if (! what.empty ())
+    return "home set | home";
+
+  if (! home.set)
+    return "No home yet: home set";
+
+  if (! SK_FAR_Input_RunOnGameThread (HomeApply))
+    return "The game's input update is not hooked";
+
+  return std::format ("Back to ({:.2f} {:.2f} {:.2f}), heading {:.3f}", home.pos [0], home.pos [1], home.pos [2], home.yaw);
+}
+
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
@@ -8255,7 +9564,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -8601,7 +9910,7 @@ public:
           result = "test run <file> | test stop | test status | test record [<file>] | test record stop";
       }
 
-      // save items | save money <n> | save item <id> <count> | save give <id> [n]
+      // save items | save find <text> | save money <n> | save item <id> <count> | save give <id> [n]
       else if (cmd == "save")
       {
         const std::string what = take ();
@@ -8616,9 +9925,15 @@ public:
           result = QueueItem (atoi (a.c_str ()), atoi (b.c_str ()), true);
         else if (what == "give" && ! a.empty ())
           result = QueueItem (atoi (a.c_str ()), b.empty () ? 1 : atoi (b.c_str ()), false);
+        else if (what == "find")
+          result = FindItems (b.empty () ? a : a + " " + b + (args.empty () ? "" : " " + rest ()));
         else
-          result = "save [items] | save money <n> | save item <id> <count> | save give <id> [n]";
+          result = "save [items] | save find <text> | save money <n> | save item <id> <count> | save give <id> [n]";
       }
+
+      // home set | home
+      else if (cmd == "home")
+        result = HomeCommand (take ());
 
       // pause [on|off] | step [n] | scripts hold|run
       else if (cmd == "pause")
@@ -8703,6 +10018,16 @@ public:
 
       else if (cmd == "spawner")
         result = SpawnerCommand (take ());
+
+      else if (cmd == "spawn")
+      {
+        std::vector <std::string> words;
+
+        for (std::string word = take (); ! word.empty (); word = take ())
+          words.push_back (word);
+
+        result = SpawnCommand (words);
+      }
 
       else if (cmd == "hack")
       {
