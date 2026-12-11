@@ -7421,6 +7421,20 @@ InstallRateFixes (void)
         MH_QueueEnableHook (count [0]);
     }
 
+    // A second set: nine per-button windows in each input device's data (+118 .. +138), loaded
+    //   from +13C (20 frames, 30 in some states) on a press and counted down by one per frame
+    //     (exe+523850).  The player's lock-on (LT) reads its window (exe+4E4790, 51B140): 0.5 s
+    //       at 60 FPS, 0.25 s at 120 (measured: LB and B windows 0.333 s / 0.166 s).  Each load
+    //         is converted to frames at the current rate.  Optional: a build without it keeps the
+    //           rest.
+    if (ok)
+    {
+      auto load = FindAll ("Input press windows", "8B 83 3C 01 00 00 89 83 ?? 01 00 00", 0, 9);
+
+      for (auto* l : load)                                                    // mov eax,[rbx+13Ch] | mov [rbx+X],eax
+        jumps.push_back ({ l, BuildRateFramesReg (e, l, 6, 12, 0), 12 });
+    }
+
     finish (rate_inputbuf, ok);
   }
 
