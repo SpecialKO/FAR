@@ -7594,9 +7594,13 @@ InstallRateFixes (void)
   //   t += 1/60 (capped).  Doors and elevators (Ba0104, Ba1005, Ba2018, Ba3010, Ba0210,
   //     BehaviorManualAutoDoor/ElevDoor), steam pipes, transporters, BgAccess, Bg6001/Bga201,
   //       It0004, hacking floor/enemies (+870), Em0101 (+2CF9C/+2CFA4), A2 (Em1050 +2D17C), NPC
-  //         (+848) and the mount's own +2DD8/+2DF4.  Ran out twice as fast at 120 FPS; each
-  //           1/60 becomes 1/60 x step.  Patterns unique in every 2021+ build (two pairs are
-  //             byte-identical copies, hence count 2).  Menu/UI and hap timers are not included.
+  //         (+848) and the mount's own +2DD8/+2DF4.  Also fast travel's 2 s wait (+44), the Pod
+  //           (BehaviorFunnel +3F3C 0.5 s, +3F44 60 s), dropped items (BehaviorDrop/DropItem +CA8,
+  //             0.5 s), scripted event and elevator waits (PhaseEventAction +1A0/+1CC,
+  //               ElevatorAction +A4) and a game camera timer (+38C).  Ran out twice as fast at
+  //                 120 FPS; each 1/60 becomes 1/60 x step.  Patterns unique in every 2021+ build
+  //                   (two pairs are byte-identical copies, hence count 2).  Menu/UI timers are
+  //                     not included.
   {
     static const struct { const char* pattern; size_t count; } list [] = {
       { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 E4 0A 00 00", 1 },
@@ -7625,6 +7629,15 @@ InstallRateFixes (void)
       { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 83 70 08 00 00", 2 },
       { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 48 08 00 00", 1 },
       { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 7C D1 02 00", 1 },
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 43 44", 1 },                                              // FastTravel +44
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 A0 01 00 00", 1 },                                     // PhaseEventAction +1A0
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 CC 01 00 00", 1 },                                     // PhaseEventAction +1CC
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 83 A4 00 00 00", 1 },                                     // ElevatorAction +A4
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 3C 3F 00 00 73 ?? 44 89 B7 3C 3F 00 00", 1 }, // Pod +3F3C
+      { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 44 3F 00 00", 1 },                          // Pod +3F44
+      { "F3 0F 5C 05 ?? ?? ?? ?? 48 89 BC 24 90 00 00 00 0F 2F C6 F3 0F 11 83 A8 0C 00 00", 1 },    // BehaviorDrop +CA8
+      { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 A8 0C 00 00", 1 },                                     // BehaviorDropItem +CA8
+      { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 8C 03 00 00", 1 },                         // cCameraGame +38C
     };
 
     std::vector <uint8_t *> sites;

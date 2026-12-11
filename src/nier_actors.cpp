@@ -9599,11 +9599,11 @@ StopWriteWatch (const char* why)
 }
 
 std::string
-StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = false)
+StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = false, bool in_exe = false)
 {
   auto it = tracker.actors.find (handle);
 
-  if (it == tracker.actors.end () || it->second.obj == 0)
+  if ((! in_exe) && (it == tracker.actors.end () || it->second.obj == 0))
     return std::format ("No tracked actor with handle {:08X}", handle);
 
   StopWriteWatch ("replaced");
@@ -9616,7 +9616,9 @@ StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = 
     hit.rip = 0; hit.caller = 0; hit.count = 0; hit.max_step = 0.0f; hit.first = 0; hit.last = 0; hit.frames = 0;
   }
 
-  const uintptr_t addr = it->second.obj + offset;
+  // in_exe: a static in the game's image (exe+offset), for globals such as the random seed
+  const uintptr_t addr = in_exe ? reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr)) + offset
+                                : it->second.obj + offset;
   float           value = 0.0f;
 
   SafeRead (addr, &value, sizeof (value));
@@ -9626,7 +9628,8 @@ StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = 
   write_watch.handle = handle;
   write_watch.offset = offset;
   write_watch.until  = tracker.time + (seconds > 0.0 ? seconds : 30.0);
-  write_watch.label  = std::format ("{} <{}> {:08X} +{:X}", Label (it->second), it->second.type, handle, offset);
+  write_watch.label  = in_exe ? std::format ("exe+{:X}", offset)
+                              : std::format ("{} <{}> {:08X} +{:X}", Label (it->second), it->second.type, handle, offset);
   write_watch.addr   = addr;
   write_watch.reads  = reads;
 
@@ -9659,7 +9662,7 @@ UpdateWriteWatch (void)
   if (tracker.time > write_watch.until)
     StopWriteWatch ("time limit");
 
-  else if (! tracker.actors.contains (write_watch.handle))
+  else if (write_watch.handle != 0 && ! tracker.actors.contains (write_watch.handle))
     StopWriteWatch ("actor gone");
 }
 
@@ -11036,7 +11039,7 @@ HomeCommand (const std::string& what)
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
-  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
+  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
@@ -11238,7 +11241,8 @@ public:
 
         else if (! what.empty ())
         {
-          const uint32_t handle  = static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
+          const bool     in_exe  = (what == "exe");   // writes exe <rva>: a static in the game's image
+          const uint32_t handle  = in_exe ? 0 : static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
           uint32_t       offset  = 0x50;
           double         seconds = 30.0;
           bool           reads   = false;
@@ -11250,11 +11254,11 @@ public:
             else                      offset  = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
           }
 
-          result = StartWriteWatch (handle, offset, seconds, reads);
+          result = StartWriteWatch (handle, offset, seconds, reads, in_exe);
         }
 
         else
-          result = "writes <handle> [<offset hex, default 50>] [for <s>] [reads] | writes stop";
+          result = "writes <handle> [<offset hex, default 50>] [for <s>] [reads] | writes exe <rva hex> [for <s>] [reads] | writes stop";
       }
 
       // objlog <handle> [<size hex>] [for <s>] | objlog stop
