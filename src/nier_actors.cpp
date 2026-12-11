@@ -1505,6 +1505,7 @@ RecordHistory (void)
 
 void UpdateWriteWatch (void);                // after the console command
 void StopWriteWatch   (const char* why);
+void UpdateObjLog     (void);
 void UpdateArcadeSweep (void);
 
 void
@@ -1530,6 +1531,7 @@ Tick (void)
   UpdateScripts ();
   UpdateSignals ();
   UpdateWriteWatch ();
+  UpdateObjLog     ();
   UpdateArcadeSweep ();
 
   if (tracker.capturing >= 0)
@@ -5416,6 +5418,12 @@ using EnemySet_pfn         = int            (__fastcall *)(void* spawner, uint32
                                                            int variant, int flag, int level);
 using EnemyActor_pfn       = void*          (__fastcall *)(const void* handle);
 using EnemyDelete_pfn      = void           (__fastcall *)(void* actor);
+using EnemyRelease_pfn     = void           (__fastcall *)(void* loader, int object, int variant);
+
+// The spawn job's release of a record's model (exe+82B32A in the Steam 2026 hotfix):
+//   lea rcx,[model loader] | call release | mov eax,1 | mov qword ptr [r15],-1 (the record's load slot)
+constexpr const char* enemy_release_pattern =
+  "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? B8 01 00 00 00 49 C7 07 FF FF FF FF";
 
 constexpr int enemy_record_limit = 20;
 
@@ -5457,6 +5465,8 @@ struct enemy_spawn_s
   EnemyArchiveFind_pfn find     = nullptr;
   EnemyActor_pfn       actor    = nullptr;
   EnemyDelete_pfn      remove   = nullptr;
+  void*                loader   = nullptr;
+  EnemyRelease_pfn     release  = nullptr;
 
   std::atomic <bool>   list_wanted = false;
   std::atomic <bool>   despawn     = false;
@@ -5493,6 +5503,7 @@ FindEnemySpawner (void)
   uint8_t* count = SK_FAR_Input_FindPattern ("Enemy spawner count",       enemy_count_pattern);
   uint8_t* set   = SK_FAR_Input_FindPattern ("Enemy spawner set",         enemy_set_pattern);
   uint8_t* del   = SK_FAR_Input_FindPattern ("Enemy spawner delete",      enemy_delete_pattern);
+  uint8_t* rls   = SK_FAR_Input_FindPattern ("Enemy model release",       enemy_release_pattern);
 
   if (list == nullptr || count == nullptr || set == nullptr)
     return false;
@@ -5515,6 +5526,12 @@ FindEnemySpawner (void)
   {
     s.actor  = reinterpret_cast <EnemyActor_pfn>  (rel (del,  4,  8));
     s.remove = reinterpret_cast <EnemyDelete_pfn> (rel (del, 17, 21));
+  }
+
+  if (rls != nullptr)
+  {
+    s.loader  =                                     rel (rls, 3, 7);
+    s.release = reinterpret_cast <EnemyRelease_pfn> (rel (rls, 8, 12));
   }
 
   char name [16] = { };
@@ -6292,6 +6309,66 @@ EnemyDespawnAll (void)
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
   }
+
+  return n;
+}
+
+// Game thread: give up on models the game can't spawn (some model files outside the tool's list). The spawn
+//   job (exe+82B190) takes the record's load slot, then asks for the model; when that request fails, it never
+//     asks again (the slot is taken) and the busy flag (spawner+E64) is only cleared on success, so every
+//       later spawn waits too. Free the slot and the record and clear busy (verified live: em0116 stuck,
+//         em0117 then spawned). A record whose load was asked but never finishes is released as the job does
+//           when an actor is gone (exe+850FB0; untested). Returns how many.
+//   Records: spawner + i * 0xB0 { +A0 object (-1 = free), +120 variant, +144 spawned, +148 load asked };
+//     load slots: spawner + i * 8 { object, variant }.
+int
+EnemyCancelStuck (void)
+{
+  auto& s = enemy_spawn;
+  int   n = 0;
+
+
+  for (int i = 0; i < enemy_record_limit; ++i)
+  {
+    uint8_t* rec  = s.spawner + i * 0xB0;
+    auto*    slot = reinterpret_cast <int *> (s.spawner + i * 8);
+
+    __try
+    {
+      auto& object  = *reinterpret_cast <int *> (rec + 0xA0);
+      auto& spawned = *reinterpret_cast <int *> (rec + 0x144);
+      auto& asked   = *reinterpret_cast <int *> (rec + 0x148);
+
+      if (object == -1 || spawned != 0)
+        continue;
+
+      if (asked == 0)
+      {
+        // A free slot: the job is still to come to it. Taken (by this model or, after a cancel, the one
+        //   before: the record can be reused while the slot is not) with no load asked: the request failed
+        if (slot [0] == -1)
+          continue;
+      }
+
+      else
+      {
+        if (s.release == nullptr || s.loader == nullptr)
+          continue;
+
+        if (slot [0] != -1)
+          s.release (s.loader, slot [0], slot [1]);
+      }
+
+      slot [0] = slot [1] = -1;
+      object   = -1;
+      asked    = 0;
+      n++;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+  }
+
+  if (n > 0)
+    *reinterpret_cast <volatile int *> (s.spawner + 0xE64) = 0;
 
   return n;
 }
@@ -9308,6 +9385,7 @@ struct write_watch_s
   uint32_t                offset  = 0;
   double                  until   = 0.0;
   int                     threads = 0;
+  bool                    reads   = false;  // trap reads as well (RW = 11), not only writes
   std::string             label;
   write_hit_s             hits [64];
 } write_watch;
@@ -9328,16 +9406,23 @@ WriteWatch_Handler (EXCEPTION_POINTERS* ep)
 
   const uintptr_t addr = write_watch.addr.load ();
 
-  if (addr == 0)
+  // An access watch traps this handler's own reads of the address (and of anything that touches it):
+  //   those nested traps are ours, not the game's
+  static thread_local bool inside = false;
+
+  if (addr == 0 || inside)
     return EXCEPTION_CONTINUE_EXECUTION;
+
+  struct inside_s { inside_s () { inside = true; } ~inside_s () { inside = false; } } guard;
 
   // Data breakpoints trap after the write: ExceptionAddress is the next instruction
   const uintptr_t rip   = reinterpret_cast <uintptr_t> (ep->ExceptionRecord->ExceptionAddress);
   float           value = 0.0f;
 
-  SafeRead (addr, &value, sizeof (value));
+  if (! write_watch.reads)
+    SafeRead (addr, &value, sizeof (value));
 
-  const float step  = fabsf (value - write_watch.prev.exchange (value));
+  const float step  = write_watch.reads ? 0.0f : fabsf (value - write_watch.prev.exchange (value));
   const auto  frame = write_watch.frame.load ();
 
   // The caller: the frame after the writing instruction's own frame in this stack
@@ -9383,7 +9468,7 @@ WriteWatch_Handler (EXCEPTION_POINTERS* ep)
   return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-struct dr_request_s { uintptr_t addr; int threads; };
+struct dr_request_s { uintptr_t addr; int threads; bool reads; };
 
 // Runs on its own thread, so that every game thread (the caller's too) can be suspended
 DWORD
@@ -9419,13 +9504,13 @@ WriteWatch_SetThreads (LPVOID param)
 
       if (GetThreadContext (thread, &ctx))
       {
-        // DR0 only: L0 (bit 0), RW0 = 01 write (bits 16-17), LEN0 = 11 four bytes (bits 18-19)
+        // DR0 only: L0 (bit 0), RW0 = 01 write or 11 read/write (bits 16-17), LEN0 = 11 four bytes (bits 18-19)
         ctx.Dr7 &= ~static_cast <DWORD64> (0xF0003);
 
         if (req->addr != 0)
         {
           ctx.Dr0  = req->addr;
-          ctx.Dr7 |= 1 | (1 << 16) | (3 << 18);
+          ctx.Dr7 |= 1 | ((req->reads ? 3 : 1) << 16) | (3 << 18);
         }
         else
           ctx.Dr0 = 0;
@@ -9450,7 +9535,7 @@ WriteWatch_SetThreads (LPVOID param)
 int
 WriteWatch_Apply (uintptr_t addr)
 {
-  dr_request_s req = { addr, 0 };
+  dr_request_s req = { addr, 0, write_watch.reads };
 
   HANDLE worker = CreateThread (nullptr, 0, WriteWatch_SetThreads, &req, 0, nullptr);
 
@@ -9476,7 +9561,8 @@ DumpWriteWatch (void)
 
   std::sort (hits.begin (), hits.end (), [](auto* a, auto* b) { return a->count.load () > b->count.load (); });
 
-  AddEvent (std::format ("WRITES  {} ({} writers)", write_watch.label, hits.size ()));
+  AddEvent (std::format ("{}  {} ({} {})", write_watch.reads ? "ACCESSES" : "WRITES", write_watch.label,
+                           hits.size (), write_watch.reads ? "instructions, reads and writes" : "writers"));
 
   for (const auto* hit : hits)
   {
@@ -9493,7 +9579,7 @@ DumpWriteWatch (void)
       stack += (shown++ == 0 ? "" : " <- ") + frame;
     }
 
-    AddEvent (std::format ("  after {:<12} {:7} writes, frames {}-{}, max change {:.3f}   stack {}",
+    AddEvent (std::format ("  after {:<12} {:7} hits, frames {}-{}, max change {:.3f}   stack {}",
                              FormatFrame (reinterpret_cast <void *> (hit->rip.load ())), hit->count.load (),
                              hit->first.load (), hit->last.load (), hit->max_step.load (), stack));
   }
@@ -9513,7 +9599,7 @@ StopWriteWatch (const char* why)
 }
 
 std::string
-StartWriteWatch (uint32_t handle, uint32_t offset, double seconds)
+StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = false)
 {
   auto it = tracker.actors.find (handle);
 
@@ -9542,11 +9628,12 @@ StartWriteWatch (uint32_t handle, uint32_t offset, double seconds)
   write_watch.until  = tracker.time + (seconds > 0.0 ? seconds : 30.0);
   write_watch.label  = std::format ("{} <{}> {:08X} +{:X}", Label (it->second), it->second.type, handle, offset);
   write_watch.addr   = addr;
+  write_watch.reads  = reads;
 
   write_watch.threads = WriteWatch_Apply (addr);
 
-  AddEvent (std::format ("Write watch on {} ({} threads, {:.0f} s)", write_watch.label, write_watch.threads,
-                           write_watch.until - tracker.time));
+  AddEvent (std::format ("{} watch on {} ({} threads, {:.0f} s)", reads ? "Access" : "Write", write_watch.label,
+                           write_watch.threads, write_watch.until - tracker.time));
 
   return { };
 }
@@ -9574,6 +9661,131 @@ UpdateWriteWatch (void)
 
   else if (! tracker.actors.contains (write_watch.handle))
     StopWriteWatch ("actor gone");
+}
+
+// FAR.Debug objlog <handle> [<size hex, default 30000>] [for <s>] [resets] | objlog stop
+//
+//   Every frame, compares one actor's object with the frame before and writes each 4-byte value that
+//     changed between two small integers (-65536 .. 65536: states, motion and sequence numbers, frame
+//       counters; floats and pointers left out) to logs\far_objlog.csv: time,frame,offset,old,new.
+//         With "resets", instead every value that changed to or from 0 (timers restarting, as floats:
+//           old and new are then the raw bits). Run it at 60 and at 120 FPS over the same part of a
+//             fight to see which steps differ.
+struct obj_log_s
+{
+  uint32_t               handle = 0;
+  uintptr_t              obj    = 0;
+  uint32_t               size   = 0;
+  double                 start  = 0.0;
+  double                 until  = 0.0;
+  uint64_t               lines  = 0;
+  bool                   resets = false;
+  FILE*                  csv    = nullptr;
+  std::vector <int32_t>  prev;
+  std::vector <int32_t>  now;
+} obj_log;
+
+void
+StopObjLog (const char* why)
+{
+  if (obj_log.csv == nullptr)
+    return;
+
+  fclose (obj_log.csv);
+  obj_log.csv = nullptr;
+
+  AddEvent (std::format ("Object log stopped ({}): {} changes in logs\\far_objlog.csv", why, obj_log.lines));
+}
+
+bool
+ReadObjLog (std::vector <int32_t>& into)
+{
+  // Page by page: the end of a big read can run past the object's allocation
+  bool any = false;
+
+  for (uint32_t at = 0; at < obj_log.size; at += 0x1000)
+  {
+    const uint32_t len = std::min (0x1000u, obj_log.size - at);
+
+    if (SafeRead (obj_log.obj + at, reinterpret_cast <uint8_t *> (into.data ()) + at, len))
+      any = true;
+    else
+      memset (reinterpret_cast <uint8_t *> (into.data ()) + at, 0, len);
+  }
+
+  return any;
+}
+
+std::string
+StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets)
+{
+  auto it = tracker.actors.find (handle);
+
+  if (it == tracker.actors.end () || it->second.obj == 0)
+    return std::format ("No tracked actor with handle {:08X}", handle);
+
+  StopObjLog ("replaced");
+
+  const std::wstring path = std::wstring (SK_GetConfigPath ()) + LR"(logs\far_objlog.csv)";
+
+  obj_log.csv = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
+
+  if (obj_log.csv == nullptr)
+    return "Could not open logs\\far_objlog.csv";
+
+  obj_log.handle = handle;
+  obj_log.obj    = it->second.obj;
+  obj_log.size   = (std::max (0x100u, std::min (size, 0x80000u)) + 3) & ~3u;
+  obj_log.start  = tracker.time;
+  obj_log.until  = tracker.time + (seconds > 0.0 ? seconds : 30.0);
+  obj_log.lines  = 0;
+  obj_log.resets = resets;
+  obj_log.prev.assign (obj_log.size / 4, 0);
+  obj_log.now .assign (obj_log.size / 4, 0);
+
+  ReadObjLog (obj_log.prev);
+
+  fputs ("time,frame,offset,old,new\n", obj_log.csv);
+
+  AddEvent (std::format ("Object log on {} <{}> {:08X}, {:X} bytes, {:.0f} s", Label (it->second), it->second.type,
+                           handle, obj_log.size, obj_log.until - tracker.time));
+
+  return { };
+}
+
+void
+UpdateObjLog (void)
+{
+  if (obj_log.csv == nullptr)
+    return;
+
+  if (tracker.time > obj_log.until)
+    return StopObjLog ("time limit");
+
+  if (! tracker.actors.contains (obj_log.handle))
+    return StopObjLog ("actor gone");
+
+  if (! ReadObjLog (obj_log.now))
+    return;
+
+  const double t = tracker.time - obj_log.start;
+
+  for (size_t i = 0; i < obj_log.now.size (); ++i)
+  {
+    const int32_t a = obj_log.prev [i],
+                  b = obj_log.now  [i];
+
+    const bool wanted = obj_log.resets ? (a == 0 || b == 0)
+                                       : (a >= -65536 && a <= 65536 && b >= -65536 && b <= 65536);
+
+    if (a != b && wanted)
+    {
+      fprintf (obj_log.csv, "%.4f,%llu,%zX,%d,%d\n", t, tracker.frame, i * 4, a, b);
+      obj_log.lines++;
+    }
+  }
+
+  obj_log.prev.swap (obj_log.now);
 }
 
 // FAR.Debug arcade sweep <first> <last> [seconds] | arcade stop | arcade status
@@ -9689,6 +9901,7 @@ struct enemy_sweep_s
   int      copies    = 3;
   float    dist      = 8.0f;
   bool     models    = false;   // also the model files outside the tool's list
+  bool     models_only = false; // ... and only those
   int      from_id   = -1;
   int      only_id   = -1;
 
@@ -9701,6 +9914,7 @@ struct enemy_sweep_s
   int      period_n  = 0;
   int      rate      = 0;       // 0 = 60, 1 = 120
   int      spawned_before = 0;
+  bool     after_cancel   = false;  // the last variant's stuck load was cancelled
   uint64_t frames    [2] = { };
   double   frame_time [2] = { };
   double   last_frame = 0.0;
@@ -10070,7 +10284,7 @@ StartEnemySweep (void)
       if (e.id == w.from_id)
         started = true;
 
-      if (! started || (w.only_id >= 0 && e.id != w.only_id) || (! e.listed && ! w.models))
+      if (! started || (w.only_id >= 0 && e.id != w.only_id) || (! e.listed && ! w.models) || (e.listed && w.models_only))
         continue;
 
       for (const auto& v : e.variants)
@@ -10097,6 +10311,7 @@ StartEnemySweep (void)
   SetInvulnerable (true);
 
   w.job      = 0;
+  w.after_cancel = false;
   w.started  = Now ();
   w.flagged_variants = 0;
   w.totals.clear   ();
@@ -10200,6 +10415,9 @@ EnemySweepFrame (void)
 
       SetTargetFPS (60);
 
+      // Before the spawn: if the game crashes on this one, the log says which it was
+      SweepLog (std::format ("-- em{:04x} variant {}: spawning ({} of {})", job.id, job.variant, w.job + 1, w.jobs.size ()));
+
       const std::string queued = QueueEnemy (job.id, job.variant, 1, w.copies, w.dist);
 
       SK_LOGi0 (L"Enemy sweep %zu/%zu: %hs", w.job + 1, w.jobs.size (), queued.c_str ());
@@ -10226,16 +10444,50 @@ EnemySweepFrame (void)
         if (now > w.deadline)
         {
           SweepLog (std::format ("== em{:04x} variant {}: did not spawn ({} set, {} in use)", job.id, job.variant, spawned, in_use));
-          w.step = enemy_sweep_s::measure;   // move on through the report path
-          w.period_n = w.periods;
-          w.classes.clear ();
-          w.wait = 0.0;
+
+          // Cancel the stuck spawn and go on; stop when there was nothing to cancel
+          if (w.job + 1 < w.jobs.size ())
+          {
+            // The copies still queued would only get stuck the same way
+            {
+              std::scoped_lock lock (enemy_spawn.lock);
+              enemy_spawn.queue.clear ();
+            }
+
+            const int cancelled = EnemyCancelStuck ();
+
+            SweepLog (std::format ("   cancelled {} stuck model loads", cancelled));
+
+            if (cancelled > 0)
+            {
+              w.after_cancel = true;
+              w.step         = enemy_sweep_s::measure;   // on to the next one through the report path
+              w.period_n     = w.periods;
+              w.classes.clear ();
+              w.wait         = 0.0;
+              return;
+            }
+          }
+
+          // The game's model loader waits for this model for good, and nothing spawns after it
+          //   (clearing the spawner's busy flag doesn't help): only a restart frees it
+          const std::string next =
+            w.job + 1 < w.jobs.size () ? std::format ("; restart the game, then resume with: enemysweep start{} from em{:04x}",
+                                                        w.models_only ? " models only" : w.models ? " models" : "", w.jobs [w.job + 1].id)
+                                       : "; it was the last one";
+
+          StopEnemySweep (std::format ("em{:04x} did not spawn and the spawner stays stuck{}", job.id, next));
           return;
         }
 
         w.wait = now + 0.25;
         return;
       }
+
+      if (w.after_cancel)
+        SweepLog ("   spawned after a cancelled load: cancelling works");
+
+      w.after_cancel = false;
 
       w.step = enemy_sweep_s::settle;
       w.wait = now + 2.5;  // the model loads and the enemy wakes up
@@ -10344,7 +10596,7 @@ EnemySweepCommand (const std::vector <std::string>& words)
   }
 
   if (what != "start")
-    return "enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models] | stop | status";
+    return "enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] | stop | status";
 
   if (w.step != enemy_sweep_s::off)
     return "The enemy sweep is already running";
@@ -10357,7 +10609,7 @@ EnemySweepCommand (const std::vector <std::string>& words)
   auto id_of = [](const std::string& s) { return static_cast <int> (strtol (s.c_str () + (s.starts_with ("em") ? 2 : 0), nullptr, 16)); };
 
   w.from_id = w.only_id = -1;
-  w.models  = false;
+  w.models  = w.models_only = false;
 
   for (size_t i = 1; i < words.size (); ++i)
   {
@@ -10369,7 +10621,7 @@ EnemySweepCommand (const std::vector <std::string>& words)
     else if (k == "secs")    { w.period  = std::clamp (atof (v.c_str ()), 1.0, 30.0); ++i; }
     else if (k == "periods") { w.periods = std::clamp (atoi (v.c_str ()) & ~1, 2, 40); ++i; }
     else if (k == "copies")  { w.copies  = std::clamp (atoi (v.c_str ()), 1, 6); ++i; }
-    else if (k == "models")  { w.models  = true; }
+    else if (k == "models")  { w.models  = true; if (v == "only") { w.models_only = true; ++i; } }
     else return "Unknown option: " + k;
   }
 
@@ -10784,14 +11036,14 @@ HomeCommand (const std::string& what)
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
-  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] (hardware write breakpoint) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
+  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -10976,7 +11228,7 @@ public:
           actor.peak = 0.0f;
       }
 
-      // writes <handle> [<offset>] [for <s>] | writes stop
+      // writes <handle> [<offset>] [for <s>] [reads] | writes stop
       else if (cmd == "writes")
       {
         const std::string what = take ();
@@ -10989,18 +11241,49 @@ public:
           const uint32_t handle  = static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
           uint32_t       offset  = 0x50;
           double         seconds = 30.0;
+          bool           reads   = false;
 
           for (std::string word = take (); ! word.empty (); word = take ())
           {
-            if (word == "for") seconds = atof (take ().c_str ());
-            else               offset  = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
+            if      (word == "for")   seconds = atof (take ().c_str ());
+            else if (word == "reads") reads   = true;
+            else                      offset  = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
           }
 
-          result = StartWriteWatch (handle, offset, seconds);
+          result = StartWriteWatch (handle, offset, seconds, reads);
         }
 
         else
-          result = "writes <handle> [<offset hex, default 50>] [for <s>] | writes stop";
+          result = "writes <handle> [<offset hex, default 50>] [for <s>] [reads] | writes stop";
+      }
+
+      // objlog <handle> [<size hex>] [for <s>] | objlog stop
+      else if (cmd == "objlog")
+      {
+        const std::string what = take ();
+
+        if (what == "stop")
+          StopObjLog ("by hand");
+
+        else if (! what.empty ())
+        {
+          const uint32_t handle  = static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
+          uint32_t       size    = 0x30000;
+          double         seconds = 30.0;
+          bool           resets  = false;
+
+          for (std::string word = take (); ! word.empty (); word = take ())
+          {
+            if      (word == "for")    seconds = atof (take ().c_str ());
+            else if (word == "resets") resets  = true;
+            else                       size    = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
+          }
+
+          result = StartObjLog (handle, size, seconds, resets);
+        }
+
+        else
+          result = "objlog <handle> [<size hex, default 30000>] [for <s>] [resets] | objlog stop";
       }
 
       // motionlog <blend hex> [<s>]

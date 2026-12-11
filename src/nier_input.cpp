@@ -6950,6 +6950,15 @@ InstallRateFixes (void)
     auto s68   = FindAll ("Slow motion delay [+68]",      "F3 0F 11 7B 70 F3 0F 11 73 68 EB",                             5);
     auto set38 = FindAll ("Slow motion length [+38] set", "66 0F 6E C2 0F 57 C9 0F 5B C0 0F 2F C1 76 10 66 0F 6E 41 38", 0);
 
+    // Actor hit-stops: each actor's time node (exe+14BAD0: scale, frames r8d, delay r9d) is
+    //   counted down by one per frame (exe+14C090: delay +28, then frames +24), and enemies
+    //     can queue one behind a delay of their own (exe+62EA10: +6178, counted down per frame
+    //       at exe+600A92).  A hit freezes the struck enemy (and 2B) at 1% for 3 frames: 50 ms
+    //         at 60 FPS, 25 ms at 120.  Em8000 (chapter 17-6) finished its attacks ~0.5 s
+    //           sooner under attack at 120.  Optional: a build without them keeps the rest.
+    auto node  = FindAll ("Actor hit-stop length (time node)", "F3 0F 11 48 14 44 89 40 24 44 89 48 28 C3",                         0);
+    auto queue = FindAll ("Actor hit-stop delay (enemy)",      "F3 0F 11 B1 ?? ?? 00 00 44 89 89 ?? ?? 00 00 89 99 ?? ?? 00 00 48 8B 5C 24 40", 8);
+
     bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38 });
 
     uint8_t* delay = ok ? BuildRateFramesStoreXmm (e, s68 [0]) : nullptr;
@@ -6965,6 +6974,15 @@ InstallRateFixes (void)
       jumps.push_back ({ s40   [0], BuildRateFramesReg (e, s40 [0], 5, 9, 8), 9 }); // movss [rcx+3Ch],xmm1 | mov [rcx+40h],r8d
       jumps.push_back ({ s68   [0], delay,                                     5 }); // movss [rbx+68h],xmm6
       jumps.push_back ({ set38 [0], BuildRateFramesEdx (e, set38 [0], 0, 7),   7 }); // edx | movd xmm0,edx | xorps xmm1,xmm1
+
+      for (auto* n : node)
+      {
+        jumps.push_back ({ n,     BuildRateFramesReg (e, n,     5, 9, 8), 9 });   // movss [rax+14h],xmm1 | mov [rax+24h],r8d
+        jumps.push_back ({ n + 9, BuildRateFramesReg (e, n + 9, 0, 5, 9), 5 });   // mov [rax+28h],r9d | ret
+      }
+
+      for (auto* q : queue)                                                        // mov [rcx+6178h],r9d
+        jumps.push_back ({ q, BuildRateFramesReg (e, q, 0, 7, 9), 7 });
     }
 
     finish (rate_slowmo, ok);
@@ -7635,8 +7653,28 @@ InstallRateFixes (void)
 
     const bool ok = all ({ &walk, &cap, &spin1, &spin2, &spin3 });
 
+    // Engels (Em1100, chapter 1-3.3) missile barrage: the aim point sweep +2C540 runs -1000 ->
+    //   1010 by 6 (or 66.7) per frame (exe+6D51FF, cmp [rdi+27DC8],0 | addss xmm0,xmm1 with the
+    //     amount in xmm1); its timers use the entity delta.  Twice as fast at 120 FPS.  Optional:
+    //       a build without it keeps the other enemy fixes.
+    auto sweep = FindAll ("Engels barrage sweep (+2C540)",
+      "83 BF C8 7D 02 00 00 F3 0F 58 C1 F3 0F 11 87 40 C5 02 00", 0);
+
+    // The bullet that carries 2B along Engels's arm (Pl0000_Em1100Shooting, BehaviorBullet
+    //   update exe+6E5680): position += velocity +DF0 each frame (vec add at exe+6E5A51), 2 units
+    //     per frame.  The arm run took 4.4 s at 120 FPS instead of 8.8 s, and the barrage that
+    //       ends when 2B reaches Engels (exe+5F9023) was cut short.  Optional as well.
+    auto carry = FindAll ("Bullet move (position += velocity +DF0)",
+      "4D 8D 86 F0 0D 00 00 49 8B D7 49 8B CF E8 ?? ?? ?? ?? 49 8B 06 49 8B CE FF 50 08", 13);
+
     if (ok)
     {
+      for (auto* site : sweep)
+        jumps.push_back ({ site, BuildRateScaleThenAdd (e, site, 11, 1), 11 });
+
+      for (auto* site : carry)
+        jumps.push_back ({ site, BuildRateVecAdd (e, site), 5 });
+
       for (auto* site : walk)
         jumps.push_back ({ site, BuildRateRipScale (e, site, 0), 8 });
 
