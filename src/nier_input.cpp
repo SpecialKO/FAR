@@ -7631,10 +7631,12 @@ InstallRateFixes (void)
   //         (+848) and the mount's own +2DD8/+2DF4.  Also fast travel's 2 s wait (+44), the Pod
   //           (BehaviorFunnel +3F3C 0.5 s, +3F44 60 s), dropped items (BehaviorDrop/DropItem +CA8,
   //             0.5 s), scripted event and elevator waits (PhaseEventAction +1A0/+1CC,
-  //               ElevatorAction +A4) and a game camera timer (+38C).  Ran out twice as fast at
-  //                 120 FPS; each 1/60 becomes 1/60 x step.  Patterns unique in every 2021+ build
-  //                   (two pairs are byte-identical copies, hence count 2).  Menu/UI timers are
-  //                     not included.
+  //               ElevatorAction +A4), a game camera timer (+38C) and the two countdowns of
+  //                 manual culling's update (exe+828040): the 0.2 s window set at exe+42A254, and
+  //                   one set at exe+3AE5A2 / 80B4A3.  Ran out twice as fast at 120 FPS; each
+  //                     1/60 becomes 1/60 x step.  Patterns unique in every 2021+ build (two
+  //                       pairs are byte-identical copies, hence count 2).  Menu/UI timers are
+  //                         not included.
   {
     static const struct { const char* pattern; size_t count; } list [] = {
       { "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 E4 0A 00 00", 1 },
@@ -7672,6 +7674,8 @@ InstallRateFixes (void)
       { "F3 0F 5C 05 ?? ?? ?? ?? 48 89 BC 24 90 00 00 00 0F 2F C6 F3 0F 11 83 A8 0C 00 00", 1 },    // BehaviorDrop +CA8
       { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 A8 0C 00 00", 1 },                                     // BehaviorDropItem +CA8
       { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 8C 03 00 00", 1 },                         // cCameraGame +38C
+      { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 05 ?? ?? ?? ?? 73 0B F3 0F 11 35", 1 },          // Culling window, += -1/60
+      { "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F CE F3 0F 11 0D ?? ?? ?? ?? 73 09 44 89 2D", 1 },             // Culling countdown, -= 1/60
     };
 
     std::vector <uint8_t *> sites;

@@ -11053,7 +11053,7 @@ constexpr const char* debug_help =
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
-  "culling [list] [hidden/all/overridden/differs] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> "
+  "culling [list] [hidden/all/overridden/differs/suspect] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> | culling blocks | culling entries [text] | culling import "
   "(map models checked here, and FAR_Culling.ini overrides) | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "

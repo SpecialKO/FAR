@@ -4993,6 +4993,9 @@ static struct far_culling_s {
                   hidden     = 0;
   bool            log        = false;
 
+  // Notes on FAR_Culling.ini entries ("key = draw ; note"), by "<section>\n<key>"
+  std::unordered_map <std::string, std::string> notes;
+
   // The model the mouse is over in the window, marked like Blink's
   std::string     hover_key;
   const char*     hover_name = nullptr;
@@ -5101,6 +5104,18 @@ SK_FAR_CullingKey (int area, const char* name)
   return key;
 }
 
+// A FAR_Culling.ini section: "Everywhere", "Cell 0x0c12", "Trigger 0x200:46"
+static std::string
+SK_FAR_CullingSectionName (far_cull_scope_e scope, uint64_t id)
+{
+  switch (scope)
+  {
+    case far_cull_scope_e::Trigger: return std::format ("Trigger 0x{:x}:{}", id >> 16, id & 0xFFFF);
+    case far_cull_scope_e::Cell:    return std::format ("Cell 0x{:04x}", id & 0xFFFF);
+    default:                        return "Everywhere";
+  }
+}
+
 static void
 SK_FAR_LoadCullingLists (void)
 {
@@ -5192,6 +5207,7 @@ SK_FAR_LoadCullingLists (void)
   std::unordered_map <uint64_t, far_cull_list_t> by_trigger;
   std::unordered_map <int,      far_cull_list_t> by_cell;
   far_cull_list_t                                everywhere;
+  std::unordered_map <std::string, std::string>  notes;
   size_t                                         far_count = 0;
 
   const std::wstring far_file =
@@ -5207,12 +5223,21 @@ SK_FAR_LoadCullingLists (void)
     for (const wchar_t* section = names.data () ; section < names.data () + len && *section != L'\0' ; section += wcslen (section) + 1)
     {
       far_cull_list_t* list = nullptr;
+      std::string      section_name; // as FAR writes it, for the notes
 
       if (_wcsicmp (section, L"Everywhere") == 0)
-        list = &everywhere;
+      {
+        list         = &everywhere;
+        section_name = SK_FAR_CullingSectionName (far_cull_scope_e::Everywhere, 0);
+      }
 
       else if (_wcsnicmp (section, L"Cell ", 5) == 0)
-        list = &by_cell [static_cast <int> (wcstol (section + 5, nullptr, 0) & 0xFFFF)];
+      {
+        const int cell = static_cast <int> (wcstol (section + 5, nullptr, 0) & 0xFFFF);
+
+        list         = &by_cell [cell];
+        section_name = SK_FAR_CullingSectionName (far_cull_scope_e::Cell, cell);
+      }
 
       else if (_wcsnicmp (section, L"Trigger ", 8) == 0)
       {
@@ -5222,16 +5247,24 @@ SK_FAR_LoadCullingLists (void)
         if (end == nullptr || *end != L':')
           continue;
 
-        const auto index = wcstoul (end + 1, nullptr, 0);
+        const auto     index = wcstoul (end + 1, nullptr, 0);
+        const uint64_t trig  = (static_cast <uint64_t> (area) << 16) | (index & 0xFFFF);
 
-        list = &by_trigger [(static_cast <uint64_t> (area) << 16) | (index & 0xFFFF)];
+        list         = &by_trigger [trig];
+        section_name = SK_FAR_CullingSectionName (far_cull_scope_e::Trigger, trig);
       }
 
       if (list == nullptr)
         continue;
 
-      ForEachEntry (section, far_file, [&](std::string name, const std::wstring& value)
+      ForEachEntry (section, far_file, [&](std::string name, const std::wstring& value_and_note)
       {
+        // "draw ; a note"
+        const size_t       semi  = value_and_note.find (L';');
+        const std::wstring value = Trim (value_and_note.substr (0, semi));
+        const std::wstring note  = semi == std::wstring::npos ? std::wstring ()
+                                                              : Trim (value_and_note.substr (semi + 1));
+
         far_cull_act_e act = far_cull_act_e::Auto;
 
         if      (_wcsicmp (value.c_str (), L"draw") == 0) act = far_cull_act_e::Draw;
@@ -5240,6 +5273,9 @@ SK_FAR_LoadCullingLists (void)
 
         if (act == far_cull_act_e::Auto || (! IsFullName (name)))
           return;
+
+        if (! note.empty ())
+          notes [section_name + "\n" + name] = SK_WideCharToUTF8 (note);
 
         (*list) [std::move (name)] = act;
         ++far_count;
@@ -5257,6 +5293,7 @@ SK_FAR_LoadCullingLists (void)
   far_culling.by_trigger = std::move (by_trigger);
   far_culling.by_cell    = std::move (by_cell);
   far_culling.everywhere = std::move (everywhere);
+  far_culling.notes      = std::move (notes);
   far_culling.far_file   = far_file;
 
   ReleaseSRWLockExclusive (&far_culling.lock);
@@ -5285,29 +5322,31 @@ SK_FAR_SaveCullingOverrides (void)
   };
 
   std::vector <std::pair <std::string, entries_t>> sections;
+  std::unordered_map <std::string, std::string>   notes;
   std::wstring                                    path;
 
   AcquireSRWLockShared (&far_culling.lock);
 
   if (! far_culling.everywhere.empty ())
-    sections.emplace_back ("Everywhere", Sorted (far_culling.everywhere));
+    sections.emplace_back (SK_FAR_CullingSectionName (far_cull_scope_e::Everywhere, 0), Sorted (far_culling.everywhere));
 
   std::vector <int> cells;
   for (const auto& [cell, _] : far_culling.by_cell) cells.push_back (cell);
   std::sort (cells.begin (), cells.end ());
 
   for (const int cell : cells)
-    sections.emplace_back (std::format ("Cell 0x{:04x}", cell), Sorted (far_culling.by_cell [cell]));
+    sections.emplace_back (SK_FAR_CullingSectionName (far_cull_scope_e::Cell, cell), Sorted (far_culling.by_cell [cell]));
 
   std::vector <uint64_t> triggers;
   for (const auto& [trig, _] : far_culling.by_trigger) triggers.push_back (trig);
   std::sort (triggers.begin (), triggers.end ());
 
   for (const uint64_t trig : triggers)
-    sections.emplace_back (std::format ("Trigger 0x{:x}:{}", trig >> 16, trig & 0xFFFF),
+    sections.emplace_back (SK_FAR_CullingSectionName (far_cull_scope_e::Trigger, trig),
                              Sorted (far_culling.by_trigger [trig]));
 
-  path = far_culling.far_file;
+  notes = far_culling.notes;
+  path  = far_culling.far_file;
 
   ReleaseSRWLockShared (&far_culling.lock);
 
@@ -5325,6 +5364,7 @@ SK_FAR_SaveCullingOverrides (void)
           ";  Sections: [Trigger 0x<area>:<index>] (one of the game's culling triggers),\r\n"
           ";            [Cell 0x<player area>] (a map cell, as LodMod.ini numbers them), [Everywhere]\r\n"
           ";  Entries:  0x<model area>_<model name> = draw | hide | game (the game decides)\r\n"
+          ";            optionally followed by ; and a note\r\n"
           ";\r\n"
           ";  A trigger's entry wins over a cell's, which wins over one everywhere; all of them\r\n"
           ";    win over LodMod.ini's lists.\r\n", f );
@@ -5337,7 +5377,14 @@ SK_FAR_SaveCullingOverrides (void)
     fprintf (f, "\r\n[%s]\r\n", section.c_str ());
 
     for (const auto& [key, act] : entries)
-      fprintf (f, "%s = %s\r\n", key.c_str (), SK_FAR_CullingActName (act));
+    {
+      const auto note = notes.find (section + "\n" + key);
+
+      if (note != notes.cend () && (! note->second.empty ()))
+        fprintf (f, "%s = %s ; %s\r\n", key.c_str (), SK_FAR_CullingActName (act), note->second.c_str ());
+      else
+        fprintf (f, "%s = %s\r\n", key.c_str (), SK_FAR_CullingActName (act));
+    }
   }
 
   fclose (f);
@@ -5382,6 +5429,44 @@ SK_FAR_GetCullingOverride (far_cull_scope_e scope, const std::string& key)
   return act;
 }
 
+// Sets (or with Auto removes, with its note) one entry of FAR_Culling.ini (lock held).
+//   id: the trigger ((area << 16) | index) or the map cell; unused everywhere.
+static void
+SK_FAR_SetCullingEntryLocked (far_cull_scope_e scope, uint64_t id, const std::string& key, far_cull_act_e act)
+{
+  far_cull_list_t& list =
+    scope == far_cull_scope_e::Trigger ? far_culling.by_trigger [id]                     :
+    scope == far_cull_scope_e::Cell    ? far_culling.by_cell    [static_cast <int> (id)] :
+                                         far_culling.everywhere;
+
+  if (act == far_cull_act_e::Auto)
+  {
+    list.erase              (key);
+    far_culling.notes.erase (SK_FAR_CullingSectionName (scope, id) + "\n" + key);
+  }
+  else
+    list [key] = act;
+
+  if (list.empty ())
+  {
+    if      (scope == far_cull_scope_e::Trigger) far_culling.by_trigger.erase (id);
+    else if (scope == far_cull_scope_e::Cell)    far_culling.by_cell.erase    (static_cast <int> (id));
+  }
+}
+
+// Sets (or with Auto removes) one entry anywhere, saves FAR_Culling.ini and has the game
+//   check its models again
+static void
+SK_FAR_SetCullingEntry (far_cull_scope_e scope, uint64_t id, const std::string& key, far_cull_act_e act)
+{
+  AcquireSRWLockExclusive      (&far_culling.lock);
+  SK_FAR_SetCullingEntryLocked (scope, id, key, act);
+  ReleaseSRWLockExclusive      (&far_culling.lock);
+
+  SK_FAR_SaveCullingOverrides ();
+  SK_FAR_RecheckCulling       ();
+}
+
 // Sets (or with Auto removes) an override for the current place, saves FAR_Culling.ini and
 //   has the game check its models again; false if there is no trigger here
 static bool
@@ -5393,31 +5478,134 @@ SK_FAR_SetCullingOverride (far_cull_scope_e scope, const std::string& key, far_c
   if (scope == far_cull_scope_e::Trigger && trig == UINT64_MAX)
     return false;
 
+  SK_FAR_SetCullingEntry ( scope, scope == far_cull_scope_e::Trigger ? trig :
+                                  scope == far_cull_scope_e::Cell    ? static_cast <uint64_t> (cell) : 0,
+                             key, act );
+
+  return true;
+}
+
+// The note of an entry (empty: none, or no such entry); saved at once
+static void
+SK_FAR_SetCullingNote (far_cull_scope_e scope, uint64_t id, const std::string& key, std::string note)
+{
+  // One line in the INI file
+  std::replace_if (note.begin (), note.end (), [](char c) { return c == '\r' || c == '\n'; }, ' ');
+
   AcquireSRWLockExclusive (&far_culling.lock);
 
-  far_cull_list_t& list =
-    scope == far_cull_scope_e::Trigger ? far_culling.by_trigger [trig] :
-    scope == far_cull_scope_e::Cell    ? far_culling.by_cell    [cell] :
-                                         far_culling.everywhere;
+  const std::string at = SK_FAR_CullingSectionName (scope, id) + "\n" + key;
 
-  if (act == far_cull_act_e::Auto)
-    list.erase (key);
+  if (note.empty ())
+    far_culling.notes.erase (at);
   else
-    list [key] = act;
-
-  if (list.empty ())
-  {
-    if      (scope == far_cull_scope_e::Trigger) far_culling.by_trigger.erase (trig);
-    else if (scope == far_cull_scope_e::Cell)    far_culling.by_cell.erase    (cell);
-  }
+    far_culling.notes [at] = note;
 
   ReleaseSRWLockExclusive (&far_culling.lock);
 
   SK_FAR_SaveCullingOverrides ();
-  SK_FAR_RecheckCulling       ();
-
-  return true;
 }
+
+// Every entry of FAR_Culling.ini, in file order (everywhere, cells, triggers; by model)
+struct far_cull_entry_s {
+  far_cull_scope_e scope;
+  uint64_t         id;
+  std::string      section, key, note;
+  far_cull_act_e   act;
+};
+
+static std::vector <far_cull_entry_s>
+SK_FAR_GetCullingEntries (void)
+{
+  std::vector <far_cull_entry_s> entries;
+
+  AcquireSRWLockShared (&far_culling.lock);
+
+  auto Add = [&](far_cull_scope_e scope, uint64_t id, const far_cull_list_t& list)
+  {
+    const std::string section = SK_FAR_CullingSectionName (scope, id);
+
+    for (const auto& [key, act] : list)
+    {
+      const auto note = far_culling.notes.find (section + "\n" + key);
+
+      entries.push_back ({ scope, id, section, key,
+                           note != far_culling.notes.cend () ? note->second : std::string (), act });
+    }
+  };
+
+  Add (far_cull_scope_e::Everywhere, 0, far_culling.everywhere);
+
+  for (const auto& [cell, list] : far_culling.by_cell)    Add (far_cull_scope_e::Cell,    static_cast <uint64_t> (cell), list);
+  for (const auto& [trig, list] : far_culling.by_trigger) Add (far_cull_scope_e::Trigger, trig,                          list);
+
+  ReleaseSRWLockShared (&far_culling.lock);
+
+  // Everywhere first, then cells, then triggers; by model within each
+  std::sort (entries.begin (), entries.end (), [](const auto& a, const auto& b)
+  {
+    auto Rank = [](far_cull_scope_e s) { return s == far_cull_scope_e::Everywhere ? 0 : s == far_cull_scope_e::Cell ? 1 : 2; };
+
+    return std::make_tuple (Rank (a.scope), a.id, std::cref (a.key)) <
+           std::make_tuple (Rank (b.scope), b.id, std::cref (b.key));
+  });
+
+  return entries;
+}
+
+// Copies LodMod.ini's lists into FAR_Culling.ini, so they can be changed in game: a hard
+//   entry becomes hide for its map cell, a soft one game everywhere (soft entries without a
+//     model area, 0, cannot be named so and are left to LodMod.ini). Entries already in
+//       FAR_Culling.ini are kept. Returns the number added; skipped counts the area-0 ones.
+static size_t
+SK_FAR_ImportLodModLists (size_t& skipped)
+{
+  size_t added = 0;
+  skipped      = 0;
+
+  AcquireSRWLockExclusive (&far_culling.lock);
+
+  const auto hard = far_culling.hard;
+  const auto soft = far_culling.soft;
+
+  for (const auto& [cell, names] : hard)
+  {
+    auto& list = far_culling.by_cell [cell];
+
+    for (const auto& name : names)
+      if (list.emplace (name, far_cull_act_e::Hide).second)
+        ++added;
+
+    if (list.empty ())
+      far_culling.by_cell.erase (cell);
+  }
+
+  for (const auto& [area, names] : soft)
+  {
+    if (area == 0)
+    {
+      skipped += names.size ();
+      continue;
+    }
+
+    for (const auto& name : names)
+      if (far_culling.everywhere.emplace (std::format ("0x{:04x}_{}", area, name), far_cull_act_e::Game).second)
+        ++added;
+  }
+
+  ReleaseSRWLockExclusive (&far_culling.lock);
+
+  if (added != 0)
+  {
+    SK_FAR_SaveCullingOverrides ();
+    SK_FAR_RecheckCulling       ();
+  }
+
+  dll_log->Log (L"[FAR LOD   ]  Imported %zu LodMod.ini entries into FAR_Culling.ini (%zu soft entries without a model area left)", added, skipped);
+
+  return added;
+}
+
 
 // Finds a model's world box: the map block (MapInstance) whose culling entry has this name
 //   pointer, then that mesh's box. Guarded, since blocks come and go.
@@ -6426,8 +6614,9 @@ SK_FAR_HoverCulling (const far_culling_s::model_s& m)
   ReleaseSRWLockExclusive (&far_culling.lock);
 }
 
-void
-SK_FAR_Culling_DrawWindow (void)
+// The window's "Here" tab: the models checked at the current place
+static void
+SK_FAR_Culling_DrawHere (void)
 {
   if (! SK_FAR_Culling_Available ())
   {
@@ -6627,12 +6816,212 @@ SK_FAR_Culling_DrawWindow (void)
   }
 }
 
+// The window's "All Entries" tab: every entry of FAR_Culling.ini, wherever it applies
+static void
+SK_FAR_Culling_DrawEntries (void)
+{
+  static char filter [64] = { };
+
+  const auto entries = SK_FAR_GetCullingEntries ();
+
+  size_t soft_count = 0, hard_count = 0;
+
+  AcquireSRWLockShared (&far_culling.lock);
+  soft_count = far_culling.soft_count;
+  hard_count = far_culling.hard_count;
+  ReleaseSRWLockShared (&far_culling.lock);
+
+  ImGui::Text ("%zu entries in FAR_Culling.ini", entries.size ());
+
+  ImGui::SameLine ();
+  ImGui::BeginDisabled (soft_count + hard_count == 0);
+
+  static std::string import_result;
+
+  if (ImGui::SmallButton ("Import LodMod.ini"))
+  {
+    size_t       skipped = 0;
+    const size_t added   = SK_FAR_ImportLodModLists (skipped);
+
+    import_result =
+      std::format ("{} entries added{}", added,
+                     skipped != 0 ? std::format (", {} soft entries without a model area left in LodMod.ini", skipped)
+                                  : std::string ());
+  }
+
+  ImGui::EndDisabled ();
+
+  if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+    ImGui::SetTooltip ("Copies LodMod.ini's lists (%zu hard, %zu soft) into FAR_Culling.ini, to change them here:\n"
+                       "  hard entries become Hide for their map cell, soft ones Game everywhere.\n"
+                       "Entries already in FAR_Culling.ini are kept. LodMod.ini still applies under FAR's entries,\n"
+                       "so to undo a LodMod entry, set it to Draw or Game rather than removing it.",
+                         hard_count, soft_count);
+
+  if (! import_result.empty ())
+  {
+    ImGui::SameLine       ();
+    ImGui::TextDisabled   ("%s", import_result.c_str ());
+  }
+
+  ImGui::SetNextItemWidth (-FLT_MIN);
+  ImGui::InputTextWithHint ("##FAR_CullEntryFilter", "Filter by place, model or note", filter, sizeof (filter));
+
+  std::string lower_filter (filter);
+
+  std::transform (lower_filter.begin (), lower_filter.end (), lower_filter.begin (),
+                    [](unsigned char c) { return static_cast <char> (std::tolower (c)); });
+
+  auto Lower = [](std::string s)
+  {
+    std::transform (s.begin (), s.end (), s.begin (),
+                      [](unsigned char c) { return static_cast <char> (std::tolower (c)); });
+    return s;
+  };
+
+  std::vector <size_t> shown;
+
+  for (size_t i = 0 ; i < entries.size () ; ++i)
+  {
+    const auto& e = entries [i];
+
+    if ( lower_filter.empty ()                                        ||
+         Lower (e.section).find (lower_filter) != std::string::npos ||
+         e.key.find             (lower_filter) != std::string::npos ||
+         Lower (e.note).find    (lower_filter) != std::string::npos )
+      shown.push_back (i);
+  }
+
+  if (entries.empty ())
+  {
+    ImGui::TextDisabled ("No entries yet: set one in the Here tab, or import LodMod.ini.");
+    return;
+  }
+
+  // The note being typed in (ImGui keeps its own text while the field is active)
+  static std::string editing;
+  static char        edit_buf [256] = { };
+
+  if (ImGui::BeginTable ("##FAR_CullEntries", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
+                                                  ImGuiTableFlags_BordersInnerV, ImVec2 (0.0f, 0.0f)))
+  {
+    ImGui::TableSetupScrollFreeze (0, 1);
+    ImGui::TableSetupColumn       ("Where", ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn       ("Model", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn       ("FAR",   ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableSetupColumn       ("Note",  ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn       ("",      ImGuiTableColumnFlags_WidthFixed);
+    ImGui::TableHeadersRow        ();
+
+    ImGuiListClipper clipper;
+    clipper.Begin (static_cast <int> (shown.size ()));
+
+    while (clipper.Step ())
+    {
+      for (int row = clipper.DisplayStart ; row < clipper.DisplayEnd ; ++row)
+      {
+        const auto&       e  = entries [shown [row]];
+        const std::string id = e.section + "\n" + e.key;
+
+        ImGui::PushID          (id.c_str ());
+        ImGui::TableNextRow    ();
+        ImGui::TableNextColumn ();
+        ImGui::TextUnformatted (e.section.c_str ());
+
+        ImGui::TableNextColumn ();
+        ImGui::TextUnformatted (e.key.c_str ());
+
+        ImGui::TableNextColumn ();
+
+        int act = e.act == far_cull_act_e::Draw ? 0 :
+                  e.act == far_cull_act_e::Hide ? 1 : 2;
+
+        ImGui::SetNextItemWidth (ImGui::GetFontSize () * 4.5f);
+
+        if (ImGui::Combo ("##act", &act, "Draw\0Hide\0Game\0"))
+          SK_FAR_SetCullingEntry ( e.scope, e.id, e.key,
+                                     act == 0 ? far_cull_act_e::Draw :
+                                     act == 1 ? far_cull_act_e::Hide : far_cull_act_e::Game );
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("Draw: always drawn, Hide: always hidden, Game: the game decides.");
+
+        ImGui::TableNextColumn  ();
+        ImGui::SetNextItemWidth (-FLT_MIN);
+
+        char  shown_buf [256];
+        char* buf = edit_buf;
+
+        if (editing != id)
+        {
+          strncpy_s (shown_buf, e.note.c_str (), _TRUNCATE);
+          buf = shown_buf;
+        }
+
+        ImGui::InputTextWithHint ("##note", "", buf, sizeof (edit_buf));
+
+        if (ImGui::IsItemActivated ())
+        {
+          editing = id;
+          strncpy_s (edit_buf, buf, _TRUNCATE);
+        }
+
+        if (ImGui::IsItemDeactivated () && editing == id)
+        {
+          if (ImGui::IsItemDeactivatedAfterEdit ())
+            SK_FAR_SetCullingNote (e.scope, e.id, e.key, buf);
+
+          editing.clear ();
+        }
+
+        ImGui::TableNextColumn ();
+
+        if (ImGui::SmallButton ("Remove"))
+          SK_FAR_SetCullingEntry (e.scope, e.id, e.key, far_cull_act_e::Auto);
+
+        ImGui::PopID ();
+      }
+    }
+
+    ImGui::EndTable ();
+  }
+}
+
+void
+SK_FAR_Culling_DrawWindow (void)
+{
+  if (ImGui::BeginTabBar ("##FAR_CullTabs"))
+  {
+    if (ImGui::BeginTabItem ("Here"))
+    {
+      SK_FAR_Culling_DrawHere ();
+      ImGui::EndTabItem       ();
+    }
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("The models the game checks where the camera is, and FAR's decision for each.");
+
+    if (ImGui::BeginTabItem ("All Entries"))
+    {
+      SK_FAR_Culling_DrawEntries ();
+      ImGui::EndTabItem          ();
+    }
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Every entry of FAR_Culling.ini, wherever it applies: change, remove or note them.");
+
+    ImGui::EndTabBar ();
+  }
+}
+
 // FAR.Debug culling: the window as text, and its checkboxes
 //   culling [list] [hidden|all|overridden|differs]
 //   culling draw|hide|auto|game <model> [trigger|cell|everywhere]
 //   culling blink <model>|off
 //   culling where <model>
 //   culling blocks
+//   culling entries [text]
+//   culling import
 std::string
 SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2)
 {
@@ -6673,7 +7062,46 @@ SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const 
   };
 
   const std::string usage =
-    "culling [list] [hidden|all|overridden|differs|suspect] | culling draw|hide|auto|game <model> [trigger|cell|everywhere] | culling blink <model>|off | culling where <model> | culling blocks";
+    "culling [list] [hidden|all|overridden|differs|suspect] | culling draw|hide|auto|game <model> [trigger|cell|everywhere] | culling blink <model>|off | culling where <model> | culling blocks | culling entries [text] | culling import";
+
+  if (what == "entries")
+  {
+    const auto entries = SK_FAR_GetCullingEntries ();
+
+    std::string out = std::format ("{} entries in FAR_Culling.ini", entries.size ());
+    size_t      shown = 0;
+
+    for (const auto& e : entries)
+    {
+      const std::string line =
+        std::format ("[{}] {} = {}{}{}", e.section, e.key, SK_FAR_CullingActName (e.act),
+                       e.note.empty () ? "" : " ; ", e.note);
+
+      if ((! arg1.empty ()) && Lower (line).find (Lower (arg1)) == std::string::npos)
+        continue;
+
+      if (++shown > 200)
+      {
+        out += "\n  ... (more; give a text to narrow it down)";
+        break;
+      }
+
+      out += "\n  " + line;
+    }
+
+    return out;
+  }
+
+  if (what == "import")
+  {
+    size_t       skipped = 0;
+    const size_t added   = SK_FAR_ImportLodModLists (skipped);
+
+    return std::format ("{} LodMod.ini entries added to FAR_Culling.ini{}", added,
+                          skipped != 0 ? std::format (", {} soft entries without a model area left in LodMod.ini", skipped)
+                                       : std::string ());
+  }
+
 
   if (what == "blocks")
   {
