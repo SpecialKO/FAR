@@ -1181,6 +1181,9 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_FAR_Actors_Tick ();
 
+  extern void SK_FAR_FollowWindowMonitor (void);
+              SK_FAR_FollowWindowMonitor ();
+
   SK_FAR_Input_StateTimingTick ();
 
   if (far_osd_disclaimer->get_value ())
@@ -4534,11 +4537,24 @@ SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
 //    position is set to the display manager's selected pair (+120h card, +124h monitor),
 //      the display in use, which is also what is written back to Graphic.ini on exit.
 //
+//  After that, whenever the game's window moves to another monitor than the one it was on
+//    at the first frame (dragged, snapped or moved by Windows or Special K), the new monitor becomes both the current pair (+118h,
+//      what the options menu shows) and the selected pair (+120h, saved by name to
+//        Graphic.ini on exit), and the SystemData.dat position follows, to be written with
+//          the next SystemData.dat save. The monitor is matched by the HMONITOR of each
+//            output in the game's own list, so the numbers are the game's.
+//
 //   options menu:  shl eax,8 | or eax,[rdi+78h] | cmp [SystemData+18h],eax
 //   renderer:      mov rcx,[renderer] | ... | mov rcx,[rcx+displayMgr] | ... | call [rax+190h]
+//   list layout:   movsxd rax,[rdi+120h] | imul r8,rax,118h | add r8,[rdi+128h] |
+//                    movsxd rax,[rdi+124h] | imul rbx,rax,0B8h | add rbx,[r8+108h]
+//                  (Graphic.ini save: cards of 118h at +128h, their monitors of B8h at +108h)
 static int*      far_sysdata_display = nullptr;
 static uint8_t** far_renderer_ptr    = nullptr;
 static int32_t   far_display_mgr_ofs = 0;
+static bool      far_display_layout  = false; // the list layout above was found
+static bool      far_display_synced  = false; // the first-frame sync has run
+static int       far_display_applied = -1;    // SystemData position last set here
 
 static void
 SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan)
@@ -4578,6 +4594,18 @@ SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan)
   far_display_mgr_ofs =
     *reinterpret_cast <int32_t *> (pWrap + 29);
 
+  far_display_layout =
+    nullptr != scan.find ( { 0x48, 0x63, 0x87, 0x20, 0x01, 0x00, 0x00,     // movsxd rax,[rdi+120h]
+                             0x4C, 0x69, 0xC0, 0x18, 0x01, 0x00, 0x00,     // imul   r8,rax,118h
+                             0x4C, 0x03, 0x87, 0x28, 0x01, 0x00, 0x00,     // add    r8,[rdi+128h]
+                             0x48, 0x63, 0x87, 0x24, 0x01, 0x00, 0x00,     // movsxd rax,[rdi+124h]
+                             0x48, 0x69, 0xD8, 0xB8, 0x00, 0x00, 0x00,     // imul   rbx,rax,0B8h
+                             0x49, 0x03, 0x98, 0x08, 0x01, 0x00, 0x00      // add    rbx,[r8+108h]
+                           } );
+
+  if (! far_display_layout)
+    dll_log->Log (L"[FAR Window]  Display list layout not found; window moves not followed");
+
   dll_log->Log ( L"[FAR Window]  Display index in SystemData @ %p kept in sync "
                  L"(renderer %p, display manager +%xh)",
                    far_sysdata_display, far_renderer_ptr, far_display_mgr_ofs );
@@ -4615,6 +4643,218 @@ SK_FAR_SyncDisplayIndex (void)
                      *far_sysdata_display >> 8, *far_sysdata_display & 0xFF, adapter, output );
 
     *far_sysdata_display = index;
+  }
+
+  far_display_applied = index;
+  far_display_synced  = true;
+}
+
+// Called every frame.  Two cheap checks, and writes only when one of them finds a change:
+//
+//  * The window's monitor (as Special K tracks it on window moves) changed: that monitor
+//      becomes the game's current and selected display.
+//  * SystemData.dat was loaded after the values were set (the game loads it after its first
+//      frame, which puts back the saved position): set it again, as long as the selected
+//        display is still the one set here (a change in the options menu moves both).
+void
+SK_FAR_FollowWindowMonitor (void)
+{
+  static HMONITOR hLastMonitor = nullptr;
+
+  if (! (far_display_synced && far_display_layout))
+    return;
+
+  const uint8_t* pRenderer = *far_renderer_ptr;
+
+  if (pRenderer == nullptr)
+    return;
+
+  uint8_t* pDisplayMgr =
+    *reinterpret_cast <uint8_t * const *> (pRenderer + far_display_mgr_ofs);
+
+  if (pDisplayMgr == nullptr)
+    return;
+
+  int* current  = reinterpret_cast <int *> (pDisplayMgr + 0x118);
+  int* selected = reinterpret_cast <int *> (pDisplayMgr + 0x120);
+
+  if ( far_display_applied >= 0 && *far_sysdata_display != far_display_applied &&
+       ((selected [0] << 8) | selected [1]) == far_display_applied )
+  {
+    dll_log->Log ( L"[FAR Window]  SystemData display index reloaded as %d:%d; set back to %d:%d",
+                     *far_sysdata_display >> 8, *far_sysdata_display & 0xFF,
+                       far_display_applied >> 8, far_display_applied & 0xFF );
+
+    *far_sysdata_display = far_display_applied;
+  }
+
+  const HMONITOR hMonitor =
+    SK_GetCurrentRenderBackend ().monitor;
+
+  if (hMonitor == nullptr || hMonitor == hLastMonitor)
+    return;
+
+  // The first monitor seen is only a starting point.  At the first frame it can still be
+  //   where Windows put the new window (the primary display), before the game centers it
+  //     on its selected display; following it would make that the selected display, and
+  //       the game's next placement would then move the window there.
+  if (std::exchange (hLastMonitor, hMonitor) == nullptr)
+    return;
+
+  const uint8_t* pCards =
+    *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
+  const int      cards  =
+    *reinterpret_cast <const int *>       (pDisplayMgr + 0x130);
+
+  if (pCards == nullptr || cards <= 0 || cards > 0xFF)
+    return;
+
+  for ( int adapter = 0 ; adapter < cards ; ++adapter )
+  {
+    const uint8_t* pCard     = pCards + adapter * 0x118;
+    const uint8_t* pOutputs  = *reinterpret_cast <uint8_t * const *> (pCard + 0x108);
+    const int      outputs   = *reinterpret_cast <const int *>       (pCard + 0x110);
+
+    if (pOutputs == nullptr || outputs <= 0 || outputs > 0xFF)
+      continue;
+
+    for ( int output = 0 ; output < outputs ; ++output )
+    {
+      auto* pOutput =
+        *reinterpret_cast <IDXGIOutput * const *> (pOutputs + output * 0xB8 + 0x80);
+
+      DXGI_OUTPUT_DESC desc = { };
+
+      if (pOutput == nullptr || FAILED (pOutput->GetDesc (&desc)) || desc.Monitor != hMonitor)
+        continue;
+
+      const int index = (adapter << 8) | output;
+
+      if (current  [0] != adapter || current  [1] != output ||
+          selected [0] != adapter || selected [1] != output || *far_sysdata_display != index)
+      {
+        dll_log->Log ( L"[FAR Window]  Window moved to %ws: display %d:%d -> %d:%d "
+                       L"(SystemData was %d:%d)",
+                         reinterpret_cast <const wchar_t *> (pOutputs + output * 0xB8),
+                           selected [0], selected [1], adapter, output,
+                             *far_sysdata_display >> 8, *far_sysdata_display & 0xFF );
+
+        current  [0] = adapter; current  [1] = output;
+        selected [0] = adapter; selected [1] = output;
+
+        *far_sysdata_display = index;
+      }
+
+      far_display_applied = index;
+
+      return;
+    }
+  }
+}
+
+// Window on its display before the swap chain is created.
+//
+//  The game creates its window at CW_USEDEFAULT (Windows puts it on the primary display),
+//    creates the device and the swap chain, and only then centers the window on the display
+//      it picked from Graphic.ini. Started on another display than the primary one, the swap
+//        chain was created on the primary display and moved a moment later.
+//
+//  The function that creates the swap chain gets the display manager, the window and the
+//    chosen (card, monitor) pair. Before it runs, the window is centered on that monitor
+//      (its desktop rectangle from the game's own list), unless it is already there. The
+//        game's own placement afterwards then leaves it on the same display.
+//
+//   mov [rsp+8],rbx | mov [rsp+10h],rbp | mov [rsp+18h],rsi | push rdi,r12,r13,r14,r15 |
+//     sub rsp,70h | movsxd rax,[r9] | xor ebx,ebx | mov r10,[rcx+128h] | mov r12,r8 | movss
+using SK_FAR_CreateGameSwapChain_pfn = int (__fastcall *)(uint8_t*, void*, HWND, const int*, void*, void*);
+static SK_FAR_CreateGameSwapChain_pfn SK_FAR_CreateGameSwapChain_Original = nullptr;
+
+static int
+__fastcall
+SK_FAR_CreateGameSwapChain_Detour (uint8_t* pDisplayMgr, void* a2, HWND hWnd, const int* pPair, void* a5, void* a6)
+{
+  if (pDisplayMgr != nullptr && pPair != nullptr && IsWindow (hWnd))
+  {
+    const int      adapter = pPair [0];
+    const int      output  = pPair [1];
+    const uint8_t* pCards  = *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
+    const int      cards   = *reinterpret_cast <const int *>       (pDisplayMgr + 0x130);
+
+    if (pCards != nullptr && adapter >= 0 && adapter < cards)
+    {
+      const uint8_t* pOutputs = *reinterpret_cast <uint8_t * const *> (pCards + adapter * 0x118 + 0x108);
+      const int      outputs  = *reinterpret_cast <const int *>       (pCards + adapter * 0x118 + 0x110);
+
+      if (pOutputs != nullptr && output >= 0 && output < outputs)
+      {
+        const uint8_t* pOutput = pOutputs + output * 0xB8;
+        const RECT     rcOut   = *reinterpret_cast <const RECT *> (pOutput + 0xA4);
+        RECT           rcWnd   = { };
+
+        if ( rcOut.right > rcOut.left && rcOut.bottom > rcOut.top &&
+             GetWindowRect (hWnd, &rcWnd) &&
+             MonitorFromWindow (hWnd, MONITOR_DEFAULTTONEAREST) !=
+             MonitorFromRect   (&rcOut, MONITOR_DEFAULTTONEAREST) )
+        {
+          const int w = rcWnd.right  - rcWnd.left;
+          const int h = rcWnd.bottom - rcWnd.top;
+          const int x = rcOut.left + std::max (0L, ((rcOut.right  - rcOut.left) - w) / 2);
+          const int y = rcOut.top  + std::max (0L, ((rcOut.bottom - rcOut.top)  - h) / 2);
+
+          // The window belongs to this thread at startup; from another one, don't wait on it
+          const bool same_thread =
+            GetWindowThreadProcessId (hWnd, nullptr) == GetCurrentThreadId ();
+
+          SetWindowPos ( hWnd, nullptr, x, y, 0, 0,
+                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                             (same_thread ? 0 : SWP_ASYNCWINDOWPOS) );
+
+          dll_log->Log ( L"[FAR Window]  Window placed on %ws (display %d:%d) before the swap chain"
+                         L" is created: (%d,%d) -> (%d,%d)%ws",
+                           reinterpret_cast <const wchar_t *> (pOutput), adapter, output,
+                             rcWnd.left, rcWnd.top, x, y, same_thread ? L"" : L" (async)" );
+        }
+      }
+    }
+  }
+
+  return
+    SK_FAR_CreateGameSwapChain_Original (pDisplayMgr, a2, hWnd, pPair, a5, a6);
+}
+
+static void
+SK_FAR_PlaceWindowBeforeSwapChain (const SK_FAR_CodeScan& scan)
+{
+  if (! far_display_layout)
+    return;
+
+  uint8_t* pFunc =
+    scan.find ( { 0x48, 0x89, 0x5C, 0x24, 0x08,             // mov  [rsp+8],rbx
+                  0x48, 0x89, 0x6C, 0x24, 0x10,             // mov  [rsp+10h],rbp
+                  0x48, 0x89, 0x74, 0x24, 0x18,             // mov  [rsp+18h],rsi
+                  0x57, 0x41, 0x54, 0x41, 0x55,             // push rdi | push r12 | push r13
+                  0x41, 0x56, 0x41, 0x57,                   // push r14 | push r15
+                  0x48, 0x83, 0xEC, 0x70,                   // sub  rsp,70h
+                  0x49, 0x63, 0x01,                         // movsxd rax,[r9]
+                  0x33, 0xDB,                               // xor  ebx,ebx
+                  0x4C, 0x8B, 0x91, 0x28, 0x01, 0x00, 0x00, // mov  r10,[rcx+128h]
+                  0x4D, 0x8B, 0xE0,                         // mov  r12,r8
+                  0xF3, 0x0F, 0x10                          // movss
+                }, 1, true );
+
+  if (pFunc == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Swap chain setup not found; window not placed before it");
+    return;
+  }
+
+  if ( MH_OK ==
+         SK_CreateFuncHook ( L"NieR:Automata Swap Chain Setup", pFunc,
+                               SK_FAR_CreateGameSwapChain_Detour,
+         static_cast_p2p <void> (&SK_FAR_CreateGameSwapChain_Original) ) &&
+       MH_OK == SK_EnableHook (pFunc) )
+  {
+    dll_log->Log (L"[FAR Window]  Window placed on its display before the swap chain @ %p", pFunc);
   }
 }
 
@@ -4750,6 +4990,7 @@ SK_FAR_InitPlugin (void)
               SK_FAR_Display_Init ();
               SK_FAR_SkipStartupWindow    (SK_FAR_CodeScan { });
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
+              SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
               SK_FAR_DefaultKeyboardLayout(SK_FAR_CodeScan { });
 
   LARGE_INTEGER start;
