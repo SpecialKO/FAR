@@ -4910,6 +4910,11 @@ SK_FAR_PlaceWindowBeforeSwapChain (const SK_FAR_CodeScan& scan)
 //      half size, block-local), [+8D0] culling entries (0x18 each, count +8D8; +8 the name
 //        ShouldBeCulled gets). Entry i is mesh i. Found by the name pointer, in the entity table.
 //
+//   Blocks come in two layers, told apart by +668 (area): 1xxxx / 3xxxx are the near detail,
+//     one per hex cell (the camera's and its 6 neighbours, 173.2 m apart); 4xxxx are the far
+//       versions, one per group of 7 cells (458 m apart), covering everything further. The same
+//         model is in both, at the same place, under its own name pointer; both ask ShouldBeCulled.
+//
 //   Entity lookup: mov edx,[rcx] | test edx,edx | je | mov eax,edx | sar eax,8 | movzx ecx,ax |
 //     cmp ecx,[capacity] | jae | shl rcx,4 | add rcx,[table] | ...   (entry: handle, info*;
 //       info +08 name, +2C & 3 = dead, +60 object)
@@ -5002,7 +5007,7 @@ static struct far_culling_s {
   DWORD           hover_time = 0;
 
   // The loaded map blocks, read every 0.5 s: model boxes by the game's name pointer, and each block
-  struct box_s   { float center [3], half [3]; };
+  struct box_s   { float center [3], half [3]; uint32_t block; }; // block: its map block's area
   struct block_s { uint32_t area; float pos [3]; int models; };
 
   SRWLOCK         box_lock    = SRWLOCK_INIT;
@@ -5750,14 +5755,15 @@ SK_FAR_ReadMapBlocks ( far_cull_box_entry_s*    boxes,  size_t max_boxes,  size_
       if (mesh == nullptr || entries == nullptr || count <= 0 || count > meshes || meshes > 0x10000)
         continue;
 
-      const float* pos   = reinterpret_cast <const float*> (obj + 0x50);
-      const float* scale = reinterpret_cast <const float*> (obj + 0x70);
+      const float*   pos   = reinterpret_cast <const float*> (obj + 0x50);
+      const float*   scale = reinterpret_cast <const float*> (obj + 0x70);
+      const uint32_t area  = *reinterpret_cast <const uint32_t*> (obj + 0x668);
 
       if (n_blocks < max_blocks)
       {
         auto& block = blocks [n_blocks++];
 
-        block.area    = *reinterpret_cast <const uint32_t*> (obj + 0x668);
+        block.area    = area;
         block.pos [0] = pos [0];
         block.pos [1] = pos [1];
         block.pos [2] = pos [2];
@@ -5776,7 +5782,8 @@ SK_FAR_ReadMapBlocks ( far_cull_box_entry_s*    boxes,  size_t max_boxes,  size_
 
         auto& out = boxes [n_boxes++];
 
-        out.name = name;
+        out.name      = name;
+        out.box.block = area;
 
         for (int k = 0 ; k < 3 ; ++k)
         {
@@ -5789,6 +5796,24 @@ SK_FAR_ReadMapBlocks ( far_cull_box_entry_s*    boxes,  size_t max_boxes,  size_
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { }
   }
+}
+
+// Copies a name the game owns (it may be gone by now)
+static bool
+SK_FAR_CopyGameName (const char* name, char* out, size_t size)
+{
+  __try
+  {
+    size_t i = 0;
+
+    for ( ; i + 1 < size && name [i] != '\0' ; ++i)
+      out [i] = name [i];
+
+    out [i] = '\0';
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { out [0] = '\0'; return false; }
+
+  return true;
 }
 
 // A model's box from the last read of the map blocks
@@ -5946,7 +5971,9 @@ SK_FAR_Culling_Tick (void)
     const bool camp =
       std::any_of (blocks.cbegin (), blocks.cend (), [](const auto& b)
       {
-        // 1xxxx and 3xxxx blocks are the map grid that 1319 and 1420 name; 4xxxx is another grid
+        // 1xxxx and 3xxxx blocks are the near detail (the 7 hex cells around the camera, 173.2 m
+        //   apart); 4xxxx are the far versions, one per group of 7 cells (458 m apart), loaded far
+        //     beyond the camp. LodMod checks the near ones.
         return (b.area & 0xFFFF) == 0x1420 && (b.area >> 16) < 4;
       });
 
@@ -7019,7 +7046,7 @@ SK_FAR_Culling_DrawWindow (void)
 //   culling draw|hide|auto|game <model> [trigger|cell|everywhere]
 //   culling blink <model>|off
 //   culling where <model>
-//   culling blocks
+//   culling blocks [area]
 //   culling entries [text]
 //   culling import
 std::string
@@ -7062,7 +7089,7 @@ SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const 
   };
 
   const std::string usage =
-    "culling [list] [hidden|all|overridden|differs|suspect] | culling draw|hide|auto|game <model> [trigger|cell|everywhere] | culling blink <model>|off | culling where <model> | culling blocks | culling entries [text] | culling import";
+    "culling [list] [hidden|all|overridden|differs|suspect] | culling draw|hide|auto|game <model> [trigger|cell|everywhere] | culling blink <model>|off | culling where <model> | culling blocks [area] | culling entries [text] | culling import";
 
   if (what == "entries")
   {
@@ -7115,6 +7142,41 @@ SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const 
     std::string out =
       std::format ("{} map blocks loaded, {} models, Resistance Camp {}", blocks.size (), boxes,
                      far_culling.camp_loaded ? "loaded" : "not loaded");
+
+    // culling blocks <area>: that block's models, and what the game decides for them here
+    if (! arg1.empty ())
+    {
+      const uint32_t area = static_cast <uint32_t> (strtoul (arg1.c_str (), nullptr, 16));
+
+      std::vector <std::pair <const char*, far_culling_s::box_s>> models;
+
+      AcquireSRWLockShared (&far_culling.box_lock);
+      for (const auto& [name, box] : far_culling.boxes)
+        if (box.block == area)
+          models.emplace_back (name, box);
+      ReleaseSRWLockShared (&far_culling.box_lock);
+
+      std::string list = std::format ("Block {:05x}: {} models", area, models.size ());
+
+      for (const auto& [name, box] : models)
+      {
+        char copy [96];
+
+        if (! SK_FAR_CopyGameName (name, copy, sizeof (copy)))
+          continue;
+
+        const auto it =
+          std::find_if (seen.cbegin (), seen.cend (), [&](const auto& m) { return m.game_name == name; });
+
+        list += std::format ( "\n  {:<36} centre ({:.0f} {:.0f} {:.0f}) half ({:.0f} {:.0f} {:.0f}), {}", copy,
+                                box.center [0], box.center [1], box.center [2], box.half [0], box.half [1], box.half [2],
+                                  it == seen.cend () ? std::string ("not checked here")
+                                                     : std::format ("{} - {}{}", it->key, SK_FAR_CullingStatus (*it),
+                                                                      it->game ? ", the game hides it" : "") );
+      }
+
+      return list;
+    }
 
     for (const auto& b : blocks)
       out += std::format ("\n  area {:05x} at ({:.1f} {:.1f} {:.1f}), {} models", b.area, b.pos [0], b.pos [1], b.pos [2], b.models);
