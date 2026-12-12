@@ -1,10 +1,10 @@
 // SK_ComPtr / SK_ComQIPtr, copied from Special K's include/SpecialK/com_util.h
-//   (header-only templates; FAR keeps its own copy, see the design doc)
+//   (header-only templates, without ATL; FAR keeps its own copy, see the design doc)
 
 #pragma once
 
 #include <objbase.h>
-#include <atlcomcli.h>
+#include <cassert>
 #include <comdef.h>
 #include <array>
 #include <gsl/pointers>
@@ -68,29 +68,6 @@ public:
     STDMETHOD_(ULONG, Release)(void) = 0;
 };
 
-#ifdef _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
-
-_Check_return_ inline HRESULT AtlSetChildSite (
-          _Inout_     IUnknown *punkChild,
-          _Inout_opt_ IUnknown *punkParent    )
-{
-  if (punkChild == nullptr)
-    return E_POINTER;
-
-  IObjectWithSite*
-          pChildSite = nullptr;
-  HRESULT hr         =
-    punkChild->QueryInterface (__uuidof (IObjectWithSite), (void **)&pChildSite);
-
-  if (SUCCEEDED(hr) && pChildSite != nullptr)
-  {
-    hr = pChildSite->SetSite (punkParent);
-         pChildSite->Release ();
-  }
-  return hr;
-}
-
-#endif // _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
 
 //SK_ComPtrBase provides the basis for all other smart pointers
 //The other smartpointers add their own constructors and operators
@@ -132,19 +109,19 @@ public:
   }
   T& operator* (void) const
   {
-    ATLENSURE (p != nullptr);
+    assert (p != nullptr);
     return    *p;
   }
   //The assert on operator& usually indicates a bug.  If this is really
   //what is needed, however, take the address of the p member explicitly.
   T** operator& (void) noexcept
   {
-    ATLASSERT (p == nullptr);
+    assert (p == nullptr);
     return    &p;
   }
   _NoAddRefReleaseOnSK_ComPtr<T>* operator->(void) const noexcept
   {
-    ATLASSERT (p != nullptr);
+    assert (p != nullptr);
     return (_NoAddRefReleaseOnSK_ComPtr<T>*)p;
   }
   bool operator! (void) const noexcept
@@ -190,7 +167,7 @@ public:
       (ref);
       // Attaching to the same object only works if duplicate references are being coalesced.  Otherwise
       // re-attaching will cause the pointer to be released and may cause a crash on a subsequent dereference.
-      ATLASSERT(ref != 0 || p2 != p);
+      assert (ref != 0 || p2 != p);
     }
     p = p2;
   }
@@ -203,7 +180,7 @@ public:
   }
   _Check_return_ HRESULT CopyTo (_COM_Outptr_result_maybenull_ T** ppT)
   {
-    ATLASSERT (ppT != nullptr);
+    assert (ppT != nullptr);
     if (ppT == nullptr)
       return E_POINTER;
 
@@ -215,51 +192,20 @@ public:
     }
     return S_OK;
   }
-  _Check_return_ HRESULT SetSite (_Inout_opt_ IUnknown* punkParent)
-  {
-    return
-      AtlSetChildSite (p, punkParent);
-  }
-  _Check_return_ HRESULT Advise (
-   _Inout_       IUnknown *pUnk,
-   _In_    const IID      &iid,
-   _Out_         LPDWORD   pdw  )
-  {
-    return
-      AtlAdvise (p, pUnk, iid, pdw);
-  }
   _Check_return_ HRESULT CoCreateInstance            (
      _In_        REFCLSID  rclsid,
      _Inout_opt_ LPUNKNOWN pUnkOuter    = nullptr,
      _In_        DWORD     dwClsContext = CLSCTX_ALL )
   {
-    ATLASSERT (p == nullptr);
+    assert (p == nullptr);
 
     return
       ::CoCreateInstance (rclsid, pUnkOuter, dwClsContext, __uuidof(T), (void**)&p);
   }
-#ifdef _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
-  _Check_return_  HRESULT CoCreateInstance            (
-      _In_z_      LPCOLESTR szProgID,
-      _Inout_opt_ LPUNKNOWN pUnkOuter    = nullptr,
-      _In_        DWORD     dwClsContext = CLSCTX_ALL )
-  {
-    CLSID   clsid;
-    HRESULT hr =
-      CLSIDFromProgID (szProgID, &clsid);
-
-    ATLASSERT (p == nullptr);
-
-    if (SUCCEEDED (hr))
-      hr = ::CoCreateInstance (clsid, pUnkOuter, dwClsContext, __uuidof(T), (void**)&p);
-
-    return hr;
-  }
-#endif // _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
   template <class Q>
   _Check_return_ HRESULT QueryInterface (_Outptr_ Q** pp) const
   {
-    ATLASSERT (pp != NULL);
+    assert (pp != NULL);
 
     HRESULT hr =
       p->QueryInterface (__uuidof (Q), (void **)pp);
@@ -380,244 +326,6 @@ public:
     return *this;
   }
 // IDispatch specific stuff
-#ifdef _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
-  _Check_return_ HRESULT GetPropertyByName(
-      _In_z_ LPCOLESTR lpsz,
-      _Out_ VARIANT* pVar)
-  {
-    ATLASSERT (this->p);
-    ATLASSERT (pVar);
-
-    DISPID dwDispID;
-    HRESULT hr =
-      GetIDOfName (lpsz, &dwDispID);
-
-    if (SUCCEEDED (hr))
-      hr = GetProperty (dwDispID, pVar);
-
-    return hr;
-  }
-  _Check_return_ HRESULT GetProperty (
-           _In_  DISPID   dwDispID,
-           _Out_ VARIANT *pVar       )
-  {
-    return
-      GetProperty (this->p, dwDispID, pVar);
-  }
-  _Check_return_ HRESULT PutPropertyByName (
-          _In_z_ LPCOLESTR lpsz,
-          _In_   VARIANT   *pVar           )
-  {
-    ATLASSERT(this->p);
-    ATLASSERT(pVar);
-
-    DISPID  dwDispID;
-    HRESULT hr =
-      GetIDOfName (lpsz, &dwDispID);
-
-    if (SUCCEEDED (hr))
-      hr = PutProperty (dwDispID, pVar);
-
-    return hr;
-  }
-  _Check_return_ HRESULT PutProperty (
-            _In_ DISPID   dwDispID,
-            _In_ VARIANT *pVar       )
-  {
-    return
-      PutProperty (this->p, dwDispID, pVar);
-  }
-  _Check_return_ HRESULT GetIDOfName (
-          _In_z_ LPCOLESTR lpsz,
-          _Out_  DISPID    *pdispid  )
-  {
-    return
-      this->p->GetIDsOfNames ( IID_NULL, const_cast <LPOLESTR *>(&lpsz),
-                                 1, LOCALE_USER_DEFAULT, pdispid );
-  }
-  // Invoke a method by DISPID with no parameters
-  _Check_return_ HRESULT Invoke0            (
-       _In_      DISPID    dispid,
-       _Out_opt_ VARIANT *pvarRet = nullptr )
-  {
-    DISPPARAMS dispparams =
-      { nullptr, nullptr, 0, 0};
-
-    return
-      this->p->Invoke ( dispid, IID_NULL, LOCALE_USER_DEFAULT,
-                          DISPATCH_METHOD, &dispparams, pvarRet,
-                            NULL, NULL );
-  }
-  // Invoke a method by name with no parameters
-  _Check_return_ HRESULT Invoke0              (
-       _In_z_    LPCOLESTR lpszName,
-       _Out_opt_ VARIANT   *pvarRet = nullptr )
-  {
-    HRESULT hr;
-    DISPID dispid;
-
-    hr =
-      GetIDOfName (lpszName, &dispid);
-
-    if (SUCCEEDED (hr))
-      hr = Invoke0 (dispid, pvarRet);
-
-    return hr;
-  }
-  // Invoke a method by DISPID with a single parameter
-  _Check_return_ HRESULT Invoke1            (
-       _In_      DISPID    dispid,
-       _In_      VARIANT *pvarParam1,
-       _Out_opt_ VARIANT *pvarRet = nullptr )
-  {
-    DISPPARAMS dispparams =
-      { pvarParam1, nullptr, 1, 0};
-
-    return
-      this->p->Invoke ( dispid, IID_NULL, LOCALE_USER_DEFAULT,
-                          DISPATCH_METHOD, &dispparams, pvarRet,
-                            NULL, NULL );
-  }
-  // Invoke a method by name with a single parameter
-  _Check_return_ HRESULT Invoke1              (
-       _In_z_    LPCOLESTR lpszName,
-       _In_      VARIANT   *pvarParam1,
-       _Out_opt_ VARIANT   *pvarRet = nullptr )
-  {
-    DISPID  dispid;
-    HRESULT hr =
-      GetIDOfName (lpszName, &dispid);
-
-    if (SUCCEEDED (hr))
-        hr = Invoke1 (dispid, pvarParam1, pvarRet);
-
-    return hr;
-  }
-  // Invoke a method by DISPID with two parameters
-  _Check_return_ HRESULT Invoke2            (
-       _In_      DISPID   dispid,
-       _In_      VARIANT *pvarParam1,
-       _In_      VARIANT *pvarParam2,
-       _Out_opt_ VARIANT *pvarRet = nullptr ) ;
-  // Invoke a method by name with two parameters
-  _Check_return_ HRESULT Invoke2              (
-       _In_z_    LPCOLESTR lpszName,
-       _In_      VARIANT   *pvarParam1,
-       _In_      VARIANT   *pvarParam2,
-       _Out_opt_ VARIANT   *pvarRet = nullptr )
-  {
-    DISPID  dispid;
-    HRESULT hr =
-      GetIDOfName (lpszName, &dispid);
-
-    if (SUCCEEDED (hr))
-        hr = Invoke2 (dispid, pvarParam1, pvarParam2, pvarRet);
-
-    return hr;
-  }
-  // Invoke a method by DISPID with N parameters
-  _Check_return_ HRESULT InvokeN           (
-      _In_      DISPID   dispid,
-      _In_      VARIANT *pvarParams,
-      _In_      int      nParams,
-      _Out_opt_ VARIANT *pvarRet = nullptr )
-  {
-    DISPPARAMS
-      dispparams =
-      { pvarParams, nullptr, (unsigned int)nParams, 0 };
-
-    return
-      this->p->Invoke ( dispid, IID_NULL, LOCALE_USER_DEFAULT,
-                         DISPATCH_METHOD, &dispparams, pvarRet,
-                           nullptr, nullptr );
-  }
-  // Invoke a method by name with Nparameters
-  _Check_return_ HRESULT InvokeN             (
-      _In_z_    LPCOLESTR  lpszName,
-      _In_      VARIANT   *pvarParams,
-      _In_      int        nParams,
-      _Out_opt_ VARIANT   *pvarRet = nullptr )
-  {
-    HRESULT hr;
-    DISPID  dispid;
-
-    hr =
-      GetIDOfName (lpszName, &dispid);
-
-    if (SUCCEEDED (hr))
-      hr = InvokeN (dispid, pvarParams, nParams, pvarRet);
-
-    return hr;
-  }
-
-  _Check_return_ static HRESULT PutProperty (
-      _In_ IDispatch *pDispatch,
-      _In_ DISPID     dwDispID,
-      _In_ VARIANT   *pVar                  )
-  {
-    ATLASSERT (pDispatch);
-    ATLASSERT (pVar != nullptr);
-
-    if (pVar == nullptr)
-      return E_POINTER;
-
-    if (pDispatch == nullptr)
-      return E_INVALIDARG;
-
-    ATLTRACE (atlTraceCOM, 2, _T("CPropertyHelper::PutProperty\n"));
-
-    DISPPARAMS dispparams = {
-      nullptr, nullptr, 1, 1
-    };         dispparams.rgvarg = pVar;
-
-    DISPID dispidPut =
-      DISPID_PROPERTYPUT;
-
-    dispparams.rgdispidNamedArgs = &dispidPut;
-
-    if ( pVar->vt == VT_UNKNOWN ||  pVar->vt == VT_DISPATCH ||
-        (pVar->vt  & VT_ARRAY)  || (pVar->vt  & VT_BYREF) )
-    {
-      HRESULT hr =
-        pDispatch->Invoke ( dwDispID, IID_NULL,
-                              LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUTREF,
-                                &dispparams, nullptr, nullptr, nullptr );
-      if (SUCCEEDED (hr))
-        return hr;
-    }
-
-    return
-      pDispatch->Invoke ( dwDispID, IID_NULL,
-                            LOCALE_USER_DEFAULT, DISPATCH_PROPERTYPUT,
-                              &dispparams, nullptr, nullptr, nullptr );
-  }
-
-  _Check_return_ static HRESULT GetProperty (
-      _In_  IDispatch *pDispatch,
-      _In_  DISPID     dwDispID,
-      _Out_ VARIANT   *pVar                 )
-  {
-    ATLASSERT (pDispatch);
-    ATLASSERT (pVar != nullptr);
-
-    if (pVar == nullptr)
-      return E_POINTER;
-
-    if (pDispatch == nullptr)
-      return E_INVALIDARG;
-
-    ATLTRACE (atlTraceCOM, 2, _T("CPropertyHelper::GetProperty\n"));
-
-    DISPPARAMS dispparamsNoArgs = {
-      nullptr, nullptr, 0, 0
-    };
-
-    return
-      pDispatch->Invoke ( dwDispID, IID_NULL,
-                            LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET,
-                              &dispparamsNoArgs, pVar, nullptr, nullptr );
-  }
-#endif // _ATL_USE_WINAPI_FAMILY_DESKTOP_APP
 };
 
 template <class T>
