@@ -1,0 +1,14 @@
+{
+  "name":        "FAR",
+  "title":       "FAR (Fix Automata Rendering)",
+  "publisher":   "Special K",
+  "dll":         "FAR64.dll",
+  "scope":       "game",
+  "games":       [ { "platform": "steam", "id": "524220" },
+                   { "platform": "xbox",  "id": "39EA002F.NieRAutomataPC" } ],
+  "load_stage":  "boot",
+  "api":         { "major": 1, "min_minor": 0 },
+  "update":      { "manifest": "https://github.com/SpecialKO/FAR/releases/latest/download/version.ini",
+                   "signing_key": "" },
+  "live_reload": false
+}

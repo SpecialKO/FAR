@@ -1,0 +1,3 @@
+[submodule "external/SpecialK"]
+	path = external/SpecialK
+	url = https://github.com/Aemony/SpecialK.git

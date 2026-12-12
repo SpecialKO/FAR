@@ -1,0 +1,6 @@
+LIBRARY FAR64
+EXPORTS
+  SKPlugIn_InitEx     ; Special K plug-in API (__cdecl)
+  SKPlugIn_ShutdownEx
+  SKPlugIn_Init       ; older Special K builds (WINAPI)
+  SKPlugIn_Shutdown
