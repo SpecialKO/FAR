@@ -60,6 +60,10 @@
       <ModuleDefinitionFile>$(MSBuildThisFileDirectory)src\FAR.def</ModuleDefinitionFile>
       <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;user32.lib;shell32.lib;shlwapi.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <PostBuildEvent>
+      <Message>plugin.json next to FAR64.dll: the build folder is a Special K plug-in folder</Message>
+      <Command>copy /y "$(MSBuildThisFileDirectory)plugin.json" "$(OutDir)" &gt;nul</Command>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
     <ClCompile>

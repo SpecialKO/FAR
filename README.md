@@ -17,17 +17,21 @@ msbuild FAR.sln -p:Configuration=Release -p:Platform=x64
 Special K's `ini.cpp` and `parameter.cpp` from it. To build against another
 Special K checkout, pass `-p:SpecialKDir=<path to it, ending in \>`.
 
-## Loading it
+## Installing it
 
-Until Special K's plug-in manager lands, add an import to the game's
-`SpecialK.ini`:
+The build folder (`build\Release`) holds `FAR64.dll`, its PDB and `plugin.json`,
+which is all a Special K plug-in folder needs. Either:
+
+- copy those files to `PlugIns\FAR\` in NieR:Automata's Special K config folder
+  (`Profiles\NieRAutomata™\` under Special K, or the game folder with a local
+  install), or
+- for development, list the build folder in NieR:Automata's `SpecialK.ini`, so a
+  rebuild is picked up at the next start:
 
 ```
-[Import.FAR]
-Architecture=x64
-Role=PlugIn
-When=PlugIn
-Filename=<path to>\FAR64.dll
+[PlugIns]
+DevFolders=<path to FAR>\build\Release
 ```
 
-FAR needs a Special K build with plug-in API 1.0 or newer.
+FAR then shows in Special K's control panel under Plug-Ins. It needs a Special K
+build with the plug-in manager and plug-in API 1.0 or newer.
