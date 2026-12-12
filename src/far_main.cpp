@@ -30,8 +30,9 @@ namespace
 
     SK_FAR_InitPlugin ();
 
-    // Special K's first-frame callback came before this copy: what it does, now
-    if (SK_FAR_Reloaded)
+    // Special K's first-frame callback came before this copy (a reload, or installed
+    //   while the game runs: SK_PLUGIN_INIT_LATE, 0x4, newer than this SDK): what it does, now
+    if (SK_FAR_Reloaded || (flags & 0x4) != 0)
       SK_FAR_PresentFirstFrame (nullptr, 0, 0);
 
     return true;
