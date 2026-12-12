@@ -8758,7 +8758,10 @@ SK_FAR_PlugInCfg (void)
 
         else
         {
-          ImGui::BulletText  ("Menus must be capped to 60.0 FPS, but most gameplay supports arbitrary framerate");
+          if (SK_FAR_Input_MenuRepeatFixed ())
+            ImGui::BulletText ("Menus run uncapped too, unless Cap Menus to 60 FPS is checked");
+          else
+            ImGui::BulletText ("Menus stay capped to 60 FPS: their key repeat counts frames (see Fixes > Menu Key Repeat Independent of Frame Rate)");
         }
 
         ImGui::TreePop       ();
