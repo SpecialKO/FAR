@@ -361,6 +361,12 @@ sk::ParameterBool*    far_msaa_shadows              = nullptr;
 //   and dark dots along the edges of objects; FAR can compute them per sample.
 bool                  __FAR_MSAAShadows             = true;
 
+sk::ParameterBool*    far_water_fix                 = nullptr;
+
+// The water's refraction splits colour, which turns see-through objects in or behind it
+//   (the fishing chair) into pink, red and blue speckles; FAR draws it with a fixed copy.
+bool                  __FAR_WaterFix                = true;
+
 sk::ParameterInt*     far_shaft_steps               = nullptr;
 
 // The sun shafts are ray marched through the shadow cascades in only 4 to 12 steps
@@ -2434,6 +2440,7 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
 
 static bool SK_FAR_DrawShaftShadowMin (ID3D11DeviceContext*, UINT, UINT, INT);
 static bool SK_FAR_DrawLeafShadow     (ID3D11DeviceContext*, UINT, UINT, INT);
+static bool SK_FAR_DrawWater          (ID3D11DeviceContext*, UINT, UINT, INT);
 
 __declspec (noinline)
 void
@@ -2464,6 +2471,9 @@ SK_FAR_DrawIndexed (
   if (! cull)
   {
     if (SK_FAR_DrawLeafShadow (This, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+
+    if (__FAR_WaterFix && SK_FAR_DrawWater (This, IndexCount, StartIndexLocation, BaseVertexLocation))
       return;
 
     _D3D11_DrawIndexed_Original ( This, IndexCount,
@@ -3705,6 +3715,107 @@ SK_FAR_DrawLeafShadow ( ID3D11DeviceContext *pDevCtx,
 
   ID3D11PixelShader* pOurPS =
     SK_FAR_GetLeafShadowShader (pDev.p);
+
+  if (pOurPS == nullptr)
+    return false;
+
+  pDevCtx->PSSetShader         (pOurPS, nullptr, 0);
+  _D3D11_DrawIndexed_Original  (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+  pDevCtx->PSSetShader         (pPS.p,  nullptr, 0);
+
+  return true;
+}
+
+// The water's pixel shader refracts the scene behind it and splits colour while doing so: it
+//   reads red, green and blue from the scene copy at the refracted UV scaled by 1 + k, 1 and
+//     1 - k (k up to 0.1). Objects drawn see-through by leaving out pixels in a 2x2 pattern
+//       (2B's chair while fishing) put white next to the riverbed at every other pixel, so the
+//         three reads land on different parts of the pattern: pink, red, blue and green speckles
+//           that move with the waves. And only green's UV is tested against the depth buffer, so
+//             red and blue can read objects in front of the water.
+//
+//  FAR draws it with a copy of the game's shader (tools\water\make_water.py) that averages each
+//    channel over the 2x2 texels around its UV, and depth-tests red's and blue's UVs too.
+static constexpr uint32_t FAR_WATER_PS_CRC = 0x57fa1827;
+
+struct far_water_s {
+  SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
+  SK_ComPtr <ID3D11PixelShader> ps;
+  bool                          failed = false;
+} static far_water;
+
+static ID3D11PixelShader*
+SK_FAR_GetWaterShader (ID3D11Device* pDev)
+{
+  auto& state = far_water;
+
+  if (state.ps.p != nullptr || state.failed)
+    return state.ps.p;
+
+  state.failed = true;
+
+  static constexpr char hlsl [] =
+#include "nier_water.inl"
+    ;
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_Water", nullptr, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the water shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps.p)))
+  {
+    SK_LOG0 ( ( L"Could not create the water shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  state.failed = false;
+
+  return state.ps.p;
+}
+
+// Called at every indexed draw; true if it was the water and drawn here
+static bool
+SK_FAR_DrawWater ( ID3D11DeviceContext *pDevCtx,
+                   UINT                 IndexCount,
+                   UINT                 StartIndexLocation,
+                   INT                  BaseVertexLocation )
+{
+  auto& state = far_water;
+
+  if (state.failed)
+    return false;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  // Look the shader up by its CRC until it has been seen, then compare pointers
+  if (state.game_ps.p == nullptr)
+  {
+    if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_WATER_PS_CRC)
+      return false;
+
+    state.game_ps = pPS;
+  }
+
+  else
+  {
+    pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+    if (pPS.p != state.game_ps.p)
+      return false;
+  }
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    SK_FAR_GetWaterShader (pDev.p);
 
   if (pOurPS == nullptr)
     return false;
@@ -8189,6 +8300,22 @@ SK_FAR_InitPlugin (void)
     __FAR_MSAAShadows = far_msaa_shadows->get_value ();
 
 
+    far_water_fix =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Fix Water Refraction Speckles"));
+
+    far_water_fix->register_to_ini ( far_prefs,
+                                       L"FAR.Lighting",
+                                         L"FixWaterRefraction" );
+
+    if (! static_cast <sk::iParameter *> (far_water_fix)->load ())
+    {
+      far_water_fix->store (true);
+    }
+
+    __FAR_WaterFix = far_water_fix->get_value ();
+
+
     far_shaft_steps =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Sun Shaft Ray March Step Multiplier"));
@@ -8713,6 +8840,18 @@ SK_FAR_PlugInCfg (void)
           ImGui::EndTooltip   ();
         }
       }
+
+      if (ImGui::Checkbox ("Fix Water Refraction Speckles", &__FAR_WaterFix))
+      {
+        changed = true;
+
+        far_water_fix->store (__FAR_WaterFix);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("The water splits colour as it refracts what is behind it, which turns see-through\n"
+                           "objects such as the chair while fishing into pink, red and blue speckles. FAR's\n"
+                           "copy of the water shader evens out that colour split, keeping the effect.");
 
       ImGui::TreePop ();
     }

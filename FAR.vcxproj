@@ -103,6 +103,7 @@
     <ClInclude Include="src\sk_api.h" />
     <ClInclude Include="src\nier.h" />
     <None Include="src\nier_phases.inl" />
+    <None Include="src\nier_water.inl" />
     <ClInclude Include="src\sk\SpecialK\stdafx.h" />
   </ItemGroup>
   <ItemGroup>
