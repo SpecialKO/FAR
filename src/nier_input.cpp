@@ -4055,6 +4055,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_water     { "Water surface scrolling" },
              rate_flyers    { "Et0005 sky flyers" },
              rate_bossgun   { "Engels gun stream (one shot per frame)" },
+             rate_em4laser  { "Em4000 laser wait and sweep" },
              rate_fxcache   { "Effect model cache (kept 5 frames)" },
              rate_slowmo    { "Slow motion and hit-stop lengths (frames)" },
              rate_camsnap   { "Camera snap after a reset (frames)" },
@@ -4671,11 +4672,15 @@ BuildRateFramesCeil (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// mov dword [rbx+disp32],imm32 (10 bytes): a countdown in frames.  Stores ceil (imm / step)
-//   instead, so it lasts as long as 'imm' frames do at 60 FPS.  Keeps every register.
+// mov dword [reg+disp32],imm32 (10 bytes, reg not rax/rdx/rsp): a countdown in frames.  Stores
+//   ceil (imm / step) instead, so it lasts as long as 'imm' frames do at 60 FPS.  Keeps every
+//     register.
 uint8_t*
 BuildRateFramesCeilRbx (emitter_s& e, uint8_t* site)
 {
+  SK_ReleaseAssert (site [0] == 0xC7 && (site [1] & 0xF8) == 0x80 &&
+                    (site [1] & 7) != 0 && (site [1] & 7) != 2 && (site [1] & 7) != 4);
+
   int32_t disp, frames;
   memcpy (&disp,   site + 2, 4);
   memcpy (&frames, site + 6, 4);
@@ -4688,7 +4693,7 @@ BuildRateFramesCeilRbx (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
   e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
   e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
-  e.bytes ({ 0x89, 0x83 }); e.i32 (disp);                         // mov [rbx+disp],eax
+  e.bytes ({ 0x89, site [1] }); e.i32 (disp);                     // mov [reg+disp],eax
   e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
   e.jmp   (site + 10);
 
@@ -6896,6 +6901,35 @@ InstallRateFixes (void)
     finish (rate_camsnap, ok);
   }
 
+  // Em4000 laser attack (state C2h, exe+53A9F0): a 120-frame wait before it starts (+275DC) and
+  //   a 60-frame wait before the sweep (+275E0) count frames; the effect spin +275BC += 100 or
+  //     200 every frame; the sweep angle +275D8 eases toward 10 by 0.004 x the rest per frame
+  //       while charging, then falls by 0.002 x angle + 0.02 per frame while firing.  The charge
+  //         (3 s) and the beam (6 s) are timed, so at 120 FPS the wait was half as long and the
+  //           sweep covered almost twice the angle (7.0 and -6.0 vs 3.8 and -3.3 at 60 FPS).
+  //             Waits become ceil (n / step) frames, the per-frame amounts are scaled by step.
+  {
+    auto wait1 = FindAll ("Em4000 laser wait",           "C7 87 DC 75 02 00 78 00 00 00", 0);
+    auto wait2 = FindAll ("Em4000 laser sweep wait",     "C7 87 E0 75 02 00 3C 00 00 00", 0);
+    auto spin  = FindAll ("Em4000 laser spin",           "F3 0F 10 87 C4 75 02 00 48 8D ?? 30 F3 0F 58 87 BC 75 02 00", 0, 2);
+    auto ease1 = FindAll ("Em4000 laser sweep (charge)", "F3 0F 5C C8 F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C9 F3 0F 58 C8 F3 0F 11 8F D8 75 02 00", 4);
+    auto ease2 = FindAll ("Em4000 laser sweep (beam)",   "F3 0F 58 05 ?? ?? ?? ?? F3 0F 5C C8 F3 0F 11 8F D8 75 02 00", 0);
+
+    const bool ok = all ({ &wait1, &wait2, &spin, &ease1, &ease2 });
+
+    if (ok)
+    {
+      jumps.push_back ({ wait1 [0], BuildRateFramesCeilRbx (e, wait1 [0]), 10 }); // mov dword [rdi+275DCh],78h
+      jumps.push_back ({ wait2 [0], BuildRateFramesCeilRbx (e, wait2 [0]), 10 }); // mov dword [rdi+275E0h],3Ch
+      for (auto* s : spin)                                                        // movss xmm0,[rdi+275C4h] | * step
+        jumps.push_back ({ s, BuildRateLoadScale (e, s, 8, 0), 8 });
+      jumps.push_back ({ ease1 [0], BuildRateRipScale (e, ease1 [0], 1), 8 });    // mulss xmm1,[0.002] | * step
+      jumps.push_back ({ ease2 [0], BuildRateRipScale (e, ease2 [0], 0), 8 });    // addss xmm0,[0.02]  | * step
+    }
+
+    finish (rate_em4laser, ok);
+  }
+
   // Instant turns: see BuildTurnSnap.  Two copies of the turn function (Pl0000 and another class).
   {
     auto turn = FindAll ("Turn blend clamp", "F3 0F 5D 35 ?? ?? ?? ?? 0F 2F 35 ?? ?? ?? ?? 72 14 44 0F 2F 05", 0, 2);
@@ -8821,7 +8855,7 @@ SK_FAR_Input_RateFixesSummary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
