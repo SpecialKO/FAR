@@ -2725,6 +2725,7 @@ struct ui_s
   bool     timeline        = false;  // FAR Timeline
   bool     save_data       = false;  // FAR Save Data
   bool     enemies         = false;  // FAR Enemies
+  bool     culling         = false;  // FAR Manual Culling (nier.cpp)
   bool     timeline_follow = true;   // stay on the newest frame
   int      timeline_index  = 0;
   uint32_t timeline_sel    = 0;      // highlighted actor
@@ -8867,6 +8868,7 @@ DrawMenuBar (void)
     ImGui::MenuItem ("Save Data",          nullptr, &ui.save_data);
     ImGui::MenuItem ("Enemies",            nullptr, &ui.enemies);
     ImGui::MenuItem ("Spawn Sources",      nullptr, &ui.sources, tracker.hooked);
+    ImGui::MenuItem ("Manual Culling",     nullptr, &ui.culling, SK_FAR_Culling_Available ());
 
     if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
       ImGui::SetTooltip ("The actor registration hook is not installed (pattern not found).");
@@ -9287,6 +9289,16 @@ SK_FAR_Actors_DrawWindows (bool control_panel_open)
 
     if (ImGui::Begin ("FAR Spawn Sources", &ui.sources, flags))
       DrawSources ();
+
+    ImGui::End ();
+  }
+
+  if (ui.culling)
+  {
+    ImGui::SetNextWindowSize (ImVec2 (620.0f, 480.0f), ImGuiCond_FirstUseEver);
+
+    if (ImGui::Begin ("FAR Manual Culling", &ui.culling, flags))
+      SK_FAR_Culling_DrawWindow ();
 
     ImGui::End ();
   }
@@ -11041,6 +11053,8 @@ constexpr const char* debug_help =
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
+  "culling [list] [hidden/all/overridden/differs] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> "
+  "(map models checked here, and FAR_Culling.ini overrides) | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
@@ -11480,6 +11494,17 @@ public:
 
       else if (cmd == "windows")
         ui.tools = ParseOnOff (take (), ui.tools);
+
+      // culling [list] [hidden|all|overridden|differs] | culling draw|hide|auto|game <model> [trigger|cell|everywhere]
+      //   | culling blink <model>|off   (the Manual Culling window as text)
+      else if (cmd == "culling")
+      {
+        const std::string what = take ();
+        const std::string arg1 = take ();
+        const std::string arg2 = take ();
+
+        result = SK_FAR_Culling_Command (what, arg1, arg2);
+      }
 
       // hitboxes on|off | hits [on|off] | mouse [<x> <y> | off] | click [button] [<x> <y>]
       else if (cmd == "hitboxes")

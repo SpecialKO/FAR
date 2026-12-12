@@ -388,6 +388,11 @@ bool SK_FAR_Actors_ControlPanel (void); // "Open Debug Tools"
 void SK_FAR_Actors_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_Actors_RegisterCommands (void); // FAR.Debug console command
 
+// Manual culling (nier.cpp): the debug tools' Manual Culling window
+bool SK_FAR_Culling_Available  (void);
+void SK_FAR_Culling_DrawWindow (void);
+std::string SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2); // FAR.Debug culling
+
 // Debug pause / frame step: called once per frame with the game's time scale; returns true
 //   when it changed it (0 while paused, 1 for each stepped frame)
 bool SK_FAR_Debug_TimeScale (float& scale);
