@@ -61,7 +61,7 @@
 #include <imgui/imgui.h>
 
 #ifndef __SK_SUBSYSTEM__
-#define __SK_SUBSYSTEM__ L"NieR Actors"
+#define __SK_SUBSYSTEM__ L"NieR Entities"
 #endif
 
 #include <tlhelp32.h>
@@ -726,7 +726,7 @@ void
 OpenLog (void)
 {
   if (tracker.log == nullptr)
-    tracker.log = SK_CreateLog (LR"(logs\far_actors.log)");
+    tracker.log = SK_CreateLog (LR"(logs\far_entities.log)");
 }
 
 void
@@ -736,7 +736,7 @@ StartRecording (void)
     return;
 
   const std::wstring path =
-    std::wstring (SK_GetConfigPath ()) + LR"(logs\far_actor_track.csv)";
+    std::wstring (SK_GetConfigPath ()) + LR"(logs\far_entity_track.csv)";
 
   tracker.csv = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
 
@@ -749,7 +749,7 @@ StartRecording (void)
 
     fputs ("\n", tracker.csv);
 
-    AddEvent ("Recording to logs\\far_actor_track.csv");
+    AddEvent ("Recording to logs\\far_entity_track.csv");
   }
 }
 
@@ -1653,7 +1653,7 @@ Tick (void)
 void
 DumpSnapshot (void)
 {
-  AddEvent ("SNAPSHOT " + std::to_string (tracker.actors.size ()) + " actors");
+  AddEvent ("SNAPSHOT " + std::to_string (tracker.actors.size ()) + " entities");
 
   std::vector <const actor_s *> sorted;
 
@@ -2587,7 +2587,7 @@ SK_FAR_Actors_Init (void)
     reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr));
 
   uint8_t* lookup =
-    SK_FAR_Input_FindPattern ("Actor handle lookup", actor_table_pattern);
+    SK_FAR_Input_FindPattern ("Entity handle lookup", actor_table_pattern);
 
   if (lookup == nullptr)
     return;
@@ -2604,7 +2604,7 @@ SK_FAR_Actors_Init (void)
 
   tracker.watch_fields = ParseFields (tracker.fields);
 
-  SK_LOGi0 ( L"Actor table @ %p (slots @ %p)", tracker.table, tracker.capacity );
+  SK_LOGi0 ( L"Entity table @ %p (slots @ %p)", tracker.table, tracker.capacity );
 
   // Signals come from FAR's script signal patch (installed by the input patches' thread)
   SK_FAR_Input_SetSignalSink (SignalSink);
@@ -2613,10 +2613,10 @@ SK_FAR_Actors_Init (void)
 
   // Who spawns what (optional: the tracker works without it)
   uint8_t* reg =
-    SK_FAR_Input_FindPattern ("Actor registration", actor_register_pattern);
+    SK_FAR_Input_FindPattern ("Entity registration", actor_register_pattern);
 
   if ( reg != nullptr &&
-       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Actor Registration", reg, ActorRegister_Detour,
+       MH_OK == SK_CreateFuncHook ( L"NieR:Automata Entity Registration", reg, ActorRegister_Detour,
                                       static_cast_p2p <void> (&ActorRegister_Original) ) )
   {
     MH_QueueEnableHook (reg);
@@ -2707,25 +2707,26 @@ SK_FAR_Actors_Tick (void)
 namespace
 {
 
+// The debug tools' panels: one window shows one at a time, picked from a list
+//   down its side; any panel can also be popped out into a window of its own.
+enum panel_e : int
+{
+  panel_settings, panel_actors, panel_events, panel_sources, panel_enemies,
+  panel_scripts,  panel_timeline, panel_compare, panel_save_data, panel_culling,
+  panel_count
+};
+
 struct ui_s
 {
-  bool tools        = false;  // the debug tools' menu bar, and the windows below
-  bool settings     = true;   // FAR Debug Tools (settings)
-  bool actors       = true;   // FAR Actors
-  bool events       = true;   // FAR Actor Events
-  bool sources      = false;  // FAR Spawn Sources
-  bool scripts      = false;  // FAR Scripts
-  bool compare      = false;  // FAR Frame-Rate Compare
+  bool tools        = false;  // the FAR Debug window (and any popped-out panels)
+  int  panel        = panel_actors;          // shown in the FAR Debug window
+  bool popped [panel_count] = { };           // in a window of its own instead
   bool keep_visible = false;  // ... while the control panel is closed (no input)
 
   bool show_kind [event_kind_e::count] = { true, true, true, true, true, true, true };
   char event_filter [128] = { };
   bool follow       = true;
 
-  bool     timeline        = false;  // FAR Timeline
-  bool     save_data       = false;  // FAR Save Data
-  bool     enemies         = false;  // FAR Enemies
-  bool     culling         = false;  // FAR Manual Culling (nier.cpp)
   bool     timeline_follow = true;   // stay on the newest frame
   int      timeline_index  = 0;
   uint32_t timeline_sel    = 0;      // highlighted actor
@@ -2906,17 +2907,17 @@ DrawSettings (void)
 {
   bool enabled = tracker.enabled;
 
-  if (ImGui::Checkbox ("Track Actors", &enabled))
+  if (ImGui::Checkbox ("Track Entities", &enabled))
     SetTracking (enabled);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Reads the game's actor table every frame: spawns, despawns, states and fast moves\n"
-                       "go to logs\\far_actors.log.");
+    ImGui::SetTooltip ("Reads the game's entity table every frame: spawns, despawns, states and fast moves\n"
+                       "go to logs\\far_entities.log.");
 
   ImGui::SameLine ();
 
   if (tracker.enabled)
-    ImGui::Text ("%zu actors, frame %llu", tracker.actors.size (), tracker.frame);
+    ImGui::Text ("%zu entities, frame %llu", tracker.actors.size (), tracker.frame);
   else
     ImGui::TextDisabled ("Off");
 
@@ -2924,13 +2925,13 @@ DrawSettings (void)
   ImGui::InputTextWithHint ("Filter", "name, class or vtable RVA", tracker.filter, sizeof (tracker.filter));
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Matching actors get their watch fields read (and recorded).");
+    ImGui::SetTooltip ("Matching entities get their watch fields read (and recorded).");
 
   ImGui::SameLine ();
   ImGui::Checkbox ("Only Matching", &tracker.only_matching);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("List (and log fast moves for) only the actors matching the filter.");
+    ImGui::SetTooltip ("List (and log fast moves for) only the entities matching the filter.");
 
   ImGui::SetNextItemWidth (250.0f);
 
@@ -2938,7 +2939,7 @@ DrawSettings (void)
     SetWatchFields (tracker.fields);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Offsets (hex) into the object of each matching actor; types u8 i32 u32 f32 ptr.\n"
+    ImGui::SetTooltip ("Offsets (hex) into the object of each matching entity; types u8 i32 u32 f32 ptr.\n"
                        "Integer fields log every change (e.g. states).");
 
   ImGui::SetNextItemWidth (250.0f);
@@ -2947,11 +2948,11 @@ DrawSettings (void)
 
   ImGui::BeginDisabled (! tracker.enabled);
 
-  if (bool recording = tracker.recording; ImGui::Checkbox ("Record Matching Actors (CSV)", &recording))
+  if (bool recording = tracker.recording; ImGui::Checkbox ("Record Matching Entities (CSV)", &recording))
     SetRecording (recording);
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("Every frame, one row per matching actor: logs\\far_actor_track.csv.");
+    ImGui::SetTooltip ("Every frame, one row per matching entity: logs\\far_entity_track.csv.");
 
   ImGui::SameLine ();
 
@@ -2998,12 +2999,12 @@ DrawSettings (void)
   ImGui::Checkbox ("Log Signals", &tracker.log_signals);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("SIGNAL events: every script signal, with the actor it was sent to.\n"
+    ImGui::SetTooltip ("SIGNAL events: every script signal, with the entity it was sent to.\n"
                        "Needs FAR's script signal fix to be installed (Frame-Rate fixes).");
 
   ImGui::Separator ();
 
-  ImGui::TextDisabled ("Windows are opened and closed from the View menu at the top of the screen.");
+  ImGui::TextDisabled ("Pick a panel from the list on the left; right-click one to give it a window of its own.");
 }
 
 void
@@ -3011,7 +3012,7 @@ DrawActorTable (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
     return;
   }
 
@@ -3026,7 +3027,7 @@ DrawActorTable (void)
   std::sort (sorted.begin (), sorted.end (),
     [](const actor_s* a, const actor_s* b) { return a->slot < b->slot; });
 
-  ImGui::Text ("%zu actors shown", sorted.size ());
+  ImGui::Text ("%zu entities shown", sorted.size ());
 
   const int columns =
     std::min (11 + static_cast <int> (tracker.watch_fields.size ()), 64);
@@ -3267,15 +3268,17 @@ DrawPauseControls (void)
 void
 DrawTimeline (void)
 {
-  DrawPauseControls ();
-
-  ImGui::Separator ();
+  if (ui.popped [panel_timeline]) // otherwise above, in the FAR Debug window
+  {
+    DrawPauseControls ();
+    ImGui::Separator  ();
+  }
 
   auto& history = tracker.history;
 
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off (Debug > Track Actors).");
+    ImGui::TextDisabled ("Tracking is off (Debug > Track Entities).");
     return;
   }
 
@@ -3320,7 +3323,7 @@ DrawTimeline (void)
   const history_frame_s& hf   = history [ui.timeline_index];
   const history_frame_s* prev = ui.timeline_index > 0 ? &history [ui.timeline_index - 1] : nullptr;
 
-  ImGui::Text ("Frame %llu, %.2f s ago, game step %.3f, %zu actors   (%zu frames kept: only frames game time moved in)",
+  ImGui::Text ("Frame %llu, %.2f s ago, game step %.3f, %zu entities   (%zu frames kept: only frames game time moved in)",
                  hf.frame, tracker.time - hf.time, hf.step, hf.actors.size (), history.size ());
 
   // Where each actor was a recorded frame earlier: its step
@@ -3351,7 +3354,7 @@ DrawTimeline (void)
     {
       ImGui::TableSetupScrollFreeze (0, 1);
       ImGui::TableSetupColumn ("Handle");
-      ImGui::TableSetupColumn ("Actor");
+      ImGui::TableSetupColumn ("Entity");
       ImGui::TableSetupColumn ("X");
       ImGui::TableSetupColumn ("Y");
       ImGui::TableSetupColumn ("Z");
@@ -3565,7 +3568,7 @@ DrawScripts (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
     return;
   }
 
@@ -3819,13 +3822,13 @@ DrawCompare (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off (FAR Debug Tools).");
+    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
     return;
   }
 
   ImGui::TextWrapped ( "Play the same scene twice, once per capture, at two frame rates (e.g. 60 FPS, then 120 FPS). "
                        "Classes whose movement, lifetimes or state durations change with the frame rate are listed first. "
-                       "State durations use the watch fields of matching actors (filter + watch fields in FAR Debug Tools)." );
+                       "State durations use the watch fields of matching entities (filter + watch fields in Settings)." );
 
   for (int i = 0; i < 2; ++i)
   {
@@ -3911,8 +3914,8 @@ DrawCompare (void)
       ArmCapture (which, kind, text, duration, stop == 0 ? -1 : stop, stop_text);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Starts the capture on the frame a script handler starts, a signal is sent, an actor spawns\n"
-                         "or loading ends (name: part of the script / signal / actor name or class).  Stops on the\n"
+      ImGui::SetTooltip ("Starts the capture on the frame a script handler starts, a signal is sent, an entity spawns\n"
+                         "or loading ends (name: part of the script / signal / entity name or class).  Stops on the\n"
                          "'until' event, or after the given seconds at most (0 = no limit), or by hand.\n"
                          "Console: FAR.Debug capture A on loaded until script <name> for 600");
 
@@ -5384,7 +5387,7 @@ SpawnerCommand (const std::string& arg)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Enemy spawner without the Debug Menu (FAR.Debug spawn, the FAR Enemies window)
+// Enemy spawner without the Debug Menu (FAR.Debug spawn, the FAR Debug Enemies panel)
 //
 //  The model tool's SET (exe+8BA6F0, Steam 2026) does three things:
 //    1. exe+7E02F0 (spawner exe+13E5E80) counts the records in use: SET only below 20 ("LIMIT 20").
@@ -8847,31 +8850,90 @@ DrawPhaseMenu (void)
   ImGui::EndMenu ();
 }
 
-// A menu bar across the top of the game window: View opens and closes the
-// windows, Debug holds the actions; the right side shows what is running.
+// The panels, in the order of the list down the FAR Debug window's side
+bool PanelAlways  (void) { return true;           }
+bool PanelSources (void) { return tracker.hooked; }
+
+struct panel_s
+{
+  const char* name;     // list entry, popped-out window title and console name
+  const char* console;  // FAR.Debug panel <console>
+  const char* group;    // heading above the first panel of a group
+  void      (*draw)      (void);
+  bool      (*available) (void);
+  const char* unavailable;
+  ImVec2      size;     // popped-out window, first use
+} const panels [panel_count] =
+{
+  { "Settings",           "settings",  "Tracking", DrawSettings,              PanelAlways,              nullptr,                                                             { 520.0f, 300.0f } },
+  { "Entities",           "entities",  nullptr,    DrawActorTable,            PanelAlways,              nullptr,                                                             { 900.0f, 420.0f } },
+  { "Event Log",          "events",    nullptr,    DrawEvents,                PanelAlways,              nullptr,                                                             { 900.0f, 300.0f } },
+  { "Spawn Sources",      "sources",   nullptr,    DrawSources,               PanelSources,             "The entity registration hook is not installed (pattern not found).", { 700.0f, 320.0f } },
+  { "Enemies",            "enemies",   "World",    DrawEnemies,               PanelAlways,              nullptr,                                                             { 720.0f, 520.0f } },
+  { "Scripts",            "scripts",   nullptr,    DrawScripts,               PanelAlways,              nullptr,                                                             { 800.0f, 420.0f } },
+  { "Timeline",           "timeline",  "Timing",   DrawTimeline,              PanelAlways,              nullptr,                                                             { 1000.f, 460.0f } },
+  { "Frame-Rate Compare", "compare",   nullptr,    DrawCompare,               PanelAlways,              nullptr,                                                             { 800.0f, 420.0f } },
+  { "Save Data",          "save",      "Game",     DrawSaveData,              PanelAlways,              nullptr,                                                             { 520.0f, 460.0f } },
+  { "Manual Culling",     "culling",   nullptr,    SK_FAR_Culling_DrawWindow, SK_FAR_Culling_Available, "Manual culling was not found in this build.",                       { 620.0f, 480.0f } },
+};
+
+std::string
+PanelWindowName (int panel)
+{
+  return std::format ("FAR {}###FAR_Panel_{}", panels [panel].name, panels [panel].console);
+}
+
+void
+ShowPanel (int panel)
+{
+  ui.tools = true;
+
+  if (ui.popped [panel])
+    ImGui::SetWindowFocus (PanelWindowName (panel).c_str ());
+  else
+    ui.panel = panel;
+}
+
+// The menu bar of the FAR Debug window: View picks panels and pops them out,
+// Debug holds the actions; the right side shows what is running.
 void
 DrawMenuBar (void)
 {
-  if (! ImGui::BeginMainMenuBar ())
+  if (! ImGui::BeginMenuBar ())
     return;
-
-  ImGui::TextDisabled ("FAR Debug");
 
   if (ImGui::BeginMenu ("View"))
   {
-    ImGui::MenuItem ("Settings",           nullptr, &ui.settings);
-    ImGui::MenuItem ("Actors",             nullptr, &ui.actors);
-    ImGui::MenuItem ("Event Log",          nullptr, &ui.events);
-    ImGui::MenuItem ("Scripts",            nullptr, &ui.scripts);
-    ImGui::MenuItem ("Frame-Rate Compare", nullptr, &ui.compare);
-    ImGui::MenuItem ("Timeline",           nullptr, &ui.timeline);
-    ImGui::MenuItem ("Save Data",          nullptr, &ui.save_data);
-    ImGui::MenuItem ("Enemies",            nullptr, &ui.enemies);
-    ImGui::MenuItem ("Spawn Sources",      nullptr, &ui.sources, tracker.hooked);
-    ImGui::MenuItem ("Manual Culling",     nullptr, &ui.culling, SK_FAR_Culling_Available ());
+    for (int i = 0; i < panel_count; ++i)
+    {
+      const panel_s& panel = panels [i];
 
-    if (! tracker.hooked && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ("The actor registration hook is not installed (pattern not found).");
+      if (panel.group != nullptr && i != 0)
+        ImGui::Separator ();
+
+      if (ImGui::MenuItem (panel.name, ui.popped [i] ? "window" : nullptr,
+                           ui.panel == i && ! ui.popped [i], panel.available ()))
+        ShowPanel (i);
+
+      if (panel.unavailable != nullptr && ! panel.available () && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip ("%s", panel.unavailable);
+    }
+
+    ImGui::Separator ();
+
+    if (ImGui::BeginMenu ("Own Window"))
+    {
+      for (int i = 0; i < panel_count; ++i)
+        ImGui::MenuItem (panels [i].name, nullptr, &ui.popped [i], panels [i].available ());
+
+      ImGui::EndMenu ();
+    }
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("Pop panels out into windows of their own, to see several at once.\n"
+                         "Closing such a window puts the panel back into the FAR Debug window.");
+
+    ImGui::Separator ();
 
     if (bool on = menu_dbg.overlay; ImGui::MenuItem ("Menu Hit Boxes", nullptr, &on, menu_dbg.hooked_hits))
       menu_dbg.overlay = on;
@@ -8884,11 +8946,10 @@ DrawMenuBar (void)
         : "The menu hit test was not found in this build." );
 
     ImGui::Separator ();
-    ImGui::MenuItem ("Keep Windows Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
+    ImGui::MenuItem ("Keep Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("The windows stay over the game but take no input until the control panel opens again.\n"
-                         "The menu bar only shows while the control panel is open.");
+      ImGui::SetTooltip ("The debug windows stay over the game but take no input until the control panel opens again.");
 
     ImGui::Separator ();
 
@@ -8914,12 +8975,12 @@ DrawMenuBar (void)
 
     ImGui::Separator ();
 
-    if (bool on = tracker.enabled; ImGui::MenuItem ("Track Actors", nullptr, &on))
+    if (bool on = tracker.enabled; ImGui::MenuItem ("Track Entities", nullptr, &on))
       SetTracking (on);
 
     ImGui::BeginDisabled (! tracker.enabled);
 
-    if (bool on = tracker.recording; ImGui::MenuItem ("Record Matching Actors (CSV)", nullptr, &on))
+    if (bool on = tracker.recording; ImGui::MenuItem ("Record Matching Entities (CSV)", nullptr, &on))
       SetRecording (on);
 
     ImGui::Separator ();
@@ -8945,7 +9006,7 @@ DrawMenuBar (void)
 
     if (ImGui::BeginMenu ("Dump to Log"))
     {
-      if (ImGui::MenuItem ("Actors"))             DumpSnapshot ();
+      if (ImGui::MenuItem ("Entities"))             DumpSnapshot ();
       if (ImGui::MenuItem ("Spawn Sources"))      DumpSources  ();
       if (ImGui::MenuItem ("Frame-Rate Compare")) DumpCompare  ();
 
@@ -8976,11 +9037,11 @@ DrawMenuBar (void)
   }
 
   // Status, right-aligned
-  std::string status = timectl.paused ? PauseStatus () + "  |  " : std::string ();
+  std::string status;
 
   if (tracker.enabled)
   {
-    status += std::format ("{} actors", tracker.actors.size ());
+    status += std::format ("{} entities", tracker.actors.size ());
 
     if (tracker.game.have)
       status += std::format ("  |  {}{}", PhaseName (tracker.game.phase), tracker.game.loading ? ", loading" : "");
@@ -9007,7 +9068,73 @@ DrawMenuBar (void)
 
   ImGui::TextUnformatted (status.c_str ());
 
-  ImGui::EndMainMenuBar ();
+  ImGui::EndMenuBar ();
+}
+
+// The list of panels down the side of the FAR Debug window
+void
+DrawPanelList (void)
+{
+  for (int i = 0; i < panel_count; ++i)
+  {
+    const panel_s& panel = panels [i];
+
+    if (panel.group != nullptr)
+      ImGui::SeparatorText (panel.group);
+
+    const bool available = panel.available ();
+
+    ImGui::BeginDisabled (! available);
+
+    const std::string label =
+      ui.popped [i] ? std::format ("{} (window)##panel{}", panel.name, i)
+                    : std::format ("{}##panel{}",          panel.name, i);
+
+    if (ImGui::Selectable (label.c_str (), ui.panel == i && ! ui.popped [i]))
+      ShowPanel (i);
+
+    ImGui::EndDisabled ();
+
+    if (! available && panel.unavailable != nullptr && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      ImGui::SetTooltip ("%s", panel.unavailable);
+
+    if (available && ImGui::BeginPopupContextItem ())
+    {
+      if (ImGui::MenuItem ("Own Window", nullptr, &ui.popped [i]) && ! ui.popped [i])
+        ui.panel = i;
+
+      ImGui::EndPopup ();
+    }
+  }
+
+  ImGui::Spacing     ();
+  ImGui::TextDisabled ("Right-click: own window");
+}
+
+// The selected panel, beside the list
+void
+DrawPanelArea (void)
+{
+  const int      i     = ui.panel;
+  const panel_s& panel = panels [i];
+
+  if (! panel.available ())
+  {
+    ImGui::TextDisabled ("%s", panel.unavailable != nullptr ? panel.unavailable : "Not available.");
+    return;
+  }
+
+  if (ui.popped [i])
+  {
+    ImGui::TextDisabled ("%s is in its own window.", panel.name);
+
+    if (ImGui::Button ("Bring It Back"))
+      ui.popped [i] = false;
+
+    return;
+  }
+
+  panel.draw ();
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -9167,9 +9294,9 @@ SK_FAR_Actors_ControlPanel (void)
     std::scoped_lock lock (tracker.lock);
 
     if (tracker.enabled)
-      ImGui::Text ("Tracking %zu actors", tracker.actors.size ());
+      ImGui::Text ("Tracking %zu entities", tracker.actors.size ());
     else
-      ImGui::TextDisabled ("Actor tracking is off");
+      ImGui::TextDisabled ("Entity tracking is off");
   }
 
   ImGui::TreePop ();
@@ -9196,111 +9323,70 @@ SK_FAR_Actors_DrawWindows (bool control_panel_open)
 
   std::scoped_lock lock (tracker.lock);
 
-  // The menu bar takes input, so it is only drawn while the control panel is open
-  if (control_panel_open)
-    DrawMenuBar ();
+  // One window: menu bar, pause controls, the list of panels and the selected panel
+  ImGui::SetNextWindowSize (ImVec2 (1080.0f, 600.0f), ImGuiCond_FirstUseEver);
 
-  if (! ui.tools) // closed from the menu
+  // Where popped-out panels open the first time: beside the FAR Debug window
+  //   if there is room on the screen, otherwise stepped down over it
+  ImVec2 main_pos, main_size;
+
+  if (ImGui::Begin ("FAR Debug###FAR_Debug", &ui.tools, flags | ImGuiWindowFlags_MenuBar))
+  {
+    DrawMenuBar       ();
+    DrawPauseControls ();
+    ImGui::Separator  ();
+
+    const float list_width = ImGui::GetFontSize () * 10.0f;
+
+    if (ImGui::BeginChild ("##FAR_PanelList", ImVec2 (list_width, 0.0f), true))
+      DrawPanelList ();
+
+    ImGui::EndChild ();
+    ImGui::SameLine ();
+
+    if (ImGui::BeginChild ("##FAR_Panel", ImVec2 (0.0f, 0.0f), false))
+      DrawPanelArea ();
+
+    ImGui::EndChild ();
+  }
+
+  main_pos  = ImGui::GetWindowPos  (); // also when collapsed
+  main_size = ImGui::GetWindowSize ();
+
+  ImGui::End ();
+
+  if (! ui.tools) // closed with the window's X or from the menu
     return;
 
-  if (ui.settings)
+  // Panels popped out into windows of their own; closing one puts it back
+  for (int i = 0; i < panel_count; ++i)
   {
-    ImGui::SetNextWindowSize (ImVec2 (520.0f, 260.0f), ImGuiCond_FirstUseEver);
+    if (! (ui.popped [i] && panels [i].available ()))
+      continue;
 
-    if (ImGui::Begin ("FAR Debug Tools", &ui.settings, flags))
-      DrawSettings ();
+    const float  step    = ImGui::GetFrameHeightWithSpacing () * 2.0f;
+    const ImVec2 display = ImGui::GetIO ().DisplaySize;
+    const ImVec2 beside  = ImVec2 (main_pos.x + main_size.x + 8.0f, main_pos.y + step * static_cast <float> (i % 4));
+
+    ImGui::SetNextWindowPos  ( beside.x + panels [i].size.x <= display.x
+                                 ? beside
+                                 : ImVec2 (main_pos.x + step * static_cast <float> (1 + i % 4),
+                                           main_pos.y + step * static_cast <float> (1 + i % 4)),
+                               ImGuiCond_FirstUseEver );
+    ImGui::SetNextWindowSize (panels [i].size, ImGuiCond_FirstUseEver);
+
+    bool open = true;
+
+    if (ImGui::Begin (PanelWindowName (i).c_str (), &open, flags))
+      panels [i].draw ();
 
     ImGui::End ();
-  }
 
-  if (ui.actors)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (900.0f, 420.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Actors", &ui.actors, flags))
-      DrawActorTable ();
-
-    ImGui::End ();
-  }
-
-  if (ui.events)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (900.0f, 260.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Actor Events", &ui.events, flags))
-      DrawEvents ();
-
-    ImGui::End ();
-  }
-
-  if (ui.scripts)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (800.0f, 420.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Scripts", &ui.scripts, flags))
-      DrawScripts ();
-
-    ImGui::End ();
-  }
-
-  if (ui.compare)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (800.0f, 420.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Frame-Rate Compare", &ui.compare, flags))
-      DrawCompare ();
-
-    ImGui::End ();
-  }
-
-  if (ui.timeline)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (1000.0f, 460.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Timeline", &ui.timeline, flags))
-      DrawTimeline ();
-
-    ImGui::End ();
-  }
-
-  if (ui.save_data)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (520.0f, 460.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Save Data", &ui.save_data, flags))
-      DrawSaveData ();
-
-    ImGui::End ();
-  }
-
-  if (ui.enemies)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (720.0f, 520.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Enemies", &ui.enemies, flags))
-      DrawEnemies ();
-
-    ImGui::End ();
-  }
-
-  if (ui.sources && tracker.hooked)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (700.0f, 320.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Spawn Sources", &ui.sources, flags))
-      DrawSources ();
-
-    ImGui::End ();
-  }
-
-  if (ui.culling)
-  {
-    ImGui::SetNextWindowSize (ImVec2 (620.0f, 480.0f), ImGuiCond_FirstUseEver);
-
-    if (ImGui::Begin ("FAR Manual Culling", &ui.culling, flags))
-      SK_FAR_Culling_DrawWindow ();
-
-    ImGui::End ();
+    if (! open)
+    {
+      ui.popped [i] = false;
+      ui.panel      = i;
+    }
   }
 }
 
@@ -9327,7 +9413,7 @@ std::string
 Status (void)
 {
   std::string out =
-    std::format ( "tracking {}, {} actors, frame {}, filter '{}' (only matching {}), watch '{}', fast {:.0f} u/s, recording {}, spawn hook {}",
+    std::format ( "tracking {}, {} entities, frame {}, filter '{}' (only matching {}), watch '{}', fast {:.0f} u/s, recording {}, spawn hook {}",
                     tracker.enabled ? "on" : "off", tracker.actors.size (), tracker.frame,
                     tracker.filter, tracker.only_matching ? "on" : "off", tracker.fields,
                     tracker.fast_speed, tracker.recording ? "on" : "off", tracker.hooked ? "on" : "off" );
@@ -9616,7 +9702,7 @@ StartWriteWatch (uint32_t handle, uint32_t offset, double seconds, bool reads = 
   auto it = tracker.actors.find (handle);
 
   if ((! in_exe) && (it == tracker.actors.end () || it->second.obj == 0))
-    return std::format ("No tracked actor with handle {:08X}", handle);
+    return std::format ("No tracked entity with handle {:08X}", handle);
 
   StopWriteWatch ("replaced");
 
@@ -9675,7 +9761,7 @@ UpdateWriteWatch (void)
     StopWriteWatch ("time limit");
 
   else if (write_watch.handle != 0 && ! tracker.actors.contains (write_watch.handle))
-    StopWriteWatch ("actor gone");
+    StopWriteWatch ("entity gone");
 }
 
 // FAR.Debug objlog <handle> [<size hex, default 30000>] [for <s>] [resets] | objlog stop
@@ -9737,7 +9823,7 @@ StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets)
   auto it = tracker.actors.find (handle);
 
   if (it == tracker.actors.end () || it->second.obj == 0)
-    return std::format ("No tracked actor with handle {:08X}", handle);
+    return std::format ("No tracked entity with handle {:08X}", handle);
 
   StopObjLog ("replaced");
 
@@ -9778,7 +9864,7 @@ UpdateObjLog (void)
     return StopObjLog ("time limit");
 
   if (! tracker.actors.contains (obj_log.handle))
-    return StopObjLog ("actor gone");
+    return StopObjLog ("entity gone");
 
   if (! ReadObjLog (obj_log.now))
     return;
@@ -10168,7 +10254,7 @@ SweepReport (const sweep_job_s& job)
     if (std::min ({ c.time [0][0], c.time [0][1], c.time [1][0], c.time [1][1] }) < 0.8)
     {
       if (t [0] + t [1] > 0.0)
-        SweepLog (std::format ("   {:<34} {} actors, too short ({:.1f} s at 60, {:.1f} s at 120)", cls, c.actors, t [0], t [1]));
+        SweepLog (std::format ("   {:<34} {} entities, too short ({:.1f} s at 60, {:.1f} s at 120)", cls, c.actors, t [0], t [1]));
       continue;
     }
 
@@ -11051,8 +11137,8 @@ HomeCommand (const std::string& what)
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
-  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump actors/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
-  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | "
+  "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump entities/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
+  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | panel <name> [window/back] | "
   "culling [list] [hidden/all/overridden/differs/suspect] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> | culling blocks [area] | culling entries [text] | culling import "
   "(map models checked here, and FAR_Culling.ini overrides) | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
@@ -11060,7 +11146,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_actors.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -11100,7 +11186,7 @@ public:
     std::string       result;
 
     if (! tracker.found)
-      return SK_ICommandResult ("FAR.Debug", szArgs, "The actor table was not found", false);
+      return SK_ICommandResult ("FAR.Debug", szArgs, "The entity table was not found", false);
 
     {
       std::scoped_lock lock (tracker.lock);
@@ -11223,10 +11309,10 @@ public:
       {
         const std::string what = take ();
 
-        if      (what == "actors")  DumpSnapshot ();
+        if      (what == "entities" || what == "actors") DumpSnapshot ();
         else if (what == "sources") DumpSources  ();
         else if (what == "compare") DumpCompare  ();
-        else                        result = "dump actors|sources|compare";
+        else                        result = "dump entities|sources|compare";
       }
 
       else if (cmd == "clear")
@@ -11494,6 +11580,46 @@ public:
 
       else if (cmd == "windows")
         ui.tools = ParseOnOff (take (), ui.tools);
+
+      // panel [<name> [window|back]]: show a panel in the FAR Debug window, or pop it out / back in
+      else if (cmd == "panel")
+      {
+        const std::string name  = take ();
+        const std::string where = take ();
+
+        int found = -1;
+
+        for (int i = 0; i < panel_count; ++i)
+          if (name == panels [i].console)
+            found = i;
+
+        if (name == "actors") // the panel's old name
+          found = panel_actors;
+
+        if (found < 0)
+        {
+          result = "panel <name> [window|back]:";
+
+          for (const panel_s& panel : panels)
+            result += std::format (" {}", panel.console);
+
+          result += std::format ("  (showing {}{})", panels [ui.panel].console, ui.tools ? "" : ", closed");
+        }
+
+        else if (! panels [found].available ())
+          result = std::format ("{}: {}", panels [found].console, panels [found].unavailable);
+
+        else
+        {
+          if      (where == "window") ui.popped [found] = true;
+          else if (where == "back")   ui.popped [found] = false;
+
+          ui.tools = true;
+          ui.panel = found;
+
+          result = std::format ("{}{}", panels [found].name, ui.popped [found] ? " (own window)" : "");
+        }
+      }
 
       // culling [list] [hidden|all|overridden|differs] | culling draw|hide|auto|game <model> [trigger|cell|everywhere]
       //   | culling blink <model>|off   (the Manual Culling window as text)

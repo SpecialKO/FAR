@@ -4088,7 +4088,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
              rate_objtimers { "Object timers (1/60 s per frame)" },
              rate_enemyramp { "Enemy walk blend, turn limits and spins" },
-             rate_eases     { "Per-frame eases, ramps and spins (actors)" },
+             rate_eases     { "Per-frame eases, ramps and spins (entities)" },
              rate_menulist  { "Menu list scrolling" },
              rate_marquee   { "Settings text scrolling (long values)" },
              rate_marqueepp { "Settings text scrolling (back and forth, delays)" };
@@ -6990,8 +6990,8 @@ InstallRateFixes (void)
     //       at exe+600A92).  A hit freezes the struck enemy (and 2B) at 1% for 3 frames: 50 ms
     //         at 60 FPS, 25 ms at 120.  Em8000 (chapter 17-6) finished its attacks ~0.5 s
     //           sooner under attack at 120.  Optional: a build without them keeps the rest.
-    auto node  = FindAll ("Actor hit-stop length (time node)", "F3 0F 11 48 14 44 89 40 24 44 89 48 28 C3",                         0);
-    auto queue = FindAll ("Actor hit-stop delay (enemy)",      "F3 0F 11 B1 ?? ?? 00 00 44 89 89 ?? ?? 00 00 89 99 ?? ?? 00 00 48 8B 5C 24 40", 8);
+    auto node  = FindAll ("Entity hit-stop length (time node)", "F3 0F 11 48 14 44 89 40 24 44 89 48 28 C3",                         0);
+    auto queue = FindAll ("Entity hit-stop delay (enemy)",      "F3 0F 11 B1 ?? ?? 00 00 44 89 89 ?? ?? 00 00 89 99 ?? ?? 00 00 48 8B 5C 24 40", 8);
 
     bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38 });
 
@@ -7878,7 +7878,7 @@ InstallRateFixes (void)
 
     for (const auto& t : list)
     {
-      auto sites = FindAll ("Actor ease", t.pattern, t.offset, t.count);
+      auto sites = FindAll ("Entity ease", t.pattern, t.offset, t.count);
 
       found += sites.empty () ? 0 : 1;
 
@@ -7900,11 +7900,11 @@ InstallRateFixes (void)
         }
 
         if (stub != nullptr) { jumps.push_back ({ site, stub, 8 }); ++used; }
-        else SK_LOGi0 (L"Actor ease %hs: unexpected instruction, skipped", t.pattern);
+        else SK_LOGi0 (L"Entity ease %hs: unexpected instruction, skipped", t.pattern);
       }
     }
 
-    SK_LOGi0 (L"Actor eases: %zu of %zu patterns found, %zu sites", found, std::size (list), used);
+    SK_LOGi0 (L"Entity eases: %zu of %zu patterns found, %zu sites", found, std::size (list), used);
 
     finish (rate_eases, used > 0);
   }

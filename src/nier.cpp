@@ -6481,7 +6481,7 @@ SK_FAR_Culling_DrawMarker (bool)
     SK_FAR_DrawCullingMark (hover_key, hover_box.center, hover_box.half, IM_COL32 (80, 220, 255, 255), view, vp, eye);
 }
 
-// FAR Manual Culling window (Debug Tools): every model checked in the current place, what FAR
+// FAR Debug window, Manual Culling panel: every model checked in the current place, what FAR
 //   does with it and why, and a three-state Draw checkbox per model (draw / hide / no override)
 bool
 SK_FAR_Culling_Available (void)
