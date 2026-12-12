@@ -1740,6 +1740,7 @@ SK_FAR_PluginKeyPress (BOOL Control, BOOL Shift, BOOL Alt, BYTE vkCode)
 
 
 extern void WINAPI SK_PluginKeyPress (BOOL,BOOL,BOOL,BYTE);
+extern bool SK_FAR_Reloaded;
 
 HRESULT
 STDMETHODCALLTYPE
@@ -1805,8 +1806,8 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
       }
     }
 
-    // Since people don't read guides, nag them to death...
-    if (far_osd_disclaimer->get_value ())
+    // Since people don't read guides, nag them to death... (once per game start)
+    if (far_osd_disclaimer->get_value () && ! SK_FAR_Reloaded)
     {
       SK_Thread_Create ( SK_FAR_OSD_Disclaimer );
     }
@@ -7557,16 +7558,25 @@ SK_FAR_D3D11_InstallEvents (void)
   }
 }
 
+// This copy of FAR replaced another while the game runs (a live reload): the game
+//   has started, and its first frame is behind it
+bool SK_FAR_Reloaded = false;
+
 void
 SK_FAR_InitPlugin (void)
 {
   // First, before the game can enumerate its display outputs
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
-              SK_FAR_SkipStartupWindow    (SK_FAR_CodeScan { });
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
               SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
-              SK_FAR_DefaultKeyboardLayout(SK_FAR_CodeScan { });
+
+  // Code the game runs only while it starts
+  if (! SK_FAR_Reloaded)
+  {
+    SK_FAR_SkipStartupWindow     (SK_FAR_CodeScan { });
+    SK_FAR_DefaultKeyboardLayout (SK_FAR_CodeScan { });
+  }
 
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);

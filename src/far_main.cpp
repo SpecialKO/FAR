@@ -9,6 +9,9 @@
 
 // nier.cpp
 extern void     SK_FAR_InitPlugin (void);
+extern bool     SK_FAR_Reloaded;
+extern HRESULT STDMETHODCALLTYPE
+                SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
 extern wchar_t  far_prefs_file [MAX_PATH + 2];
 
@@ -23,7 +26,13 @@ namespace
     dll_log->Log ( L"[ FAR ] " FAR_VERSION_STR L" loading (flags %u), ImGui %ws (%u function(s) missing)",
                      flags, imgui_ok ? L"ready" : L"off", missing );
 
+    SK_FAR_Reloaded = (flags & SK_PLUGIN_INIT_RELOAD) != 0;
+
     SK_FAR_InitPlugin ();
+
+    // Special K's first-frame callback came before this copy: what it does, now
+    if (SK_FAR_Reloaded)
+      SK_FAR_PresentFirstFrame (nullptr, 0, 0);
 
     return true;
   }
