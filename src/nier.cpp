@@ -286,6 +286,10 @@ static volatile LONG  __FAR_ShadowTargets           = 0;
 // Scale the shadow targets were actually created with (1 until one is)
 static UINT           __FAR_ShadowScaleUsed         = 1;
 
+// Frames this copy of FAR has seen end (a reloaded copy looks for the shadow targets
+//   an earlier copy enlarged during its first few)
+static volatile LONG  __FAR_FramesEnded             = 0;
+
 sk::ParameterBool*    far_shadow_sharpen            = nullptr;
 
 // The game blurs its shadows by a radius in texels of a 2048x2048 atlas, so a larger
@@ -1201,6 +1205,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   static LONGLONG frames_drawn = 0;
 
   UNREFERENCED_PARAMETER (bWaitOnFail);
+
+  InterlockedIncrement (&__FAR_FramesEnded);
 
   SK_FAR_Actors_Tick ();
 
@@ -2129,6 +2135,28 @@ SK_FAR_OMSetRenderTargets (
   _In_opt_ ID3D11DepthStencilView        *pDepthStencilView )
 {
   _D3D11_OMSetRenderTargets_Original (This, NumViews, ppRenderTargetViews, pDepthStencilView);
+
+  // A reloaded copy: the game made its sun shadow targets while an earlier copy ran, which
+  //   enlarged them (and tagged them with their scale). Without knowing, this copy would leave
+  //     the game's viewports at its 2048x2048: the cascades would fill only a corner of the
+  //       atlas, and most shadows go missing or slide with the camera.
+  if ( SK_FAR_Reloaded && ReadAcquire (&__FAR_ShadowTargets) == 0 &&
+       ReadAcquire (&__FAR_FramesEnded) < 3 && This->GetType () == D3D11_DEVICE_CONTEXT_IMMEDIATE )
+  {
+    UINT scale = SK_FAR_GetTargetScale (pDepthStencilView);
+
+    if (scale == 1 && NumViews > 0 && ppRenderTargetViews != nullptr)
+        scale = SK_FAR_GetTargetScale (ppRenderTargetViews [0]);
+
+    if (scale > 1)
+    {
+      __FAR_ShadowScaleUsed = scale;
+
+      InterlockedIncrement (&__FAR_ShadowTargets);
+
+      SK_LOG0 ( ( L"Sun shadow targets enlarged %lux by an earlier copy of FAR", scale ), L"FAR PlugIn" );
+    }
+  }
 
   if ( ReadAcquire (&__FAR_ShadowTargets) > 0 && far_shadow_vp.count > 0 &&
        This->GetType () == D3D11_DEVICE_CONTEXT_IMMEDIATE )
