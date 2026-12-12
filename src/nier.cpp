@@ -34,8 +34,7 @@
 
 
 
-#define FAR_VERSION_NUM L"0.10.3"
-#define FAR_VERSION_STR L"FAR v " FAR_VERSION_NUM
+#include "far_version.h"
 
 // Block until update finishes, otherwise the update dialog
 //   will be dismissed as the game crashes when it tries to

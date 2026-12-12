@@ -8,7 +8,7 @@
 
     -BuildDir  the build output (FAR64.dll, FAR64.pdb, plugin.json)
     -OutDir    where FAR.skplugin and version.ini go
-    -Version   shown to users, e.g. 0.10.3
+    -Version   shown to users, e.g. 2.0.0
     -Build     a number that grows with every release (the workflow's run number)
     -BaseUrl   where the release's files are downloaded from
     -Notes     one line of release notes

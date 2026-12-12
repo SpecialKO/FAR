@@ -1,4 +1,4 @@
-# Builds FAR for a version tag (v0.10.3, or v0.10.3-test for a pre-release) and
+# Builds FAR for a version tag (v2.0.0, or v2.0.0-test for a pre-release) and
 #   publishes FAR.skplugin and version.ini, signed with the FAR_SIGNING_KEY secret.
 #
 # Special K reads releases/latest/download/version.ini, so pre-releases reach only
