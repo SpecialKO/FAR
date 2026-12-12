@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -58,7 +58,7 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
       <ModuleDefinitionFile>$(MSBuildThisFileDirectory)src\FAR.def</ModuleDefinitionFile>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;user32.lib;shell32.lib;shlwapi.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;user32.lib;shell32.lib;shlwapi.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -85,6 +85,10 @@
   <ItemGroup>
     <ClCompile Include="src\far_main.cpp" />
     <ClCompile Include="src\sk_api.cpp" />
+    <ClCompile Include="src\nier.cpp" />
+    <ClCompile Include="src\nier_actors.cpp" />
+    <ClCompile Include="src\nier_display.cpp" />
+    <ClCompile Include="src\nier_input.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />
@@ -93,6 +97,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\sk_api.h" />
+    <ClInclude Include="src\nier.h" />
+    <None Include="src\nier_phases.inl" />
     <ClInclude Include="src\sk\SpecialK\stdafx.h" />
   </ItemGroup>
   <ItemGroup>

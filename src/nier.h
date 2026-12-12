@@ -31,50 +31,32 @@
 using vec3_t = float [3]; // X,Z,Y
 
 
-using SK_PlugIn_ControlPanelWidget_pfn = void (__stdcall         *)(void);
-using SK_EndFrame_pfn                  = void (STDMETHODCALLTYPE *)(void);
-using SK_PluginKeyPress_pfn            = void (CALLBACK          *)( BOOL Control,
-                                                                     BOOL Shift,
-                                                                     BOOL Alt,
-                                                                     BYTE vkCode );
-
-
-extern LPVOID __SK_base_img_addr;
-extern LPVOID __SK_end_img_addr;
-
-
-extern void*
-__stdcall
-SK_Scan                  ( const uint8_t* pattern,
-                                 size_t   len,
-                           const uint8_t* mask );
-
-extern void
-STDMETHODCALLTYPE
-SK_BeginBufferSwap       (void);
-
-extern BOOL
-__stdcall
-SK_DrawExternalOSD       ( std::string app_name,
-                           std::string text );
-
-extern void
-__stdcall
-SK_ImGui_DrawEULA_PlugIn (LPVOID reserved);
-
-extern void
-__stdcall
-SK_SetPluginName         (std::wstring name);
-
-extern bool
-__stdcall
-SK_FetchVersionInfo (const wchar_t* wszProduct);
-
-extern HRESULT
-__stdcall
-SK_UpdateSoftware   (const wchar_t* wszProduct);
-
-
+// D3D11 function types of the calls FAR handles (Special K's d3d11_core.h had them)
+using D3D11_Dispatch_pfn = void (WINAPI *)(
+  _In_ ID3D11DeviceContext *This,
+  _In_ UINT                 ThreadGroupCountX,
+  _In_ UINT                 ThreadGroupCountY,
+  _In_ UINT                 ThreadGroupCountZ
+);
+using D3D11_RSSetViewports_pfn = void (WINAPI *)(
+        ID3D11DeviceContext* This,
+        UINT                 NumViewports,
+  const D3D11_VIEWPORT*      pViewports
+);
+using D3D11_OMSetRenderTargets_pfn = void (WINAPI *)(
+           ID3D11DeviceContext           *This,
+  _In_     UINT                           NumViews,
+  _In_opt_ ID3D11RenderTargetView *const *ppRenderTargetViews,
+  _In_opt_ ID3D11DepthStencilView        *pDepthStencilView
+);
+using D3D11_ResolveSubresource_pfn = void (WINAPI *)(
+  _In_ ID3D11DeviceContext *This,
+  _In_ ID3D11Resource      *pDstResource,
+  _In_ UINT                 DstSubresource,
+  _In_ ID3D11Resource      *pSrcResource,
+  _In_ UINT                 SrcSubresource,
+  _In_ DXGI_FORMAT          Format
+);
 
 using D3D11Dev_CreateBuffer_pfn = HRESULT (WINAPI *)(
   _In_           ID3D11Device            *This,

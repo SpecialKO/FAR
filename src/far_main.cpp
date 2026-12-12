@@ -7,45 +7,37 @@
 
 #include "far_version.h"
 
+// nier.cpp
+extern void     SK_FAR_InitPlugin (void);
+extern iSK_INI* far_prefs;
+extern wchar_t  far_prefs_file [MAX_PATH + 2];
+
 namespace
 {
-  iSK_INI*                              far_ini     = nullptr;
-  std::wstring                          far_ini_path;
-  SK_LazyGlobal <sk::ParameterFactory>  far_params;
-  sk::ParameterInt*                     load_count  = nullptr;
-
   bool init (uint32_t flags)
   {
-    SK_PlugIn_API->set_plugin_name (L"Special K Plug-In :: (" FAR_VERSION_STR L")");
-
     uint32_t missing = 0;
     const bool imgui_ok =
       SK_ImGuiShim_Init (SK_PlugIn_API, &missing);
 
-    far_ini_path = std::wstring (SK_GetConfigPath ()) + L"FAR.ini";
-    far_ini      = SK_CreateINI (far_ini_path.c_str ());
+    dll_log->Log ( L"[ FAR ] " FAR_VERSION_STR L" loading (flags %u), ImGui %ws (%u function(s) missing)",
+                     flags, imgui_ok ? L"ready" : L"off", missing );
 
-    load_count = dynamic_cast <sk::ParameterInt *> (
-      far_params->create_parameter <int> (L"Times FAR has loaded")
-    );
-    load_count->register_to_ini (far_ini, L"FAR.PlugIn", L"LoadCount");
-    static_cast <sk::iParameter *> (load_count)->load ();
-    load_count->store           (load_count->get_value () + 1);
-    far_ini->write              ();
-
-    dll_log->Log ( L"[ FAR ] " FAR_VERSION_STR L" loaded (flags %u), ImGui %ws (%u missing), "
-                   L"FAR.ini LoadCount = %d", flags, imgui_ok ? L"ready" : L"off", missing,
-                     load_count->get_value () );
+    SK_FAR_InitPlugin ();
 
     return true;
   }
 
   void shutdown (SK_UnloadReason reason)
   {
-    dll_log->Log (L"[ FAR ] Shutdown (reason %d)", reason);
+    if (far_prefs != nullptr)
+      far_prefs->write (far_prefs_file);
 
-    if (far_ini != nullptr)
-      far_ini->write ();
+    // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
+    const size_t reverted =
+      reason != SK_UNLOAD_EXIT ? SK_PlugIn_RevertCodePatches () : 0;
+
+    dll_log->Log (L"[ FAR ] Shutdown (reason %d), %zu code patch(es) reverted", reason, reverted);
   }
 }
 

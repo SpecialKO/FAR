@@ -30,11 +30,7 @@
 #include <SpecialK/stdafx.h>
 
 
-#include <SpecialK/plugin/plugin_mgr.h>
-#include <SpecialK/plugin/nier.h>
-#include <SpecialK/render/dxgi/dxgi_hdr.h>
-#include <SpecialK/render/d3d11/d3d11_core.h>
-#include <SpecialK/render/d3d11/d3d11_state_tracker.h>
+#include "nier.h"
 
 
 
@@ -56,7 +52,6 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
 
-extern float __target_fps;
 
 #define WORKING_FPS_UNCAP
 #define WORKING_CAMERA_CONTROLS
@@ -422,10 +417,27 @@ struct far_cam_state_s
      true, true, false, VK_F11
   };
 
+  // Writes 8 bytes of the game's code, at an offset from the executable's base (what
+  //   Special K's "mem l" command did)
+  static void writeCode64 (uintptr_t offset, uint64_t value)
+  {
+    auto* pAddr =
+      reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr)) + offset;
+
+    DWORD dwOld = 0;
+
+    if (VirtualProtect (pAddr, sizeof (value), PAGE_EXECUTE_READWRITE, &dwOld))
+    {
+      memcpy                (pAddr, &value, sizeof (value));
+      FlushInstructionCache (GetCurrentProcess (), pAddr, sizeof (value));
+      VirtualProtect        (pAddr, sizeof (value), dwOld, &dwOld);
+    }
+  }
+
   bool toggleCenterLock (void) {
     // { 0x0F, 0xC6, 0xC0, 0x00, 0x0F, 0x5C, 0xF1, 0x0F, 0x59, 0xF0, 0x0F, 0x58, 0xCE }                    -0x7 = Center Lock
-    if (center_lock) SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4d5729 0F0112FCD00D290F");
-    else             SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4d5729 0F90909090909090");
+    if (center_lock) writeCode64 (0x4d5729, 0x0F0112FCD00D290Full);
+    else             writeCode64 (0x4d5729, 0x0F90909090909090ull);
 
     //4cdc89
 
@@ -435,8 +447,8 @@ struct far_cam_state_s
   bool toggleFocusLock (void)
   {
     // Center Lock - C1
-    if (focus_lock) SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4D5668 850112FDA10D290F");
-    else            SK_GetCommandProcessor ()->ProcessCommandLine ("mem l 4D5668 8590909090909090");
+    if (focus_lock) writeCode64 (0x4D5668, 0x850112FDA10D290Full);
+    else            writeCode64 (0x4D5668, 0x8590909090909090ull);
 
     return (focus_lock = (! focus_lock));
   }
@@ -609,7 +621,7 @@ SK_FAR_CreateShaderResourceView (
                            pDesc->BufferEx.NumElements == 128 )
   {
     if (! __FAR_GlobalIllumCompatMode)
-      return D3D11Dev_CreateShaderResourceView_Original (This, pResource, pDesc, ppSRView);
+      return _D3D11Dev_CreateShaderResourceView_Original (This, pResource, pDesc, ppSRView);
 
     SK_ComPtr <ID3D11Buffer> pBuf;
 
@@ -759,7 +771,6 @@ SK_FAR_SetLimiterWait (SK_FAR_WaitBehavior behavior)
 }
 
 
-static SK_EndFrameEx_pfn SK_EndFrameEx_Original = nullptr;
 
 // 2021+ code: the last sun shadow cascade reaches as far as the distance at +18h of the
 //   shadow settings (+14h for the 2nd, the 1st halfway there, the 3rd halfway between the 2nd
@@ -1184,7 +1195,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 {
   static LONGLONG frames_drawn = 0;
 
-  SK_EndFrameEx_Original (bWaitOnFail);
+  UNREFERENCED_PARAMETER (bWaitOnFail);
 
   SK_FAR_Actors_Tick ();
 
@@ -1463,14 +1474,11 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     // Also puts the limiter back if Fast Load Mode was turned off during a load
     if (game_state.useFastLoads () || game_state.fast_loading)
     {
-      auto pLimiter =
-        SK::Framerate::GetLimiter (SK_GetCurrentRenderBackend ().swapchain.p);
-
       if (game_state.useFastLoads () && game_state.isFastLoadable ())
       {
         if (! game_state.fast_loading)
         {
-          pLimiter->suspend ();
+          SK_PlugIn_API->limiter_suspend (true);
 
           game_state.present_rate =
             config.render.framerate.present_interval;
@@ -1484,7 +1492,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       {
         if (game_state.fast_loading)
         {
-          pLimiter->resume ();
+          SK_PlugIn_API->limiter_suspend (false);
 
           config.render.framerate.present_interval =
                        game_state.present_rate;
@@ -1617,7 +1625,7 @@ SK_FAR_OSD_Disclaimer (LPVOID user)
 {
   UNREFERENCED_PARAMETER (user);
 
-  while ((volatile bool&)config.osd.show)
+  while (config.osd.show.get ())
     SK_Sleep (66);
 
   far_osd_disclaimer->store     (false);
@@ -1631,7 +1639,6 @@ SK_FAR_OSD_Disclaimer (LPVOID user)
 
 
 
-static SK_PluginKeyPress_pfn SK_PluginKeyPress_Original;
 
 #define SK_MakeKeyMask(vKey,ctrl,shift,alt) \
   static_cast <UINT>((vKey) | (((ctrl) != 0) <<  9) |   \
@@ -1729,7 +1736,6 @@ SK_FAR_PluginKeyPress (BOOL Control, BOOL Shift, BOOL Alt, BYTE vkCode)
     } break;
   }
 
-  SK_PluginKeyPress_Original (Control, Shift, Alt, vkCode);
 }
 
 
@@ -1776,11 +1782,11 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
     //
     // Hook keyboard input, only necessary for the FPS cap toggle right now
     //
-    SK_CreateFuncHook (      L"SK_PluginKeyPress",
-                               SK_PluginKeyPress,
-                               SK_FAR_PluginKeyPress,
-      static_cast_p2p <void> (&SK_PluginKeyPress_Original) );
-    SK_EnableHook        (     SK_PluginKeyPress           );
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_KEY_PRESS,
+      reinterpret_cast <void *> (+[](BOOL Control, BOOL Shift, BOOL Alt, BYTE vkCode)
+      {
+        SK_FAR_PluginKeyPress (Control, Shift, Alt, vkCode);
+      }));
 
     if (SK_GetModuleHandle (L"RTSSHooks64.dll"))
     {
@@ -4118,11 +4124,7 @@ SK_FAR_EULA_Insert (LPVOID reserved)
 
 
 
-extern SK_LazyGlobal <
-  concurrency::concurrent_vector <d3d11_shader_tracking_s::cbuffer_override_s>
-> __SK_D3D11_PixelShader_CBuffer_Overrides;
-
-d3d11_shader_tracking_s::cbuffer_override_s* SK_FAR_CB_Override;
+SK_D3D11_CBufferOverride* SK_FAR_CB_Override;
 
 // Byte patterns in the game's executable code.
 //
@@ -7416,6 +7418,145 @@ SK_FAR_DefaultKeyboardLayout (const SK_FAR_CodeScan& scan)
                                  written ? L""            : L" (could not patch)", pDefault + 26 );
 }
 
+//
+// D3D11: Special K's before events stand in for the detours FAR used to put on
+//   Special K's own D3D11 hooks.  A before listener calls FAR's detour, which does
+//     what it did before and calls the "original" itself; Special K then skips its
+//       own call.  The originals call the device or context again: Special K does not
+//         raise an event for a call made from inside that same event, so the call goes
+//           through Special K's usual path, as the detour's original did.
+//
+//  FAR also calls the originals outside its events (its own draws); those calls do raise
+//    events, which FAR's listeners pass on untouched.
+//
+namespace far_d3d11
+{
+  thread_local int in_original = 0;
+
+  struct original_scope {
+    original_scope  (void) { ++in_original; }
+   ~original_scope  (void) { --in_original; }
+  };
+
+  HRESULT WINAPI CreateBuffer (ID3D11Device* This, const D3D11_BUFFER_DESC* pDesc,
+                               const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer)
+  { original_scope _; return This->CreateBuffer (pDesc, pInitialData, ppBuffer); }
+
+  HRESULT WINAPI CreateTexture2D (ID3D11Device* This, const D3D11_TEXTURE2D_DESC* pDesc,
+                                  const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture2D** ppTexture2D)
+  { original_scope _; return This->CreateTexture2D (pDesc, pInitialData, ppTexture2D); }
+
+  HRESULT WINAPI CreateShaderResourceView (ID3D11Device* This, ID3D11Resource* pResource,
+                                           const D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc,
+                                           ID3D11ShaderResourceView** ppSRView)
+  { original_scope _; return This->CreateShaderResourceView (pResource, pDesc, ppSRView); }
+
+  void WINAPI Draw (ID3D11DeviceContext* This, UINT VertexCount, UINT StartVertexLocation)
+  { original_scope _; This->Draw (VertexCount, StartVertexLocation); }
+
+  void WINAPI DrawIndexed (ID3D11DeviceContext* This, UINT IndexCount, UINT StartIndexLocation,
+                           INT BaseVertexLocation)
+  { original_scope _; This->DrawIndexed (IndexCount, StartIndexLocation, BaseVertexLocation); }
+
+  void WINAPI Dispatch (ID3D11DeviceContext* This, UINT X, UINT Y, UINT Z)
+  { original_scope _; This->Dispatch (X, Y, Z); }
+
+  void WINAPI RSSetViewports (ID3D11DeviceContext* This, UINT NumViewports, const D3D11_VIEWPORT* pViewports)
+  { original_scope _; This->RSSetViewports (NumViewports, pViewports); }
+
+  void WINAPI OMSetRenderTargets (ID3D11DeviceContext* This, UINT NumViews,
+                                  ID3D11RenderTargetView* const* ppRenderTargetViews,
+                                  ID3D11DepthStencilView* pDepthStencilView)
+  { original_scope _; This->OMSetRenderTargets (NumViews, ppRenderTargetViews, pDepthStencilView); }
+
+  void WINAPI ResolveSubresource (ID3D11DeviceContext* This, ID3D11Resource* pDstResource, UINT DstSubresource,
+                                  ID3D11Resource* pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format)
+  { original_scope _; This->ResolveSubresource (pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format); }
+
+  void SK_PLUGIN_CALL OnEvent (SK_D3D11_Event ev, SK_D3D11_EventHeader* hdr, void*)
+  {
+    if (hdr->phase != SK_D3D11_PHASE_BEFORE || in_original != 0)
+      return;
+
+    switch (ev)
+    {
+      case SK_D3D11_EVENT_CREATE_BUFFER: {
+        auto* a = reinterpret_cast <SK_D3D11_CreateBufferArgs *> (hdr);
+        hdr->hr = SK_FAR_CreateBuffer (a->pDevice, a->pDesc, a->pInitialData, a->ppBuffer);
+      } break;
+
+      case SK_D3D11_EVENT_CREATE_TEXTURE2D: {
+        auto* a = reinterpret_cast <SK_D3D11_CreateTexture2DArgs *> (hdr);
+        hdr->hr = SK_FAR_CreateTexture2D (a->pDevice, a->pDesc, a->pInitialData, a->ppTexture2D);
+      } break;
+
+      case SK_D3D11_EVENT_CREATE_SHADER_RESOURCE_VIEW: {
+        auto* a = reinterpret_cast <SK_D3D11_CreateShaderResourceViewArgs *> (hdr);
+        hdr->hr = SK_FAR_CreateShaderResourceView (a->pDevice, a->pResource, a->pDesc, a->ppSRView);
+      } break;
+
+      case SK_D3D11_EVENT_DRAW: {
+        auto* a = reinterpret_cast <SK_D3D11_DrawArgs *> (hdr);
+        SK_FAR_Draw (a->pDevCtx, a->VertexCount, a->StartVertexLocation);
+      } break;
+
+      case SK_D3D11_EVENT_DRAW_INDEXED: {
+        auto* a = reinterpret_cast <SK_D3D11_DrawIndexedArgs *> (hdr);
+        SK_FAR_DrawIndexed (a->pDevCtx, a->IndexCount, a->StartIndexLocation, a->BaseVertexLocation);
+      } break;
+
+      case SK_D3D11_EVENT_DISPATCH: {
+        auto* a = reinterpret_cast <SK_D3D11_DispatchArgs *> (hdr);
+        SK_FAR_Dispatch (a->pDevCtx, a->ThreadGroupCountX, a->ThreadGroupCountY, a->ThreadGroupCountZ);
+      } break;
+
+      case SK_D3D11_EVENT_RS_SET_VIEWPORTS: {
+        auto* a = reinterpret_cast <SK_D3D11_RSSetViewportsArgs *> (hdr);
+        SK_FAR_RSSetViewports (a->pDevCtx, a->NumViewports, a->pViewports);
+      } break;
+
+      case SK_D3D11_EVENT_OM_SET_RENDER_TARGETS: {
+        auto* a = reinterpret_cast <SK_D3D11_OMSetRenderTargetsArgs *> (hdr);
+        SK_FAR_OMSetRenderTargets (a->pDevCtx, a->NumViews, a->ppRenderTargetViews, a->pDepthStencilView);
+      } break;
+
+      case SK_D3D11_EVENT_RESOLVE_SUBRESOURCE: {
+        auto* a = reinterpret_cast <SK_D3D11_ResolveSubresourceArgs *> (hdr);
+        SK_FAR_ResolveSubresource (a->pDevCtx, a->pDstResource, a->DstSubresource,
+                                   a->pSrcResource, a->SrcSubresource, a->Format);
+      } break;
+
+      default:
+        return;
+    }
+
+    hdr->skip = true; // FAR's detour made the call
+  }
+}
+
+static void
+SK_FAR_D3D11_InstallEvents (void)
+{
+  _D3D11Dev_CreateBuffer_Original             = far_d3d11::CreateBuffer;
+  _D3D11Dev_CreateTexture2D_Original          = far_d3d11::CreateTexture2D;
+  _D3D11Dev_CreateShaderResourceView_Original = far_d3d11::CreateShaderResourceView;
+  _D3D11_Draw_Original                        = far_d3d11::Draw;
+  _D3D11_DrawIndexed_Original                 = far_d3d11::DrawIndexed;
+  _D3D11_Dispatch_Original                    = far_d3d11::Dispatch;
+  _D3D11_RSSetViewports_Original              = far_d3d11::RSSetViewports;
+  _D3D11_OMSetRenderTargets_Original          = far_d3d11::OMSetRenderTargets;
+  _D3D11_ResolveSubresource_Original          = far_d3d11::ResolveSubresource;
+
+  for ( auto ev : { SK_D3D11_EVENT_CREATE_BUFFER,         SK_D3D11_EVENT_CREATE_TEXTURE2D,
+                    SK_D3D11_EVENT_CREATE_SHADER_RESOURCE_VIEW,
+                    SK_D3D11_EVENT_DRAW,                  SK_D3D11_EVENT_DRAW_INDEXED,
+                    SK_D3D11_EVENT_DISPATCH,              SK_D3D11_EVENT_RS_SET_VIEWPORTS,
+                    SK_D3D11_EVENT_OM_SET_RENDER_TARGETS, SK_D3D11_EVENT_RESOLVE_SUBRESOURCE } )
+  {
+    SK_PlugIn_API->register_d3d11_cb (SK_PlugIn_Self, ev, far_d3d11::OnEvent, nullptr);
+  }
+}
+
 void
 SK_FAR_InitPlugin (void)
 {
@@ -7464,76 +7605,40 @@ SK_FAR_InitPlugin (void)
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
 
-  plugin_mgr->first_frame_fns.emplace (SK_FAR_PresentFirstFrame);
-  plugin_mgr->config_fns.emplace      (SK_FAR_PlugInCfg);
-  plugin_mgr->draw_window_fns.emplace (SK_FAR_Actors_DrawWindows);
-  plugin_mgr->draw_window_fns.emplace (SK_FAR_Input_DrawCursor);
+  // Special K's callbacks (FAR registered these, or detoured Special K, before it was a plug-in)
+  auto Register = [](SK_PlugIn_CallbackType type, auto fn)
+  {
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, type, reinterpret_cast <void *> (fn));
+  };
 
-  extern void SK_FAR_Culling_DrawMarker (bool);
-  plugin_mgr->draw_window_fns.emplace (SK_FAR_Culling_DrawMarker);
+  Register (SK_PLUGIN_CB_FIRST_FRAME, +[](IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
+  {
+    SK_FAR_PresentFirstFrame (pSwapChain, SyncInterval, Flags);
+  });
 
-  SK_CreateFuncHook (       L"ID3D11Device::CreateBuffer",
-                               D3D11Dev_CreateBuffer_Override,
-                                 SK_FAR_CreateBuffer,
-     static_cast_p2p <void> (&_D3D11Dev_CreateBuffer_Original) );
-  MH_QueueEnableHook (         D3D11Dev_CreateBuffer_Override  );
+  Register (SK_PLUGIN_CB_CONTROL_PANEL, +[](void) -> bool
+  {
+    SK_ImGuiShim_Sync ();
+    return SK_FAR_PlugInCfg ();
+  });
 
-  SK_CreateFuncHook (       L"ID3D11Device::CreateShaderResourceView",
-                               D3D11Dev_CreateShaderResourceView_Override,
-                                 SK_FAR_CreateShaderResourceView,
-     static_cast_p2p <void> (&_D3D11Dev_CreateShaderResourceView_Original) );
-  MH_QueueEnableHook (         D3D11Dev_CreateShaderResourceView_Override  );
+  Register (SK_PLUGIN_CB_DRAW_WINDOWS, +[](bool control_panel_open)
+  {
+    extern void SK_FAR_Culling_DrawMarker (bool);
 
-  SK_CreateFuncHook (       L"ID3D11Device::CreateTexture2D",
-                               D3D11Dev_CreateTexture2D_Override,
-                                 SK_FAR_CreateTexture2D,
-     static_cast_p2p <void> (&_D3D11Dev_CreateTexture2D_Original) );
-  MH_QueueEnableHook (         D3D11Dev_CreateTexture2D_Override  );
+    SK_ImGuiShim_Sync         ();
+    SK_FAR_Actors_DrawWindows (control_panel_open);
+    SK_FAR_Input_DrawCursor   (control_panel_open);
+    SK_FAR_Culling_DrawMarker (control_panel_open);
+  });
 
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::Draw",
-                               D3D11_Draw_Override,
-                              SK_FAR_Draw,
-     static_cast_p2p <void> (&_D3D11_Draw_Original) );
-  MH_QueueEnableHook (         D3D11_Draw_Override  );
+  Register (SK_PLUGIN_CB_EULA, +[](void)
+  {
+    SK_ImGuiShim_Sync  ();
+    SK_FAR_EULA_Insert (nullptr);
+  });
 
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::DrawIndexed",
-                               D3D11_DrawIndexed_Override,
-                              SK_FAR_DrawIndexed,
-     static_cast_p2p <void> (&_D3D11_DrawIndexed_Original) );
-  MH_QueueEnableHook (         D3D11_DrawIndexed_Override  );
-
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::Dispatch",
-                               D3D11_Dispatch_Override,
-                              SK_FAR_Dispatch,
-     static_cast_p2p <void> (&_D3D11_Dispatch_Original) );
-  MH_QueueEnableHook (         D3D11_Dispatch_Override  );
-
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::RSSetViewports",
-                               D3D11_RSSetViewports_Override,
-                              SK_FAR_RSSetViewports,
-     static_cast_p2p <void> (&_D3D11_RSSetViewports_Original) );
-  MH_QueueEnableHook (         D3D11_RSSetViewports_Override  );
-
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::OMSetRenderTargets",
-                               D3D11_OMSetRenderTargets_Override,
-                              SK_FAR_OMSetRenderTargets,
-     static_cast_p2p <void> (&_D3D11_OMSetRenderTargets_Original) );
-  MH_QueueEnableHook (         D3D11_OMSetRenderTargets_Override  );
-
-  SK_CreateFuncHook (       L"ID3D11DeviceContext::ResolveSubresource",
-                               D3D11_ResolveSubresource_Override,
-                              SK_FAR_ResolveSubresource,
-     static_cast_p2p <void> (&_D3D11_ResolveSubresource_Original) );
-  MH_QueueEnableHook (         D3D11_ResolveSubresource_Override  );
-
-  LPVOID dontcare = nullptr;
-
-  SK_CreateFuncHook ( L"SK_ImGUI_DrawEULA_PlugIn",
-                        SK_ImGui_DrawEULA_PlugIn,
-                              SK_FAR_EULA_Insert,
-                                &dontcare     );
-
-  MH_QueueEnableHook (SK_ImGui_DrawEULA_PlugIn);
+  SK_FAR_D3D11_InstallEvents ();
 
   if (far_prefs == nullptr)
   {
@@ -8181,11 +8286,10 @@ SK_FAR_InitPlugin (void)
 
 
 
-    SK_CreateFuncHook (      L"SK_BeginBufferSwapEx",
-                               SK_BeginBufferSwapEx,
-                           SK_FAR_EndFrameEx,
-      static_cast_p2p <void> (&SK_EndFrameEx_Original) );
-    MH_QueueEnableHook (       SK_BeginBufferSwapEx);
+    // Right after Special K's frame limiter, before the game's frame is presented
+    //   (FAR detoured SK_BeginBufferSwapEx for this before it was a plug-in)
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_BEGIN_FRAME,
+      reinterpret_cast <void *> (+[](void) { SK_FAR_EndFrameEx (TRUE); }));
 
 
     far_prefs->write (far_prefs_file);
@@ -9110,55 +9214,8 @@ SK_FAR_PlugInCfg (void)
     changed |= SK_FAR_Input_ControlPanel ();
     changed |= SK_FAR_Actors_ControlPanel ();
 
-    bool reshade =
-      ImGui::CollapsingHeader ("ReShade", ImGuiTreeNodeFlags_DefaultOpen);
-
-    if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Use File | Browse ReShade Assets to manage shaders and textures.");
-
-    if (reshade)
-    {
-      static wchar_t
-           wszReShadePath [MAX_PATH + 2] = { };
-      if (*wszReShadePath == L'\0')
-      {
-        if (! game_state.isMicrosoftStore ())
-             SK_PathCombineW (wszReShadePath, SK_GetHostPath   (), L"ReShade64.dll");
-        else SK_PathCombineW (wszReShadePath, SK_GetConfigPath (), L"ReShade64.dll");
-        // The Microsoft Store version runs from a read-only directory.
-      }
-
-      ImGui::TreePush      ("");
-      static SK_Import_LoadOrder
-                  load_order     = SK_Import_LoadOrder::Early;
-             bool enabled        =
-        SK_GetDLLConfig ()->contains_section (L"Import.ReShade64_Custom");
-             bool plugin_changed =
-        SK_ImGui_PlugInSelector ( SK_GetDLLConfig (),
-                                    "ReShade (Custom)",
-                                      wszReShadePath,
-                                        L"Import.ReShade64_Custom",
-                                          enabled,
-                                            load_order,
-                                              SK_Import_LoadOrder::PlugIn );
-
-      if (enabled)
-        SK_ImGui_PlugInDisclaimer ();
-
-      if (plugin_changed)
-      {
-        SK_ImGui_SavePlugInPreference (
-          SK_GetDLLConfig (),
-            enabled,
-              L"Import.ReShade64_Custom",
-                L"Unofficial",
-                  load_order,
-                    wszReShadePath,
-                      L"Normal"
-        );
-      }
-      ImGui::TreePop       (  );
-    }
+    // (The ReShade section that was here moved out with FAR: ReShade is set up in
+    //   Special K's own plug-in list, Control Panel > Plug-Ins.)
 
     ImGui::TreePop       ( );
     ImGui::PopStyleColor (3);

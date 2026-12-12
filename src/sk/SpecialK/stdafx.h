@@ -11,6 +11,7 @@
 
 #define SK_PLUGIN_SDK_OWN_LOG    1
 #define SK_PLUGIN_SDK_OWN_FRAMES 1
+#define SK_PLUGIN_SDK_OWN_CONFIG 1
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -82,6 +83,33 @@ uint64_t SK_GetFramesDrawn (void);
 #include <../sdk/ini/compat/SpecialK/stdafx.h>
 
 #include <SpecialK/plugin_api.h>
+
+// -- What Special K's precompiled header brought in for FAR's code ----------
+
+#include <d3d11_4.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
+#include <Xinput.h>
+#include <dinput.h>
+#include <DirectXMath.h>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <cmath>
+#include <deque>
+#include <format>
+#include <functional>
+#include <map>
+#include <optional>
+#include <queue>
+#include <span>
+#include <string_view>
+#include <unordered_set>
+
+#include <imgui/imgui.h>
+#include <sk_imgui_shim.h>
+
+#include <../depends/include/glm/glm.hpp>
 
 #include "../far_com.h"
 #include "../../sk_api.h"

@@ -2,6 +2,7 @@
 // FAR: Special K's functions under their own names, through the plug-in API
 //
 
+#define SK_PLUGIN_NO_PATCH_JOURNAL
 #include <SpecialK/stdafx.h>
 
 #include <cstdio>
@@ -169,4 +170,692 @@ SK_GetDocumentsDir (void)
 {
   static std::wstring path = get_path (SK_PATH_DOCUMENTS);
   return path;
+}
+
+LPWSTR
+SK_PathCombineW (LPWSTR pszDest, LPCWSTR pszDir, LPCWSTR pszFile)
+{
+  return PathCombineW (pszDest, pszDir, pszFile);
+}
+
+// -- Render backend ----------------------------------------------------------
+
+ULONG64
+SK_RenderBackend::frame_delta_s::getDeltaTime (void) const
+{
+  if (SK_PlugIn_API == nullptr)
+    return 0;
+
+  return static_cast <ULONG64> (SK_PlugIn_API->frame_delta () * static_cast <double> (SK_PerfFreq));
+}
+
+const wchar_t*
+SK_RenderBackend::screenshot_mgr_s::getBasePath (void) const
+{
+  if (SK_PLUGIN_READY)
+    SK_PlugIn_API->get_path (SK_PATH_SCREENSHOTS, path, std::size (path));
+
+  return path;
+}
+
+SK_RenderBackend&
+SK_GetCurrentRenderBackend (void)
+{
+  // A snapshot per thread, refreshed on every call
+  thread_local SK_RenderBackend rb;
+
+  if (SK_PlugIn_API == nullptr)
+    return rb;
+
+  rb.api = static_cast <SK_RenderAPI> (SK_PlugIn_API->render_api ());
+
+  rb.device.Release ();
+  rb.device.Attach  (SK_PlugIn_API->render_device ()); // AddRef'd by Special K
+
+  rb.monitor = SK_PLUGIN_READY ? SK_PlugIn_API->render_monitor () : nullptr;
+
+  SK_PlugIn_API->get_cfg ( SK_CFG_DISPLAY_MAX_LUMINANCE, &rb.display_gamut.maxLocalY,
+                                                   sizeof (rb.display_gamut.maxLocalY) );
+  return rb;
+}
+
+bool
+SK_IsGameWindowActive (void)
+{
+  return SK_PLUGIN_READY && SK_PlugIn_API->game_window_active ();
+}
+
+// -- Hooks -----------------------------------------------------------------------
+
+MH_STATUS
+SK_CreateFuncHook (const wchar_t* name, void* target, void* detour, void** original)
+{
+  if (SK_PlugIn_API == nullptr)
+    return MH_ERROR_NOT_INITIALIZED;
+
+  return static_cast <MH_STATUS> (
+    SK_PlugIn_API->create_hook (SK_PlugIn_Self, name, target, detour, original)
+  );
+}
+
+MH_STATUS
+SK_ApplyQueuedHooks (void)
+{
+  if (SK_PlugIn_API == nullptr)
+    return MH_ERROR_NOT_INITIALIZED;
+
+  return static_cast <MH_STATUS> (SK_PlugIn_API->apply_queued_hooks ());
+}
+
+MH_STATUS
+SK_EnableHook (void*)
+{
+  return SK_ApplyQueuedHooks ();
+}
+
+// -- Frames, time, threads ---------------------------------------------------------
+
+LONGLONG SK_PerfFreq = []
+{
+  LARGE_INTEGER freq;
+  QueryPerformanceFrequency (&freq);
+  return freq.QuadPart;
+}();
+
+LARGE_INTEGER
+SK_QueryPerf (void) noexcept
+{
+  LARGE_INTEGER now;
+  QueryPerformanceCounter (&now);
+  return now;
+}
+
+DWORD
+SK_timeGetTime (void) noexcept
+{
+  return static_cast <DWORD> (GetTickCount64 ());
+}
+
+void
+SK_Sleep (DWORD dwMilliseconds) noexcept
+{
+  SleepEx (dwMilliseconds, FALSE);
+}
+
+BOOL
+SK_CloseHandle (HANDLE hObject) noexcept
+{
+  return CloseHandle (hObject);
+}
+
+HANDLE
+WINAPI
+SK_Thread_CreateEx (LPTHREAD_START_ROUTINE fn, LPCWSTR name, LPVOID user)
+{
+  HANDLE hThread =
+    CreateThread (nullptr, 0, fn, user, 0x0, nullptr);
+
+  if (hThread != nullptr && name != nullptr)
+    SetThreadDescription (hThread, name);
+
+  return hThread;
+}
+
+void
+WINAPI
+SK_Thread_Create (LPTHREAD_START_ROUTINE fn, LPVOID user)
+{
+  HANDLE hThread = SK_Thread_CreateEx (fn, nullptr, user);
+
+  if (hThread != nullptr)
+    CloseHandle (hThread);
+}
+
+// Special K closes a thread's handle from inside it; FAR's threads have none open
+bool
+WINAPI
+SK_Thread_CloseSelf (void)
+{
+  return true;
+}
+
+// -- Code -------------------------------------------------------------------------
+
+LPVOID __SK_base_img_addr = nullptr;
+LPVOID __SK_end_img_addr  = nullptr;
+
+LPVOID
+SK_Debug_GetImageBaseAddr (void)
+{
+  return GetModuleHandleW (nullptr);
+}
+
+namespace
+{
+  void image_bounds (uint8_t** begin, uint8_t** end)
+  {
+    auto* base = reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+    auto* dos  = reinterpret_cast <IMAGE_DOS_HEADER *> (base);
+    auto* nt   = reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
+
+    *begin = base;
+    *end   = base + nt->OptionalHeader.SizeOfImage;
+  }
+}
+
+// The game executable's committed, readable memory, pattern by pattern (mask 0 = any byte)
+void*
+SK_ScanAligned (const void* pattern, size_t len, const void* mask, int align)
+{
+  uint8_t *begin, *end;
+  image_bounds (&begin, &end);
+
+  __SK_base_img_addr = begin;
+  __SK_end_img_addr  = end;
+
+  const auto* pat = static_cast <const uint8_t *> (pattern);
+  const auto* msk = static_cast <const uint8_t *> (mask);
+
+  if (align < 1)
+    align = 1;
+
+  uint8_t* region = begin;
+
+  while (region < end)
+  {
+    MEMORY_BASIC_INFORMATION mbi = { };
+
+    if (! VirtualQuery (region, &mbi, sizeof (mbi)))
+      break;
+
+    uint8_t* region_end =
+      static_cast <uint8_t *> (mbi.BaseAddress) + mbi.RegionSize;
+
+    const bool readable =
+      mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+
+    if (readable && region_end - region >= static_cast <ptrdiff_t> (len))
+    {
+      for (uint8_t* p = region; p + len <= region_end && p + len <= end; p += align)
+      {
+        size_t i = 0;
+
+        for (; i < len; ++i)
+        {
+          if ((msk == nullptr || msk [i] != 0) && p [i] != pat [i])
+            break;
+        }
+
+        if (i == len)
+          return p;
+      }
+    }
+
+    region = region_end;
+  }
+
+  return nullptr;
+}
+
+HRESULT
+SK_D3D_Compile ( LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
+                 const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
+                 LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2,
+                 ID3DBlob** ppCode, ID3DBlob** ppErrorMsgs )
+{
+  return
+    D3DCompile ( pSrcData, SrcDataSize, pSourceName, pDefines, pInclude,
+                 pEntrypoint, pTarget, Flags1, Flags2, ppCode, ppErrorMsgs );
+}
+
+// -- Text ---------------------------------------------------------------------------
+
+std::wstring
+SK_UTF8ToWideChar (const std::string& in)
+{
+  if (in.empty ())
+    return std::wstring ();
+
+  const int len =
+    MultiByteToWideChar (CP_UTF8, 0, in.data (), static_cast <int> (in.size ()), nullptr, 0);
+
+  std::wstring out (static_cast <size_t> (len), L'\0');
+
+  MultiByteToWideChar (CP_UTF8, 0, in.data (), static_cast <int> (in.size ()), out.data (), len);
+
+  return out;
+}
+
+BOOL
+__stdcall
+SK_DrawExternalOSD (std::string app_name, std::string text)
+{
+  if (SK_PLUGIN_READY)
+    SK_PlugIn_API->osd_text (app_name.c_str (), text.c_str ());
+
+  return TRUE;
+}
+
+void
+__stdcall
+SK_SetPluginName (std::wstring name)
+{
+  if (SK_PlugIn_API != nullptr)
+    SK_PlugIn_API->set_plugin_name (name.c_str ());
+}
+
+int
+SK_MessageBox (std::wstring caption, std::wstring title, UINT flags)
+{
+  return MessageBoxW (nullptr, caption.c_str (), title.c_str (), flags | MB_SYSTEMMODAL);
+}
+
+uint32_t
+SK_Steam_GetAppID_NoAPI (void)
+{
+  // The Microsoft Store release has no Steam API next to it
+  const std::wstring steam_api =
+    std::wstring (SK_GetHostPath ()) + L"\\steam_api64.dll";
+
+  return GetFileAttributesW (steam_api.c_str ()) != INVALID_FILE_ATTRIBUTES ? 524220 : 0;
+}
+
+// -- Console -------------------------------------------------------------------------
+
+namespace
+{
+  // add_command passes no context, so each FAR command gets one of these slots
+  constexpr int max_commands = 16;
+
+  SK_ICommand* commands [max_commands] = { };
+
+  template <int Slot>
+  size_t SK_PLUGIN_CALL command_slot (const char* args, char* out, size_t cap)
+  {
+    if (commands [Slot] == nullptr)
+      return 0;
+
+    const SK_ICommandResult result =
+      commands [Slot]->execute (args != nullptr ? args : "");
+
+    if (out == nullptr || cap == 0)
+      return 0;
+
+    strncpy_s (out, cap, result.getResult (), _TRUNCATE);
+
+    return strlen (out);
+  }
+
+  template <int... Slot>
+  constexpr std::array <SK_CommandFn, sizeof... (Slot)>
+  make_slots (std::integer_sequence <int, Slot...>) { return { &command_slot <Slot>... }; }
+
+  constexpr auto command_slots =
+    make_slots (std::make_integer_sequence <int, max_commands> { });
+
+  SK_ICommandProcessor command_processor;
+}
+
+SK_ICommandProcessor*
+SK_GetCommandProcessor (void)
+{
+  return &command_processor;
+}
+
+SK_ICommand*
+SK_ICommandProcessor::AddCommand (const char* name, SK_ICommand* cmd)
+{
+  for (int i = 0; i < max_commands; ++i)
+  {
+    if (commands [i] == nullptr)
+    {
+      commands [i] = cmd;
+
+      if (SK_PlugIn_API == nullptr ||
+          SK_PlugIn_API->add_command (SK_PlugIn_Self, name, command_slots [i]) == nullptr)
+      {
+        commands [i] = nullptr;
+        return nullptr;
+      }
+
+      return cmd;
+    }
+  }
+
+  return nullptr;
+}
+
+SK_IVariable*
+SK_CreateVar (SK_IVariable::VariableType type, void* storage)
+{
+  auto* var = new SK_IVariable;
+  var->type    = type;
+  var->storage = storage;
+  return var;
+}
+
+const SK_IVariable*
+SK_ICommandProcessor::AddVariable (const char* name, SK_IVariable* var)
+{
+  if (var == nullptr || SK_PlugIn_API == nullptr)
+    return nullptr;
+
+  SK_VarType type;
+
+  switch (var->type)
+  {
+    case SK_IVariable::Boolean: type = SK_VAR_BOOL;   break;
+    case SK_IVariable::Int:     type = SK_VAR_INT;    break;
+    case SK_IVariable::Float:   type = SK_VAR_FLOAT;  break;
+    case SK_IVariable::Double:  type = SK_VAR_DOUBLE; break;
+    default:                    return nullptr;
+  }
+
+  return SK_PlugIn_API->add_variable (SK_PlugIn_Self, name, type, var->storage) != nullptr
+           ? var : nullptr;
+}
+
+SK_ICommandResult
+SK_ICommandProcessor::ProcessCommandLine (const char* szCommandLine)
+{
+  std::string reply (4096, '\0');
+
+  const bool ok =
+    SK_PLUGIN_READY &&
+    SK_PlugIn_API->console_exec (szCommandLine, reply.data (), reply.size ());
+
+  reply.resize (strlen (reply.c_str ()));
+
+  return SK_ICommandResult (szCommandLine, "", reply.c_str (), ok ? 1 : 0);
+}
+
+// -- Input -----------------------------------------------------------------------------
+
+SHORT
+SK_GetAsyncKeyState (int vKey)
+{
+  return SK_PlugIn_API != nullptr ? SK_PlugIn_API->get_async_key_state (vKey)
+                                  : GetAsyncKeyState                   (vKey);
+}
+
+BOOL
+SK_GetCursorPos (LPPOINT lpPoint)
+{
+  if (SK_PLUGIN_READY)
+    return SK_PlugIn_API->cursor_pos (lpPoint, false);
+
+  return GetCursorPos (lpPoint);
+}
+
+void
+SK_PlugIn_ImGuiCursor::ScreenToLocal (LPPOINT lpPoint)
+{
+  if (SK_PLUGIN_READY)
+    SK_PlugIn_API->cursor_pos (lpPoint, true);
+}
+
+bool
+SK_XInput_PollController (INT iJoyID, XINPUT_STATE* pState)
+{
+  return SK_PlugIn_API != nullptr && SK_PlugIn_API->xinput_poll (iJoyID, pState);
+}
+
+namespace
+{
+  uint32_t imgui_wants (void)
+  {
+    return SK_PLUGIN_READY ? SK_PlugIn_API->imgui_wants_input () : 0;
+  }
+}
+
+bool SK_ImGui_WantMouseCapture    (void) { return (imgui_wants () & SK_IMGUI_WANTS_MOUSE)        != 0; }
+bool SK_ImGui_WantKeyboardCapture (void) { return (imgui_wants () & SK_IMGUI_WANTS_KEYBOARD)     != 0; }
+bool SK_ImGui_ControlPanelOpen    (void) { return (imgui_wants () & SK_IMGUI_CONTROL_PANEL_OPEN) != 0; }
+
+// -- Keybinds ----------------------------------------------------------------------------
+
+namespace
+{
+  SK_KeybindPOD to_pod (const SK_Keybind& kb)
+  {
+    SK_KeybindPOD pod = { };
+
+    pod.bind_name = kb.bind_name;
+    pod.ctrl      = kb.ctrl;
+    pod.shift     = kb.shift;
+    pod.alt       = kb.alt;
+    pod.vKey      = kb.vKey;
+
+    wcsncpy_s (pod.human_readable, kb.human_readable.c_str (), _TRUNCATE);
+
+    return pod;
+  }
+
+  void from_pod (SK_Keybind& kb, const SK_KeybindPOD& pod)
+  {
+    kb.ctrl           = pod.ctrl;
+    kb.shift          = pod.shift;
+    kb.alt            = pod.alt;
+    kb.vKey           = pod.vKey;
+    kb.human_readable = pod.human_readable;
+
+    kb.masked_code =
+      static_cast <UINT> ( (kb.vKey & 0xFF) | ((kb.ctrl  != 0) <<  9) |
+                                              ((kb.shift != 0) << 10) |
+                                              ((kb.alt   != 0) << 11) );
+  }
+}
+
+void
+SK_Keybind::parse (void)
+{
+  if (! SK_PLUGIN_READY)
+    return;
+
+  SK_KeybindPOD pod = to_pod (*this);
+  SK_PlugIn_API->keybind_parse (&pod);
+  from_pod (*this, pod);
+}
+
+void
+SK_Keybind::update (void)
+{
+  if (! SK_PLUGIN_READY)
+    return;
+
+  SK_KeybindPOD pod = to_pod (*this);
+  SK_PlugIn_API->keybind_update (&pod);
+  from_pod (*this, pod);
+}
+
+void
+__stdcall
+SK_ImGui_KeybindDialog (SK_Keybind* keybind)
+{
+  if (keybind == nullptr || SK_PlugIn_API == nullptr)
+    return;
+
+  SK_KeybindPOD pod = to_pod (*keybind);
+
+  if (SK_PlugIn_API->keybind_dialog (&pod))
+    from_pod (*keybind, pod);
+}
+
+bool
+SK_ImGui_KeybindSelect (SK_Keybind* keybind, const char* szLabel)
+{
+  std::ignore = keybind;
+
+  ImGui::PushStyleColor (ImGuiCol_Text, ImVec4 (0.667f, 0.667f, 0.667f, 1.0f));
+  ImGui::PushItemWidth  (ImGui::GetContentRegionAvail ().x);
+
+  const bool ret =
+    ImGui::Selectable (szLabel, false);
+
+  ImGui::PopItemWidth  ();
+  ImGui::PopStyleColor ();
+
+  return ret;
+}
+
+ULONG64
+SK_ImGui_GetLastKeybindEditorFrame (void)
+{
+  return SK_PLUGIN_READY ? SK_PlugIn_API->keybind_editor_frame () : 0;
+}
+
+// -- Screenshots ------------------------------------------------------------------------
+
+bool
+SK::SteamAPI::TakeScreenshot (SK_ScreenshotStage when, bool allow_sound)
+{
+  return SK_PlugIn_API != nullptr &&
+         SK_PlugIn_API->take_screenshot (static_cast <int> (when), allow_sound);
+}
+
+void
+SK_SteamAPI_TakeScreenshot (void)
+{
+  SK::SteamAPI::TakeScreenshot (SK_ScreenshotStage::EndOfFrame);
+}
+
+// -- Shader constant buffer overrides -------------------------------------------------
+
+namespace
+{
+  SK_CBufferOverride to_pod (const SK_D3D11_CBufferOverride& ovr)
+  {
+    SK_CBufferOverride pod = { };
+
+    pod.shader_crc32c = ovr.parent;
+    pod.buffer_size   = ovr.BufferSize;
+    pod.enable        = ovr.Enable;
+    pod.slot          = ovr.Slot;
+    pod.start_addr    = ovr.StartAddr;
+    pod.size          = ovr.Size;
+
+    memcpy (pod.values, ovr.Values, sizeof (pod.values));
+
+    return pod;
+  }
+}
+
+void
+SK_PlugIn_CBufferOverrides::push_back (const SK_D3D11_CBufferOverride& ovr)
+{
+  list.emplace_back (std::make_unique <SK_D3D11_CBufferOverride> (ovr));
+
+  auto& added = *list.back ();
+
+  if (SK_PlugIn_API != nullptr)
+  {
+    const SK_CBufferOverride pod = to_pod (added);
+    added.cookie = SK_PlugIn_API->d3d11_add_ps_cbuffer_override (SK_PlugIn_Self, &pod);
+  }
+}
+
+void
+SK_D3D11_CBufferOverride::commit (void)
+{
+  if (cookie != nullptr && SK_PlugIn_API != nullptr)
+  {
+    const SK_CBufferOverride pod = to_pod (*this);
+    SK_PlugIn_API->d3d11_set_ps_cbuffer_override (cookie, &pod);
+  }
+}
+
+// -- Code patches --------------------------------------------------------------------
+
+namespace
+{
+  struct patch_s {
+    uint8_t*             addr;
+    std::vector <uint8_t> original;
+  };
+
+  std::mutex              patch_lock;
+  std::vector <patch_s>   patches;
+
+  // Inside the game executable's executable sections
+  bool is_game_code (const uint8_t* addr, size_t len)
+  {
+    auto* base = reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+    auto* dos  = reinterpret_cast <IMAGE_DOS_HEADER *> (base);
+    auto* nt   = reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
+    auto* sec  = IMAGE_FIRST_SECTION (nt);
+
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+    {
+      if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
+        continue;
+
+      const uint8_t* begin = base  + sec->VirtualAddress;
+      const uint8_t* end   = begin + std::max (sec->Misc.VirtualSize, sec->SizeOfRawData);
+
+      if (addr >= begin && addr + len <= end)
+        return true;
+    }
+
+    return false;
+  }
+}
+
+BOOL
+WINAPI
+SK_PlugIn_VirtualProtect (LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect)
+{
+  const bool writable =
+    (flNewProtect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+
+  auto* addr = static_cast <uint8_t *> (lpAddress);
+
+  if (writable && dwSize != 0 && is_game_code (addr, dwSize))
+  {
+    std::scoped_lock lock (patch_lock);
+
+    // Save only bytes no earlier patch covers, so the oldest copy (the game's) wins
+    for (SIZE_T i = 0; i < dwSize; ++i)
+    {
+      uint8_t* byte = addr + i;
+
+      const bool known =
+        std::any_of (patches.begin (), patches.end (), [&](const patch_s& p)
+          { return byte >= p.addr && byte < p.addr + p.original.size (); });
+
+      if (! known)
+      {
+        if (! patches.empty () && patches.back ().addr + patches.back ().original.size () == byte)
+          patches.back ().original.push_back (*byte);
+        else
+          patches.push_back ({ byte, { *byte } });
+      }
+    }
+  }
+
+  return ::VirtualProtect (lpAddress, dwSize, flNewProtect, lpflOldProtect);
+}
+
+size_t
+SK_PlugIn_RevertCodePatches (void)
+{
+  std::scoped_lock lock (patch_lock);
+
+  size_t count = 0;
+
+  for (auto it = patches.rbegin (); it != patches.rend (); ++it)
+  {
+    DWORD dwOld = 0;
+
+    if (::VirtualProtect (it->addr, it->original.size (), PAGE_EXECUTE_READWRITE, &dwOld))
+    {
+      memcpy                (it->addr, it->original.data (), it->original.size ());
+      FlushInstructionCache (GetCurrentProcess (), it->addr, it->original.size ());
+      ::VirtualProtect      (it->addr, it->original.size (), dwOld, &dwOld);
+      ++count;
+    }
+  }
+
+  patches.clear ();
+
+  return count;
 }

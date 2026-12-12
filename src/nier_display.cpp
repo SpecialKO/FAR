@@ -49,7 +49,7 @@
 
 #include <SpecialK/stdafx.h>
 
-#include <SpecialK/plugin/nier.h>
+#include "nier.h"
 
 #include <dxgi1_6.h>
 #include <intrin.h>

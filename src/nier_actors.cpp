@@ -50,13 +50,7 @@
 
 #include <SpecialK/stdafx.h>
 
-#include <SpecialK/plugin/plugin_mgr.h>
-#include <SpecialK/plugin/nier.h>
-#include <SpecialK/render/backend.h>
-#include <SpecialK/render/screenshot.h>
-#include <SpecialK/input/xinput.h>
-#include <SpecialK/input/input.h>
-#include <SpecialK/input/dinput8_backend.h>
+#include "nier.h"
 
 #include <imgui/imgui.h>
 
@@ -70,7 +64,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-extern float __target_fps;   // Special K's frame limit
+// (__target_fps: Special K's frame rate limit, through the plug-in API)
 
 namespace
 {

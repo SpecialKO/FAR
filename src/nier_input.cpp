@@ -46,8 +46,7 @@
 
 #include <SpecialK/stdafx.h>
 
-#include <SpecialK/plugin/plugin_mgr.h>
-#include <SpecialK/plugin/nier.h>
+#include "nier.h"
 
 extern SK_LazyGlobal <sk::ParameterFactory> far_factory;
 extern iSK_INI*                             far_prefs;
@@ -58,7 +57,7 @@ extern iSK_INI*                             far_prefs;
 #define __SK_SUBSYSTEM__ L"NieR Input"
 #endif
 
-extern float __target_fps;   // Special K's frame rate limit (framerate.h)
+// (__target_fps: Special K's frame rate limit, through the plug-in API)
 
 namespace
 {
