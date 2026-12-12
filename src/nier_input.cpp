@@ -4083,6 +4083,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_countdown { "Player state countdowns" },
              rate_steplock  { "Frame step rounding" },
              rate_airhover  { "Air hover, drift and jump hold" },
+             rate_airmove   { "Air forward move (player state 9)" },
+             rate_flymove   { "Per-frame position adds (player state 0x9A, Baa020)" },
              rate_matclock  { "Material clock (long play times)" },
              rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
              rate_objtimers { "Object timers (1/60 s per frame)" },
@@ -7578,6 +7580,48 @@ InstallRateFixes (void)
     finish (rate_airhover, ok);
   }
 
+  // Player state 9 (exe+4B3960 in the Steam 2026 exe; it follows a double jump with jump and light
+  //   attack held) moves 2B forward by  0.14 x stick (0-1000, +1434) x 0.001  every frame while
+  //     the animation allows it (+884 & 10h): 140 mm a frame at full stick, so 8.4 m/s at 60 FPS
+  //       and 17 m/s at 120. Its turn toward the stick already scales by the time step (exe+4FE750).
+  //         The 0.001 becomes 0.001 x step.
+  //
+  //  Site: mulss xmm6,[rip+0.001] (8 bytes)
+  {
+    auto move = FindAll ("Air forward move",
+      "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4C 24 50 E8 ?? ?? ?? ?? "
+      "F3 0F 59 35 ?? ?? ?? ?? 48 8D 54 24 50", 23);
+
+    bool ok = all ({ &move });
+
+    if (ok)
+      jumps.push_back ({ move [0], BuildRateRipScale (e, move [0], 6), 8 });
+
+    finish (rate_airmove, ok);
+  }
+
+  // Position adds that move by a per-frame speed:  pos (+50) += rotate (0, y, z) by +10, every frame.
+  //   Player state 0x9A (exe+4C2AA0, case 6 of exe+50CF20): forward speed +1A78, eased toward 3.0.
+  //   Baa020 (animal, exe+46F130, through vfunc exe+4183D0): speeds +C54/+C58, eased toward +C60/+C64.
+  //     Both moved twice as far per second at 120 FPS.  The call to the vec add (exe+266000)
+  //       becomes  pos += v x step;  the eases themselves are in the entity ease list below.
+  {
+    auto p9a = FindAll ("Player state 0x9A move",
+      "F3 0F 11 9B 78 1A 00 00 E8 ?? ?? ?? ?? 4C 8D 43 10 48 8D 54 24 40 48 8D 4C 24 40 "
+      "E8 ?? ?? ?? ?? 48 8D 4B 50 48 8B D1 4C 8D 44 24 40 E8", 44);
+    auto baa = FindAll ("Baa020 move",
+      "F3 0F 11 9B 58 0C 00 00 E8 ?? ?? ?? ?? 4C 8D 43 10 48 8D 54 24 50 48 8D 4C 24 50 "
+      "E8 ?? ?? ?? ?? 48 8D 4B 50 48 8B D1 4C 8D 44 24 50 E8", 44);
+
+    bool ok = all ({ &p9a, &baa });
+
+    if (ok)
+      for (auto* site : { p9a [0], baa [0] })
+        jumps.push_back ({ site, BuildRateVecAdd (e, site), 5 });
+
+    finish (rate_flymove, ok);
+  }
+
   // Animals (boar, moose: Baa000 and kin, state code exe+466000-471000 and exe+502xxx): the run
   //   and charge states ramp two values by a constant every frame, capped:
   //     +C60  turn ramp: turn rate = C60 x 0.02 rad (0.010-0.016 per frame)
@@ -7871,6 +7915,12 @@ InstallRateFixes (void)
       { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 43 4C", 0, 1, ease_add, 0 }, // exe+719A66 WarpStateNPC +4C addss 0.05
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 0D ?? ?? ?? ?? 0F 2F C1 F3 0F 11 87 88 00 00 00", 0, 1, ease_add, 0 }, // exe+71AED2 WarpStateNPC +88 addss 0.01
       { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C1 F3 0F 11 83 A0 03 00 00", 0, 1, ease_add, 0 }, // exe+736FE5 cCameraShakeAxis +3A0 subss 0.005
+      // Static audit 2026-12-12 (in-place position adds with a per-frame factor):
+      { "F3 0F 59 1D ?? ?? ?? ?? F3 0F 58 D8 F3 0F 11 9B 78 1A 00 00", 0, 1, ease_share, 3 }, // exe+4C2CF2 Pl0000 state 0x9A +1A78 mulss 0.02
+      { "F3 0F 59 15 ?? ?? ?? ?? F3 0F 58 D0 F3 0F 10 83 58 0C 00 00", 0, 1, ease_share, 2 }, // exe+46F222 Baa020 +C54 mulss 0.1
+      { "F3 0F 59 1D ?? ?? ?? ?? F3 0F 58 D8 F3 0F 11 9B 58 0C 00 00", 0, 1, ease_share, 3 }, // exe+46F242 Baa020 +C58 mulss 0.1
+      { "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 F0 0F 28 D6 F3 0F 11 B3 20 1B 00 00", 0, 1, ease_share, 6 }, // exe+5972F7 EmBaseManagerImplement +1B20 mulss 0.01 (offset from the parent)
+      { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C6 F3 0F 11 4C 24 44 F3 0F 11 83 FC 17 00 00", 0, 4, ease_share, 0 }, // exe+5971CC EmBaseManagerImplement +17FC bob phase += +CA0 x 0.00873 (x4)
     };
 
     size_t found = 0, used = 0;
@@ -8861,7 +8911,7 @@ SK_FAR_Input_RateFixesSummary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
