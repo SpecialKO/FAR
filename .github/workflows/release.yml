@@ -1,0 +1,51 @@
+# Builds FAR for a version tag (v0.10.3, or v0.10.3-test for a pre-release) and
+#   publishes FAR.skplugin and version.ini, signed with the FAR_SIGNING_KEY secret.
+#
+# Special K reads releases/latest/download/version.ini, so pre-releases reach only
+#   copies whose plugin.json points at the tag's own version.ini.
+
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build
+        run: msbuild FAR.sln -p:Configuration=Release -p:Platform=x64 -m -v:m
+
+      - name: Package
+        shell: powershell
+        env:
+          SKPLUGIN_SIGNING_KEY: ${{ secrets.FAR_SIGNING_KEY }}
+        run: |
+          $tag     = '${{ github.ref_name }}'
+          $version = $tag.TrimStart('v')
+          $notes   = "https://github.com/${{ github.repository }}/releases/tag/$tag"
+          .\tools\package.ps1 -BuildDir build\Release -OutDir dist -Version $version `
+                              -Build ${{ github.run_number }} -Notes $notes `
+                              -BaseUrl "https://github.com/${{ github.repository }}/releases/download/$tag"
+
+      - name: Publish
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          $ghArgs = @('release', 'create', $tag, 'dist\FAR.skplugin', 'dist\version.ini',
+                      '--title', "FAR $($tag.TrimStart('v'))", '--generate-notes')
+          if ($tag -match '-') { $ghArgs += '--prerelease' }
+          gh @ghArgs

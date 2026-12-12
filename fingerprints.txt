@@ -1,0 +1,11 @@
+# NieR:Automata executables FAR works with, as tools\fingerprint.ps1 prints them.
+#   They go into version.ini's GameFingerprints: when the game's executable is not one
+#   of these, Special K checks for a FAR update before it starts FAR.
+58c26b5b-06c37000-1424314868b342bf8461aa951637a8d9-2  # Steam, March 2017
+58d22344-05737000-8250b185e207402a957b4b044212d297-2  # Steam, March 2017 (pre-DLC debug)
+58ff1395-06558000-3a04086ca0d3410da936c61401fece7c-2  # Steam, April 2017 (DLC)
+60d3a8d2-018f7000-eb51f766336b495aa5298a02a7b6ec81-1  # Steam, July 2021
+60d3a8bf-018e9000-1c7c04c48fbf4cf78660679a0722accd-1  # Steam, July 2021 (Compat)
+6ac89519-018be000-89dc586901dd4c6bbd465080a2cfda72-1  # Steam, 2026
+6ac89501-018b0000-cd3755e8ed79403ba2dcab89ac2060f8-1  # Steam, 2026 (Compat)
+6ac7bf51-01946000-4d14d6454f494881863dd73871f88463-1  # Microsoft Store, 2026

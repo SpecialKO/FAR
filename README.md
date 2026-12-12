@@ -25,13 +25,35 @@ which is all a Special K plug-in folder needs. Either:
 - copy those files to `PlugIns\FAR\` in NieR:Automata's Special K config folder
   (`Profiles\NieRAutomata™\` under Special K, or the game folder with a local
   install), or
-- for development, list the build folder in NieR:Automata's `SpecialK.ini`, so a
-  rebuild is picked up at the next start:
+- for development, list the build folder in NieR:Automata's `SpecialK.ini`:
 
 ```
 [PlugIns]
 DevFolders=<path to FAR>\build\Release
+ReloadOnRebuild=true
 ```
+
+  With `ReloadOnRebuild` (also a checkbox under Development Folders in the
+  control panel) a rebuild swaps FAR in while the game runs; without it, use
+  FAR's Reload button or the console command `PlugIn.Reload FAR`. A reloaded FAR
+  skips what only matters while the game starts (the startup window, the
+  keyboard layout default).
 
 FAR then shows in Special K's control panel under Plug-Ins. It needs a Special K
 build with the plug-in manager and plug-in API 1.0 or newer.
+
+## Releases
+
+Pushing a version tag (`v0.10.4`, or `v0.10.4-test` for a pre-release) runs
+`.github/workflows/release.yml`: it builds FAR, packs `FAR.skplugin` (signed
+with the `FAR_SIGNING_KEY` secret) with `tools\package.ps1`, writes the
+`version.ini` Special K's updater reads, and publishes both as a GitHub release.
+
+- The signing key is made once with `tools\new-signing-key.ps1`, which puts its
+  public half into `plugin.json`; see the script's help for storing the secret.
+- `fingerprints.txt` lists the game executables FAR works with
+  (`tools\fingerprint.ps1` prints them). After a game update whose executable is
+  not listed, Special K checks for a FAR update before it starts FAR.
+- Special K reads `releases/latest/download/version.ini`, which skips
+  pre-releases; to test one, point an installed copy's `plugin.json` at the
+  tag's own `version.ini`.
