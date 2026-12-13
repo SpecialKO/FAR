@@ -8440,7 +8440,7 @@ InstallPatches (void)
       reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_toolmode.addr, 2, 10));
   }
 
-  // For the debug tools (nier_actors.cpp), decoded before anything is patched
+  // For the debug tools (nier_debug_tools.cpp), decoded before anything is patched
   {
     auto& g = game_globals;
 

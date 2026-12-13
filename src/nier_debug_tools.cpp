@@ -23,7 +23,7 @@
 //
 
 //
-// NieR: Automata actor tracker (debugging aid).
+// NieR: Automata debug tools: the actor tracker, FAR.Debug commands and windows.
 //
 //  Every entity the game creates (player, partners, enemies, behaviors, map
 //    instances, ...) goes through one registration function, which puts

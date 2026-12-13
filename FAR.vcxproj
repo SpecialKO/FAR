@@ -90,7 +90,7 @@
     <ClCompile Include="src\far_main.cpp" />
     <ClCompile Include="src\sk_api.cpp" />
     <ClCompile Include="src\nier.cpp" />
-    <ClCompile Include="src\nier_actors.cpp" />
+    <ClCompile Include="src\nier_debug_tools.cpp" />
     <ClCompile Include="src\nier_display.cpp" />
     <ClCompile Include="src\nier_input.cpp" />
     <!-- From the Special K SDK -->

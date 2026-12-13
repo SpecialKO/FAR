@@ -363,7 +363,7 @@ const SK_FAR_GameGlobals& SK_FAR_Input_GameGlobals    (void);
 bool                      SK_FAR_Input_SetSignalSink  (SK_FAR_SignalSink_pfn sink); // false: signal hooks not installed
 size_t                    SK_FAR_Input_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max);
 
-// Actor tracker, a debugging aid (nier_actors.cpp)
+// Actor tracker, a debugging aid (nier_debug_tools.cpp)
 void SK_FAR_Actors_Init         (void);
 void SK_FAR_Actors_Tick         (void); // Once per frame
 bool SK_FAR_Actors_ControlPanel (void); // "Open Debug Tools"

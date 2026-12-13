@@ -1472,7 +1472,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       }
     }
 
-    // FAR Debug pause / frame step (nier_actors.cpp): holds game time, or lets one frame through
+    // FAR Debug pause / frame step (nier_debug_tools.cpp): holds game time, or lets one frame through
     if (game_state.pTimeScale != nullptr)
     {
       float scale = *game_state.pTimeScale;
