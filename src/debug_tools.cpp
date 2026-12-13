@@ -2755,8 +2755,8 @@ namespace
 enum panel_e : int
 {
   panel_settings, panel_actors, panel_events, panel_sources, panel_enemies,
-  panel_scripts,  panel_timeline, panel_compare, panel_save_data, panel_culling,
-  panel_count
+  panel_scripts,  panel_timeline, panel_compare, panel_save_data, panel_debug_flags,
+  panel_culling,  panel_count
 };
 
 struct ui_s
@@ -8769,6 +8769,7 @@ AutoplayStatus (void)
 }
 
 void EnemySweepFrame (void);
+void DebugFlagsFrame (void);
 
 void
 __fastcall
@@ -8781,6 +8782,7 @@ TimeStep_Detour (void* time)
 
   EnemySpawnFrame ();
   EnemySweepFrame ();
+  DebugFlagsFrame ();
 
   if (const int index = phase_pending.exchange (-1); index >= 0)
     StartPhase (index);
@@ -8944,6 +8946,456 @@ DrawPhaseMenu (void)
   ImGui::EndMenu ();
 }
 
+// Debug Flags: the Debug Menu's FLAG TOOLS, without the Debug Menu
+//
+//  FLAG TOOLS reads a table of { name, description, group, bit, slot } (FAR's copy of it, with the
+//    hidden flags added, once input.cpp installs it):
+//      lookup by slot:  lea rax,[table+18h] | lea r9,[table end] | lea r15,[image] | cmp [rax],esi
+//  Each flag is a bit in one of the game's flag groups (DBG, DBSTP, DBDISP, DBGRAPHIC, ...):
+//    { char* name, uint32_t* words, int64 bits } at 18h each; bit 0 is the top bit of word 0.
+//      flag display:    lea rax,[table+34h] | lea r11,[groups] | nop | mov ecx,[rax-20h] | movsxd rdx,[rax-24h]
+//
+//  What the menu does when a flag is picked (exe+8BAE3E in the Steam build), done here the same way:
+//    * the bit is flipped; when it goes off, the same bit is cleared at [cleared + group * 10h]
+//        lea rax,[cleared] | add rcx,rax | mov eax,r10d | not eax | and [r11+rcx],eax
+//    * DBG bits F0h-F7h are the music switches: each sends its state's On or Off to the sound
+//        engine; Pitch Shift Plus (F2h) and Minus (F3h) turn each other off first
+//        xor edx,edx | lea rcx,["BGM_Sp_PitchShift_Off"] | call set_state | mov edx,[...] | sub edx,0F0h
+//    * a "flags changed" bit is set:  or [changed],8000000h | mov [rsp+30h],r12 | mov edx,0Dh
+//  The game's code reads the bits each frame, as with the menu.
+constexpr const char* debug_flag_lookup_pattern =
+  "48 8D 05 ?? ?? ?? ?? 4C 8D 0D ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 39 30 74 0D FF C1 48 83 C0 20 49 3B C1 7C";
+constexpr const char* debug_flag_groups_pattern =
+  "48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 0F 1F 80 00 00 00 00 8B 48 E0 48 63 50 DC";
+constexpr const char* debug_flag_cleared_pattern =
+  "48 8D 05 ?? ?? ?? ?? 48 03 C8 41 8B C2 F7 D0 41 21 04 0B";
+constexpr const char* debug_flag_music_pattern =
+  "33 D2 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 42 8B 94 3F ?? ?? ?? ?? 81 EA F0 00 00 00";
+constexpr const char* debug_flag_changed_pattern =
+  "81 0D ?? ?? ?? ?? 00 00 00 08 4C 89 64 24 30 BA 0D 00 00 00";
+
+using SoundSetState_pfn = void (__fastcall *)(const char* state, int unused);
+
+struct debug_flag_group_s
+{
+  const char* name;
+  uint32_t*   words;
+  int64_t     bits;
+};
+
+struct debug_flag_entry_s
+{
+  const char* name;
+  const char* desc;
+  int32_t     group;
+  int32_t     bit;
+  int32_t     slot;
+  int32_t     pad;
+};
+
+struct debug_flags_s
+{
+  bool                       tried   = false,
+                             found   = false;
+  uint8_t*                   lookup  = nullptr; // its lea operands follow FAR's copy of the table
+  debug_flag_group_s*        groups  = nullptr;
+  uint8_t*                   cleared = nullptr;
+  volatile LONG*             changed = nullptr;
+  SoundSetState_pfn          set_state = nullptr;
+
+  struct flag_s
+  {
+    int         group, bit, slot;
+    std::string name, help, group_name;
+  };
+
+  std::vector <flag_s>       flags;     // as listed, without the duplicate that pads FAR's copy
+  size_t                     listed  = 0;
+  std::string                text_file;
+  std::string                filter;
+
+  std::mutex                 lock;
+  std::vector <int>          toggles;   // flags to flip on the game thread
+} debug_flags;
+
+// The music switches, DBG bits F0h-F7h: { On, Off }
+constexpr const char* debug_flag_music [8][2] = {
+  { "BGM_Sp_Holy_On",        "BGM_Sp_Holy_Off"        },
+  { "BGM_Sp_Chorus_On",      "BGM_Sp_Chorus_Off"      },
+  { "BGM_Sp_PitchShift_Plus", "BGM_Sp_PitchShift_Off" },
+  { "BGM_Sp_PitchShift_Minus","BGM_Sp_PitchShift_Off" },
+  { "BGM_Sp_TimeStretch_On", "BGM_Sp_TimeStretch_Off" },
+  { "BGM_Sp_8bit_On",        "BGM_Sp_8bit_Off"        },
+  { "BGM_Sp_Record_On",      "BGM_Sp_Record_Off"      },
+  { "BGM_Sp_Vocal_On",       "BGM_Sp_Vocal_Off"       },
+};
+
+bool
+InitDebugFlags (void)
+{
+  auto& d = debug_flags;
+
+  if (std::exchange (d.tried, true))
+    return d.found;
+
+  uint8_t* lookup  = SK_FAR_Input_FindPattern ("Debug flag lookup",  debug_flag_lookup_pattern);
+  uint8_t* groups  = SK_FAR_Input_FindPattern ("Debug flag groups",  debug_flag_groups_pattern);
+  uint8_t* cleared = SK_FAR_Input_FindPattern ("Debug flag cleared", debug_flag_cleared_pattern);
+  uint8_t* music   = SK_FAR_Input_FindPattern ("Debug flag music",   debug_flag_music_pattern);
+  uint8_t* changed = SK_FAR_Input_FindPattern ("Debug flag changed", debug_flag_changed_pattern);
+
+  if (lookup == nullptr || groups == nullptr || cleared == nullptr || music == nullptr || changed == nullptr)
+  {
+    SK_LOGi0 (L"Debug flags: FLAG TOOLS code not found");
+    return false;
+  }
+
+  auto rel = [](uint8_t* at, int disp, int end) -> uint8_t*
+  {
+    int32_t d32 = 0;
+    memcpy (&d32, at + disp, 4);
+    return at + end + d32;
+  };
+
+  d.lookup    = lookup;
+  d.groups    = reinterpret_cast <debug_flag_group_s *> (rel (groups, 10, 14));
+  d.cleared   = rel (cleared, 3, 7);
+  d.set_state = reinterpret_cast <SoundSetState_pfn> (rel (music, 10, 14));
+  d.changed   = reinterpret_cast <volatile LONG *> (rel (changed, 2, 10)); // or [m32],imm32: disp ends 4 bytes before the end
+  d.found     = true;
+
+  SK_LOGi0 ( L"Debug flags: groups @ %p, cleared @ %p, sound state @ %p, changed @ %p",
+               d.groups, d.cleared, d.set_state, d.changed );
+
+  return true;
+}
+
+// The flag list: read from the table in use (FAR's copy, once input.cpp has installed it), names
+//   and help lines in the game's language from the Debug Menu's own texts
+void
+ListDebugFlags (void)
+{
+  auto& d = debug_flags;
+
+  auto rel = [](uint8_t* at, int disp, int end) -> uint8_t*
+  {
+    int32_t d32 = 0;
+    memcpy (&d32, at + disp, 4);
+    return at + end + d32;
+  };
+
+  auto* first = reinterpret_cast <const debug_flag_entry_s *> (rel (d.lookup, 3, 7)  - 0x18);
+  auto* end   = reinterpret_cast <const debug_flag_entry_s *> (rel (d.lookup, 10, 14) - 0x18);
+
+  const size_t count = static_cast <size_t> (end - first);
+
+  if (count == d.listed || count == 0 || count > 256)
+    return;
+
+  const auto texts = LoadDebugMenuTexts (d.text_file);
+
+  auto* image     = reinterpret_cast <const uint8_t *> (GetModuleHandleW (nullptr));
+  auto  in_image  = [&](const void* p) { return p >= image && p < image + 0x4000000; };
+
+  std::vector <debug_flags_s::flag_s> flags;
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    const auto& e = first [i];
+
+    // Nine groups in the Steam build; anything else is not a flag
+    if ( e.group < 0 || e.group > 15 || d.groups [e.group].words == nullptr ||
+         d.groups [e.group].bits <= 0 || d.groups [e.group].bits > 1024 ||
+         e.bit < 0 || e.bit >= d.groups [e.group].bits )
+      continue;
+
+    // FAR's copy ends with copies of the first entry, as padding
+    if (std::any_of (flags.begin (), flags.end (), [&](const auto& f) { return f.group == e.group && f.bit == e.bit; }))
+      continue;
+
+    debug_flags_s::flag_s f;
+
+    f.group      = e.group;
+    f.bit        = e.bit;
+    f.slot       = e.slot;
+    f.group_name = d.groups [e.group].name != nullptr ? d.groups [e.group].name : std::format ("Group {}", e.group);
+
+    const std::string name_label = std::format ("DBG_FLAG_0x{:02x}",      e.slot);
+    const std::string help_label = std::format ("DBG_FLAG_HELP_0x{:02x}", e.slot);
+
+    // The game's own entries name themselves in code; FAR's added ones (outside the image) in English
+    if (auto it = texts.find (name_label); it != texts.end () && ! it->second.empty ())
+      f.name = it->second;
+    else if (e.name != nullptr)
+      f.name = e.name;
+
+    if (auto it = texts.find (help_label); it != texts.end () && ! it->second.empty ())
+      f.help = it->second;
+    else if (e.desc != nullptr && ! in_image (e.desc))
+      f.help = e.desc;
+
+    if (f.name.empty ())
+      f.name = std::format ("{} bit {}", f.group_name, f.bit);
+
+    flags.push_back (std::move (f));
+  }
+
+  d.flags  = std::move (flags);
+  d.listed = count;
+
+  SK_LOGi0 (L"Debug flags: %zu listed (%zu table entries), texts from %hs", d.flags.size (), count, d.text_file.c_str ());
+}
+
+bool
+DebugFlagOn (const debug_flags_s::flag_s& f)
+{
+  __try
+  {
+    const uint32_t* words = debug_flags.groups [f.group].words;
+    return (words [f.bit >> 5] & (0x80000000u >> (f.bit & 31))) != 0;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Game thread: flip one flag as FLAG TOOLS does
+void
+ToggleDebugFlag (int group, int bit)
+{
+  auto& d = debug_flags;
+
+  __try
+  {
+    uint32_t*      words = d.groups [group].words;
+    const uint32_t mask  = 0x80000000u >> (bit & 31);
+    const int      word  = bit >> 5;
+
+    words [word] ^= mask;
+
+    const bool on = (words [word] & mask) != 0;
+
+    if (! on)
+      *reinterpret_cast <uint32_t *> (d.cleared + group * 0x10 + word * 4) &= ~mask;
+
+    if (group == 0 && bit >= 0xF0 && bit <= 0xF7)
+    {
+      const int music = bit - 0xF0;
+
+      // Pitch Shift Plus and Minus: only one of them
+      if ((words [7] & 0x3000) == 0x3000 && (bit == 0xF2 || bit == 0xF3))
+      {
+        words [7] &= ~(bit == 0xF2 ? 0x1000u : 0x2000u);
+
+        d.set_state ("BGM_Sp_PitchShift_Off", 0);
+      }
+
+      d.set_state (debug_flag_music [music][on ? 0 : 1], 0);
+    }
+
+    InterlockedOr (d.changed, 0x08000000);
+
+    SK_LOGi0 (L"Debug flag %hs bit %d %hs", d.groups [group].name, bit, on ? "on" : "off");
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    SK_LOGi0 (L"Debug flag %d:%d: exception while toggling", group, bit);
+  }
+}
+
+void
+QueueDebugFlag (int index)
+{
+  std::scoped_lock lock (debug_flags.lock);
+  debug_flags.toggles.push_back (index);
+}
+
+void
+DebugFlagsFrame (void)
+{
+  auto& d = debug_flags;
+
+  std::vector <int> toggles;
+
+  {
+    std::scoped_lock lock (d.lock);
+    toggles.swap (d.toggles);
+  }
+
+  for (const int packed : toggles)
+    ToggleDebugFlag (packed >> 16, packed & 0xFFFF);
+}
+
+void
+DrawDebugFlags (void)
+{
+  auto& d = debug_flags;
+
+  if (! InitDebugFlags ())
+  {
+    ImGui::TextDisabled ("The Debug Menu's FLAG TOOLS were not found in this build.");
+    return;
+  }
+
+  ListDebugFlags ();
+
+  ImGui::TextWrapped ( "The Debug Menu's FLAG TOOLS, without opening the Debug Menu: each box flips its flag as "
+                       "FLAG TOOLS does (on the game thread, at the next frame), including the music switches." );
+
+  if (! chapters.hooked)
+    ImGui::TextColored (ImVec4 (1.0f, 0.6f, 0.3f, 1.0f), "The game's time step is not hooked: flags flip from this window instead.");
+
+  ImGui::SetNextItemWidth (220.0f);
+  char filter [64] = { };
+  strncpy_s (filter, d.filter.c_str (), _TRUNCATE);
+
+  if (ImGui::InputTextWithHint ("##FAR_FlagFilter", "Filter", filter, sizeof (filter)))
+    d.filter = filter;
+
+  ImGui::SameLine ();
+
+  int on_count = 0;
+
+  for (const auto& f : d.flags)
+    on_count += DebugFlagOn (f) ? 1 : 0;
+
+  ImGui::BeginDisabled (on_count == 0);
+
+  if (ImGui::Button (std::format ("Turn All Off ({} on)", on_count).c_str ()))
+  {
+    for (int i = 0; i < static_cast <int> (d.flags.size ()); ++i)
+    {
+      if (DebugFlagOn (d.flags [i]))
+      {
+        const int packed = (d.flags [i].group << 16) | d.flags [i].bit;
+
+        if (chapters.hooked) QueueDebugFlag (packed);
+        else                 ToggleDebugFlag (d.flags [i].group, d.flags [i].bit);
+      }
+    }
+  }
+
+  ImGui::EndDisabled ();
+
+  auto matches = [&](const debug_flags_s::flag_s& f)
+  {
+    if (d.filter.empty ())
+      return true;
+
+    auto has = [&](const std::string& text)
+    {
+      return std::search ( text.begin (), text.end (), d.filter.begin (), d.filter.end (),
+                             [](char a, char b) { return std::tolower ((unsigned char) a) == std::tolower ((unsigned char) b); } )
+             != text.end ();
+    };
+
+    return has (f.name) || has (f.help) || has (f.group_name);
+  };
+
+  if (! ImGui::BeginTable ("##FAR_DebugFlags", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                                   ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp))
+    return;
+
+  ImGui::TableSetupScrollFreeze (0, 1);
+  ImGui::TableSetupColumn ("On",    ImGuiTableColumnFlags_WidthFixed, 28.0f);
+  ImGui::TableSetupColumn ("Flag",  ImGuiTableColumnFlags_WidthStretch, 1.0f);
+  ImGui::TableSetupColumn ("What it does", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+  ImGui::TableSetupColumn ("Group", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+  ImGui::TableHeadersRow ();
+
+  for (int i = 0; i < static_cast <int> (d.flags.size ()); ++i)
+  {
+    const auto& f = d.flags [i];
+
+    if (! matches (f))
+      continue;
+
+    ImGui::PushID (i);
+    ImGui::TableNextRow ();
+
+    ImGui::TableNextColumn ();
+
+    if (bool on = DebugFlagOn (f); ImGui::Checkbox ("##on", &on))
+    {
+      if (chapters.hooked) QueueDebugFlag ((f.group << 16) | f.bit);
+      else                 ToggleDebugFlag (f.group, f.bit);
+    }
+
+    ImGui::TableNextColumn ();
+    ImGui::TextUnformatted (f.name.c_str ());
+
+    ImGui::TableNextColumn ();
+    ImGui::TextWrapped ("%s", f.help.c_str ());
+
+    ImGui::TableNextColumn ();
+    ImGui::TextDisabled ("%s %d", f.group_name.c_str (), f.bit);
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("FLAG TOOLS cell 0x%02X (row %d, column %d)", f.slot, f.slot / 16, f.slot % 16);
+
+    ImGui::PopID ();
+  }
+
+  ImGui::EndTable ();
+}
+
+// FAR.Debug flag list [text] / flag <name|cell> [on|off]
+std::string
+DebugFlagCommand (const std::string& what, const std::string& state)
+{
+  auto& d = debug_flags;
+
+  if (! InitDebugFlags ())
+    return "The Debug Menu's FLAG TOOLS were not found in this build";
+
+  ListDebugFlags ();
+
+  auto lower = [](std::string text)
+  {
+    std::transform (text.begin (), text.end (), text.begin (), [](unsigned char c) { return (char) std::tolower (c); });
+    return text;
+  };
+
+  if (what.empty () || what == "list")
+  {
+    const std::string needle = lower (state);
+    std::string       out;
+
+    for (const auto& f : d.flags)
+    {
+      if (! needle.empty () && lower (f.name + " " + f.help).find (needle) == std::string::npos)
+        continue;
+
+      out += std::format ("{} 0x{:02X} {:<28} {} ({} {})\n", DebugFlagOn (f) ? "[x]" : "[ ]", f.slot, f.name, f.help, f.group_name, f.bit);
+    }
+
+    return out.empty () ? "No flag matches" : out;
+  }
+
+  const debug_flags_s::flag_s* flag = nullptr;
+
+  for (const auto& f : d.flags)
+  {
+    if (lower (f.name) == lower (what) || std::format ("0x{:02x}", f.slot) == lower (what))
+    {
+      flag = &f;
+      break;
+    }
+  }
+
+  if (flag == nullptr)
+    return "No such flag: " + what + " (FAR.Debug flag list)";
+
+  const bool on   = DebugFlagOn (*flag);
+  const bool want = state == "on" ? true : state == "off" ? false : ! on;
+
+  if (want == on)
+    return std::format ("{} is already {}", flag->name, on ? "on" : "off");
+
+  if (chapters.hooked) QueueDebugFlag ((flag->group << 16) | flag->bit);
+  else                 ToggleDebugFlag (flag->group, flag->bit);
+
+  return std::format ("{} turned {}", flag->name, want ? "on" : "off");
+}
+
 // The panels, in the order of the list down the FAR Debug window's side
 bool PanelAlways  (void) { return true;           }
 bool PanelSources (void) { return tracker.hooked; }
@@ -8968,6 +9420,7 @@ struct panel_s
   { "Timeline",           "timeline",  "Timing",   DrawTimeline,              PanelAlways,              nullptr,                                                             { 1000.f, 460.0f } },
   { "Frame-Rate Compare", "compare",   nullptr,    DrawCompare,               PanelAlways,              nullptr,                                                             { 800.0f, 420.0f } },
   { "Save Data",          "save",      "Game",     DrawSaveData,              PanelAlways,              nullptr,                                                             { 520.0f, 460.0f } },
+  { "Debug Flags",        "flags",     nullptr,    DrawDebugFlags,            PanelAlways,              nullptr,                                                             { 760.0f, 560.0f } },
   { "Manual Culling",     "culling",   nullptr,    SK_FAR_Culling_DrawWindow, SK_FAR_Culling_Available, "Manual culling was not found in this build.",                       { 620.0f, 480.0f } },
 };
 
@@ -11568,7 +12021,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -12138,6 +12591,14 @@ public:
 
       else if (cmd == "spawner")
         result = SpawnerCommand (take ());
+
+      else if (cmd == "flag")
+      {
+        const std::string what  = take ();
+        const std::string state = take ();
+
+        result = DebugFlagCommand (what, state);
+      }
 
       else if (cmd == "spawn")
       {
