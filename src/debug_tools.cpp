@@ -5437,8 +5437,12 @@ SpawnerCommand (const std::string& arg)
 //    2. exe+806BE0 (spawner, 0x20000 | ID, vec4* pos, float angle, int variant, int flag, int level)
 //         fills a free 0xB0-byte record (+A0 object id, +F0 position, +104 angle, +120 variant,
 //           +124 level, +12C flag) and sets spawner+E64. While +E64 is set the next call does nothing.
-//    3. The game's own per-frame job (exe+856EF0 -> exe+82B190) loads the model (em*.dat), spawns a
-//         FreeEnemy actor from the record and clears +E64. That job runs in every phase.
+//    3. The spawn step (exe+82B190, spawner) loads the model (em*.dat), spawns a FreeEnemy actor
+//         from the record and clears +E64; it also frees the records of enemies that are gone.  Only
+//           the Debug Room runs it every frame: its phase system (made for phase 0xFA0 alone, from the
+//             phase table at exe+F64C00) calls it from exe+856EF0.  The Debug Menu's model tool calls it
+//               when the menu closes.  Everywhere else FAR calls it each frame while the spawner has
+//                 something to do; without it a SET stays "loading" for good and blocks the next.
 //  The tool's list is AcdbEnemySet.bxm (exe+26AE30 on the archive exe+1029F38): a root with one node
 //    per enemy, each with child nodes ID (hex), MesId (hex; name text DBG_EM_%04x), setType (hex;
 //      variant n is text DBG_SET_%05x with setType + n) and setFlag (decimal; bit n = variant n).
@@ -5452,6 +5456,9 @@ constexpr const char* enemy_count_pattern =  // lea rcx,[spawner] | call count |
   "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 F8 14 0F 8D";
 constexpr const char* enemy_set_pattern =    // lea rcx,[spawner] | level, flag, variant to the stack | call set
   "48 8D 0D ?? ?? ?? ?? 8B 47 1C 89 44 24 30 8B 47 20 89 44 24 28 8B 47 18 89 44 24 20 E8";
+constexpr const char* enemy_step_pattern =   // the spawn step's prologue (rbp = records + 0x120, r13 = + 0x140)
+  "48 89 5C 24 18 48 89 6C 24 20 48 89 4C 24 08 56 57 41 54 41 55 41 57 48 83 EC 20 48 8B F1 4C 89 74 24 58 "
+  "45 33 E4 48 8D A9 20 01 00 00 4C 8B F9 4C 8D A9 40 01 00 00";
 //  Despawn: each record's actor handle is at +0x140 (spawner + 0x140 + i * 0xB0). The spawner's own
 //    clear-all (exe+7D0FF0) gets the actor with exe+745F20 (&handle) and deletes it with exe+746690;
 //      FAR does only that, and the per-frame job then frees the record and the model as it does
@@ -5466,6 +5473,8 @@ using EnemySet_pfn         = int            (__fastcall *)(void* spawner, uint32
 using EnemyActor_pfn       = void*          (__fastcall *)(const void* handle);
 using EnemyDelete_pfn      = void           (__fastcall *)(void* actor);
 using EnemyRelease_pfn     = void           (__fastcall *)(void* loader, int object, int variant);
+using EnemyStep_pfn        = void           (__fastcall *)(void* spawner);
+using EnemyPhase_pfn       = int            (__fastcall *)(void* mgr);
 
 // The spawn job's release of a record's model (exe+82B32A in the Steam 2026 hotfix):
 //   lea rcx,[model loader] | call release | mov eax,1 | mov qword ptr [r15],-1 (the record's load slot)
@@ -5514,6 +5523,9 @@ struct enemy_spawn_s
   EnemyDelete_pfn      remove   = nullptr;
   void*                loader   = nullptr;
   EnemyRelease_pfn     release  = nullptr;
+  EnemyStep_pfn        step     = nullptr;  // The spawn step (FAR runs it outside the Debug Room)
+  EnemyPhase_pfn       phase    = nullptr;  // The current phase (0xFA0: the Debug Room runs the step itself)
+  void*                phase_mgr= nullptr;
 
   std::atomic <bool>   list_wanted = false;
   std::atomic <bool>   despawn     = false;
@@ -5551,6 +5563,8 @@ FindEnemySpawner (void)
   uint8_t* set   = SK_FAR_Input_FindPattern ("Enemy spawner set",         enemy_set_pattern);
   uint8_t* del   = SK_FAR_Input_FindPattern ("Enemy spawner delete",      enemy_delete_pattern);
   uint8_t* rls   = SK_FAR_Input_FindPattern ("Enemy model release",       enemy_release_pattern);
+  uint8_t* step  = SK_FAR_Input_FindPattern ("Enemy spawn step",          enemy_step_pattern);
+  uint8_t* phase = SK_FAR_Input_FindPattern ("Current phase",             spawner_filter_pattern);
 
   if (list == nullptr || count == nullptr || set == nullptr)
     return false;
@@ -5581,14 +5595,23 @@ FindEnemySpawner (void)
     s.release = reinterpret_cast <EnemyRelease_pfn> (rel (rls, 8, 12));
   }
 
+  // lea rcx,[mgr] | call get | ... | cmp eax,0FA0h (the Debug Menu's item filter)
+  if (step != nullptr && phase != nullptr)
+  {
+    s.step      = reinterpret_cast <EnemyStep_pfn>  (step);
+    s.phase_mgr =                                     rel (phase, 3, 7);
+    s.phase     = reinterpret_cast <EnemyPhase_pfn> (rel (phase, 8, 12));
+  }
+
   char name [16] = { };
 
   s.found = rel (set, 3, 7) == s.spawner &&
             SafeRead (reinterpret_cast <uintptr_t> (s.list_file), name, 12) &&
             strncmp (name, "AcdbEnemySet", 12) == 0;
 
-  SK_LOGi0 ( L"Enemy spawner: %hs (spawner %p, list %hs)", s.found ? "found" : "patterns disagree",
-               s.spawner, s.found ? s.list_file : "?" );
+  SK_LOGi0 ( L"Enemy spawner: %hs (spawner %p, list %hs)%ls", s.found ? "found" : "patterns disagree",
+               s.spawner, s.found ? s.list_file : "?",
+               s.step != nullptr ? L"" : L"; spawn step not found: enemies spawn in the Debug Room only" );
 
   return s.found;
 }
@@ -6421,6 +6444,32 @@ EnemyCancelStuck (void)
 }
 
 // Game thread, every frame: one SET at a time, the next once the game has spawned the last one
+// Outside the Debug Room nothing runs the game's spawn step: FAR runs it while a SET is loading or
+//   a record is in use (it also frees the records of enemies that are gone).  Game thread (time step).
+void
+EnemyRunStep (void)
+{
+  auto& s = enemy_spawn;
+
+  if (s.step == nullptr || s.phase == nullptr)
+    return;
+
+  __try
+  {
+    if (s.phase (s.phase_mgr) == 0xFA0)
+      return; // The Debug Room's own phase system runs it
+
+    const bool loading = *reinterpret_cast <const volatile int *> (s.spawner + 0xE64) != 0;
+
+    if (loading || s.count (s.spawner) > 0)
+      s.step (s.spawner);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+}
+
 void
 EnemySpawnFrame (void)
 {
@@ -6443,6 +6492,8 @@ EnemySpawnFrame (void)
 
     SK_LOGi0 (L"Enemy spawn: %hs", s.last.c_str ());
   }
+
+  EnemyRunStep ();
 
   int busy = 0;
   Read (reinterpret_cast <uintptr_t> (s.spawner + 0xE64), busy);
