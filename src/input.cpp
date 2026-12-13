@@ -4783,7 +4783,7 @@ SK_FAR_Input_ControlPanel (void)
   }
 
   // Changes to how the game itself behaves
-  if (SK_FAR_ShowAdvancedSettings () && ImGui::CollapsingHeader ("Gameplay Fixes"))
+  if (SK_FAR_ShowAdvancedSettings () && SK_FAR_AdvancedHeader ("Gameplay Fixes"))
   {
     ImGui::TreePush ("");
 

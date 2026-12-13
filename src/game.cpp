@@ -9335,6 +9335,23 @@ SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags = 0)
   return open;
 }
 
+// A section shown only with Advanced Settings (Graphics, Frame Rate...): amber, not the red of the
+//   sections always shown
+bool
+SK_FAR_AdvancedHeader (const char* label, ImGuiTreeNodeFlags flags)
+{
+  ImGui::PushStyleColor (ImGuiCol_Header,        ImVec4 (0.80f, 0.55f, 0.15f, 0.45f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderHovered, ImVec4 (0.85f, 0.60f, 0.20f, 0.80f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.90f, 0.67f, 0.28f, 0.80f));
+
+  const bool open =
+    ImGui::CollapsingHeader (label, flags);
+
+  ImGui::PopStyleColor (3);
+
+  return open;
+}
+
 // Manual culling's state, under Debug Tools in the control panel (debug_tools.cpp)
 void
 SK_FAR_DrawCullingStatus (void)
@@ -9427,7 +9444,7 @@ SK_FAR_PlugInCfg (void)
     const bool advanced = SK_FAR_ShowAdvancedSettings ();
 
     // Bloom and AO size fixes for the 2017 code's fixed-size buffers; the 2021+ code sizes both to the resolution
-    if (advanced && game_state.is2017 () && ImGui::CollapsingHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
+    if (advanced && game_state.is2017 () && SK_FAR_AdvancedHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
     {
 #if 0
       if (game_state.patchable)
@@ -9565,7 +9582,7 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop  ();
     }
 
-    if (advanced && ImGui::CollapsingHeader ("Graphics", ImGuiTreeNodeFlags_DefaultOpen))
+    if (advanced && SK_FAR_AdvancedHeader ("Graphics", ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::TreePush ("");
 
@@ -9994,7 +10011,7 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    if (advanced && game_state.patchable && ImGui::CollapsingHeader ("Frame Rate"))
+    if (advanced && game_state.patchable && SK_FAR_AdvancedHeader ("Frame Rate"))
     {
       ImGui::TreePush ("");
 
@@ -10156,7 +10173,7 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    if (advanced && (game_state.is2017 () /*|| game_state.is2021 ()*/) && ImGui::CollapsingHeader ("Camera and HUD"))
+    if (advanced && (game_state.is2017 () /*|| game_state.is2021 ()*/) && SK_FAR_AdvancedHeader ("Camera and HUD"))
     {
       auto Keybinding = [](SK_Keybind* binding, sk::ParameterStringW* param) ->
         auto

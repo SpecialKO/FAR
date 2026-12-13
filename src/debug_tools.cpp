@@ -9833,7 +9833,7 @@ SK_FAR_DebugTools_ControlPanel (void)
   if (! tracker.found)
     return false;
 
-  if (! ImGui::CollapsingHeader ("Debug Tools"))
+  if (! SK_FAR_AdvancedHeader ("Debug Tools"))
     return false;
 
   ImGui::TreePush ("");
