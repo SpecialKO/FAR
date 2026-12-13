@@ -337,6 +337,13 @@ int                   __FAR_ShadowCasters           = 1;
 
 sk::ParameterInt*     far_hdr_peak                  = nullptr;
 
+// The High Dynamic Range checkbox, until the game next starts: -1 none, 0 hide HDR, 1 show it.
+//   The game asks about HDR as it starts and again whenever it recreates its swap chain (applying
+//     graphics options does), and it cannot switch between SDR and HDR10 output while it runs:
+//       Special K's setting changes only as FAR loads at the next start.
+sk::ParameterInt*     far_hdr_pending               = nullptr;
+static int            __FAR_HDRPending              = -1;
+
 // 2021+ code, in HDR: the game tone maps and colour grades into 0-1 (SDR) and its HDR10 output
 //   puts 1.0 at 200 nits, so highlights end there. FAR lets them reach this many nits instead.
 //     0 (or up to 200, its white): the game's own output.
@@ -1758,6 +1765,7 @@ SK_FAR_PluginKeyPress (BOOL Control, BOOL Shift, BOOL Alt, BYTE vkCode)
 
 extern void WINAPI SK_PluginKeyPress (BOOL,BOOL,BOOL,BYTE);
 extern bool SK_FAR_Reloaded;
+extern bool SK_FAR_LateLoad;
 
 HRESULT
 STDMETHODCALLTYPE
@@ -8258,6 +8266,7 @@ SK_FAR_ReleaseTimeScale (void)
 // This copy of FAR replaced another while the game runs (a live reload): the game
 //   has started, and its first frame is behind it
 bool SK_FAR_Reloaded = false;
+bool SK_FAR_LateLoad = false; // Installed and loaded while the game runs (after its start)
 
 void
 SK_FAR_InitPlugin (void)
@@ -8503,6 +8512,40 @@ SK_FAR_InitPlugin (void)
     if (! far_auto_load->load (__FAR_AutoLoad))
     {
       far_auto_load->store (__FAR_AutoLoad = false);
+    }
+
+    far_hdr_pending =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"HDR at the next start (-1 = as Special K has it, 0 = off, 1 = on)"));
+
+    far_hdr_pending->register_to_ini ( far_prefs,
+                                         L"FAR.HDR",
+                                           L"HighDynamicRangeNextStart" );
+
+    if (! static_cast <sk::iParameter *> (far_hdr_pending)->load ())
+    {
+      far_hdr_pending->store (-1);
+    }
+
+    __FAR_HDRPending = far_hdr_pending->get_value ();
+
+    if (__FAR_HDRPending != 0 && __FAR_HDRPending != 1)
+        __FAR_HDRPending = -1;
+
+    // Before the game first asks about HDR; a reload, or FAR installed while the game runs, is the
+    //   same session, so it keeps waiting
+    if (__FAR_HDRPending != -1 && (! SK_FAR_Reloaded) && (! SK_FAR_LateLoad) && SK_PlugIn_HDRHideAvailable ())
+    {
+      const bool hide = (__FAR_HDRPending == 0);
+
+      if (SK_PlugIn_HDRHidden () != hide)
+        SK_PlugIn_SetHDRHidden (hide);
+
+      SK_LOG0 ( ( L"High Dynamic Range: %ls, as set in the control panel", hide ? L"off (hidden from the game)" : L"on" ),
+                  L"FAR HDR   " );
+
+      __FAR_HDRPending = -1;
+      far_hdr_pending->store (__FAR_HDRPending);
     }
 
     // Before the swap chain exists: the logos start right after it is created
@@ -9884,8 +9927,9 @@ SK_FAR_PlugInCfg (void)
     const bool hdr_hide_available = SK_PlugIn_HDRHideAvailable ();
     const bool hdr_hidden         = hdr_hide_available && SK_PlugIn_HDRHidden ();
 
-    // As the game started (it asks about HDR then): a change applies at the next start
-    static const bool hdr_hidden_at_start = hdr_hidden;
+    // HDR as the game will have it at its next start (as now, unless changed below)
+    const bool hdr_next = (__FAR_HDRPending != -1) ? (__FAR_HDRPending == 1)
+                                                   : (! hdr_hidden);
 
     // Whether the game's display can show HDR, as Windows has it (hiding HDR from the game does
     //   not change it)
@@ -9911,11 +9955,14 @@ SK_FAR_PlugInCfg (void)
     {
       ImGui::TreePush ("");
 
-      bool hdr = (! hdr_hidden);
+      bool hdr = hdr_next;
 
+      // Kept in FAR.ini until the game next starts: Special K's setting changes then
       if (hdr_hide_available && ImGui::Checkbox ("High Dynamic Range", &hdr))
       {
-        SK_PlugIn_SetHDRHidden (! hdr);
+        __FAR_HDRPending = (hdr == (! hdr_hidden)) ? -1 : (hdr ? 1 : 0);
+
+        far_hdr_pending->store (__FAR_HDRPending);
       }
 
       if (hdr_hide_available && ImGui::IsItemHovered ())
@@ -9924,14 +9971,14 @@ SK_FAR_PlugInCfg (void)
                            "Game's Native HDR\").\n\n"
                            "Takes effect the next time the game starts.");
 
-      if (hdr_hide_available && hdr_hidden != hdr_hidden_at_start)
+      if (hdr_hide_available && __FAR_HDRPending != -1)
       {
         ImGui::SameLine     ();
         ImGui::TextDisabled ("(applies when the game restarts)");
       }
 
       // The game can only use HDR once Windows has it on for the display
-      if (display_hdr_known && display_hdr && (! display_hdr_on) && (! hdr_hidden))
+      if (display_hdr_known && display_hdr && (! display_hdr_on) && hdr_next)
       {
         ImGui::TextDisabled ("HDR is off in Windows for this display: turn on \"Use HDR\" in Windows' display settings.");
       }

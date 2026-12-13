@@ -10,6 +10,7 @@
 // game.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
+extern bool     SK_FAR_LateLoad;
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
@@ -28,6 +29,7 @@ namespace
                      flags, imgui_ok ? L"ready" : L"off", missing );
 
     SK_FAR_Reloaded = (flags & SK_PLUGIN_INIT_RELOAD) != 0;
+    SK_FAR_LateLoad = (flags & 0x4)                   != 0; // SK_PLUGIN_INIT_LATE
 
     SK_FAR_InitPlugin ();
 
