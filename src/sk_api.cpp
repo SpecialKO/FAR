@@ -323,6 +323,71 @@ SK_Thread_Create (LPTHREAD_START_ROUTINE fn, LPVOID user)
     CloseHandle (hThread);
 }
 
+// Work for one of the Windows thread pool's threads, named while it runs. Special K's thread
+//   creation hook loads a module's symbols the first time a thread starts in it, which took 20-30 ms
+//     for FAR64.dll (with its PDB) and held up FAR's init; the pool's threads start in ntdll.
+//       wait: the work is returned for SK_FAR_Pool_Wait, else it is closed when it is done
+struct far_pool_work_s
+{
+  void          (*fn) (void);
+  const wchar_t*  name;
+};
+
+static void
+CALLBACK
+SK_FAR_Pool_Run (PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK)
+{
+  const auto* work = static_cast <far_pool_work_s *> (context);
+
+  if (work->name != nullptr)
+    SetThreadDescription (GetCurrentThread (), work->name);
+
+  work->fn ();
+
+  if (work->name != nullptr)
+    SetThreadDescription (GetCurrentThread (), L"");
+
+  delete work;
+}
+
+PTP_WORK
+SK_FAR_Pool_Start (void (*fn)(void), const wchar_t* name, bool wait)
+{
+  auto* work = new far_pool_work_s { fn, name };
+
+  PTP_WORK tp_work =
+    CreateThreadpoolWork (SK_FAR_Pool_Run, work, nullptr);
+
+  if (tp_work == nullptr)
+  {
+    delete work;
+
+    // No pool: on a thread of FAR's own, which is waited for the same way
+    fn ();
+
+    return nullptr;
+  }
+
+  SubmitThreadpoolWork (tp_work);
+
+  if (wait)
+    return tp_work;
+
+  CloseThreadpoolWork (tp_work);
+
+  return nullptr;
+}
+
+void
+SK_FAR_Pool_Wait (PTP_WORK tp_work)
+{
+  if (tp_work != nullptr)
+  {
+    WaitForThreadpoolWorkCallbacks (tp_work, FALSE);
+    CloseThreadpoolWork            (tp_work);
+  }
+}
+
 // Special K closes a thread's handle from inside it; FAR's threads have none open
 bool
 WINAPI
@@ -355,7 +420,11 @@ namespace
   }
 }
 
-// The game executable's committed, readable memory, pattern by pattern (mask 0 = any byte)
+uint8_t* SK_FAR_ScanCode ( const uint8_t* bytes, const uint8_t* mask, size_t len,
+                          const uint8_t* after, uintptr_t align, bool code_only, bool keep_none ); // scan.cpp
+
+// The game executable's image, pattern by pattern (mask 0 = any byte): the first match at a
+//   multiple of align (scan.cpp)
 void*
 SK_ScanAligned (const void* pattern, size_t len, const void* mask, int align)
 {
@@ -365,48 +434,10 @@ SK_ScanAligned (const void* pattern, size_t len, const void* mask, int align)
   __SK_base_img_addr = begin;
   __SK_end_img_addr  = end;
 
-  const auto* pat = static_cast <const uint8_t *> (pattern);
-  const auto* msk = static_cast <const uint8_t *> (mask);
-
-  if (align < 1)
-    align = 1;
-
-  uint8_t* region = begin;
-
-  while (region < end)
-  {
-    MEMORY_BASIC_INFORMATION mbi = { };
-
-    if (! VirtualQuery (region, &mbi, sizeof (mbi)))
-      break;
-
-    uint8_t* region_end =
-      static_cast <uint8_t *> (mbi.BaseAddress) + mbi.RegionSize;
-
-    const bool readable =
-      mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
-
-    if (readable && region_end - region >= static_cast <ptrdiff_t> (len))
-    {
-      for (uint8_t* p = region; p + len <= region_end && p + len <= end; p += align)
-      {
-        size_t i = 0;
-
-        for (; i < len; ++i)
-        {
-          if ((msk == nullptr || msk [i] != 0) && p [i] != pat [i])
-            break;
-        }
-
-        if (i == len)
-          return p;
-      }
-    }
-
-    region = region_end;
-  }
-
-  return nullptr;
+  return
+    SK_FAR_ScanCode ( static_cast <const uint8_t *> (pattern),
+                      static_cast <const uint8_t *> (mask), len, nullptr,
+                      static_cast <uintptr_t> (std::max (align, 1)), false, false );
 }
 
 HRESULT

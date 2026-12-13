@@ -3948,14 +3948,14 @@ SK_FAR_Input_Init (void)
   //   only starts hooking DXGI after the plug-in is initialized, and the game does not wait:
   //   it made its swap chain before IDXGIFactory::CreateSwapChain was hooked, so none of the
   //   swap chain overrides (ALLOW_TEARING, flip model, buffer count...) were applied.
-  SK_Thread_CreateEx ([](LPVOID) -> DWORD
+  SK_FAR_Patching_Begin ();
+
+  SK_FAR_Pool_Start ([]
   {
     InstallPatches ();
 
-    SK_Thread_CloseSelf ();
-
-    return 0;
-  }, L"[SK] NieR:Automata Input Patches");
+    SK_FAR_Patching_End ();
+  }, L"[SK] NieR:Automata Input Patches", false);
 }
 
 
@@ -4557,6 +4557,8 @@ InstallPatches (void)
 
   // FAR's own SK_ApplyQueuedHooks has run long before this
   SK_ApplyQueuedHooks ();
+
+  SK_FAR_ScanCache_Save (L"input patches");
 }
 
 } // namespace

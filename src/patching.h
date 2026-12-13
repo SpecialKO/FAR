@@ -174,72 +174,16 @@ ParsePattern ( const char*            szPattern,
   return (! bytes.empty ());
 }
 
-// Scans only the executable sections of the game's exe, which is all these
-//   signatures can match. This runs during Special K's startup, before DXGI
-//   is hooked, so it has to be fast: the generic SK_ScanAligned walks every
-//   committed page in the process and took ~110 ms per signature, long enough
-//   for the game to create its swapchain before Special K's hooks were ready.
+// The first match at or after 'after' in the game's code, or with code_only false in all of its
+//   exe's sections (scan.cpp, which keeps the matches between starts)
 uint8_t*
 ScanCode ( const std::vector <uint8_t>& bytes,
            const std::vector <uint8_t>& mask,
            uint8_t*                     after     = nullptr,
            bool                         code_only = true )
 {
-  // Patterns are required to start with a fixed byte (checked by caller)
-  const uint8_t first = bytes [0];
-  const size_t  len   = bytes.size ();
-
-  auto* base =
-    reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
-  auto* dos  =
-    reinterpret_cast <IMAGE_DOS_HEADER *> (base);
-  auto* nt   =
-    reinterpret_cast <IMAGE_NT_HEADERS *> (base + dos->e_lfanew);
-
-  IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION (nt);
-
-  for ( WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec )
-  {
-    if (code_only && (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
-      continue;
-
-    uint8_t* begin = base + sec->VirtualAddress;
-    uint8_t* end   = begin + sec->Misc.VirtualSize;
-
-    if (after != nullptr)
-    {
-      if (after >= end) continue;
-      if (after >  begin) begin = after;
-    }
-
-    if (static_cast <size_t> (end - begin) < len)
-      continue;
-
-    uint8_t* last = end - len;
-
-    for ( uint8_t* p = begin; p <= last; ++p )
-    {
-      p = static_cast <uint8_t *> (
-        memchr (p, first, static_cast <size_t> (last - p) + 1)
-      );
-
-      if (p == nullptr)
-        break;
-
-      size_t j = 1;
-
-      for ( ; j < len; ++j )
-      {
-        if (mask [j] != 0x00 && p [j] != bytes [j])
-          break;
-      }
-
-      if (j == len)
-        return p;
-    }
-  }
-
-  return nullptr;
+  return
+    SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), after, 1, code_only);
 }
 
 bool

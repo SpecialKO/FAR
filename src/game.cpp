@@ -4420,93 +4420,30 @@ SK_FAR_EULA_Insert (LPVOID reserved)
 
 SK_D3D11_CBufferOverride* SK_FAR_CB_Override;
 
-// Byte patterns in the game's executable code.
-//
-//  This does not use SK_ScanAlignedEx (...), it is much too slow: it tests the whole
-//    image a byte at a time. The plug-in is initialized before DXGI is hooked, and the
-//      game would finish creating its SwapChain before that.
+// Byte patterns in the game's executable code (scan.cpp, which keeps the matches between starts)
 struct SK_FAR_CodeScan
 {
-  // Adjacent regions are merged, a pattern may cross them.
-  std::vector <std::pair <const uint8_t*, const uint8_t*>> code;
-
-  SK_FAR_CodeScan (void)
-  {
-    const auto* const pImage    = reinterpret_cast <const uint8_t *> (SK_Debug_GetImageBaseAddr ());
-    const auto* const pNtHdr    = reinterpret_cast <const IMAGE_NT_HEADERS *> (
-      pImage + reinterpret_cast <const IMAGE_DOS_HEADER *> (pImage)->e_lfanew );
-    const auto* const pImageEnd = pImage + pNtHdr->OptionalHeader.SizeOfImage;
-
-    MEMORY_BASIC_INFORMATION mbi = { };
-
-    for ( const uint8_t* it = pImage ; it < pImageEnd && VirtualQuery (it, &mbi, sizeof (mbi)) ; )
-    {
-      const uint8_t* next =
-        std::min (static_cast <const uint8_t *> (mbi.BaseAddress) + mbi.RegionSize, pImageEnd);
-
-      if ( mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
-           (mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) )
-      {
-        if ((! code.empty ()) && code.back ().second == it)
-                                 code.back ().second  = next;
-        else
-          code.emplace_back (it, next);
-      }
-
-      it = next;
-    }
-  }
-
   // A match of a pattern (-1 bytes are wildcards) that begins at a multiple of align:
   //   the first one, or with unique set the only one (nullptr if there are more).
   uint8_t* find (const std::vector <int>& pattern, uintptr_t align = 1, bool unique = false) const
   {
-    const uint8_t* match = nullptr;
-    const int*     bytes = pattern.data ();
-    const size_t   len   = pattern.size ();
+    std::vector <uint8_t> bytes (pattern.size ()),
+                          mask  (pattern.size ());
 
-    // No pattern begins with a wildcard, but some end with one
-    size_t tail = len - 1;
-
-    while (bytes [tail] < 0)
-                --tail;
-
-    const auto first_byte = static_cast <uint8_t> (bytes [   0]);
-    const auto  tail_byte = static_cast <uint8_t> (bytes [tail]);
-
-    for (const auto& [begin, end] : code)
+    for ( size_t i = 0; i < pattern.size (); ++i )
     {
-      if (static_cast <size_t> (end - begin) < len)
-        continue;
-
-      for (const uint8_t *it = begin, *last = end - len ; it <= last ; ++it)
-      {
-        // Both at once, the first byte alone is too common to predict
-        if ((it [0] ^ first_byte) | (it [tail] ^ tail_byte))
-          continue;
-
-        if (reinterpret_cast <uintptr_t> (it) % align != 0)
-          continue;
-
-        size_t idx = 1;
-
-        while (idx < len && (bytes [idx] < 0 || bytes [idx] == it [idx]))
-             ++idx;
-
-        if (idx < len)
-          continue;
-
-        if (! unique)
-          return const_cast <uint8_t *> (it);
-
-        if (match != nullptr)
-          return nullptr;
-
-        match = it;
-      }
+      bytes [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : pattern [i]);
+      mask  [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : 0xFF);
     }
 
-    return const_cast <uint8_t *> (match);
+    uint8_t* match =
+      SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), nullptr, align);
+
+    if ( unique && match != nullptr &&
+         SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), match + 1, align) != nullptr )
+      return nullptr;
+
+    return match;
   }
 };
 
@@ -4730,6 +4667,19 @@ static SK_FAR_LoadAndPlay_pfn SK_FAR_LoadAndPlay          = nullptr;
 static bool                   far_auto_load_done          = false; // Once per game start
 static int                    far_auto_load_slot          = -1;    // The slot loaded, for the control panel
 static volatile int*          far_save_mode               = nullptr; // The save system's mode: 4 while it loads a slot
+static volatile LONG          far_patching                = 0;       // FAR's patching still running on other threads
+
+void
+SK_FAR_Patching_Begin (void)
+{
+  InterlockedIncrement (&far_patching);
+}
+
+void
+SK_FAR_Patching_End (void)
+{
+  InterlockedDecrement (&far_patching);
+}
 
 
 // The SlotData_<n>.dat written last, or -1 without any
@@ -4808,6 +4758,18 @@ SK_FAR_TitleUpdate_Detour (uint8_t* pTitle)
   {
     far_auto_load_done = true;
     dll_log->Log (L"[FAR Title ]  No save to load; staying at the title screen");
+    return;
+  }
+
+  // Not into a game that FAR is still patching (the frame-rate fixes and input patches go in
+  //   on their own thread): again on the next frame
+  if (ReadAcquire (&far_patching) > 0)
+  {
+    static bool logged = false;
+
+    if (! std::exchange (logged, true))
+      dll_log->Log (L"[FAR Title ]  Loading the last save once FAR's patches are in");
+
     return;
   }
 
@@ -8298,9 +8260,11 @@ SK_FAR_InitPlugin (void)
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
 
-  // jae +1Ch | mov [...] in the original Steam release
+  // jae +1Ch | mov [...] in the original Steam release (none in the 2021+ code, which is kept too)
+  static constexpr uint8_t tstep_check [] = { 0x73, 0x1C, 0xC7, 0x05 };
+
   pmin_tstep =
-    SK_FAR_CodeScan { }.find ({ 0x73, 0x1C, 0xC7, 0x05 }, 4);
+    SK_FAR_ScanCode (tstep_check, nullptr, sizeof (tstep_check), nullptr, 4, true, true);
   pmax_tstep = pmin_tstep + 0x2c;
 
   // The release is told apart by its code, not by the store. There are two codebases: the
@@ -8557,7 +8521,9 @@ SK_FAR_InitPlugin (void)
       far_hdr_pending->store (__FAR_HDRPending);
     }
 
-    // Before the game creates its movie heaps and initializes CRI Mana
+    // Before the game creates its movie heaps and initializes CRI Mana. Its scans, heaps and
+    //   Media Foundation (about 80 ms) run on a thread of their own while the rest of this
+    //     goes on, and are waited for below
     extern void SK_FAR_Movies_Init (void);
                 SK_FAR_Movies_Init ();
 
@@ -9087,6 +9053,15 @@ SK_FAR_InitPlugin (void)
     SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_BEGIN_FRAME,
       reinterpret_cast <void *> (+[](void) { SK_FAR_EndFrameEx (TRUE); }));
 
+
+    // Special K's DXGI hooks go in only after this returns, while the game makes its device and
+    //   swap chain. When they came in later than that (FAR's init was ~50 ms longer with the
+    //     movie setup in line), some starts lost the game's first resize: render targets made
+    //       later at another size, no logo or title background, black movies
+    extern void SK_FAR_Movies_InitWait (void);
+                SK_FAR_Movies_InitWait ();
+
+    SK_FAR_ScanCache_Save (L"init");
 
     far_prefs->write (far_prefs_file);
 
@@ -10694,4 +10669,6 @@ void far_game_state_s::findAddresses2021 (void)
   dll_log->Log ( L"[ FARState ]  Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pNotLoading), rva (pShortcuts),
                      rva (pCursorVisible), rva (pWorldActive), rva (far_cam.pCamera) );
+
+  SK_FAR_ScanCache_Save (L"first frame");
 }

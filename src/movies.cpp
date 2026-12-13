@@ -307,6 +307,38 @@ struct mf_api_s
            Get (CreateAlignedMemoryBuffer, "MFCreateAlignedMemoryBuffer") &&
           (Get (CreateDXGIDeviceManager,   "MFCreateDXGIDeviceManager"), true); // optional: GPU decoding
   }
+
+  // Loaded once, by whichever comes first: the load started after FAR's init (mfplat.dll
+  //   and what it loads took ~20 ms, too long for the init), or the first H.264 decoder
+  bool ready (void)
+  {
+    InitOnceExecuteOnce (&once, [](PINIT_ONCE, PVOID self, PVOID*) -> BOOL
+    {
+      auto* api = static_cast <mf_api_s *> (self);
+
+      if (! (api->loaded = api->load ()))
+        SK_LOGi0 (L"H.264 movies: Media Foundation could not be loaded");
+
+      return TRUE;
+    }, this, nullptr);
+
+    return loaded;
+  }
+
+  // Without loading it: Windows "N" editions have no mfplat.dll (until the Media Feature Pack)
+  static bool installed (void)
+  {
+    wchar_t path [MAX_PATH] = { };
+
+    const UINT len =
+      GetSystemDirectoryW (path, MAX_PATH);
+
+    return len != 0 && len < MAX_PATH - 12 && wcscat_s (path, L"\\mfplat.dll") == 0 &&
+           GetFileAttributesW (path) != INVALID_FILE_ATTRIBUTES;
+  }
+
+  INIT_ONCE once   = INIT_ONCE_STATIC_INIT;
+  bool      loaded = false;
 } mf;
 
 // Microsoft's H.264 decoder (msmpeg2vdec.dll)
@@ -1364,7 +1396,7 @@ private:
   void run (void)
   {
     const HRESULT hrCom = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
-    const bool    mf_up = SUCCEEDED (mf.Startup (MF_VERSION, MFSTARTUP_LITE));
+    const bool    mf_up = mf.ready () && SUCCEEDED (mf.Startup (MF_VERSION, MFSTARTUP_LITE));
     const bool    ok    = mf_up && configure ();
 
     {
@@ -2908,6 +2940,10 @@ UseMovieFolder (const std::wstring& setting)
 //////////////////////////////////////////////////////////////////////////////
 // FAR
 //////////////////////////////////////////////////////////////////////////////
+static PTP_WORK movie_setup = nullptr;
+
+static void SK_FAR_Movies_Setup (const std::wstring& folder);
+
 void
 SK_FAR_Movies_Init (void)
 {
@@ -2971,9 +3007,27 @@ SK_FAR_Movies_Init (void)
   game_folder = FullPath (std::filesystem::path (exe).parent_path ().wstring ());
   game_data   = FullPath (game_folder + L"\\data");
 
+  static std::wstring folder;
+                      folder = far_movie_folder->get_value ();
+
+  // The rest on another thread: FAR's init waits for it (SK_FAR_Movies_InitWait) before it returns
+  movie_setup =
+    SK_FAR_Pool_Start ([] { SK_FAR_Movies_Setup (folder); }, L"[SK] NieR:Automata Movie Setup", true);
+}
+
+void
+SK_FAR_Movies_InitWait (void)
+{
+  SK_FAR_Pool_Wait (std::exchange (movie_setup, nullptr));
+}
+
+// Scans, hooks, the game's movie memory and the codecs; nothing here touches FAR.ini
+static void
+SK_FAR_Movies_Setup (const std::wstring& folder)
+{
   // Hooked whether or not the folder has movies now: it can be changed in the control panel
   HookCriOpen    ();
-  UseMovieFolder (far_movie_folder->get_value ());
+  UseMovieFolder (folder);
 
   SK_LOGi0 ( L"Movies: %zu read in %.1f ms, %zu H.264, largest %u pixels",
                movie_scan.count, movie_scan.ms, movie_scan.h264, movie_scan.max_pixels );
@@ -2992,14 +3046,19 @@ SK_FAR_Movies_Init (void)
   if (! __FAR_H264Movies)
     return;
 
-  if (! mf.load ())
+  if (! mf.installed ())
   {
     SK_LOGi0 (L"H.264 movies: Windows has no Media Foundation (an N edition without the Media Feature Pack)");
     return;
   }
 
   if (codecs)
+  {
     AttachCodec ();
+
+    // Not waited for: the first H.264 decoder waits for it, if it has to
+    SK_FAR_Pool_Start ([] { mf.ready (); }, L"[SK] NieR:Automata Media Foundation", false);
+  }
 }
 
 void SK_FAR_Movies_ReleaseGameObjects (void);

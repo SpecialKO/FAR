@@ -314,6 +314,24 @@ float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it 
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
+
+// Byte patterns in the game's code (scan.cpp): every scan of FAR's comes here, and the matches are
+//   kept between starts. The first match at or after 'after' (mask 0x00 = any byte, nullptr = none)
+//   (code_only false: in all of the exe's sections, for text). No match is kept only with keep_none:
+//   for a probe made before FAR changes any code, such as which release this is
+uint8_t*    SK_FAR_ScanCode       (const uint8_t* bytes, const uint8_t* mask, size_t len,
+                                   const uint8_t* after = nullptr, uintptr_t align = 1,
+                                   bool code_only = true, bool keep_none = false);
+void        SK_FAR_ScanCache_Save (const wchar_t* when); // Writes what is new in the cache (not in a reloaded copy)
+
+// Work on one of the Windows thread pool's threads (sk_api.cpp): with wait, SK_FAR_Pool_Wait waits
+//   for it and must be called. Without a pool, the work is done before this returns
+PTP_WORK    SK_FAR_Pool_Start     (void (*fn)(void), const wchar_t* name, bool wait);
+void        SK_FAR_Pool_Wait      (PTP_WORK work);
+
+// FAR's patching on other threads after the init: a save loaded at startup waits for all of it (game.cpp)
+void        SK_FAR_Patching_Begin (void);
+void        SK_FAR_Patching_End   (void);
 bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
 bool        SK_FAR_Input_RunOnGameThread    (void (*call)(void));                    // Once, at the next input update (game thread)
 bool        SK_FAR_Input_HoldKeys           (const uint32_t* mask);                  // Hold the game's key indexes in mask (192 bits, MSB first as the game's arrays) until changed; nullptr releases

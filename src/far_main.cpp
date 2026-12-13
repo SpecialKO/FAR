@@ -7,6 +7,8 @@
 
 #include "far_version.h"
 
+void SK_FAR_ScanCache_Save (const wchar_t* when); // scan.cpp
+
 // game.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
@@ -47,6 +49,9 @@ namespace
   {
     if (far_prefs != nullptr)
       far_prefs->write (far_prefs_file);
+
+    // Patterns looked for since the last write (the control panel's tools, for one)
+    SK_FAR_ScanCache_Save (L"exit");
 
     SK_FAR_DebugTools_Shutdown ();
 
