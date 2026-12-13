@@ -4828,8 +4828,8 @@ SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan)
 //    at the first frame (dragged, snapped or moved by Windows or Special K), the new monitor becomes both the current pair (+118h,
 //      what the options menu shows) and the selected pair (+120h, saved by name to
 //        Graphic.ini on exit), and the SystemData.dat position follows, to be written with
-//          the next SystemData.dat save. The monitor is matched by the HMONITOR of each
-//            output in the game's own list, so the numbers are the game's.
+//          the next SystemData.dat save. The monitor is matched by the desktop rectangle of
+//            each output in the game's own list (+A4h), so the numbers are the game's.
 //
 //   options menu:  shl eax,8 | or eax,[rdi+78h] | cmp [SystemData+18h],eax
 //   renderer:      mov rcx,[renderer] | ... | mov rcx,[rcx+displayMgr] | ... | call [rax+190h]
@@ -4936,10 +4936,224 @@ SK_FAR_SyncDisplayIndex (void)
   far_display_synced  = true;
 }
 
+// The options menu keeps its own copy of the display choice while it is open: the Screen page's
+//   items are ints at +0Ch + item * 4 (Select Monitor is item 1Bh, +78h) and the card is at
+//     +2F0h. They are read from the display manager when the page opens, so a window moved while
+//       it is open did not show there; when the follow below changes the display, the copy follows,
+//         and the row is drawn again by the game's own row text setup (as after a change in the
+//           menu), which names the display from the display manager's current pair.
+//
+//   Menu: +194h page, +198h selected row, +1A0h first row shown (8 rows are shown),
+//     +1F0h and +260h the menu's drawing (both set while it is shown).
+//   Pages: an array of pointers to rows of 1Ch bytes, the item id (word) first:
+//     lea rdi,[pages] | imul rcx,r10,1Ch | mov rax,[rdi+r9*8]
+//   Row text setup (menu, page, first row shown, row, value, 0), as the menu calls it:
+//     mov [rsp+28h],esi | mov [rsp+20h],eax | call setup | cmp [rdi+1B8h],esi
+//
+//   Options menu update (each frame while open, rcx = the menu):
+//     mov r11,rsp | push rbx | sub rsp,0A0h | mov rax,[cookie] | xor rax,rsp | mov [rsp+70h],rax |
+//       movsxd rax,[rcx+8] | mov rbx,rcx | cmp eax,0Ch
+using SK_FAR_OptionsMenuUpdate_pfn = void (__fastcall *)(uint8_t* pMenu);
+static SK_FAR_OptionsMenuUpdate_pfn SK_FAR_OptionsMenuUpdate_Original = nullptr;
+
+using SK_FAR_OptionsRowText_pfn = void (__fastcall *)(uint8_t* pMenu, int page, int first, int row, int value, int mode);
+static SK_FAR_OptionsRowText_pfn SK_FAR_OptionsRowText = nullptr;
+static const uint16_t* const*    far_options_pages     = nullptr;
+
+static std::atomic <uint8_t*>  far_options_menu      = nullptr;
+static std::atomic <ULONGLONG> far_options_menu_seen = 0;
+static std::atomic <bool>      far_options_redraw    = false;
+
+constexpr int far_options_monitor_item = 0x1B;
+
+// Select Monitor drawn again, if it is one of the rows shown; on the menu's own thread
+static void
+SK_FAR_OptionsMenuRedraw (uint8_t* pMenu)
+{
+  if (SK_FAR_OptionsRowText == nullptr || far_options_pages == nullptr)
+    return;
+
+  __try
+  {
+    if ( *reinterpret_cast <void * const *> (pMenu + 0x1F0) == nullptr ||
+         *reinterpret_cast <void * const *> (pMenu + 0x260) == nullptr )
+      return;
+
+    const int page  = *reinterpret_cast <const int *> (pMenu + 0x194);
+    const int first = *reinterpret_cast <const int *> (pMenu + 0x1A0);
+
+    if (page < 0 || page > 0xFF || first < 0 || first > 0xFF)
+      return;
+
+    const uint16_t* pRows = far_options_pages [page];
+
+    if (pRows == nullptr)
+      return;
+
+    for ( int row = first ; row < first + 8 ; ++row )
+    {
+      // Rows of 1Ch bytes (0Eh words), the item id first
+      if (pRows [row * 0x0E] != far_options_monitor_item)
+        continue;
+
+      SK_FAR_OptionsRowText ( pMenu, page, first, row,
+        *reinterpret_cast <const int *> (pMenu + 0x0C + far_options_monitor_item * 4), 0 );
+      break;
+    }
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+static void
+__fastcall
+SK_FAR_OptionsMenuUpdate_Detour (uint8_t* pMenu)
+{
+  far_options_menu      = pMenu;
+  far_options_menu_seen = GetTickCount64 ();
+
+  SK_FAR_OptionsMenuUpdate_Original (pMenu);
+
+  if (far_options_redraw.exchange (false))
+    SK_FAR_OptionsMenuRedraw (pMenu);
+}
+
+static void
+SK_FAR_FindOptionsMenu (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pFunc =
+    scan.find ( { 0x4C, 0x8B, 0xDC,                         // mov    r11,rsp
+                  0x53,                                     // push   rbx
+                  0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, // sub    rsp,0A0h
+                  0x48, 0x8B, 0x05,   -1,   -1,   -1,   -1, // mov    rax,[cookie]
+                  0x48, 0x33, 0xC4,                         // xor    rax,rsp
+                  0x48, 0x89, 0x44, 0x24, 0x70,             // mov    [rsp+70h],rax
+                  0x48, 0x63, 0x41, 0x08,                   // movsxd rax,[rcx+8]
+                  0x48, 0x8B, 0xD9,                         // mov    rbx,rcx
+                  0x83, 0xF8, 0x0C                          // cmp    eax,0Ch
+                }, 1, true );
+
+  if (pFunc == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Options menu update not found; its display choice not followed");
+    return;
+  }
+
+  if ( MH_OK ==
+         SK_CreateFuncHook ( L"NieR:Automata Options Menu Update", pFunc,
+                               SK_FAR_OptionsMenuUpdate_Detour,
+         static_cast_p2p <void> (&SK_FAR_OptionsMenuUpdate_Original) ) &&
+       MH_OK == SK_EnableHook (pFunc) )
+  {
+    dll_log->Log (L"[FAR Window]  Options menu display choice follows the window @ %p", pFunc);
+  }
+
+  uint8_t* pCall =
+    scan.find ( { 0x89, 0x74, 0x24, 0x28,                   // mov  [rsp+28h],esi
+                  0x89, 0x44, 0x24, 0x20,                   // mov  [rsp+20h],eax
+                  0xE8,   -1,   -1,   -1,   -1,             // call (row text setup)
+                  0x39, 0xB7, 0xB8, 0x01, 0x00, 0x00        // cmp  [rdi+1B8h],esi
+                } );
+  uint8_t* pPages =
+    scan.find ( { 0x48, 0x8D, 0x3D,   -1,   -1,   -1,   -1, // lea  rdi,[pages]
+                  0x49, 0x6B, 0xCA, 0x1C,                   // imul rcx,r10,1Ch
+                  0x4A, 0x8B, 0x04, 0xCF                    // mov  rax,[rdi+r9*8]
+                }, 1, true );
+
+  if (pCall != nullptr && pPages != nullptr)
+  {
+    SK_FAR_OptionsRowText =
+      reinterpret_cast <SK_FAR_OptionsRowText_pfn> (pCall + 13 + *reinterpret_cast <int32_t *> (pCall + 9));
+    far_options_pages =
+      reinterpret_cast <const uint16_t * const *> (pPages + 7 + *reinterpret_cast <int32_t *> (pPages + 3));
+
+    dll_log->Log ( L"[FAR Window]  Options menu row text setup @ %p, pages @ %p",
+                     SK_FAR_OptionsRowText, far_options_pages );
+  }
+  else
+    dll_log->Log (L"[FAR Window]  Options menu row text setup not found; Select Monitor shown on the next visit");
+}
+
+// A space between the card and the monitor in the options menu's display name:
+//   "NVIDIA GeForce RTX 4090 (PGO27QFS)" instead of "NVIDIA GeForce RTX 4090(PGO27QFS)".
+//
+//  The name is built in a zeroed buffer of 180h bytes (C0h characters): the card's name, "(",
+//    the monitor's name, ")". Card names have at most 128 characters and monitor names 32, so
+//      one more character still fits with the terminator.
+//
+//   mov eax,28h | mov [rsp+rbx+60h],ax | inc rdi      ("(" after the card name; rdi = length)
+//     becomes
+//   mov eax,00280020h | mov [rsp+rbx+60h],eax | add rdi,2   (" (")
+static void
+SK_FAR_SpaceDisplayName (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pCode =
+    scan.find ( { 0xB8, 0x28, 0x00, 0x00, 0x00,             // mov  eax,28h
+                  0x66, 0x89, 0x44, 0x1C, 0x60,             // mov  [rsp+rbx+60h],ax
+                  0x48, 0xFF, 0xC7,                         // inc  rdi
+                  0x48, 0x8D, 0x4C, 0x24, 0x38,             // lea  rcx,[rsp+38h]
+                  0xE8                                      // call (the monitor's name)
+                }, 1, true );
+
+  if (pCode == nullptr)
+  {
+    dll_log->Log (L"[FAR Window]  Display name in the options menu not found; left as is");
+    return;
+  }
+
+  static constexpr uint8_t fix [] = {
+    0xB8, 0x20, 0x00, 0x28, 0x00,                           // mov  eax,00280020h
+    0x89, 0x44, 0x1C, 0x60,                                 // mov  [rsp+rbx+60h],eax
+    0x48, 0x83, 0xC7, 0x02                                  // add  rdi,2
+  };
+
+  DWORD dwOldProt = 0;
+
+  if (! VirtualProtect (pCode, sizeof (fix), PAGE_EXECUTE_READWRITE, &dwOldProt))
+    return;
+
+  memcpy (pCode, fix, sizeof (fix));
+
+  FlushInstructionCache (GetCurrentProcess (), pCode, sizeof (fix));
+  VirtualProtect        (pCode, sizeof (fix), dwOldProt, &dwOldProt);
+
+  dll_log->Log (L"[FAR Window]  Space before the monitor in the options menu's display name @ %p", pCode);
+}
+
+// The display the open options menu shows, from (old) to (adapter, output); runs on the render
+//   thread, as the menu does
+static void
+SK_FAR_OptionsMenuFollow (int old_adapter, int old_output, int adapter, int output)
+{
+  uint8_t* pMenu = far_options_menu.load ();
+
+  if (pMenu == nullptr || GetTickCount64 () - far_options_menu_seen.load () > 250)
+    return;
+
+  __try
+  {
+    int* menu_output  = reinterpret_cast <int *> (pMenu + 0x78);
+    int* menu_adapter = reinterpret_cast <int *> (pMenu + 0x2F0);
+
+    // Only the copy of the display that was in use; a choice made in the menu but not yet
+    //   confirmed stays
+    if (*menu_adapter == old_adapter && *menu_output == old_output)
+    {
+      *menu_adapter = adapter;
+      *menu_output  = output;
+
+      far_options_redraw = true;
+
+      dll_log->Log ( L"[FAR Window]  Options menu display %d:%d -> %d:%d",
+                       old_adapter, old_output, adapter, output );
+    }
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { far_options_menu = nullptr; }
+}
+
 // Called every frame.  Two cheap checks, and writes only when one of them finds a change:
 //
-//  * The window's monitor (as Special K tracks it on window moves) changed: that monitor
-//      becomes the game's current and selected display.
+//  * The window's monitor changed: that monitor becomes the game's current and selected
+//      display.
 //  * SystemData.dat was loaded after the values were set (the game loads it after its first
 //      frame, which puts back the saved position): set it again, as long as the selected
 //        display is still the one set here (a change in the options menu moves both).
@@ -4975,11 +5189,14 @@ SK_FAR_FollowWindowMonitor (void)
     *far_sysdata_display = far_display_applied;
   }
 
+  // The window's own monitor: Special K's tracked one can lag behind a move
   const HMONITOR hMonitor =
-    SK_GetCurrentRenderBackend ().monitor;
+    IsWindow (game_window.hWnd) ? MonitorFromWindow (game_window.hWnd, MONITOR_DEFAULTTONULL)
+                                : SK_GetCurrentRenderBackend ().monitor;
 
   if (hMonitor == nullptr || hMonitor == hLastMonitor)
     return;
+
 
   // The first monitor seen is only a starting point.  At the first frame it can still be
   //   where Windows put the new window (the primary display), before the game centers it
@@ -5007,12 +5224,13 @@ SK_FAR_FollowWindowMonitor (void)
 
     for ( int output = 0 ; output < outputs ; ++output )
     {
-      auto* pOutput =
-        *reinterpret_cast <IDXGIOutput * const *> (pOutputs + output * 0xB8 + 0x80);
+      // By the entry's desktop rectangle (+A4h), as the window placement does: the DXGI output
+      //   kept at +80h is not always this entry's (with two monitors it was the other one's, and
+      //     each move selected the other display)
+      const RECT rcOut = *reinterpret_cast <const RECT *> (pOutputs + output * 0xB8 + 0xA4);
 
-      DXGI_OUTPUT_DESC desc = { };
-
-      if (pOutput == nullptr || FAILED (pOutput->GetDesc (&desc)) || desc.Monitor != hMonitor)
+      if ( rcOut.right <= rcOut.left || rcOut.bottom <= rcOut.top ||
+           MonitorFromRect (&rcOut, MONITOR_DEFAULTTONULL) != hMonitor )
         continue;
 
       const int index = (adapter << 8) | output;
@@ -5025,6 +5243,8 @@ SK_FAR_FollowWindowMonitor (void)
                          reinterpret_cast <const wchar_t *> (pOutputs + output * 0xB8),
                            selected [0], selected [1], adapter, output,
                              *far_sysdata_display >> 8, *far_sysdata_display & 0xFF );
+
+        SK_FAR_OptionsMenuFollow (selected [0], selected [1], adapter, output);
 
         current  [0] = adapter; current  [1] = output;
         selected [0] = adapter; selected [1] = output;
@@ -7861,6 +8081,8 @@ SK_FAR_InitPlugin (void)
               SK_FAR_Display_Init ();
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
               SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
+              SK_FAR_FindOptionsMenu            (SK_FAR_CodeScan { });
+              SK_FAR_SpaceDisplayName           (SK_FAR_CodeScan { });
 
   // Code the game runs only while it starts
   if (! SK_FAR_Reloaded)
