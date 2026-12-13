@@ -4085,6 +4085,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_airhover  { "Air hover, drift and jump hold" },
              rate_airmove   { "Air forward move (player state 9)" },
              rate_flymove   { "Per-frame position adds (player state 0x9A, Baa020)" },
+             rate_platpush  { "Riders pushed off moving platforms (roller coaster)" },
              rate_matclock  { "Material clock (long play times)" },
              rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
              rate_objtimers { "Object timers (1/60 s per frame)" },
@@ -7622,6 +7623,134 @@ InstallRateFixes (void)
     finish (rate_flymove, ok);
   }
 
+  // Riders of a moving platform (the amusement park roller coaster, Ba0011), Pl0000's collision
+  //   step exe+4E1390: a body sphere (controller +18C0, radius +1980) is tested for overlaps
+  //     (exe+3FB340, the part hit at +1908) and, when it overlaps, pushed out of it (exe+3FB960,
+  //       exe+464330), which sets +19F0.  In the coaster's hard turn the car carries its riders
+  //         through the level's own collision (map instance walls, e.g. a plane at z 341.85):
+  //           each frame the push-out puts them back on the near side, so they stand still in
+  //             the world while the car moves on, until its back wall drags them through.  At
+  //               165 FPS (0.4 m a frame) that went on for 7-22 frames and slid 2B or 9S 2-8 m
+  //                 to the back of the car; at 60 FPS (1.1 m) they mostly passed through in one
+  //                   frame (9S once jumped 4 m).  While a rider stands on a platform box
+  //                     (+10B20, box +0 = owner handle) of a roller coaster car (Ba0011, found by
+  //                       its vtable), the push-out is skipped for parts of anything else (part
+  //                         +4 = owner handle); the car's own parts still push.
+  //   Only the coaster: elevators and other moving platforms behave as in the game.  If another
+  //     platform shows the same push (riders left behind or slid back as it moves through the
+  //       level), extend the owner check here: drop the class test for all platforms, or add
+  //         that platform's vtable.
+  //   Why not run the test at 60 Hz instead (every ~3rd frame at 165 FPS): the car would then
+  //     carry riders ~1.1 m between tests, as at 60 FPS, so they would mostly skip through the
+  //       wall as they do there; but 60 FPS has the same bug, only less often (the push-out
+  //         catching 9S inside the wall threw him 4.2 m back in one frame).  The test is also
+  //           2B's and 9S's general body push-out against all geometry and objects: at 60 Hz
+  //             they would sink into walls for up to 3 frames and snap back, a visible stutter
+  //               at high frame rates.  Pushing a rider out of scenery its own car carries it
+  //                 through is wrong at any frame rate, so that push is what is skipped here.
+  {
+    auto push = FindAll ("Platform rider push-out",
+      "E8 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 48 89 AC 24 B0 00 00 00 48 8D B3 E0 18 00 00", 5);
+    auto look = FindAll ("Entity handle lookup",                  // exe+745F20: rcx = &handle -> rax = info (leaf)
+      "8B 11 85 D2 74 ?? 8B C2 C1 F8 08 0F B7 C8 3B 0D ?? ?? ?? ?? 73 ?? 48 C1 E1 04 48 03 0D ?? ?? ?? ?? 8B 01 33 C2 A9 00 FF FF FF", 0);
+    auto coaster = FindAll ("Roller coaster car vtable (Ba0011)", // exe+449276: lea rax,[vtable] | mov [rbx],rax
+      "48 89 5C 24 58 48 8B CB E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 03 33 FF 48 89 BB 60 08 00 00 89 BB 68 08 00 00", 14);
+
+    bool ok = all ({ &push, &look, &coaster });
+
+    if (ok)
+    {
+      uint8_t* vtable = DecodeRipTarget (coaster [0], 3, 7);
+      uint8_t* site   = push [0];                                 // test eax,eax | je skip
+      uint8_t* skip   = site + 8 + *reinterpret_cast <int32_t *> (site + 4);
+      uint8_t* cont   = site + 8;
+
+      // The platform link is empty for a frame whenever a rider crosses from one floor box to
+      //   the next (no box holds the probe point): each rider's last platform owner is kept in
+      //     a table of four { rider, owner handle, frames without a link } and used for up to
+      //       8 frames after the link drops.  This runs every frame, overlap or not.
+      while (reinterpret_cast <uintptr_t> (e.p) & 15) e.bytes ({ 0xCC });
+      uint8_t* table = e.p;
+      for (int i = 0; i < 64; ++i) e.bytes ({ 0x00 });
+
+      uint8_t* stub = e.p;
+
+      e.bytes ({ 0x41, 0x89, 0xC2 });                             // mov r10d,eax          overlap?
+      e.cmp_byte0 (&rate->enabled);
+      auto off = e.jcc32 (cc_e);                                  // fixes off: as the game
+
+      e.bytes ({ 0x4C, 0x8D, 0x0D }); e.rip (table);              // lea r9,[table]
+      e.bytes ({ 0xB9, 0x04, 0x00, 0x00, 0x00 });                 // mov ecx,4
+      e.bytes ({ 0x45, 0x31, 0xDB });                             // xor r11d,r11d         free slot
+      uint8_t* loop = e.p;
+      e.bytes ({ 0x49, 0x39, 0x19 });                             // cmp [r9],rbx
+      auto found = e.jcc8 (cc_e);
+      e.bytes ({ 0x49, 0x83, 0x39, 0x00 });                       // cmp qword ptr [r9],0
+      auto next1 = e.jcc8 (cc_ne);
+      e.bytes ({ 0x4D, 0x85, 0xDB });                             // test r11,r11
+      auto next2 = e.jcc8 (cc_ne);
+      e.bytes ({ 0x4D, 0x89, 0xCB });                             // mov r11,r9
+      e.bind8 (next1);
+      e.bind8 (next2);
+      e.bytes ({ 0x49, 0x83, 0xC1, 0x10 });                       // add r9,16
+      e.bytes ({ 0xFF, 0xC9 });                                   // dec ecx
+      e.bytes ({ 0x75, static_cast <uint8_t> (static_cast <int8_t> (loop - (e.p + 2))) }); // jne loop
+      e.bytes ({ 0x4D, 0x85, 0xDB });                             // test r11,r11
+      auto use = e.jcc8 (cc_ne);
+      e.bytes ({ 0x4C, 0x8D, 0x1D }); e.rip (table);              // lea r11,[table]       full: reuse the first
+      e.bind8 (use);
+      e.bytes ({ 0x49, 0x89, 0x1B });                             // mov [r11],rbx
+      e.bytes ({ 0x41, 0xC7, 0x43, 0x08, 0x00, 0x00, 0x00, 0x00 });// mov dword ptr [r11+8],0
+      e.bytes ({ 0x41, 0xC7, 0x43, 0x0C, 0xE8, 0x03, 0x00, 0x00 });// mov dword ptr [r11+12],1000  (none yet)
+      e.bytes ({ 0x4D, 0x89, 0xD9 });                             // mov r9,r11
+      e.bind8 (found);
+
+      e.bytes ({ 0x48, 0x8B, 0x93, 0x20, 0x0B, 0x01, 0x00 });     // mov rdx,[rbx+10B20h]  platform box
+      e.bytes ({ 0x48, 0x85, 0xD2 });                             // test rdx,rdx
+      auto nolink = e.jcc8 (cc_e);
+      e.bytes ({ 0x8B, 0x0A });                                   // mov ecx,[rdx]         its owner
+      e.bytes ({ 0x41, 0x89, 0x49, 0x08 });                       // mov [r9+8],ecx
+      e.bytes ({ 0x41, 0xC7, 0x41, 0x0C, 0x00, 0x00, 0x00, 0x00 });// mov dword ptr [r9+12],0
+      e.bytes ({ 0xEB, 0x00 });                                   // jmp have
+      uint8_t* have = e.p - 1;
+      e.bind8 (nolink);
+      e.bytes ({ 0x41, 0x83, 0x79, 0x0C, 0x08 });                 // cmp dword ptr [r9+12],8
+      auto stale = e.jcc32 (0x3);                                 // jae: no recent platform
+      e.bytes ({ 0x41, 0xFF, 0x41, 0x0C });                       // inc dword ptr [r9+12]
+      e.bytes ({ 0x41, 0x8B, 0x49, 0x08 });                       // mov ecx,[r9+8]        last owner
+      e.bind8 (have);
+
+      e.bytes ({ 0x45, 0x85, 0xD2 });                             // test r10d,r10d
+      e.jcc   (cc_e, skip);                                       // no overlap
+      e.bytes ({ 0x48, 0x8B, 0x83, 0x08, 0x19, 0x00, 0x00 });     // mov rax,[rbx+1908h]   part hit
+      e.bytes ({ 0x48, 0x85, 0xC0 });                             // test rax,rax
+      e.jcc   (cc_e, cont);
+      e.bytes ({ 0x39, 0x48, 0x04 });                             // cmp [rax+4],ecx       part's owner
+      e.jcc   (cc_e, cont);                                       // the platform's own part: push out
+      e.bytes ({ 0x49, 0x8D, 0x49, 0x08 });                       // lea rcx,[r9+8]        &owner handle
+      e.call  (look [0]);                                         // rax = entity info (leaf: rax, rcx, rdx)
+      e.bytes ({ 0x48, 0x85, 0xC0 });                             // test rax,rax
+      e.jcc   (cc_e, cont);
+      e.bytes ({ 0x48, 0x8B, 0x40, 0x48 });                       // mov rax,[rax+48h]     its object
+      e.bytes ({ 0x48, 0x85, 0xC0 });                             // test rax,rax
+      e.jcc   (cc_e, cont);
+      e.bytes ({ 0x48, 0x8D, 0x0D }); e.rip (vtable);             // lea rcx,[Ba0011 vtable]
+      e.bytes ({ 0x48, 0x39, 0x08 });                             // cmp [rax],rcx
+      e.jcc   (cc_ne, cont);                                      // not a coaster car: as the game
+      e.jmp   (skip);                                             // scenery the car carries it through
+
+      e.bind32 (off);
+      e.bind32 (stale);
+      e.bytes ({ 0x45, 0x85, 0xD2 });                             // test r10d,r10d        as the game
+      e.jcc   (cc_e, skip);
+      e.jmp   (cont);
+
+      jumps.push_back ({ site, stub, 8 });
+    }
+
+    finish (rate_platpush, ok);
+  }
+
   // Animals (boar, moose: Baa000 and kin, state code exe+466000-471000 and exe+502xxx): the run
   //   and charge states ramp two values by a constant every frame, capped:
   //     +C60  turn ramp: turn rate = C60 x 0.02 rad (0.010-0.016 per frame)
@@ -8911,7 +9040,7 @@ SK_FAR_Input_RateFixesSummary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
