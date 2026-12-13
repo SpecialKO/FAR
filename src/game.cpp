@@ -9135,7 +9135,7 @@ static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
   { "Default",     1,    100, 0,      1,     100,  false,  false, false, false },
   { "High",        2,    150, 1,      2,     150,  true,   true,  true,  false },
   { "Very High",   4,    200, 1,      4,     200,  true,   true,  true,  false },
-  { "Ultra",       4,    300, 2,      8,     300,  true,   true,  true,  true  }
+  { "Ultra",       4,    300, 2,      8,     300,  true,   true,  true,  false }
 };
 
 // The preset the settings match, or -1 (Custom); settings this game version lacks are not compared
