@@ -94,6 +94,7 @@
     <ClCompile Include="src\display.cpp" />
     <ClCompile Include="src\input.cpp" />
     <ClCompile Include="src\fps_fixes.cpp" />
+    <ClCompile Include="src\movies.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />

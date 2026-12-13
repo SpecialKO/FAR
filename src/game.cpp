@@ -2625,7 +2625,16 @@ SK_FAR_DrawIndexed (
     SK_FAR_LogDraw (This, "DrawIndexed", IndexCount, StartIndexLocation, BaseVertexLocation);
 
   if (IndexCount == 4 && StartIndexLocation == 0 && BaseVertexLocation == 0)
+  {
     cull = SK_FAR_PreDraw (This);
+
+    // A movie frame (RTX Video, movies.cpp)
+    extern bool SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext*, UINT, UINT, INT,
+                                          void (STDMETHODCALLTYPE *)(ID3D11DeviceContext*, UINT, UINT, INT) );
+
+    if ((! cull) && SK_FAR_Movies_DrawFrame (This, IndexCount, StartIndexLocation, BaseVertexLocation, _D3D11_DrawIndexed_Original))
+      return;
+  }
 
   else if (IndexCount == 54 && __FAR_SmoothUIGrid)
   {
@@ -8548,6 +8557,10 @@ SK_FAR_InitPlugin (void)
       far_hdr_pending->store (__FAR_HDRPending);
     }
 
+    // Before the game creates its movie heaps and initializes CRI Mana
+    extern void SK_FAR_Movies_Init (void);
+                SK_FAR_Movies_Init ();
+
     // Before the swap chain exists: the logos start right after it is created
     SK_FAR_FixRemoteWindowedMode (SK_FAR_CodeScan { });
 
@@ -10057,6 +10070,11 @@ SK_FAR_PlugInCfg (void)
 
       ImGui::TreePop ();
     }
+
+    // FAR's movie folder, H.264 decoding and RTX Video (movies.cpp)
+    extern bool SK_FAR_Movies_DrawSettings (void);
+
+    changed |= SK_FAR_Movies_DrawSettings ();
 
     if (advanced && game_state.patchable && SK_FAR_AdvancedHeader ("Frame Rate"))
     {

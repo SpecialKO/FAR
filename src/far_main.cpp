@@ -13,6 +13,7 @@ extern bool     SK_FAR_Reloaded;
 extern bool     SK_FAR_LateLoad;
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game.cpp)
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
+void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
@@ -51,7 +52,10 @@ namespace
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
     if (reason != SK_UNLOAD_EXIT)
+    {
       SK_FAR_ReleaseTimeScale ();
+      SK_FAR_Movies_Shutdown  ();
+    }
 
     const size_t reverted =
       reason != SK_UNLOAD_EXIT ? SK_PlugIn_RevertCodePatches () : 0;
