@@ -46,7 +46,7 @@
 
 #include <SpecialK/stdafx.h>
 
-#include "nier.h"
+#include "game.h"
 
 extern SK_LazyGlobal <sk::ParameterFactory> far_factory;
 extern iSK_INI*                             far_prefs;
@@ -402,7 +402,7 @@ struct settings_s
   bool  mouse_bindable      = true;
   bool  pod_order           = true;
   float mouse_sensitivity   = 2.5f; // 0.022 degrees per count each (CS:GO's default)
-  bool  menu_repeat         = true;  // Lets menus run above 60 FPS (Cap Menus to 60 FPS, nier.cpp)
+  bool  menu_repeat         = true;  // Lets menus run above 60 FPS (Cap Menus to 60 FPS, game.cpp)
   bool  hack_aim            = false;  // Hacking: aim at the mouse cursor
   bool  hack_stick          = true;   // Hacking: the mouse turns the aim (when not aiming at the cursor)
   bool  hack_knob           = false;  // Hacking: ... as a knob (only movement around the ship), else by steering
@@ -474,7 +474,7 @@ struct {
 struct {
   bool      mouse     = false;   // The mouse is the aim device (moved since the gamepad's stick last was)
 } pod_aim;
-bool         fast_screens = true; // Set by nier.cpp (FAR.FrameRate/FastLoadScreens)
+bool         fast_screens = true; // Set by game.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
 bool         sse41       = false;
 
@@ -4014,7 +4014,7 @@ struct alignas (16) rate_data_s
   float    one, x256, x65536,
            step_min,        // Never divide by zero, or step a whole second at once
            step_max;
-  volatile uint8_t enabled; // Set by nier.cpp (FAR.FrameRate/FixAnimations)
+  volatile uint8_t enabled; // Set by game.cpp (FAR.FrameRate/FixAnimations)
   uint8_t  pad [3];
   float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
   float    x60;             // UI frame time (seconds) -> step
@@ -4029,7 +4029,7 @@ constexpr size_t rate_mem_size = 65536; // Rate data and stubs (one allocation g
 
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
-bool         rate_wanted  = true;    // Set by nier.cpp
+bool         rate_wanted  = true;    // Set by game.cpp
 int          rate_groups  = 0,       // Groups installed ...
              rate_total   = 0;       // ... out of
 
@@ -8380,7 +8380,7 @@ SK_FAR_Input_Init (void)
 
   initialized = true;
 
-  // Registers keys in FAR.ini, which nier.cpp writes right after this returns
+  // Registers keys in FAR.ini, which game.cpp writes right after this returns
   LoadSettings ();
 
   sse41 =
@@ -8440,7 +8440,7 @@ InstallPatches (void)
       reinterpret_cast <const volatile uint32_t *> (DecodeRipTarget (site_toolmode.addr, 2, 10));
   }
 
-  // For the debug tools (nier_debug_tools.cpp), decoded before anything is patched
+  // For the debug tools (debug_tools.cpp), decoded before anything is patched
   {
     auto& g = game_globals;
 
@@ -9137,7 +9137,7 @@ constexpr ptrdiff_t Player_Timer     = 0x610; // -> { timer*, name "Player" }
 constexpr ptrdiff_t Timer_Scale      = 0x14;
 constexpr ptrdiff_t Timer_Step       = 0x1C;
 
-bool state_timing     = true;  // Set by nier.cpp
+bool state_timing     = true;  // Set by game.cpp
 bool state_timing_sub = true;  // Also sub-state changes (+674); FAR.Debug statetiming sub on/off
 
 struct state_timing_s

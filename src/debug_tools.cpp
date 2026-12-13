@@ -50,7 +50,7 @@
 
 #include <SpecialK/stdafx.h>
 
-#include "nier.h"
+#include "game.h"
 
 #include <imgui/imgui.h>
 
@@ -357,7 +357,7 @@ struct sources_s
 using ActorRegister_pfn = uintptr_t (__fastcall *)(uintptr_t info, uintptr_t params);
       ActorRegister_pfn ActorRegister_Original = nullptr;
 
-// Debug pause / frame step. Game time is held through the game's time scale (nier.cpp calls
+// Debug pause / frame step. Game time is held through the game's time scale (game.cpp calls
 //   SK_FAR_Debug_TimeScale once per frame); scripts are held by skipping their per-frame tick.
 //   Code that moves things by a fixed amount per frame keeps running while paused.
 struct time_control_s
@@ -1915,7 +1915,7 @@ constexpr const char* hit_test_pattern =
 constexpr const char* mouse_block_pattern =
   "8B 05 ?? ?? ?? ?? 89 41 24 8B 05 ?? ?? ?? ?? 89 41 28 F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 41 1C";
 
-// mov r14d,[cursor shown] next to the game's only ShowCursor call (as nier_input.cpp's site_cursorshow)
+// mov r14d,[cursor shown] next to the game's only ShowCursor call (as input.cpp's site_cursorshow)
 constexpr const char* cursor_shown_pattern =
   "44 8B 35 ?? ?? ?? ?? 41 3B DE 74 ?? 8B CB FF 15 ?? ?? ?? ?? 89 1D";
 
@@ -4279,7 +4279,7 @@ struct phase_entry_s
 
 constexpr phase_entry_s phase_entries [] =
 {
-#include "nier_phases.inl"
+#include "phases.inl"
 };
 
 std::atomic <int> phase_pending = -1; // Index into phase_entries, for the next frame

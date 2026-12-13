@@ -7,10 +7,10 @@
 
 #include "far_version.h"
 
-// nier.cpp
+// game.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
-void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (nier.cpp)
+void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;

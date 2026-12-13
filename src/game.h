@@ -23,8 +23,8 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 //
-#ifndef __SK__PlugIn__NieR_H__
-#define __SK__PlugIn__NieR_H__
+#ifndef __SK__PlugIn__FAR_Game_H__
+#define __SK__PlugIn__FAR_Game_H__
 
 #include <minwindef.h>
 
@@ -304,13 +304,13 @@ D3D11_Draw_Override (
   _In_ UINT                 StartVertexLocation ) noexcept;
 
 
-// Keyboard & Mouse input fixes (nier_input.cpp)
+// Keyboard & Mouse input fixes (input.cpp)
 void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
-float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (nier.cpp)
+float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (game.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 void SK_FAR_Input_SetStateTiming           (bool enable); // Player state changes cost 1/60 s above 60 FPS
@@ -343,7 +343,7 @@ struct SK_FAR_GameGlobals
   volatile bool            ready       = false;
 };
 
-// One script event trigger (event_trigger), see nier_input.cpp
+// One script event trigger (event_trigger), see input.cpp
 struct SK_FAR_ScriptTrigger
 {
   uintptr_t trigger  = 0;
@@ -363,14 +363,14 @@ const SK_FAR_GameGlobals& SK_FAR_Input_GameGlobals    (void);
 bool                      SK_FAR_Input_SetSignalSink  (SK_FAR_SignalSink_pfn sink); // false: signal hooks not installed
 size_t                    SK_FAR_Input_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max);
 
-// Actor tracker, a debugging aid (nier_debug_tools.cpp)
+// Actor tracker, a debugging aid (debug_tools.cpp)
 void SK_FAR_Actors_Init         (void);
 void SK_FAR_Actors_Tick         (void); // Once per frame
 bool SK_FAR_Actors_ControlPanel (void); // "Open Debug Tools"
 void SK_FAR_Actors_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_Actors_RegisterCommands (void); // FAR.Debug console command
 
-// Manual culling (nier.cpp): the debug tools' Manual Culling window
+// Manual culling (game.cpp): the debug tools' Manual Culling window
 bool SK_FAR_Culling_Available  (void);
 void SK_FAR_Culling_DrawWindow (void);
 std::string SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2); // FAR.Debug culling
@@ -380,4 +380,4 @@ std::string SK_FAR_Culling_Command (const std::string& what, const std::string& 
 bool SK_FAR_Debug_TimeScale (float& scale);
 
 
-#endif /* __SK__PlugIn__NieR_H__ */
+#endif /* __SK__PlugIn__FAR_Game_H__ */

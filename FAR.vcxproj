@@ -89,10 +89,10 @@
   <ItemGroup>
     <ClCompile Include="src\far_main.cpp" />
     <ClCompile Include="src\sk_api.cpp" />
-    <ClCompile Include="src\nier.cpp" />
-    <ClCompile Include="src\nier_debug_tools.cpp" />
-    <ClCompile Include="src\nier_display.cpp" />
-    <ClCompile Include="src\nier_input.cpp" />
+    <ClCompile Include="src\game.cpp" />
+    <ClCompile Include="src\debug_tools.cpp" />
+    <ClCompile Include="src\display.cpp" />
+    <ClCompile Include="src\input.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />
@@ -101,9 +101,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\sk_api.h" />
-    <ClInclude Include="src\nier.h" />
-    <None Include="src\nier_phases.inl" />
-    <None Include="src\nier_water.inl" />
+    <ClInclude Include="src\game.h" />
+    <None Include="src\phases.inl" />
+    <None Include="src\water.inl" />
     <ClInclude Include="src\sk\SpecialK\stdafx.h" />
   </ItemGroup>
   <ItemGroup>

@@ -30,7 +30,7 @@
 #include <SpecialK/stdafx.h>
 
 
-#include "nier.h"
+#include "game.h"
 
 
 
@@ -143,7 +143,7 @@ struct far_game_state_s
                         && (! SK_FAR_Input_DebugMenuOpen ());
   }
 
-  // The 2021+ code speeds up the loading screen itself (Faster Loading Screens, nier_input.cpp),
+  // The 2021+ code speeds up the loading screen itself (Faster Loading Screens, input.cpp),
   //   which keeps the framerate limit: Fast Load Mode (no limit while loading) is not used there.
   bool useFastLoads (void) {
     return __FAR_FastLoads && (! (is2021 () && SK_FAR_Input_FastLoadScreensAvailable ()));
@@ -167,7 +167,7 @@ struct far_game_state_s
       }
 
       // Menus ran too fast uncapped because their key repeat counted frames; with it
-      //   following the game's time step (nier_input.cpp), they can run uncapped too.
+      //   following the game's time step (input.cpp), they can run uncapped too.
       const bool
         menus_uncappable = is2021 () && SK_FAR_Input_MenuRepeatFixed () && (! __FAR_CapMenus);
 
@@ -1472,7 +1472,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       }
     }
 
-    // FAR Debug pause / frame step (nier_debug_tools.cpp): holds game time, or lets one frame through
+    // FAR Debug pause / frame step (debug_tools.cpp): holds game time, or lets one frame through
     if (game_state.pTimeScale != nullptr)
     {
       float scale = *game_state.pTimeScale;
@@ -3916,7 +3916,7 @@ SK_FAR_GetWaterShader (ID3D11Device* pDev)
   state.failed = true;
 
   static constexpr char hlsl [] =
-#include "nier_water.inl"
+#include "water.inl"
     ;
 
   SK_ComPtr <ID3DBlob> code, errors;
@@ -9112,7 +9112,7 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      // Menus run uncapped once their key repeat follows the time step (nier_input.cpp)
+      // Menus run uncapped once their key repeat follows the time step (input.cpp)
       if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
       {
         if (ImGui::Checkbox ("Cap Menus to 60 FPS", &__FAR_CapMenus))
@@ -9131,7 +9131,7 @@ SK_FAR_PlugInCfg (void)
       }
 #endif
 
-      // Loading screens wait for their animations, not only for the load (nier_input.cpp)
+      // Loading screens wait for their animations, not only for the load (input.cpp)
       if (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())
       {
         if (ImGui::Checkbox ("Faster Loading Screens", &__FAR_FastScreens))
@@ -9150,7 +9150,7 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      // Each change of the player's action state costs one whole frame (nier_input.cpp)
+      // Each change of the player's action state costs one whole frame (input.cpp)
       if (game_state.is2021 ())
       {
         if (ImGui::Checkbox ("60 FPS Action Timing", &__FAR_StateTiming))
@@ -9170,7 +9170,7 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      // Animations and movement that step a fixed amount every frame (nier_input.cpp)
+      // Animations and movement that step a fixed amount every frame (input.cpp)
       if (game_state.is2021 () && SK_FAR_Input_RateFixesAvailable ())
       {
         if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))

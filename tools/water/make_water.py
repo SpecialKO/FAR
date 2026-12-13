@@ -1,4 +1,4 @@
-"""Generate src\\nier_water.inl: HLSL for NieR:Automata's water pixel shader 57fa1827, with FAR's fix.
+"""Generate src\\water.inl: HLSL for NieR:Automata's water pixel shader 57fa1827, with FAR's fix.
 
   make_water.py <57fa1827.asm> [orig|fixed]      (default: fixed)
 
@@ -118,7 +118,7 @@ def main ():
     hlsl = HEADER + '\n'.join (translate (lines, None, hook)) + '\n}\n'
     assert seen == set (hooks), 'the disassembly does not have the expected refraction samples'
 
-    out = os.path.join (os.path.dirname (os.path.abspath (__file__)), '..', '..', 'src', 'nier_water.inl')
+    out = os.path.join (os.path.dirname (os.path.abspath (__file__)), '..', '..', 'src', 'water.inl')
     if variant != 'fixed':
         out = f'water_{variant}.hlsl'
         open (out, 'w').write (hlsl)
