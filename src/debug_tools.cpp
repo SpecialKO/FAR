@@ -9817,6 +9817,12 @@ StartMotionLog (uintptr_t blend, double seconds)
 
 } // namespace
 
+std::wstring
+SK_FAR_DebugTools_SaveFolder (void)
+{
+  return SaveFolder ();
+}
+
 bool SK_FAR_DebugTools_ReplayActive  (void)     { return ReplayActive  ();     }
 bool SK_FAR_DebugTools_ReplayKeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 

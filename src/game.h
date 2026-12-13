@@ -379,6 +379,7 @@ void SK_FAR_DebugTools_Tick         (void); // Once per frame
 bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools"
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
+std::wstring SK_FAR_DebugTools_SaveFolder (void); // The game's save folder, with a trailing backslash
 
 // Manual culling (game.cpp): the debug tools' Manual Culling window
 bool SK_FAR_Culling_Available  (void);

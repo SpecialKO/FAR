@@ -50,6 +50,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
+         bool   __FAR_AutoLoad     = false; // At startup, load the save slot written last instead of waiting at the title screen
 
 
 #define WORKING_FPS_UNCAP
@@ -250,6 +251,7 @@ sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
 sk::ParameterBool*    far_skip_logos                = nullptr;
 sk::ParameterBool*    far_no_idle_movie             = nullptr;
+sk::ParameterBool*    far_auto_load                 = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -4682,6 +4684,190 @@ SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[FAR Title ]  Title idle movie timer not found; the intro still plays when idle");
 }
 
+// Loading the last save at startup.
+//
+//  The title screen's update (this = the title screen, [this+4] its step): at startup it goes
+//    from step 0 (setup) to 4, which waits for the title screen to load (the first loading
+//      screen), then 5, and 6 plays the main menu's animation and waits for a button.  The system
+//        and game data have been read before step 4.  The load starts in step 4, so the main menu
+//          never shows.
+//
+//  The save system's "load and play" (exe+9c6b90, ecx = slot 0-3) is what the game uses to load
+//    the save again, for example after a death: it sets the load-and-play flags, slot and mode 4,
+//      and the save system then reads SlotData_<slot>.dat into the live save and asks for a
+//        phase change to the phase in it, as the title menu's Load does.  It does nothing while
+//          the save system is busy, so the mode it sets tells whether the load started; if not,
+//            FAR tries again on the next frame, until the title screen takes a button (step 7).
+//
+//   push rbx | sub rsp,20h | mov eax,[busy] | mov ebx,ecx | test eax,eax | je | js | cmp ebx,4 | jae
+//     ... | mov [mode],4 (+44h)
+//
+//  The slot is the SlotData_<n>.dat written last: the game saves (and autosaves) into the slot
+//    that was loaded, so that is the slot last played.  Holding Shift as the title screen comes
+//      up stays at the title screen.
+using SK_FAR_TitleUpdate_pfn = void (__fastcall *)(uint8_t* pTitle);
+using SK_FAR_LoadAndPlay_pfn = void (__fastcall *)(int slot);
+
+static SK_FAR_TitleUpdate_pfn SK_FAR_TitleUpdate_Original = nullptr;
+static SK_FAR_LoadAndPlay_pfn SK_FAR_LoadAndPlay          = nullptr;
+static bool                   far_auto_load_done          = false; // Once per game start
+static int                    far_auto_load_slot          = -1;    // The slot loaded, for the control panel
+static volatile int*          far_save_mode               = nullptr; // The save system's mode: 4 while it loads a slot
+
+
+// The SlotData_<n>.dat written last, or -1 without any
+static int
+SK_FAR_LastSaveSlot (void)
+{
+  const std::wstring folder = SK_FAR_DebugTools_SaveFolder ();
+
+  int      slot = -1;
+  FILETIME newest { };
+
+  for (int i = 0; i < 3; ++i)
+  {
+    WIN32_FILE_ATTRIBUTE_DATA attrs { };
+
+    if (! GetFileAttributesExW ((folder + SK_FormatStringW (L"SlotData_%d.dat", i)).c_str (),
+                                  GetFileExInfoStandard, &attrs))
+      continue;
+
+    if (slot == -1 || CompareFileTime (&attrs.ftLastWriteTime, &newest) > 0)
+    {
+      slot   = i;
+      newest = attrs.ftLastWriteTime;
+    }
+  }
+
+  return slot;
+}
+
+static void
+__fastcall
+SK_FAR_TitleUpdate_Detour (uint8_t* pTitle)
+{
+  SK_FAR_TitleUpdate_Original (pTitle);
+
+  if (far_auto_load_done)
+    return;
+
+  int step = -1;
+
+  __try
+  {
+    step = *reinterpret_cast <int *> (pTitle + 4);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return;
+  }
+
+  if (step > 6)                 // The title screen took a button: the player is at the menu
+    far_auto_load_done = true;
+
+  if (step < 4 || step > 6)
+    return;
+
+  if (! __FAR_AutoLoad)
+  {
+    far_auto_load_done = true;
+    return;
+  }
+
+  if (GetAsyncKeyState (VK_SHIFT) & 0x8000)
+  {
+    far_auto_load_done = true;
+    dll_log->Log (L"[FAR Title ]  Shift held: staying at the title screen");
+    return;
+  }
+
+  static int slot = -2;
+
+  if (slot == -2)
+    slot = SK_FAR_LastSaveSlot ();
+
+  if (slot < 0)
+  {
+    far_auto_load_done = true;
+    dll_log->Log (L"[FAR Title ]  No save to load; staying at the title screen");
+    return;
+  }
+
+  SK_FAR_LoadAndPlay (slot);
+
+  if (*far_save_mode != 4)      // The save system was busy: again on the next frame
+    return;
+
+  far_auto_load_done = true;
+  far_auto_load_slot = slot;
+
+  dll_log->Log (L"[FAR Title ]  Loading save slot %d (the one written last), title screen step %d", slot, step);
+}
+
+static void
+SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pTitle =
+    scan.find ( { 0x40, 0x53,                               // push   rbx
+                  0x48, 0x83, 0xEC, 0x20,                   // sub    rsp,20h
+                  0x48, 0x8B, 0x51, 0x20,                   // mov    rdx,[rcx+20h]
+                  0x48, 0x8B, 0xD9,                         // mov    rbx,rcx
+                  0x48, 0x85, 0xD2,                         // test   rdx,rdx
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x63, 0x41, 0x04,                   // movsxd rax,[rcx+4]
+                  0x48, 0x89, 0x74, 0x24, 0x38,             // mov    [rsp+38h],rsi
+                  0x33, 0xF6,                               // xor    esi,esi
+                  0x83, 0xF8, 0x08                          // cmp    eax,8
+                }, 1, true );
+
+  uint8_t* pLoad =
+    scan.find ( { 0x40, 0x53,                               // push   rbx
+                  0x48, 0x83, 0xEC, 0x20,                   // sub    rsp,20h
+                  0x8B, 0x05,   -1,   -1,   -1,   -1,       // mov    eax,[busy]
+                  0x8B, 0xD9,                               // mov    ebx,ecx
+                  0x85, 0xC0,                               // test   eax,eax
+                  0x74, 0x02,                               // je
+                  0x78, 0x4C,                               // js
+                  0x83, 0xFB, 0x04,                         // cmp    ebx,4
+                  0x73, 0x47                                // jae
+                }, 1, true );
+
+  if (pTitle == nullptr || pLoad == nullptr)
+  {
+    dll_log->Log (L"[FAR Title ]  Title screen update or save loading not found; no loading the last save");
+    return;
+  }
+
+  // mov dword ptr [mode],4
+  if (pLoad [0x44] != 0xC7 || pLoad [0x45] != 0x05 || *reinterpret_cast <uint32_t *> (pLoad + 0x4A) != 4)
+  {
+    dll_log->Log (L"[FAR Title ]  Save system mode not found; no loading the last save");
+    return;
+  }
+
+  far_save_mode =
+    reinterpret_cast <volatile int *> (pLoad + 0x4E + *reinterpret_cast <int32_t *> (pLoad + 0x46));
+
+  SK_FAR_LoadAndPlay =
+    reinterpret_cast <SK_FAR_LoadAndPlay_pfn> (pLoad);
+
+  // A reload of FAR is not a game start: the game is past its title screen, or the player is at it
+  far_auto_load_done = SK_FAR_Reloaded;
+
+  if ( MH_OK ==
+         SK_CreateFuncHook ( L"NieR:Automata Title Screen Update", pTitle,
+                               SK_FAR_TitleUpdate_Detour,
+         static_cast_p2p <void> (&SK_FAR_TitleUpdate_Original) ) &&
+       MH_OK == SK_EnableHook (pTitle) )
+  {
+    dll_log->Log (L"[FAR Title ]  Title screen update @ %p, load and play @ %p", pTitle, pLoad);
+  }
+
+  else
+    SK_FAR_LoadAndPlay = nullptr;
+}
+
 // Windowed mode in a remote desktop session.
 //
 //  At startup the game asks GetSystemMetrics (SM_REMOTESESSION) and, in a remote session,
@@ -8305,11 +8491,26 @@ SK_FAR_InitPlugin (void)
       far_no_idle_movie->store (__FAR_NoIdleMovie = true);
     }
 
+    far_auto_load =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Load the last save at startup") );
+
+    far_auto_load->register_to_ini ( far_prefs,
+                                       L"FAR.Title",
+                                         L"LoadLastSave" );
+
+    if (! far_auto_load->load (__FAR_AutoLoad))
+    {
+      far_auto_load->store (__FAR_AutoLoad = false);
+    }
+
     // Before the swap chain exists: the logos start right after it is created
     SK_FAR_FixRemoteWindowedMode (SK_FAR_CodeScan { });
 
     SK_FAR_FindTitlePatches  (SK_FAR_CodeScan { });
     SK_FAR_ApplyTitlePatches ();
+    SK_FAR_FindAutoLoad      (SK_FAR_CodeScan { });
 
     SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
 
@@ -9712,7 +9913,8 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop        ();
     }
 
-    if ((far_logo_call != nullptr || far_idle_jbe != nullptr) && ImGui::CollapsingHeader ("Title Screen"))
+    if ((far_logo_call != nullptr || far_idle_jbe != nullptr || SK_FAR_LoadAndPlay != nullptr) &&
+          ImGui::CollapsingHeader ("Title Screen"))
     {
       ImGui::TreePush ("");
 
@@ -9739,6 +9941,29 @@ SK_FAR_PlugInCfg (void)
       if (far_idle_jbe != nullptr && ImGui::IsItemHovered ())
         ImGui::SetTooltip ("The title screen plays the intro movie after 30 seconds without input.\n"
                            "This keeps it at the title screen instead.");
+
+      if (SK_FAR_LoadAndPlay != nullptr && ImGui::Checkbox ("Load the Last Save at Startup", &__FAR_AutoLoad))
+      {
+        changed = true;
+
+        far_auto_load->store (__FAR_AutoLoad);
+      }
+
+      if (SK_FAR_LoadAndPlay != nullptr && ImGui::IsItemHovered ())
+      {
+        ImGui::BeginTooltip ();
+        ImGui::TextUnformatted ("At startup the game loads the save slot written last instead of showing the "
+                                "main menu, as if it had been picked in Load.");
+        ImGui::BulletText      ("Hold Shift while the game starts to go to the main menu instead.");
+        ImGui::BulletText      ("Takes effect the next time the game starts.");
+        ImGui::EndTooltip      ();
+      }
+
+      if (SK_FAR_LoadAndPlay != nullptr && far_auto_load_slot >= 0)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextDisabled ("(loaded slot %d this time)", far_auto_load_slot + 1);
+      }
 
       ImGui::TreePop ();
     }
