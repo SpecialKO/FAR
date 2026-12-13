@@ -162,6 +162,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_platpush  { "Riders pushed off moving platforms (roller coaster)" },
              rate_matclock  { "Material clock (long play times)" },
              rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
+             rate_animaljump{ "Animal mount jumps (take-off, climb, arc, air speed)" },
+             rate_framemoves{ "Per-frame moves (player state 0x56, Em0030 rise and fade)" },
              rate_objtimers { "Object timers (1/60 s per frame)" },
              rate_enemyramp { "Enemy walk blend, turn limits and spins" },
              rate_eases     { "Per-frame eases, ramps and spins (entities)" },
@@ -2285,6 +2287,79 @@ BuildHoverReset (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// mov [rbx+1094h],eax  (6 bytes): an animal's jump sets its vertical speed (+C58) every frame
+//   while the climb lasts, then gravity takes g x step off it.  At 60 FPS the climb's net speed
+//     is +C58 - g; here it is set to +C58 + g (step - 1), as at 60 FPS after gravity.  The
+//       entity is noted so its arc correction skips this frame (AnimalArc).  Flags and xmm0 kept.
+uint8_t*
+BuildAnimalJumpHold (emitter_s& e, uint8_t* site, uint64_t* held)
+{
+  SK_ReleaseAssert (site [0] == 0x89 && site [1] == 0x83);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x9C });                                              // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                      // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                            // movups [rsp],xmm0
+  CopyCode (e, site, 6);
+
+  e.cmp_byte0 (&rate->enabled);
+  auto* off = e.jcc8 (cc_e);
+
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x83 }); e.i32 (0x2BBC);            // movss xmm0,[rbx+2BBCh]  step
+  SseRip  (e, sse_subss, 0, &rate->one);                           // step - 1
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x83 }); e.i32 (0x10A4);            // mulss xmm0,[rbx+10A4h]  x g
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0x83 }); e.i32 (0x1094);            // addss xmm0,[rbx+1094h]  + speed
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x83 }); e.i32 (0x1094);            // movss [rbx+1094h],xmm0
+  e.bytes ({ 0x48, 0x89, 0x1D }); e.rip (held);                    // mov [held],rbx
+
+  e.bind8 (off);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                            // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                      // lea rsp,[rsp+10h]
+  e.bytes ({ 0x9D });                                              // popfq
+  e.jmp   (site + 6);
+
+  return stub;
+}
+
+// call vec add (pos += velocity x step, 5 bytes) in the animal move (exe+426BE0), then
+//   pos.y (+54) -= g (+10A4) x step (1 - step) / 2: see the animal jump group.  Not on a frame
+//     whose vertical speed a jump's climb set (held).  Volatile registers are free after the call.
+uint8_t*
+BuildAnimalArc (emitter_s& e, uint8_t* site, uint64_t* held, float* half)
+{
+  SK_ReleaseAssert (site [0] == 0xE8);
+
+  uint8_t* add  = DecodeRipTarget (site, 1, 5);
+  uint8_t* stub = e.p;
+
+  e.call  (add);
+
+  e.cmp_byte0 (&rate->enabled);
+  auto* off = e.jcc8 (cc_e);
+
+  e.bytes ({ 0x48, 0x39, 0x1D }); e.rip (held);                    // cmp [held],rbx
+  auto* arc = e.jcc8 (cc_ne);
+  e.bytes ({ 0x48, 0xC7, 0x05 }); e.rip (held, 4); e.i32 (0);      // mov qword ptr [held],0
+  auto* done = e.jcc8 (cc_e);                                      // (ZF still set by the cmp)
+
+  e.bind8 (arc);
+  SseRip  (e, sse_movss, 0, &rate->one);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0x83 }); e.i32 (0x2BBC);            // subss xmm0,[rbx+2BBCh]  1 - step
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x83 }); e.i32 (0x2BBC);            // mulss xmm0,[rbx+2BBCh]  x step
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0x83 }); e.i32 (0x10A4);            // mulss xmm0,[rbx+10A4h]  x g
+  SseRip  (e, sse_mulss, 0, half);                                 // / 2
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x4B, 0x54 });                      // movss xmm1,[rbx+54h]    y
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                            // subss xmm1,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x4B, 0x54 });                      // movss [rbx+54h],xmm1
+
+  e.bind8 (off);
+  e.bind8 (done);
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
 // mov [rbx|rdi+1494h],eax  (6 bytes, a vertical speed set every frame)
 //   -> then  [+1494] += g [+10484] x (step [+1470] - 1).  Flags and xmm0 are kept.
 uint8_t*
@@ -3870,6 +3945,104 @@ InstallRateFixes (void)
     finish (rate_animals, ok);
   }
 
+  // Animal mount jumps (moose and boar: two copies of the jump state, Baa010's exe+46C3D0 and
+  //   exe+467xxx), measured riding a moose: at 240 FPS each jump went 0.5 m higher and 2 m
+  //     further than at 60.
+  //   - Take-off (substate 1): pos += (0, 0, 0.05) turned by the animal's facing, every frame
+  //       (vec add, exe+46C5A0): 3 m/s at 60 FPS, 12 at 240.  Becomes pos += v x step.
+  //   - Air speed (exe+471820): the horizontal speed (+1090/+1098) is eased toward the facing
+  //       x a target speed, keeping 0.9 (or 0.5) of the old speed every frame.  Becomes k^step.
+  //   - The animal move (exe+426BE0) does  vy (+1094) -= g (+10A4) x step;  pos += v x step.
+  //       At 60 FPS each frame's gravity lands before that frame's move, so the arc is lower
+  //         than the ideal one (by half a frame of gravity per frame): 3.32 m apex at 60 FPS,
+  //           3.82 at 240.  The 60 FPS arc is the ideal one with dy/dt = vy - g/2 (60 FPS frame
+  //             units); a step of 'step' matches it with  pos.y -= g x step (1 - step) / 2.
+  //   - The climb (C54 frames, a countdown by the step) sets vy = +C58 (0.25) every frame
+  //       before gravity, so its net speed at 60 FPS is 0.25 - g: set +C58 + g (step - 1)
+  //         instead, with no arc correction that frame (the speed did not come from gravity).
+  //   With the arc correction on the ground too (vy -0.01 there each frame), the ground keeps
+  //     the animal up as before.
+  {
+    auto push  = FindAll ("Animal jump take-off push",
+      "4C 8D 83 90 00 00 00 41 B9 05 00 00 00 48 8D 54 24 40 48 8D 4C 24 40 E8 ?? ?? ?? ?? "
+      "48 8D 4B 50 48 8B D1 4C 8D 44 24 40 E8", 40, 2);
+    auto ease  = FindAll ("Animal air speed ease",
+      "F3 0F 10 15 ?? ?? ?? ?? 85 F6 74 08 F3 0F 10 15 ?? ?? ?? ?? 85 FF 74 03 0F 57 D2 "
+      "F3 0F 5C F2 0F 28 CA F3 0F 59 8B 90 10 00 00", 27);
+    auto hold1 = FindAll ("Animal jump climb (a)",
+      "8B 83 58 0C 00 00 89 83 94 10 00 00 89 BB 90 10 00 00 89 BB 98 10 00 00", 6, 2);
+    auto hold2 = FindAll ("Animal jump climb (b)",
+      "8B 83 58 0C 00 00 F3 0F 5C C1 89 83 94 10 00 00 F3 0F 11 83 54 0C 00 00", 10, 2);
+    auto move  = FindAll ("Animal move (arc)",
+      "F3 0F 10 93 BC 2B 00 00 48 8D 54 24 20 48 8D 4C 24 30 E8 ?? ?? ?? ?? "
+      "4C 8D 44 24 30 48 8D 53 50 48 8D 4B 50 E8", 36);
+
+    const bool ok = all ({ &push, &ease, &hold1, &hold2, &move });
+
+    if (ok)
+    {
+      // The animal whose climb set its speed this frame, and 0.5
+      while (reinterpret_cast <uintptr_t> (e.p) & 15) e.bytes ({ 0xCC });
+      uint64_t* held = reinterpret_cast <uint64_t *> (e.p);
+      e.bytes ({ 0, 0, 0, 0, 0, 0, 0, 0 });
+      float*    half = reinterpret_cast <float *> (e.p);
+      e.bytes ({ 0x00, 0x00, 0x00, 0x3F });                        // 0.5f
+
+      for (auto* site : push)
+        jumps.push_back ({ site, BuildRateVecAdd (e, site), 5 });
+
+      uint8_t* chase = BuildRateChase (e);
+      jumps.push_back ({ ease [0], BuildAirDriftKeep (e, chase, ease [0]), 7 });
+
+      for (auto* holds : { &hold1, &hold2 })
+        for (auto* site : *holds)
+          jumps.push_back ({ site, BuildAnimalJumpHold (e, site, held), 6 });
+
+      jumps.push_back ({ move [0], BuildAnimalArc (e, move [0], held, half), 5 });
+    }
+
+    finish (rate_animaljump, ok);
+  }
+
+  // Per-frame moves found next to the animal jumps (every position add  pos (+50) += v  in the
+  //   exe was checked; nearly all scale v by the time step first):
+  //   - Player state 0x56 (case of the player's state switch exe+503A00, exe+505474): every
+  //       frame, exe+4A1D80 moves her forward by 0.1 (0.2 while +14B4), turned by her
+  //         orientation (+10): 6-12 m/s at 60 FPS, 4x as fast at 240.  Becomes v x step.
+  //   - Em0030 state 0x3EA substate 2 (exe+69DD40): rises by (0, 0.21, 0) a frame while a fade
+  //       (+540) drops by 0.03 a frame, until it reaches 0: the same height at any rate, but in
+  //         a quarter of the time at 240 FPS.  Both become  x step.
+  //   (Em1050's sway phase +275C0 is in the entity ease list below.)
+  {
+    auto push  = FindAll ("Player state 0x56 forward push",
+      "83 B9 B4 14 00 00 00 48 8B D9 F3 0F 10 1D ?? ?? ?? ?? 74 08 F3 0F 10 1D", 0x59);
+    auto rise  = FindAll ("Em0030 rise",
+      "F3 0F 10 15 ?? ?? ?? ?? 48 8D 4C 24 50 0F 57 DB F3 0F 11 74 24 20 0F 57 C9 E8 ?? ?? ?? ?? "
+      "4C 8D 47 10 48 8D 54 24 50 48 8D 4C 24 50 E8 ?? ?? ?? ?? 48 8D 4F 50 48 8B D1 4C 8D 44 24 50 E8", 61);
+    auto fade  = FindAll ("Em0030 fade",
+      "F3 0F 10 4C 24 40 48 8D 8F 40 05 00 00 F3 0F 58 0D", 13);
+
+    bool ok = all ({ &push, &rise, &fade });
+
+    if (ok)
+    {
+      SK_ReleaseAssert (push [0][0] == 0xE8 && rise [0][0] == 0xE8);
+
+      uint8_t* fade_stub = BuildRateAddScaledRipAny (e, fade [0]);
+
+      ok = fade_stub != nullptr;
+
+      if (ok)
+      {
+        jumps.push_back ({ push [0], BuildRateVecAdd (e, push [0]), 5 });
+        jumps.push_back ({ rise [0], BuildRateVecAdd (e, rise [0]), 5 });
+        jumps.push_back ({ fade [0], fade_stub,                     8 });
+      }
+    }
+
+    finish (rate_framemoves, ok);
+  }
+
   // Object timers that count seconds by a fixed 1/60 every frame:  t -= 1/60 (clamped at 0) or
   //   t += 1/60 (capped).  Doors and elevators (Ba0104, Ba1005, Ba2018, Ba3010, Ba0210,
   //     BehaviorManualAutoDoor/ElevDoor), steam pipes, transporters, BgAccess, Bg6001/Bga201,
@@ -4067,6 +4240,7 @@ InstallRateFixes (void)
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 74 1A 00 00", 0, 1, ease_add, 0 }, // exe+5C1C73 Em1050 +1A74 addss 0.004363
       { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CAA24 Em1050 +275C4 subss 0.05
       { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CB1CD Em1050 +275C4 addss 0.003333
+      { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 C0 75 02 00", 0, 1, ease_add, 0 }, // exe+5CAA97 Em1050 +275C0 addss 0.01745 (sway phase)
       { "F3 0F 58 0D ?? ?? ?? ?? F3 0F 11 8E 8C 14 00 00", 0, 1, ease_add, 1 }, // exe+5CDE4A Em1050 +148C addss 0.01745
       { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C7 0F 28 BC 24 C0 01 00 00", 0, 1, ease_add, 0 }, // exe+5CF008 Em1050 +275C8 addss 0.003333
       { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 47 58", 0, 1, ease_decay, 0 }, // exe+5D248E Em0061 +58 mulss 0.98
@@ -4612,7 +4786,7 @@ SK_FAR_FPSFixes_Summary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_matclock, &rate_animals, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_matclock, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
