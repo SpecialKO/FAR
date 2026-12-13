@@ -1,12 +1,10 @@
-// This is an open source non-commercial project. Dear PVS-Studio, please check it.
-// PVS-Studio Static Code Analyzer for C, C++, C#, and Java: https://pvs-studio.com
 //
-// Copyright 2026  Special K contributors
+// Copyright 2026  Aemony
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to
 // deal in the Software without restriction, including without limitation the
-// rights to use, copy, modify, merge, publish, distribute, sub license, and/or
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
 // sell copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
 //
@@ -24,7 +22,7 @@
 
 //
 // Code patching helpers shared by input.cpp and fps_fixes.cpp: a tiny x86-64 code
-//   emitter for the stubs, signature scanning, and writing or allocating code.
+//   emitter for the stubs, signature scanning (through scan.cpp), and writing or allocating code.
 //
 //   Everything is in an anonymous namespace, so each file gets its own copy (and its own
 //     __SK_SUBSYSTEM__ in the log); define that before including this.

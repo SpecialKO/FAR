@@ -1,0 +1,325 @@
+//
+// Copyright 2026  Aemony
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
+// NieR:Automata - the control panel's presets (part of the FAR plug-in)
+//
+//   Graphics and Frame Rate presets that set several settings together, and the headers of
+//     the sections shown only with Advanced Settings.
+//
+
+#include <SpecialK/stdafx.h>
+
+#include "game.h"
+
+
+// Presets: the Graphics and Frame Rate settings together, and whether the control panel shows
+//   each setting (Advanced Settings, for this session only: off whenever the game starts)
+static bool far_show_advanced = false;
+
+bool
+SK_FAR_ShowAdvancedSettings (void)
+{
+  return far_show_advanced;
+}
+
+// The shadow, lighting and detail settings of each Graphics preset; Default is the game's own.
+//   Global illumination is at its highest in the game already: every preset keeps it there.
+struct SK_FAR_GraphicsPreset
+{
+  const char* name;
+  int         shadow_scale;   // Sun Shadow Resolution: 1, 2, 4 (x 2048)
+  int         shadow_dist;    // Sun Shadow Distance, %
+  int         shadow_casters; // Extra Shadow Casters: 0 none, 1 map geometry, 2 all objects
+  int         shaft_steps;    // Sun Shaft Quality: 1, 2, 4, 8
+  int         lod_dist;       // Detail Distance, %
+  bool        shadow_sharpen; // Sharper Shadows with Higher Resolution
+  bool        shadow_fit;     // Fix Distant Shadows Cut Off at an Angle
+  bool        fullres_ao;     // Full-Resolution Ambient Occlusion
+  bool        no_culling;     // Disable Manual Culling
+};
+
+static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
+  //  name         scale dist casters shafts lod   sharpen fit    AO     culling
+  { "Default",     1,    100, 0,      1,     100,  false,  false, false, false },
+  { "High",        2,    150, 1,      2,     150,  true,   true,  true,  false },
+  { "Very High",   4,    200, 1,      4,     200,  true,   true,  true,  false },
+  { "Ultra",       4,    300, 2,      8,     300,  true,   true,  true,  false }
+};
+
+// The preset the settings match, or -1 (Custom); settings this game version lacks are not compared
+static int
+SK_FAR_GetGraphicsPreset (void)
+{
+  for ( int i = 0 ; i < static_cast <int> (std::size (far_graphics_presets)) ; ++i )
+  {
+    const auto& p = far_graphics_presets [i];
+
+    if ( __FAR_ShadowScale != p.shadow_scale || __FAR_ShaftSteps != p.shaft_steps ||
+         __FAR_FullResAO   != p.fullres_ao   || __FAR_GlobalIllumWorkGroupSize != 128 ||
+         __FAR_MINIMUM_EXT != 0.0f )
+      continue;
+
+    // No effect at the game's resolution
+    if (p.shadow_scale > 1 && __FAR_ShadowSharpen != p.shadow_sharpen)
+      continue;
+
+    if (game_state.pShadowFitDiag   != nullptr && __FAR_ShadowFit            != p.shadow_fit)     continue;
+    if (game_state.pShadowFarSplit  != nullptr && __FAR_ShadowDistance       != p.shadow_dist)    continue;
+    if (game_state.pShadowNoCast    != nullptr && __FAR_ShadowCasters        != p.shadow_casters) continue;
+    if (game_state.pLODDistance     != nullptr && __FAR_LODDistance          != p.lod_dist)       continue;
+    if (SK_FAR_Culling_Installed ()               && __FAR_DisableManualCulling != p.no_culling)     continue;
+
+    return i;
+  }
+
+  return -1;
+}
+
+static void
+SK_FAR_SetGraphicsPreset (int preset)
+{
+  const auto& p = far_graphics_presets [preset];
+
+  __FAR_ShadowScale    = p.shadow_scale;   far_shadow_scale->store   (__FAR_ShadowScale);
+  __FAR_ShadowSharpen  = p.shadow_sharpen; far_shadow_sharpen->store (__FAR_ShadowSharpen);
+  __FAR_ShadowFit      = p.shadow_fit;     far_shadow_fit->store     (__FAR_ShadowFit);
+  __FAR_ShadowDistance = p.shadow_dist;    far_shadow_dist->store    (__FAR_ShadowDistance);
+  __FAR_ShadowCasters  = p.shadow_casters; far_shadow_casters->store (__FAR_ShadowCasters);
+  __FAR_ShaftSteps     = p.shaft_steps;    far_shaft_steps->store    (__FAR_ShaftSteps);
+  __FAR_FullResAO      = p.fullres_ao;     far_ao_fullres->store     (__FAR_FullResAO);
+
+  __FAR_GlobalIllumWorkGroupSize = 128;    far_gi_workgroups->store       (__FAR_GlobalIllumWorkGroupSize);
+  __FAR_MINIMUM_EXT              = 0.0f;   far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
+
+  __FAR_LODDistance = p.lod_dist;          far_lod_dist->store (__FAR_LODDistance);
+
+  // Installed: change the copy's multiplier; otherwise the next frame installs it
+  if (__FAR_LODDistanceScale != nullptr)
+     *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
+
+  if (__FAR_DisableManualCulling != p.no_culling)
+  {
+    __FAR_DisableManualCulling = p.no_culling;
+    far_manual_culling->store (__FAR_DisableManualCulling);
+
+    SK_FAR_RecheckCulling ();
+  }
+}
+
+// Which Frame Rate options this game version has (as the Frame Rate section shows them)
+struct SK_FAR_FrameRateOptions
+{
+  bool fast_screens = game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ();
+  bool fast_loads   = (! game_state.is2017 ()) && (! fast_screens); // Fast Load Mode instead
+  bool timing       = game_state.is2021 ();
+  bool rates        = game_state.is2021 () && SK_FAR_FPSFixes_Available ();
+};
+
+// 0: 60 FPS (every option off), 1: Unlocked (every option on), -1: Custom.  Both keep Faster
+//   Loading Screens on: it works at 60 FPS too.  Failsafe: Cap Menus to 60 FPS
+//   is left as it is: it keeps menus at 60 FPS while unlocked.
+static int
+SK_FAR_GetFrameRatePreset (void)
+{
+  const SK_FAR_FrameRateOptions has;
+
+  const bool uncap = far_uncap_fps->get_value ();
+
+  auto all = [&](bool on) {
+    return uncap == on && ((! has.fast_screens) || __FAR_FastScreens)
+                       && ((! has.fast_loads)   || __FAR_FastLoads   == on)
+                       && ((! has.timing)       || __FAR_StateTiming == on)
+                       && ((! has.rates)        || __FAR_FixRates    == on);
+  };
+
+  return all (false) ? 0 : all (true) ? 1 : -1;
+}
+
+static void
+SK_FAR_SetFrameRatePreset (bool unlocked)
+{
+  const SK_FAR_FrameRateOptions has;
+
+  SK_FAR_SetFramerateCap (unlocked);
+  far_uncap_fps->store   (unlocked);
+
+  if (has.fast_loads)
+  {
+    __FAR_FastLoads = unlocked;
+    far_fastload->store (__FAR_FastLoads);
+  }
+
+  if (has.fast_screens)
+  {
+    __FAR_FastScreens = true;
+    far_fast_screens->store         (__FAR_FastScreens);
+    SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
+  }
+
+  if (has.timing)
+  {
+    __FAR_StateTiming = unlocked;
+    far_state_timing->store        (__FAR_StateTiming);
+    SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
+  }
+
+  if (has.rates)
+  {
+    __FAR_FixRates = unlocked;
+    far_fix_rates->store   (__FAR_FixRates);
+    SK_FAR_FPSFixes_Enable (__FAR_FixRates);
+  }
+}
+
+// One row of preset radio buttons; returns the one clicked, or -1
+static int
+SK_FAR_PresetRow (const char* label, const char* const* names, int count, int current, const char* tooltip)
+{
+  int clicked = -1;
+
+  // The buttons start in one column, past the longest label (with the section's indent)
+  const float column =
+    ImGui::GetCursorPosX () + ImGui::CalcTextSize ("Frame Rate").x + ImGui::GetStyle ().ItemSpacing.x * 3.0f;
+
+  ImGui::PushID                  (label);
+  ImGui::AlignTextToFramePadding ();
+  ImGui::TextUnformatted         (label);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("%s", tooltip);
+
+  for ( int i = 0 ; i < count ; ++i )
+  {
+    ImGui::SameLine (i == 0 ? column : 0.0f);
+
+    if (ImGui::RadioButton (names [i], current == i) && current != i)
+      clicked = i;
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("%s", tooltip);
+  }
+
+  if (current < 0)
+  {
+    ImGui::SameLine     ();
+    ImGui::TextDisabled ("(Custom)");
+  }
+
+  ImGui::PopID ();
+
+  return clicked;
+}
+
+bool
+SK_FAR_DrawPresets (void)
+{
+  bool changed = false;
+
+  if (! game_state.is2017 ())
+  {
+    const char* names [std::size (far_graphics_presets)];
+
+    for ( size_t i = 0 ; i < std::size (far_graphics_presets) ; ++i )
+      names [i] = far_graphics_presets [i].name;
+
+    const int pick =
+      SK_FAR_PresetRow ( "Graphics", names, static_cast <int> (std::size (names)), SK_FAR_GetGraphicsPreset (),
+                           "The shadow, lighting and detail settings together.  Default is the game's own;\n"
+                           "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
+                           "Sun Shadow Resolution takes effect when the game is restarted." );
+
+    if (pick >= 0)
+    {
+      SK_FAR_SetGraphicsPreset (pick);
+      changed = true;
+    }
+
+    if (static_cast <UINT> (__FAR_ShadowScale) != __FAR_ShadowScaleUsed)
+    {
+      ImGui::SameLine     ();
+      ImGui::TextDisabled ("(shadow resolution: when the game restarts)");
+    }
+  }
+
+  if (game_state.patchable)
+  {
+    static const char* names [] = { "60 FPS", "Unlocked" };
+
+    const int pick =
+      SK_FAR_PresetRow ( "Frame Rate", names, 2, SK_FAR_GetFrameRatePreset (),
+                           "60 FPS: the game's frame rate limit and none of the frame-rate fixes, with faster loading screens.\n"
+                           "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
+                           "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
+                           "Faster Loading Screens is on in both." );
+
+    if (pick >= 0)
+    {
+      SK_FAR_SetFrameRatePreset (pick == 1);
+      changed = true;
+    }
+  }
+
+  ImGui::Checkbox ("Advanced Settings", &far_show_advanced);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Shows every setting, the graphics and frame rate ones one by one, and the debug tools.\n"
+                       "Off again whenever the game starts.");
+
+  ImGui::Spacing ();
+
+  return changed;
+}
+
+// A header inside one of FAR's sections (Graphics > Shadows): slate blue, not the sections' red
+bool
+SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags)
+{
+  ImGui::PushStyleColor (ImGuiCol_Header,        ImVec4 (0.35f, 0.40f, 0.55f, 0.45f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderHovered, ImVec4 (0.40f, 0.46f, 0.63f, 0.80f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.46f, 0.53f, 0.71f, 0.80f));
+
+  const bool open =
+    ImGui::CollapsingHeader (label, flags);
+
+  ImGui::PopStyleColor (3);
+
+  return open;
+}
+
+// A section shown only with Advanced Settings (Graphics, Frame Rate...): amber, not the red of the
+//   sections always shown
+bool
+SK_FAR_AdvancedHeader (const char* label, ImGuiTreeNodeFlags flags)
+{
+  ImGui::PushStyleColor (ImGuiCol_Header,        ImVec4 (0.80f, 0.55f, 0.15f, 0.45f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderHovered, ImVec4 (0.85f, 0.60f, 0.20f, 0.80f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.90f, 0.67f, 0.28f, 0.80f));
+
+  const bool open =
+    ImGui::CollapsingHeader (label, flags);
+
+  ImGui::PopStyleColor (3);
+
+  return open;
+}
+

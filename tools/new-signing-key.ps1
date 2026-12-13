@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 <#
 .SYNOPSIS
   Makes FAR's release signing key.

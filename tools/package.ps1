@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 <#
 .SYNOPSIS
   Packs a FAR build into a signed FAR.skplugin and writes the version.ini that

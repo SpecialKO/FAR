@@ -5,13 +5,15 @@
 //
 //        Francesco149, Idk31, Smithfield, and GitHub contributors.
 //
+// Copyright 2026  Aemony
+//
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to
 // deal in the Software without restriction, including without limitation the
 // rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
 // sell copies of the Software, and to permit persons to whom the Software is
 // furnished to do so, subject to the following conditions:
-// 
+//
 // The above copyright notice and this permission notice shall be included in
 // all copies or substantial portions of the Software.
 //
@@ -23,6 +25,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 //
+
 #ifndef __SK__PlugIn__FAR_Game_H__
 #define __SK__PlugIn__FAR_Game_H__
 
@@ -310,7 +313,7 @@ bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
-float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (game.cpp)
+float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (hdr.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
@@ -329,7 +332,7 @@ void        SK_FAR_ScanCache_Save (const wchar_t* when); // Writes what is new i
 PTP_WORK    SK_FAR_Pool_Start     (void (*fn)(void), const wchar_t* name, bool wait);
 void        SK_FAR_Pool_Wait      (PTP_WORK work);
 
-// FAR's patching on other threads after the init: a save loaded at startup waits for all of it (game.cpp)
+// FAR's patching on other threads after the init: a save loaded at startup waits for all of it (game_fixes.cpp)
 void        SK_FAR_Patching_Begin (void);
 void        SK_FAR_Patching_End   (void);
 bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
@@ -398,12 +401,12 @@ bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools"
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
-void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (game.cpp)
+void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (culling.cpp)
 bool SK_FAR_ShowAdvancedSettings (void); // The control panel shows every setting (this session only)
 bool SK_FAR_AdvancedHeader (const char* label, int flags = 0); // A section shown only then (its own colour)
 std::wstring SK_FAR_DebugTools_SaveFolder (void); // The game's save folder, with a trailing backslash
 
-// Manual culling (game.cpp): the debug tools' Manual Culling window
+// Manual culling (culling.cpp): the debug tools' Manual Culling window
 bool SK_FAR_Culling_Available  (void);
 void SK_FAR_Culling_DrawWindow (void);
 std::string SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2); // FAR.Debug culling
@@ -412,5 +415,520 @@ std::string SK_FAR_Culling_Command (const std::string& what, const std::string& 
 //   when it changed it (0 while paused, 1 for each stepped frame)
 bool SK_FAR_DebugTools_TimeScale (float& scale);
 
+
+//
+// Shared by FAR's files: the game's state, the settings, Special K's D3D11 originals and
+//   the functions one file calls in another (by the file each is in)
+//
+
+struct far_game_state_s;
+extern far_game_state_s game_state; // Its methods read it, and these
+extern bool             __FAR_FastLoads;
+extern bool             __FAR_CapMenus;
+
+struct far_game_state_s
+{
+  uintptr_t
+         uiBaseAddr   = 0x0;
+
+  DWORD* pMenu        = nullptr;
+  DWORD* pLoading     = nullptr;
+  DWORD* pHacking     = nullptr;
+  DWORD* pShortcuts   = nullptr;
+
+  float* pHUDOpacity  = nullptr;
+
+  // 2021+ code only; nullptr if the address could not be verified
+  float* pTimeScale     = nullptr;
+  DWORD* pCursorVisible = nullptr;
+  DWORD* pWorldActive   = nullptr; // 2021+ code only
+  DWORD* pNotLoading    = nullptr; // 2021+ code only: 0 from the start of a load until the game runs again
+  BYTE*  pFrameStepMin  = nullptr; // 2021+ code only: jae (73h) that keeps the per-frame step >= 1.0
+  bool   step_unclamped = false;   // pFrameStepMin is patched to jmp (EBh)
+  BYTE*  pShadowBlurDiv = nullptr; // 2021+ code only: mov eax,eax | xorps xmm0,xmm0 before the
+                                   //   shadow atlas size becomes the blur radius divisor
+  UINT   shadow_blur_shift = 0;    // pShadowBlurDiv is patched to shl eax,n
+  BYTE*  pShadowFitDiag = nullptr; // 2021+ code only: displacement (700h) of the lea that picks
+                                   //   the near corner each cascade's size is measured to
+  bool   shadow_fit_fixed = false; // pShadowFitDiag is patched to 6C0h (the far corner)
+  BYTE*  pShadowFarSplit = nullptr;// 2021+ code only: movss xmm1,[rcx+18h] that loads how far
+                                   //   the last sun shadow cascade reaches, then the two stores
+                                   //     of the 3rd and 4th cascades' far distances
+  int    shadow_far_stage = 0;     // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
+  BYTE*  pShadowNoCast  = nullptr; // 2021+ code only: cmp [rsi+80h],0 | jne that keeps objects whose
+                                   //   material says so out of the sun shadow cascades
+  int    shadow_nocast_stage = 0;  // 0: game's code, 1: check skipped while FAR writes its jump, 2: FAR's
+  BYTE*  pLODDistance   = nullptr; // 2021+ code only: divss xmm1,xmm0 | maxss xmm1,xmm8 that computes an
+                                   //   object's size on screen (radius / distance) to pick its LOD
+  int    lod_dist_stage = 0;       // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
+
+  int    present_rate = 1;     // VSYNC
+  bool   fast_loading = false; // Limiter's suspended to make loads faster
+  bool   time_scaled  = false; // The game's time scale was changed, and must be put back
+  bool   capped       = true;  // Actual state of limiter
+  bool   enforce_cap  = true;  // User's current preference
+  bool   patchable    = false; // True only if the memory addresses can be validated
+  bool   b2017        = false; // 2017 code: the original Steam release
+  bool   b2021        = false; // 2021+ code: the Microsoft Store release (March 2021) and its
+                               //   updates, and Steam since July 2021 (same code)
+  bool   bMicrosoftStore = false; // Sold through the Microsoft Store, whatever the code
+
+  bool isInMenu   (void) { return ( pMenu      != nullptr && (*pMenu      & 0x1) != 0 ); }
+  bool isLoading  (void) { return ( pLoading   != nullptr && (*pLoading   & 0x1) != 0 ); }
+  bool isHacking  (void) { return ( pHacking   != nullptr && (*pHacking   & 0x1) != 0 ); } // 2017 code only
+  bool isShorting (void) { return ( pShortcuts != nullptr && (*pShortcuts & 0x1) != 0 ); }
+
+  // In the 2021+ code the loading flag means resources are waiting to be processed, not a
+  //   loading screen: it stays set for seconds after a load, and the menu (the first time
+  //   it is opened after a load) and the debug menu set it too. The flag that the game
+  //   clears when it starts loading is used instead.
+  //
+  //  Without that flag:
+  //  * The menu also stays open while returning from the game to the main menu,
+  //      but then the world is already gone, and that is a loading screen.
+  bool isFastLoadable (void) {
+    if (is2021 () && pNotLoading != nullptr)
+      return *pNotLoading == 0;
+
+    return isLoading () && (! (is2021 () && isInMenu () && (! isOutsideWorld ())))
+                        && (! SK_FAR_Input_DebugMenuOpen ());
+  }
+
+  // The 2021+ code speeds up the loading screen itself (Faster Loading Screens, input.cpp),
+  //   which keeps the framerate limit: Fast Load Mode (no limit while loading) is not used there.
+  bool useFastLoads (void) {
+    return __FAR_FastLoads && (! (is2021 () && SK_FAR_Input_FastLoadScreensAvailable ()));
+  }
+
+  // The main menu sets none of the other flags when it is opened for the first time,
+  //   and menus do not tolerate an uncapped framerate.
+  bool isOutsideWorld (void) { return is2021 () && pWorldActive != nullptr && *pWorldActive == 0; }
+
+  bool needFPSCap (void) {
+    if (! patchable)
+      return true;
+
+    if (enforce_cap)
+      return true;
+
+    __try {
+      if (useFastLoads () && isFastLoadable ())
+      {
+        return false;
+      }
+
+      // Menus ran too fast uncapped because their key repeat counted frames; with it
+      //   following the game's time step (input.cpp), they can run uncapped too.
+      const bool
+        menus_uncappable = is2021 () && SK_FAR_Input_MenuRepeatFixed () && (! __FAR_CapMenus);
+
+      if (isOutsideWorld () && (! menus_uncappable))
+        return true;
+
+      if (game_state.is2021 ())
+      {
+        __try
+        {
+          if (pCursorVisible != nullptr && *pCursorVisible && (! menus_uncappable))
+            return true;
+        }
+
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+      }
+
+      return (! menus_uncappable) &&
+        ( isInMenu () || isShorting () );
+    }
+
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      patchable = false;
+
+      return true;
+    }
+  }
+
+  void capFPS   (void);
+  void uncapFPS (void);
+
+  // 2017 code: hard-coded addresses, for either 2017 Steam build (see SK_FAR_InitPlugin)
+  void initFor2017 (bool march_release);
+
+  void initFor2021 (void);
+
+  // 2021+ code: the game state addresses. Searched for at the first frame, not at startup,
+  //   where every millisecond delays hooking DXGI (see SK_FAR_PresentFirstFrame).
+  void findAddresses2021 (void);
+
+  // The game's code, whatever the store (see SK_FAR_InitPlugin)
+  bool is2017 (void) const { return b2017; }
+  bool is2021 (void) const { return b2021; }
+
+  // The store, whatever the code: only for platform differences (install folder, Steam API)
+  bool isMicrosoftStore (void) const { return bMicrosoftStore; }
+
+  struct {
+    struct {
+      uint8_t spinlock_bytes [2] = { 0x0, 0x0                     };
+      uint8_t sleep_bytes    [6] = { 0x0, 0x0, 0x0, 0x0, 0x0, 0x0 };
+    } enable, disable;
+  } fps_limit;
+};
+
+// Read by FAR's copy of the game's code that sets the cascades' distances (see
+//   SK_FAR_InstallShadowDistance); the game's code stores where its shadow settings are.
+struct far_shadow_splits_s {
+  float          first     = 0.5f; // The first three cascades' far distances, times the 2nd's
+  float          second    = 1.0f; //   in the game's settings
+  float          third     = 0.0f; //   (the 3rd is never closer than the game's)
+  float          last      = 1.0f; // The last cascade's, times the game's
+  volatile BYTE* pSettings = nullptr;
+};
+
+struct far_cam_state_s
+{
+  SK_Keybind freelook_binding = {
+    "Toggle Camera Freelook Mode", L"Num 5",
+      false, false, false, VK_NUMPAD5
+  };
+
+  // Set by far_game_state_s::initFor2017 or findAddresses2021
+  vec3_t* pCamera    = nullptr;
+  vec3_t* pLook      = nullptr;
+  float*  pRoll      = nullptr;
+
+  vec3_t  fwd   = { 0.0F, 0.0F, 0.0F },
+          right = { 0.0F, 0.0F, 0.0F },
+          up    = { 0.0F, 0.0F, 0.0F };
+
+  bool center_lock = false,
+       focus_lock  = false;
+
+  SK_Keybind center_binding {
+     "Camera Center Lock Toggle", L"Num /",
+     true, true, false, VK_DIVIDE
+  };
+
+  SK_Keybind focus_binding {
+     "Camera Focus Lock Toggle", L"Ctrl+Shift+F11",
+     true, true, false, VK_F11
+  };
+
+  // Writes 8 bytes of the game's code, at an offset from the executable's base (what
+  //   Special K's "mem l" command did)
+  static void writeCode64 (uintptr_t offset, uint64_t value)
+  {
+    auto* pAddr =
+      reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr)) + offset;
+
+    DWORD dwOld = 0;
+
+    if (VirtualProtect (pAddr, sizeof (value), PAGE_EXECUTE_READWRITE, &dwOld))
+    {
+      memcpy                (pAddr, &value, sizeof (value));
+      FlushInstructionCache (GetCurrentProcess (), pAddr, sizeof (value));
+      VirtualProtect        (pAddr, sizeof (value), dwOld, &dwOld);
+    }
+  }
+
+  bool toggleCenterLock (void) {
+    // { 0x0F, 0xC6, 0xC0, 0x00, 0x0F, 0x5C, 0xF1, 0x0F, 0x59, 0xF0, 0x0F, 0x58, 0xCE }                    -0x7 = Center Lock
+    if (center_lock) writeCode64 (0x4d5729, 0x0F0112FCD00D290Full);
+    else             writeCode64 (0x4d5729, 0x0F90909090909090ull);
+
+    //4cdc89
+
+    return (center_lock = (! center_lock));
+  }
+
+  bool toggleFocusLock (void)
+  {
+    // Center Lock - C1
+    if (focus_lock) writeCode64 (0x4D5668, 0x850112FDA10D290Full);
+    else            writeCode64 (0x4D5668, 0x8590909090909090ull);
+
+    return (focus_lock = (! focus_lock));
+  }
+};
+
+extern far_game_state_s    game_state;
+extern far_cam_state_s     far_cam;
+extern far_shadow_splits_s __FAR_ShadowSplits;
+
+extern SK_LazyGlobal <sk::ParameterFactory> far_factory;
+extern volatile LONG                          __FAR_init;
+extern float                                  __FAR_MINIMUM_EXT;
+extern bool                                   __FAR_Freelook;
+extern bool                                   __FAR_FastLoads;
+extern bool                                   __FAR_CapMenus;
+extern bool                                   __FAR_FastScreens;
+extern bool                                   __FAR_StateTiming;
+extern bool                                   __FAR_FixRates;
+extern bool                                   __FAR_ForeignSaves;
+extern bool                                   __FAR_SkipLogos;
+extern bool                                   __FAR_NoIdleMovie;
+extern bool                                   __FAR_AutoLoad;
+extern iSK_INI*                               far_prefs;
+extern wchar_t                                far_prefs_file [MAX_PATH + 2];
+extern sk::ParameterInt*                      far_gi_workgroups;
+extern sk::ParameterFloat*                    far_gi_min_light_extent;
+extern sk::ParameterInt*                      far_bloom_width;
+extern sk::ParameterBool*                     far_bloom_disable;
+extern sk::ParameterBool*                     far_fix_motion_blur;
+extern sk::ParameterInt*                      far_bloom_skip;
+extern sk::ParameterInt*                      far_ao_width;
+extern sk::ParameterInt*                      far_ao_height;
+extern sk::ParameterBool*                     far_ao_disable;
+extern sk::ParameterBool*                     far_uncap_fps;
+extern sk::ParameterBool*                     far_fastload;
+extern sk::ParameterBool*                     far_cap_menus;
+extern sk::ParameterBool*                     far_fast_screens;
+extern sk::ParameterBool*                     far_state_timing;
+extern sk::ParameterBool*                     far_fix_rates;
+extern sk::ParameterBool*                     far_foreign_saves;
+extern sk::ParameterBool*                     far_skip_logos;
+extern sk::ParameterBool*                     far_no_idle_movie;
+extern sk::ParameterBool*                     far_auto_load;
+extern sk::ParameterBool*                     far_rtss_warned;
+extern sk::ParameterBool*                     far_osd_disclaimer;
+extern sk::ParameterBool*                     far_accepted_license;
+extern sk::ParameterStringW*                  far_hudless_binding;
+extern sk::ParameterStringW*                  far_center_lock;
+extern sk::ParameterStringW*                  far_focus_lock;
+extern sk::ParameterStringW*                  far_free_look;
+extern sk::ParameterBool*                     far_ui_smooth_grid;
+extern bool                                   __FAR_SmoothUIGrid;
+extern sk::ParameterBool*                     far_ao_fullres;
+extern bool                                   __FAR_FullResAO;
+extern sk::ParameterInt*                      far_shadow_scale;
+extern int                                    __FAR_ShadowScale;
+extern const GUID                             SKID_FAR_ShadowScale;
+extern volatile LONG                          __FAR_ShadowTargets;
+extern UINT                                   __FAR_ShadowScaleUsed;
+extern volatile LONG                          __FAR_FramesEnded;
+extern sk::ParameterBool*                     far_shadow_sharpen;
+extern bool                                   __FAR_ShadowSharpen;
+extern sk::ParameterBool*                     far_shadow_fit;
+extern bool                                   __FAR_ShadowFit;
+extern sk::ParameterInt*                      far_shadow_dist;
+extern int                                    __FAR_ShadowDistance;
+extern float                                  __FAR_ShadowDistanceScale;
+extern sk::ParameterInt*                      far_shadow_casters;
+extern int                                    __FAR_ShadowCasters;
+extern sk::ParameterInt*                      far_hdr_peak;
+extern sk::ParameterInt*                      far_hdr_pending;
+extern int                                    __FAR_HDRPending;
+extern int                                    __FAR_HDRPeak;
+extern sk::ParameterInt*                      far_lod_dist;
+extern int                                    __FAR_LODDistance;
+extern volatile float*                        __FAR_LODDistanceScale;
+extern sk::ParameterBool*                     far_manual_culling;
+extern bool                                   __FAR_DisableManualCulling;
+extern sk::ParameterBool*                     far_msaa_shadows;
+extern bool                                   __FAR_MSAAShadows;
+extern sk::ParameterBool*                     far_water_fix;
+extern bool                                   __FAR_WaterFix;
+extern sk::ParameterInt*                      far_shaft_steps;
+extern int                                    __FAR_ShaftSteps;
+extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
+extern D3D11Dev_CreateShaderResourceView_pfn  _D3D11Dev_CreateShaderResourceView_Original;
+extern D3D11Dev_CreateTexture2D_pfn           _D3D11Dev_CreateTexture2D_Original;
+extern D3D11_DrawIndexed_pfn                  _D3D11_DrawIndexed_Original;
+extern D3D11_Draw_pfn                         _D3D11_Draw_Original;
+
+// 2021+ code: the patterns in its code (game_fixes.cpp, which finds most of them)
+// Byte patterns in the game's executable code (scan.cpp, which keeps the matches between starts)
+struct SK_FAR_CodeScan
+{
+  // A match of a pattern (-1 bytes are wildcards) that begins at a multiple of align:
+  //   the first one, or with unique set the only one (nullptr if there are more).
+  uint8_t* find (const std::vector <int>& pattern, uintptr_t align = 1, bool unique = false) const
+  {
+    std::vector <uint8_t> bytes (pattern.size ()),
+                          mask  (pattern.size ());
+
+    for ( size_t i = 0; i < pattern.size (); ++i )
+    {
+      bytes [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : pattern [i]);
+      mask  [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : 0xFF);
+    }
+
+    uint8_t* match =
+      SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), nullptr, align);
+
+    if ( unique && match != nullptr &&
+         SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), match + 1, align) != nullptr )
+      return nullptr;
+
+    return match;
+  }
+};
+
+// HDR peak brightness settings (hdr.cpp)
+static constexpr int FAR_HDR_GAME_PEAK    = 200;  // At or under it: the game's output
+static constexpr int FAR_HDR_PEAK_DISPLAY = -1;   // Follow the display's peak
+static constexpr int FAR_HDR_PEAK_MAX     = 4000;
+
+using SK_FAR_LoadAndPlay_pfn = void (__fastcall *)(int slot);
+
+extern UINT                          __FAR_GlobalIllumWorkGroupSize;
+extern bool                          SK_FAR_Reloaded;
+extern bool                          SK_FAR_LateLoad;
+extern uint8_t*                      far_save_owner_je;  // game_fixes.cpp: found in this build
+extern uint8_t*                      far_logo_call;
+extern uint8_t*                      far_idle_jbe;
+extern SK_FAR_LoadAndPlay_pfn        SK_FAR_LoadAndPlay;
+extern int                           far_auto_load_slot;
+extern D3D11_Dispatch_pfn            _D3D11_Dispatch_Original;
+extern D3D11_RSSetViewports_pfn      _D3D11_RSSetViewports_Original;
+extern D3D11_OMSetRenderTargets_pfn  _D3D11_OMSetRenderTargets_Original;
+extern D3D11_ResolveSubresource_pfn  _D3D11_ResolveSubresource_Original;
+
+bool SK_FAR_HDR_GameShaderSeen (void); // hdr.cpp
+bool SK_FAR_DrawLog_Active     (void); // draw_log.cpp
+bool SK_FAR_Culling_Installed  (void); // culling.cpp
+void SK_FAR_InstallLODDistance (void);
+
+// game.cpp
+HRESULT WINAPI
+SK_FAR_CreateBuffer (_In_ ID3D11Device *This,
+                     _In_ const D3D11_BUFFER_DESC *pDesc,
+                     _In_opt_ const D3D11_SUBRESOURCE_DATA *pInitialData,
+                     _Out_opt_ ID3D11Buffer **ppBuffer );
+HRESULT WINAPI
+SK_FAR_CreateShaderResourceView (_In_ ID3D11Device *This,
+                                 _In_ ID3D11Resource *pResource,
+                                 _In_opt_ const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc,
+                                 _Out_opt_ ID3D11ShaderResourceView **ppSRView );
+__declspec (noinline) HRESULT WINAPI
+SK_FAR_CreateTexture2D (_In_ ID3D11Device *This,
+                        _In_ const D3D11_TEXTURE2D_DESC *pDesc,
+                        _In_opt_ const D3D11_SUBRESOURCE_DATA *pInitialData,
+                        _Out_opt_ ID3D11Texture2D **ppTexture2D );
+__declspec (noinline) void WINAPI
+SK_FAR_Draw (_In_ ID3D11DeviceContext *This,
+             _In_ UINT VertexCount,
+             _In_ UINT StartVertexLocation );
+__declspec (noinline) void WINAPI
+SK_FAR_DrawIndexed (_In_ ID3D11DeviceContext *This,
+                    _In_ UINT IndexCount,
+                    _In_ UINT StartIndexLocation,
+                    _In_ INT BaseVertexLocation );
+void SK_FAR_SetFramerateCap (bool enable);
+
+// d3d11_events.cpp
+void SK_FAR_D3D11_InstallEvents (void);
+
+// shadows.cpp
+BYTE* SK_FAR_AllocNear (BYTE* pNear, size_t size); // Within 2 GB of pNear, for a 5-byte jump
+__declspec (noinline) void STDMETHODCALLTYPE
+SK_FAR_OMSetRenderTargets (ID3D11DeviceContext *This,
+                           _In_ UINT NumViews,
+                           _In_opt_ ID3D11RenderTargetView *const *ppRenderTargetViews,
+                           _In_opt_ ID3D11DepthStencilView *pDepthStencilView );
+__declspec (noinline) void WINAPI
+SK_FAR_RSSetViewports (ID3D11DeviceContext* This,
+                       UINT NumViewports,
+                       const D3D11_VIEWPORT* pViewports );
+__declspec (noinline) void WINAPI
+SK_FAR_ResolveSubresource (_In_ ID3D11DeviceContext *This,
+                           _In_ ID3D11Resource *pDstResource,
+                           _In_ UINT DstSubresource,
+                           _In_ ID3D11Resource *pSrcResource,
+                           _In_ UINT SrcSubresource,
+                           _In_ DXGI_FORMAT Format );
+bool
+SK_FAR_DrawMSAAShadowMask (ID3D11DeviceContext *pDevCtx,
+                           UINT VertexCount,
+                           UINT StartVertexLocation );
+void SK_FAR_InstallShadowCasters (void);
+void SK_FAR_InstallShadowDistance (void);
+void SK_FAR_SetShadowSplits (void);
+
+// effects.cpp
+bool
+SK_FAR_DrawFullResSAO (ID3D11DeviceContext *pDevCtx,
+                       UINT VertexCount,
+                       UINT StartVertexLocation );
+bool
+SK_FAR_DrawLeafShadow (ID3D11DeviceContext *pDevCtx,
+                       UINT IndexCount,
+                       UINT StartIndexLocation,
+                       INT BaseVertexLocation );
+bool
+SK_FAR_DrawShaftShadowMin (ID3D11DeviceContext *pDevCtx,
+                           UINT IndexCount,
+                           UINT StartIndexLocation,
+                           INT BaseVertexLocation );
+bool
+SK_FAR_DrawSmoothUIGrid (ID3D11DeviceContext *pDevCtx,
+                         UINT IndexCount,
+                         UINT StartIndexLocation,
+                         INT BaseVertexLocation );
+bool
+SK_FAR_DrawSunShafts (ID3D11DeviceContext *pDevCtx,
+                      UINT VertexCount,
+                      UINT StartVertexLocation );
+bool
+SK_FAR_DrawWater (ID3D11DeviceContext *pDevCtx,
+                  UINT IndexCount,
+                  UINT StartIndexLocation,
+                  INT BaseVertexLocation );
+uint32_t SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader>& pPS);
+bool SK_FAR_GetTex2DDesc (ID3D11Resource* pRes, D3D11_TEXTURE2D_DESC* pDesc);
+
+// hdr.cpp
+__declspec (noinline) void WINAPI
+SK_FAR_Dispatch (_In_ ID3D11DeviceContext *This,
+                 _In_ UINT ThreadGroupCountX,
+                 _In_ UINT ThreadGroupCountY,
+                 _In_ UINT ThreadGroupCountZ );
+bool
+SK_FAR_DrawHDRToneMap (ID3D11DeviceContext *pDevCtx,
+                       UINT VertexCount,
+                       UINT StartVertexLocation );
+int SK_FAR_GetHDRPeak (void);
+
+// draw_log.cpp
+void
+SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx,
+                const char* kind,
+                UINT count,
+                UINT start,
+                INT base );
+void SK_FAR_DrawLogEndFrame (void);
+
+// culling.cpp
+void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);
+void SK_FAR_RecheckCulling (void);
+
+// presets.cpp
+bool SK_FAR_DrawPresets (void);
+bool SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags = 0);
+
+// game_fixes.cpp
+void SK_FAR_ApplySaveOwnerPatch (void);
+void SK_FAR_ApplyTitlePatches (void);
+void SK_FAR_DefaultKeyboardLayout (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindOptionsMenu (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan);
+void SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan);
+void SK_FAR_FixRemoteWindowedMode (const SK_FAR_CodeScan& scan);
+double SK_FAR_MillisecondsSince (const LARGE_INTEGER& start);
+void SK_FAR_PlaceWindowBeforeSwapChain (const SK_FAR_CodeScan& scan);
+void SK_FAR_SkipStartupWindow (const SK_FAR_CodeScan& scan);
+void SK_FAR_SpaceDisplayName (const SK_FAR_CodeScan& scan);
+void SK_FAR_PatchCode (uint8_t* pAddr, const uint8_t* pBytes, size_t len);
+
+// Control panel sections (true when a setting changed)
+bool SK_FAR_Shadows_DrawSettings (void); // shadows.cpp
+bool SK_FAR_LOD_DrawSettings (void); // culling.cpp
+bool SK_FAR_HDR_DrawSettings (void); // hdr.cpp
+bool SK_FAR_Startup_DrawSettings (void); // game_fixes.cpp
 
 #endif /* __SK__PlugIn__FAR_Game_H__ */

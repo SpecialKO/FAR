@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 <#
 .SYNOPSIS
   Prints the fingerprint Special K's plug-in updater gives a game executable.

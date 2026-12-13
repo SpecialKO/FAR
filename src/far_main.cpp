@@ -1,4 +1,26 @@
 //
+// Copyright 2026  Aemony
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
 // FAR (Fix Automata Rendering): Special K plug-in entry points
 //
 
@@ -13,7 +35,7 @@ void SK_FAR_ScanCache_Save (const wchar_t* when); // scan.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
 extern bool     SK_FAR_LateLoad;
-void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game.cpp)
+void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game_fixes.cpp)
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
 extern HRESULT STDMETHODCALLTYPE

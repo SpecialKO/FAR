@@ -57,3 +57,10 @@ with the `FAR_SIGNING_KEY` secret) with `tools\package.ps1`, writes the
 - Special K reads `releases/latest/download/version.ini`, which skips
   pre-releases; to test one, point an installed copy's `plugin.json` at the
   tag's own `version.ini`.
+
+## License
+
+FAR's source code is licensed under the MIT License; Special K's code that it
+builds in is under the GNU General Public License, version 3 or later, and so is
+`FAR64.dll` as a whole. See [LICENSE](LICENSE) and
+[LICENSE.GPL-3.0](LICENSE.GPL-3.0).

@@ -96,6 +96,14 @@
     <ClCompile Include="src\fps_fixes.cpp" />
     <ClCompile Include="src\movies.cpp" />
     <ClCompile Include="src\scan.cpp" />
+    <ClCompile Include="src\shadows.cpp" />
+    <ClCompile Include="src\effects.cpp" />
+    <ClCompile Include="src\hdr.cpp" />
+    <ClCompile Include="src\culling.cpp" />
+    <ClCompile Include="src\presets.cpp" />
+    <ClCompile Include="src\game_fixes.cpp" />
+    <ClCompile Include="src\d3d11_events.cpp" />
+    <ClCompile Include="src\draw_log.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />

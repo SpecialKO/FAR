@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 """Find DXBC shader blobs in a process by Special K's CRC32C (seed 0) and save them."""
 import ctypes, ctypes.wintypes as wt, struct, sys, os
 

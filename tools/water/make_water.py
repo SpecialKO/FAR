@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 """Generate src\\water.inl: HLSL for NieR:Automata's water pixel shader 57fa1827, with FAR's fix.
 
   make_water.py <57fa1827.asm> [orig|fixed]      (default: fixed)

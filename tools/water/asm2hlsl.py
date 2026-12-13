@@ -1,3 +1,5 @@
+# Copyright 2026  Aemony. Licensed under the MIT License (see LICENSE).
+
 """Translate an SM5 pixel shader disassembly (fxc /dumpbin) into equivalent HLSL, line by line.
 
 Covers the instructions the NieR:Automata water shader uses. Registers become float4 variables;
