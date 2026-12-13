@@ -75,6 +75,47 @@ struct SK_PlugIn_Config
 
 inline SK_PlugIn_Config config;
 
+// Hiding HDR from the game (Special K's "Disable This Game's Native HDR" sets both).  Newer than
+//   the plug-in API FAR is built against, so by number: an older Special K refuses them
+//     (SK_PlugIn_HDRHideAvailable is false then).
+inline constexpr SK_CfgKey SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT = static_cast <SK_CfgKey> (9);
+inline constexpr SK_CfgKey SK_FAR_CFG_NVAPI_DISABLE_HDR     = static_cast <SK_CfgKey> (10);
+
+inline bool
+SK_PlugIn_HDRHideAvailable (void)
+{
+  bool value = false;
+  return SK_PlugIn_API != nullptr &&
+         SK_PlugIn_API->get_cfg (SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT, &value, sizeof (value)) &&
+         SK_PlugIn_API->get_cfg (SK_FAR_CFG_NVAPI_DISABLE_HDR,     &value, sizeof (value));
+}
+
+// HDR hidden from the game (either setting)
+inline bool
+SK_PlugIn_HDRHidden (void)
+{
+  bool hide = false, nvapi = false;
+
+  if (SK_PlugIn_API != nullptr)
+  {
+    SK_PlugIn_API->get_cfg (SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT, &hide,  sizeof (hide));
+    SK_PlugIn_API->get_cfg (SK_FAR_CFG_NVAPI_DISABLE_HDR,     &nvapi, sizeof (nvapi));
+  }
+
+  return hide || nvapi;
+}
+
+// Special K saves its settings when these change
+inline void
+SK_PlugIn_SetHDRHidden (bool hidden)
+{
+  if (SK_PlugIn_API != nullptr)
+  {
+    SK_PlugIn_API->set_cfg (SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT, &hidden, sizeof (hidden));
+    SK_PlugIn_API->set_cfg (SK_FAR_CFG_NVAPI_DISABLE_HDR,     &hidden, sizeof (hidden));
+  }
+}
+
 // The limit Special K's limiter applies now (framerate.h's __target_fps)
 inline SK_PlugIn_CfgValue <SK_CFG_FRAMERATE_LIMIT_NOW, float> __target_fps;
 

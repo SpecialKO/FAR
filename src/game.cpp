@@ -9656,67 +9656,105 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop ();
     }
 
-    // Shown once the game has written HDR10 output (it then uses FAR's, unless set to the game's)
-    if ((! game_state.is2017 ()) && far_hdr.game_cs.p != nullptr &&
+    // Special K hides the display's HDR support from the game (as its own "Disable This Game's
+    //   Native HDR" does, which also turns off the NVIDIA driver's HDR for the game); needs a
+    //     Special K whose plug-in API has that setting
+    const bool hdr_hide_available = SK_PlugIn_HDRHideAvailable ();
+    const bool hdr_hidden         = hdr_hide_available && SK_PlugIn_HDRHidden ();
+
+    // As the game started (it asks about HDR then): a change applies at the next start
+    static const bool hdr_hidden_at_start = hdr_hidden;
+
+    // Shown once the game has written HDR10 output (it then uses FAR's, unless set to the game's),
+    //   or while HDR is hidden, so it can be turned back on; then it stays for the session, as
+    //     ticking the checkbox in SDR changes nothing until the game restarts
+    static bool hdr_section = false;
+
+    hdr_section |= (far_hdr.game_cs.p != nullptr || hdr_hidden);
+
+    if ((! game_state.is2017 ()) && hdr_section &&
         ImGui::CollapsingHeader ("HDR", ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::TreePush ("");
 
-      // Each new value rebuilds two shaders, so it is applied when the slider is let go
-      static int  peak    = 0;
-      static bool editing = false;
+      bool hdr = (! hdr_hidden);
 
-      const bool display = (__FAR_HDRPeak == FAR_HDR_PEAK_DISPLAY);
-
-      if (! editing)
-        peak = std::max (FAR_HDR_GAME_PEAK, SK_FAR_GetHDRPeak ());
-
-      ImGui::SliderInt ( "Peak Brightness", &peak, FAR_HDR_GAME_PEAK, 1500,
-                           peak <= FAR_HDR_GAME_PEAK ? "Game Default"
-                                         : display ? "%d nits (Display)"
-                                                   : "%d nits" );
-
-      editing = ImGui::IsItemActive ();
-
-      // Ctrl+Click can type in any value
-      peak = std::clamp (peak, 0, FAR_HDR_PEAK_MAX);
-
-      if (ImGui::IsItemDeactivatedAfterEdit ())
+      if (hdr_hide_available && ImGui::Checkbox ("High Dynamic Range", &hdr))
       {
-        changed = true;
-
-        __FAR_HDRPeak = peak <= FAR_HDR_GAME_PEAK ? 0 : peak;
-
-        far_hdr_peak->store (__FAR_HDRPeak);
+        SK_PlugIn_SetHDRHidden (! hdr);
       }
 
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights\n"
-                           "end at 200-300 nits (its white is 200), whatever its own peak brightness.\n\n"
-                           "FAR keeps everything up to that white as the game has it, and lets brighter\n"
-                           "highlights (sky, sun, lights) rise smoothly up to this; pick about your\n"
-                           "display's peak brightness. Replaces the game's peak brightness setting.\n\n"
-                           "Follows the display's peak brightness (Special K's HDR calibration, or\n"
-                           "else what the display reports) until set. Ctrl+Click to type in a value,\n"
-                           "up to 4000 nits.");
+      if (hdr_hide_available && ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Unchecked, Special K hides the display's HDR support from the game, so it\n"
+                           "shows in SDR and offers no HDR in its options (Special K's \"Disable This\n"
+                           "Game's Native HDR\").\n\n"
+                           "Takes effect the next time the game starts.");
 
-      if (! display)
+      if (hdr_hide_available && hdr_hidden != hdr_hidden_at_start)
       {
-        ImGui::SameLine ();
+        ImGui::SameLine     ();
+        ImGui::TextDisabled ("(applies when the game restarts)");
+      }
 
-        if (ImGui::Button ("Use Display's"))
+      // Once the game has written HDR10 output (it still does until it restarts, if HDR was just hidden)
+      if (far_hdr.game_cs.p != nullptr)
+      {
+        // Each new value rebuilds two shaders, so it is applied when the slider is let go
+        static int  peak    = 0;
+        static bool editing = false;
+
+        const bool display = (__FAR_HDRPeak == FAR_HDR_PEAK_DISPLAY);
+
+        if (! editing)
+          peak = std::max (FAR_HDR_GAME_PEAK, SK_FAR_GetHDRPeak ());
+
+        ImGui::SliderInt ( "Peak Brightness", &peak, FAR_HDR_GAME_PEAK, 1500,
+                             peak <= FAR_HDR_GAME_PEAK ? "Game Default"
+                                           : display ? "%d nits (Display)"
+                                                     : "%d nits" );
+
+        editing = ImGui::IsItemActive ();
+
+        // Ctrl+Click can type in any value
+        peak = std::clamp (peak, 0, FAR_HDR_PEAK_MAX);
+
+        if (ImGui::IsItemDeactivatedAfterEdit ())
         {
           changed = true;
 
-          __FAR_HDRPeak = FAR_HDR_PEAK_DISPLAY;
+          __FAR_HDRPeak = peak <= FAR_HDR_GAME_PEAK ? 0 : peak;
 
           far_hdr_peak->store (__FAR_HDRPeak);
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
-                             "calibration, or else what the display reports.",
-                               static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
+          ImGui::SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights\n"
+                             "end at 200-300 nits (its white is 200), whatever its own peak brightness.\n\n"
+                             "FAR keeps everything up to that white as the game has it, and lets brighter\n"
+                             "highlights (sky, sun, lights) rise smoothly up to this; pick about your\n"
+                             "display's peak brightness. Replaces the game's peak brightness setting.\n\n"
+                             "Follows the display's peak brightness (Special K's HDR calibration, or\n"
+                             "else what the display reports) until set. Ctrl+Click to type in a value,\n"
+                             "up to 4000 nits.");
+
+        if (! display)
+        {
+          ImGui::SameLine ();
+
+          if (ImGui::Button ("Use Display's"))
+          {
+            changed = true;
+
+            __FAR_HDRPeak = FAR_HDR_PEAK_DISPLAY;
+
+            far_hdr_peak->store (__FAR_HDRPeak);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
+                               "calibration, or else what the display reports.",
+                                 static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
+        }
       }
 
       ImGui::TreePop ();
