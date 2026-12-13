@@ -611,12 +611,45 @@ SK_FAR_StrStrI (const char* haystack, const char* needle)
 }
 
 bool
+MatchesOne (const actor_s& actor, const char* filter);
+
+// The filter: one or more alternatives separated by |, e.g. Pl0000|Ba0011
+bool
 Matches (const actor_s& actor)
 {
   const char* filter = tracker.filter;
 
   if (filter [0] == '\0')
     return true;
+
+  if (strchr (filter, '|') == nullptr)
+    return MatchesOne (actor, filter);
+
+  char one [sizeof (tracker.filter)];
+
+  for (const char* p = filter; *p != '\0'; )
+  {
+    const char*  bar = strchr (p, '|');
+    const size_t len = bar != nullptr ? static_cast <size_t> (bar - p) : strlen (p);
+
+    if (len > 0 && len < sizeof (one))
+    {
+      memcpy (one, p, len);
+      one [len] = '\0';
+
+      if (MatchesOne (actor, one))
+        return true;
+    }
+
+    p += len + (bar != nullptr ? 1 : 0);
+  }
+
+  return false;
+}
+
+bool
+MatchesOne (const actor_s& actor, const char* filter)
+{
 
   if (SK_FAR_StrStrI (actor.name, filter) != nullptr ||
       SK_FAR_StrStrI (actor.type, filter) != nullptr)
@@ -1500,6 +1533,7 @@ RecordHistory (void)
 void UpdateWriteWatch (void);                // after the console command
 void StopWriteWatch   (const char* why);
 void UpdateObjLog     (void);
+void ObjLogOnSpawn    (uint32_t handle, const char* type);
 void UpdateArcadeSweep (void);
 
 void
@@ -1581,6 +1615,8 @@ Tick (void)
                    (it->second.source.empty () ? std::string () : "  from " + it->second.source) );
 
       FireTrigger (trigger_kind_e::spawn, (std::string (it->second.name) + " " + it->second.type).c_str ());
+
+      ObjLogOnSpawn (it->first, it->second.type);
 
       if (class_stat_s* stats = CaptureStats (it->second); stats != nullptr)
         stats->spawns++;
@@ -2684,6 +2720,19 @@ SK_FAR_Debug_TimeScale (float& scale)
   }
 
   return true;
+}
+
+// Before this copy of FAR unloads (a live reload): the next copy does not know about
+//   this pause and could not end it, so it ends here. True if it was paused.
+bool
+SK_FAR_Debug_EndPause (void)
+{
+  const bool was = timectl.paused.exchange (false);
+
+  timectl.steps       = 0;
+  timectl.scripts_run = true;
+
+  return was;
 }
 
 // Once per frame, from the end of the frame
@@ -9758,14 +9807,20 @@ UpdateWriteWatch (void)
     StopWriteWatch ("entity gone");
 }
 
-// FAR.Debug objlog <handle> [<size hex, default 30000>] [for <s>] [resets] | objlog stop
+// FAR.Debug objlog <handle> [<size hex, default 30000>] [for <s>] [resets] [all] | objlog stop
 //
 //   Every frame, compares one actor's object with the frame before and writes each 4-byte value that
 //     changed between two small integers (-65536 .. 65536: states, motion and sequence numbers, frame
 //       counters; floats and pointers left out) to logs\far_objlog.csv: time,frame,offset,old,new.
 //         With "resets", instead every value that changed to or from 0 (timers restarting, as floats:
-//           old and new are then the raw bits). Run it at 60 and at 120 FPS over the same part of a
-//             fight to see which steps differ.
+//           old and new are then the raw bits). With "all", every value that changed (floats too,
+//             as raw bits). Run it at 60 and at 120 FPS over the same part of a fight to see which
+//               steps differ.
+//
+// FAR.Debug objlog type <class> [<size hex>] [for <s>] [resets] [all]
+//
+//   The same, started on the next spawn of an actor of that class (its type, e.g.
+//     BehaviorFlightUnit), so it covers the actor from its first frame.
 struct obj_log_s
 {
   uint32_t               handle = 0;
@@ -9775,7 +9830,16 @@ struct obj_log_s
   double                 until  = 0.0;
   uint64_t               lines  = 0;
   bool                   resets = false;
+  bool                   all    = false;
   FILE*                  csv    = nullptr;
+
+  struct {
+    std::string          type;     // empty: not armed
+    uint32_t             size     = 0x30000;
+    double               seconds  = 30.0;
+    bool                 resets   = false;
+    bool                 all      = false;
+  } armed;
   std::vector <int32_t>  prev;
   std::vector <int32_t>  now;
 } obj_log;
@@ -9812,7 +9876,7 @@ ReadObjLog (std::vector <int32_t>& into)
 }
 
 std::string
-StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets)
+StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets, bool all)
 {
   auto it = tracker.actors.find (handle);
 
@@ -9835,6 +9899,7 @@ StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets)
   obj_log.until  = tracker.time + (seconds > 0.0 ? seconds : 30.0);
   obj_log.lines  = 0;
   obj_log.resets = resets;
+  obj_log.all    = all;
   obj_log.prev.assign (obj_log.size / 4, 0);
   obj_log.now .assign (obj_log.size / 4, 0);
 
@@ -9846,6 +9911,21 @@ StartObjLog (uint32_t handle, uint32_t size, double seconds, bool resets)
                            handle, obj_log.size, obj_log.until - tracker.time));
 
   return { };
+}
+
+void
+ObjLogOnSpawn (uint32_t handle, const char* type)
+{
+  if (obj_log.armed.type.empty () || _stricmp (obj_log.armed.type.c_str (), type) != 0)
+    return;
+
+  const auto armed = obj_log.armed;
+  obj_log.armed.type.clear ();
+
+  const std::string error = StartObjLog (handle, armed.size, armed.seconds, armed.resets, armed.all);
+
+  if (! error.empty ())
+    AddEvent ("Object log on spawn of " + armed.type + ": " + error);
 }
 
 void
@@ -9870,7 +9950,8 @@ UpdateObjLog (void)
     const int32_t a = obj_log.prev [i],
                   b = obj_log.now  [i];
 
-    const bool wanted = obj_log.resets ? (a == 0 || b == 0)
+    const bool wanted = obj_log.all    ? true                   :
+                        obj_log.resets ? (a == 0 || b == 0)
                                        : (a >= -65536 && a <= 65536 && b >= -65536 && b <= 65536);
 
     if (a != b && wanted)
@@ -11021,6 +11102,302 @@ HackCommand (const std::string& which, const std::string& option)
   return std::format ("Starting hacking game #{:02} (stage {:X}){}", n, hack.id.load (), hack.arcade ? " as the Arcade does" : "");
 }
 
+// hwbreak <address hex> [<size 1|2|4|8>] [rw] | hwbreak <handle> +<offset> [<size>] [rw] | hwbreak off:
+//   hardware breakpoints (DR0-DR3, one more per command, up to four) on every thread of the
+//   game; each access is logged to logs\far_hwbreak.csv (time as the entity recording's, which
+//   breakpoint, the code after the access, the return address at rsp, the value after it).
+//   Writes only, or reads too with rw (then no value: reading it in the handler would raise the
+//   breakpoint again).  Threads made later do not have them.  A debugging aid: finds the code
+//   that uses a field when searching the code for its offset does not.  off clears them all.
+struct hw_break_s
+{
+  static constexpr int    slots   = 4;
+  std::atomic <uintptr_t> address [slots] { };
+  uint32_t                size    [slots] { 4, 4, 4, 4 };
+  bool                    reads   [slots] { };   // rw: reads too (DR7 R/W 11)
+  PVOID                   handler = nullptr;
+  FILE*                   log     = nullptr;
+  std::mutex              lock;
+  std::atomic <uint64_t>  hits    { 0 };
+  uintptr_t               exe     = 0;
+  size_t                  exe_len = 0;
+} hw_break;
+
+LONG CALLBACK
+HwBreakHandler (EXCEPTION_POINTERS* info)
+{
+  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  CONTEXT* ctx = info->ContextRecord;
+
+  int slot = -1;
+
+  for (int i = 0; i < hw_break_s::slots; ++i)
+  {
+    if ((ctx->Dr6 & (1ull << i)) != 0 && hw_break.address [i].load () != 0)
+    {
+      slot = i;
+      break;
+    }
+  }
+
+  if (slot < 0)
+    return EXCEPTION_CONTINUE_SEARCH;
+
+  ctx->Dr6 = 0;
+
+  const uintptr_t rip   = reinterpret_cast <uintptr_t> (info->ExceptionRecord->ExceptionAddress);
+  uint64_t        value = 0;
+
+  // Not with reads on: reading the address here would raise the breakpoint again, in here
+  if (! hw_break.reads [slot])
+  {
+    __try { memcpy (&value, reinterpret_cast <void *> (hw_break.address [slot].load ()), hw_break.size [slot]); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+  }
+
+  hw_break.hits++;
+
+  // The caller: the return address the stack holds at rsp (right for an access in a leaf
+  //   function or just after a call; a hint otherwise)
+  uintptr_t ret = 0;
+  __try { ret = *reinterpret_cast <uintptr_t *> (ctx->Rsp); }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  auto rva = [](uintptr_t a) -> long long
+  {
+    return a >= hw_break.exe && a < hw_break.exe + hw_break.exe_len ? static_cast <long long> (a - hw_break.exe) : -1;
+  };
+
+  // The callers: unwinds a copy of the context with the exe's unwind data, up to eight frames
+  char stack [8 * 20] = { };
+  __try
+  {
+    CONTEXT walk = *ctx;
+    char*   out  = stack;
+
+    for (int frame = 0; frame < 8; ++frame)
+    {
+      DWORD64 image = 0;
+      auto*   entry = RtlLookupFunctionEntry (walk.Rip, &image, nullptr);
+
+      if (entry == nullptr)
+        break;
+
+      PVOID   data  = nullptr;
+      DWORD64 frame_ = 0;
+      RtlVirtualUnwind (UNW_FLAG_NHANDLER, image, walk.Rip, entry, &walk, &data, &frame_, nullptr);
+
+      if (walk.Rip == 0)
+        break;
+
+      out += sprintf_s (out, stack + sizeof (stack) - out, "%s%llX", frame == 0 ? "" : " ", rva (walk.Rip));
+    }
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  if (hw_break.lock.try_lock ())
+  {
+    if (hw_break.log != nullptr)
+      fprintf ( hw_break.log, "%.5f,%u,%d,%llX,%llX,%llu,%s\n", Now (), GetCurrentThreadId (), slot,
+                  rva (rip), rva (ret), value, stack );
+
+    hw_break.lock.unlock ();
+  }
+
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// DRn = address n, DR7: local enable 2n, R/W at 16+4n (01 write, 11 read or write), length at
+//   18+4n (00 1, 01 2, 11 4, 10 8)
+int
+HwBreakSetAll (void)
+{
+  DWORD64 dr [hw_break_s::slots] = { };
+  DWORD64 dr7 = 0;
+
+  for (int i = 0; i < hw_break_s::slots; ++i)
+  {
+    dr [i] = hw_break.address [i].load ();
+
+    if (dr [i] == 0)
+      continue;
+
+    const uint32_t size = hw_break.size [i];
+    const DWORD64  len  = size == 1 ? 0 : size == 2 ? 1 : size == 8 ? 2 : 3;
+    const DWORD64  rw   = hw_break.reads [i] ? 3 : 1;
+
+    dr7 |= (1ull << (2 * i)) | (rw << (16 + 4 * i)) | (len << (18 + 4 * i));
+  }
+
+  const DWORD self = GetCurrentThreadId ();
+  int         done = 0;
+
+  HANDLE snap = CreateToolhelp32Snapshot (TH32CS_SNAPTHREAD, 0);
+
+  if (snap == INVALID_HANDLE_VALUE)
+    return 0;
+
+  THREADENTRY32 te = { sizeof (te) };
+
+  for (BOOL ok = Thread32First (snap, &te); ok; ok = Thread32Next (snap, &te))
+  {
+    if (te.th32OwnerProcessID != GetCurrentProcessId () || te.th32ThreadID == self)
+      continue;
+
+    HANDLE thread = OpenThread (THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+
+    if (thread == nullptr)
+      continue;
+
+    if (SuspendThread (thread) != static_cast <DWORD> (-1))
+    {
+      CONTEXT ctx = { };
+      ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+
+      if (GetThreadContext (thread, &ctx))
+      {
+        ctx.Dr0  = dr [0];
+        ctx.Dr1  = dr [1];
+        ctx.Dr2  = dr [2];
+        ctx.Dr3  = dr [3];
+        ctx.Dr7 &= ~0xFFFF00FFull;  // the four breakpoints' enables and conditions
+        ctx.Dr7 |= dr7;
+        ctx.Dr6  = 0;
+
+        if (SetThreadContext (thread, &ctx))
+          ++done;
+      }
+
+      ResumeThread (thread);
+    }
+
+    CloseHandle (thread);
+  }
+
+  CloseHandle (snap);
+
+  return done;
+}
+
+std::string
+HwBreakCommand (const std::string& a, const std::string& b, const std::string& c, const std::string& d)
+{
+  if (a.empty ())
+  {
+    std::string list;
+
+    for (int i = 0; i < hw_break_s::slots; ++i)
+    {
+      if (hw_break.address [i].load () != 0)
+        list += std::format (" {}:{:X}/{}{}", i, hw_break.address [i].load (), hw_break.size [i], hw_break.reads [i] ? "rw" : "");
+    }
+
+    return std::format ("hwbreak <address> [<size>] [rw] | hwbreak <handle> +<offset> [<size>] [rw] | hwbreak off; now{}, {} hits",
+                          list.empty () ? std::string (" none") : list, hw_break.hits.load ());
+  }
+
+  if (a == "off")
+  {
+    for (auto& address : hw_break.address)
+      address = 0;
+
+    const int threads = HwBreakSetAll ();
+
+    std::scoped_lock lock (hw_break.lock);
+
+    if (hw_break.log != nullptr)
+    {
+      fclose (hw_break.log);
+      hw_break.log = nullptr;
+    }
+
+    return std::format ("Breakpoints off ({} threads), {} hits logged", threads, hw_break.hits.load ());
+  }
+
+  uintptr_t address = static_cast <uintptr_t> (strtoull (a.c_str (), nullptr, 16));
+  std::string size_text = b;
+
+  // <handle> +<offset>: the entity's object
+  if (! b.empty () && b [0] == '+')
+  {
+    const uint32_t handle = static_cast <uint32_t> (address);
+    address = 0;
+
+    // (console commands run with the tracker locked)
+    for (auto& [h, actor] : tracker.actors)
+    {
+      if (h == handle && actor.obj != 0)
+        address = actor.obj + static_cast <uintptr_t> (strtoull (b.c_str () + 1, nullptr, 16));
+    }
+
+    if (address == 0)
+      return std::format ("hwbreak: no tracked entity {:08X} (tracking on?)", handle);
+
+    size_text = c;
+  }
+
+  const bool reads = (_stricmp (c.c_str (), "rw") == 0 || _stricmp (d.c_str (), "rw") == 0);
+
+  if (_stricmp (size_text.c_str (), "rw") == 0)
+    size_text.clear ();
+
+  uint32_t size = size_text.empty () ? 4 : static_cast <uint32_t> (atoi (size_text.c_str ()));
+
+  if (size != 1 && size != 2 && size != 4 && size != 8)
+    size = 4;
+
+  if (address == 0 || (address & (size - 1)) != 0)
+    return "hwbreak: the address must be aligned to the size";
+
+  int slot = -1;
+
+  for (int i = 0; i < hw_break_s::slots && slot < 0; ++i)
+  {
+    if (hw_break.address [i].load () == 0)
+      slot = i;
+  }
+
+  if (slot < 0)
+    return "hwbreak: all four breakpoints are in use (hwbreak off clears them)";
+
+  if (hw_break.exe == 0)
+  {
+    auto* base = reinterpret_cast <uint8_t *> (GetModuleHandleW (nullptr));
+    auto* nt   = reinterpret_cast <IMAGE_NT_HEADERS *> (base + reinterpret_cast <IMAGE_DOS_HEADER *> (base)->e_lfanew);
+    hw_break.exe     = reinterpret_cast <uintptr_t> (base);
+    hw_break.exe_len = nt->OptionalHeader.SizeOfImage;
+  }
+
+  {
+    std::scoped_lock lock (hw_break.lock);
+
+    if (hw_break.log == nullptr)
+    {
+      const std::wstring path = std::wstring (SK_GetConfigPath ()) + LR"(logs\far_hwbreak.csv)";
+
+      hw_break.log  = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
+      hw_break.hits = 0;
+
+      if (hw_break.log != nullptr)
+        fputs ("time,thread,slot,code_after_access,return_address,value,callers\n", hw_break.log);
+    }
+  }
+
+  if (hw_break.handler == nullptr)
+    hw_break.handler = AddVectoredExceptionHandler (1, HwBreakHandler);
+
+  hw_break.size  [slot] = size;
+  hw_break.reads [slot] = reads;
+  hw_break.address [slot] = address;
+
+  const int threads = HwBreakSetAll ();
+
+  return std::format ("{} breakpoint {} on {:X} ({} bytes) in {} threads, logging to logs\\far_hwbreak.csv",
+                        reads ? "Read/write" : "Write", slot, address, size, threads);
+}
+
 // home set | home: a test start point.  Puts the player, or the animal the player rides (class
 //   Baa*, within 3 m: the rider follows it), back at the saved position and heading.
 struct home_s
@@ -11355,33 +11732,66 @@ public:
           result = "writes <handle> [<offset hex, default 50>] [for <s>] [reads] | writes exe <rva hex> [for <s>] [reads] | writes stop";
       }
 
-      // objlog <handle> [<size hex>] [for <s>] | objlog stop
+      // objlog <handle> | objlog type <class>  [<size hex>] [for <s>] [resets] [all] | objlog stop
       else if (cmd == "objlog")
       {
         const std::string what = take ();
 
         if (what == "stop")
+        {
+          obj_log.armed.type.clear ();
           StopObjLog ("by hand");
+        }
 
         else if (! what.empty ())
         {
-          const uint32_t handle  = static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
-          uint32_t       size    = 0x30000;
-          double         seconds = 30.0;
-          bool           resets  = false;
+          const bool     on_spawn = what == "type";
+          const std::string type  = on_spawn ? take () : std::string ();
+          const uint32_t handle   = on_spawn ? 0 : static_cast <uint32_t> (strtoul (what.c_str (), nullptr, 16));
+          uint32_t       size     = 0x30000;
+          double         seconds  = 30.0;
+          bool           resets   = false,
+                         all      = false;
 
           for (std::string word = take (); ! word.empty (); word = take ())
           {
             if      (word == "for")    seconds = atof (take ().c_str ());
             else if (word == "resets") resets  = true;
+            else if (word == "all")    all     = true;
             else                       size    = static_cast <uint32_t> (strtoul (word.c_str (), nullptr, 16));
           }
 
-          result = StartObjLog (handle, size, seconds, resets);
+          if (on_spawn && type.empty ())
+            result = "objlog type <class> [<size hex>] [for <s>] [resets] [all]";
+          else if (on_spawn)
+          {
+            obj_log.armed = { type, size, seconds, resets, all };
+            result = "Object log armed for the next spawn of " + type;
+          }
+          else
+            result = StartObjLog (handle, size, seconds, resets, all);
         }
 
         else
-          result = "objlog <handle> [<size hex, default 30000>] [for <s>] [resets] | objlog stop";
+          result = "objlog <handle> | objlog type <class>  [<size hex, default 30000>] [for <s>] [resets] [all] | objlog stop";
+      }
+
+      // hwbreak <address> [<size>] [rw] | hwbreak <handle> +<offset> [<size>] [rw] | hwbreak off (up to four)
+      else if (cmd == "hwbreak")
+      {
+        const std::string a = take ();
+        const std::string b2 = take ();
+        const std::string c = take ();
+        const std::string d = take ();
+        result = HwBreakCommand (a, b2, c, d);
+      }
+
+      // drawlog [<frames, default 2>]
+      else if (cmd == "drawlog")
+      {
+        extern std::string SK_FAR_StartDrawLog (int frames);
+        const std::string n = take ();
+        result = SK_FAR_StartDrawLog (n.empty () ? 2 : atoi (n.c_str ()));
       }
 
       // motionlog <blend hex> [<s>]

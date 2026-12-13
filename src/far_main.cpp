@@ -10,6 +10,7 @@
 // nier.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
+void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (nier.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
@@ -44,6 +45,9 @@ namespace
       far_prefs->write (far_prefs_file);
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
+    if (reason != SK_UNLOAD_EXIT)
+      SK_FAR_ReleaseTimeScale ();
+
     const size_t reverted =
       reason != SK_UNLOAD_EXIT ? SK_PlugIn_RevertCodePatches () : 0;
 
