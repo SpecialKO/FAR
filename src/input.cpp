@@ -361,7 +361,8 @@ cave_data_s* cave        = nullptr;
 struct {
   int32_t   input_off = 0;       // The ship's input in the ship
   int32_t   mouse_off = 0;       // The mouse's stick struct in the input
-  int32_t   pad_len   = 0;       // The gamepad's stick length in the input
+  int32_t   pad_len   = 0;       // The aim getter's second stick's length in the input (+708)
+  int32_t   pad_len2  = 0;       // ... and its third's (+118): the gamepad's aim stick in the side views
   uint8_t** camera    = nullptr; // The current camera (view, projection, view * projection)
   bool      mouse     = false;   // The mouse is the aim device (moved since the gamepad's stick last was)
   bool      turned    = false;   // Turn modes: the aim has a direction
@@ -373,6 +374,9 @@ struct {
 // Pod aim at the cursor in the 2D views (see UpdatePodAim); shares hack_aim's offsets and camera
 struct {
   bool      mouse     = false;   // The mouse is the aim device (moved since the gamepad's stick last was)
+  bool      pad_held  = false;   // The gamepad took the aim: the mouse needs the cursor to move to take it back
+  POINT     pad_spot  = { };     // ... from here (screen; Special K reports the last in-window spot while
+                                 //   the game is in the background, and the mouse reports stray deltas)
 } pod_aim;
 bool         fast_screens = true; // Set by game.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
@@ -1248,6 +1252,19 @@ TryTaunt (void* input)
   }
 }
 
+// The gamepad's aim stick length: the aim getter's sticks after the mouse (+708, then +118).  The
+//   side views (Pod aim) fill only the third, so checking +708 alone missed the gamepad there.
+float
+GamepadAimLength (const uint8_t* in)
+{
+  float len = 0.0f;
+
+  if (hack_aim.pad_len  != 0) len = std::max (len, *reinterpret_cast <const float *> (in + hack_aim.pad_len));
+  if (hack_aim.pad_len2 != 0) len = std::max (len, *reinterpret_cast <const float *> (in + hack_aim.pad_len2));
+
+  return len;
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Hacking: aim at the mouse cursor
 //
@@ -1288,7 +1305,7 @@ UpdateHackingAim (void* input)
 
     const float dx  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE4);
     const float dy  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE8);
-    const float pad = *reinterpret_cast <float *> (in + hack_aim.pad_len);
+    const float pad = GamepadAimLength (in);
 
     if (pad > 0.0f)                    hack_aim.mouse = false;
     else if (dx != 0.0f || dy != 0.0f) hack_aim.mouse = true;
@@ -1442,7 +1459,7 @@ UpdatePodAim (void* input)
 
     const float dx  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE4);
     const float dy  = *reinterpret_cast <float *> (in + hack_aim.mouse_off + 0xE8);
-    const float pad = *reinterpret_cast <float *> (in + hack_aim.pad_len);
+    const float pad = GamepadAimLength (in);
 
     // The player's input is the one the mouse moves (the Pod stub only takes this one's Pod)
     if (dx != 0.0f || dy != 0.0f)
@@ -1460,8 +1477,32 @@ UpdatePodAim (void* input)
 
     cave->pod_live = cave->pod_live - 1;
 
-    if (pad > 0.0f)                    pod_aim.mouse = false;
-    else if (dx != 0.0f || dy != 0.0f) pod_aim.mouse = true;
+    // The gamepad's stick takes the aim; the mouse takes it back only once the cursor has moved
+    //   from where it was then, so a frozen or unchanged cursor does not pull the Pod back to it
+    //     when the stick is let go (the game's own aim then, until the cursor moves)
+    POINT spot = { };
+
+    const bool have_spot = GetCursorPos (&spot) != FALSE;
+
+    if (pad > 0.0f)
+    {
+      pod_aim.mouse    = false;
+      pod_aim.pad_held = have_spot;
+      pod_aim.pad_spot = spot;
+    }
+
+    else if (dx != 0.0f || dy != 0.0f)
+    {
+      const bool moved =
+        (! pod_aim.pad_held) || (! have_spot) || spot.x != pod_aim.pad_spot.x
+                                              || spot.y != pod_aim.pad_spot.y;
+
+      if (moved)
+      {
+        pod_aim.mouse    = true;
+        pod_aim.pad_held = false;
+      }
+    }
 
     const uint8_t* camera = *hack_aim.camera;
     const uint8_t* pod    = static_cast <const uint8_t *> (cave->pod_obj);
@@ -3848,6 +3889,14 @@ InstallPatches (void)
         {
           memcpy (&mouse_len, getter + 16, 4);
           memcpy (&pad_len,   getter + 42, 4);
+
+          // Third: cmp [rcx+720h],0 | je | movss xmm0,[rcx+length]
+          static constexpr uint8_t third [] = { 0x83, 0xB9, 0x20, 0x07, 0x00, 0x00, 0x00, 0x74 };
+
+          if (memcmp (getter + 51, third, sizeof (third)) == 0 && getter [60] == 0xF3 && getter [63] == 0x81)
+            memcpy (&hack_aim.pad_len2, getter + 64, 4);
+          else
+            SK_LOGi0 (L"Mouse aim: the gamepad's third aim stick not found, the gamepad takes over only through the second");
         }
 
         if (getter_ok && mouse_len == mouse_off + 0x178 && site_hackaim.addr [0] == 0x48 && has_input)
