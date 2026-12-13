@@ -358,7 +358,7 @@ using ActorRegister_pfn = uintptr_t (__fastcall *)(uintptr_t info, uintptr_t par
       ActorRegister_pfn ActorRegister_Original = nullptr;
 
 // Debug pause / frame step. Game time is held through the game's time scale (game.cpp calls
-//   SK_FAR_Debug_TimeScale once per frame); scripts are held by skipping their per-frame tick.
+//   SK_FAR_DebugTools_TimeScale once per frame); scripts are held by skipping their per-frame tick.
 //   Code that moves things by a fixed amount per frame keeps running while paused.
 struct time_control_s
 {
@@ -1120,7 +1120,7 @@ TimeStep (const SK_FAR_GameGlobals& g)
 void
 UpdateGame (double dt)
 {
-  const auto& g    = SK_FAR_Input_GameGlobals ();
+  const auto& g    = SK_FAR_Game_Globals ();
   auto&       game = tracker.game;
 
   if (! g.ready)
@@ -1254,7 +1254,7 @@ UpdateScripts (void)
   static SK_FAR_ScriptTrigger list [2048];
 
   const size_t n =
-    SK_FAR_Input_ScriptTriggers (list, std::size (list));
+    SK_FAR_FPSFixes_ScriptTriggers (list, std::size (list));
 
   if (n == 0 && tracker.scripts.empty ())
     return;
@@ -2611,7 +2611,7 @@ Screenshot (const std::string& what)
 
 
 void
-SK_FAR_Actors_Init (void)
+SK_FAR_DebugTools_Init (void)
 {
   tracker.exe_base =
     reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr));
@@ -2637,9 +2637,9 @@ SK_FAR_Actors_Init (void)
   SK_LOGi0 ( L"Entity table @ %p (slots @ %p)", tracker.table, tracker.capacity );
 
   // Signals come from FAR's script signal patch (installed by the input patches' thread)
-  SK_FAR_Input_SetSignalSink (SignalSink);
+  SK_FAR_FPSFixes_SetSignalSink (SignalSink);
 
-  SK_FAR_Actors_RegisterCommands ();
+  SK_FAR_DebugTools_RegisterCommands ();
 
   // Who spawns what (optional: the tracker works without it)
   uint8_t* reg =
@@ -2686,7 +2686,7 @@ SK_FAR_Actors_Init (void)
 }
 
 bool
-SK_FAR_Debug_TimeScale (float& scale)
+SK_FAR_DebugTools_TimeScale (float& scale)
 {
   timectl.available = true;
 
@@ -2725,7 +2725,7 @@ SK_FAR_Debug_TimeScale (float& scale)
 // Before this copy of FAR unloads (a live reload): the next copy does not know about
 //   this pause and could not end it, so it ends here. True if it was paused.
 bool
-SK_FAR_Debug_EndPause (void)
+SK_FAR_DebugTools_EndPause (void)
 {
   const bool was = timectl.paused.exchange (false);
 
@@ -2737,7 +2737,7 @@ SK_FAR_Debug_EndPause (void)
 
 // Once per frame, from the end of the frame
 void
-SK_FAR_Actors_Tick (void)
+SK_FAR_DebugTools_Tick (void)
 {
   if (! (tracker.found && tracker.enabled))
     return;
@@ -6463,7 +6463,7 @@ EnemySpawnFrame (void)
   if (s.queue.empty ())
     return;
 
-  auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ());
+  auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ());
   float p [4]  = { };
   float yaw    = 0.0f;
 
@@ -6883,7 +6883,7 @@ struct replay_s
   double                      given [3] = { };   // mouse counts handed out so far
   std::atomic <uint64_t>      polls [4] = { };
 
-  // What the replay currently holds, for FAR's own key reads (SK_FAR_Replay_KeyHeld)
+  // What the replay currently holds, for FAR's own key reads (SK_FAR_DebugTools_ReplayKeyHeld)
   volatile uint8_t            dik [256] = { };
   volatile uint32_t           mouse_buttons = 0;
 
@@ -7271,7 +7271,7 @@ ReplayFrame (void)
 
   f.t = InputSeconds (replay.t0);
 
-  const auto& g = SK_FAR_Input_GameGlobals ();
+  const auto& g = SK_FAR_Game_Globals ();
 
   if (g.ready && g.timer != nullptr && g.timer_get != nullptr)
     f.step = g.timer_get (g.timer);
@@ -7279,7 +7279,7 @@ ReplayFrame (void)
   AutoplayPlayerPos (f.pos [0], f.pos [1], f.pos [2]);
   AutoplayCamera    (f.cam, f.look);
 
-  if (auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ()); player != nullptr)
+  if (auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ()); player != nullptr)
   {
     SafeRead (reinterpret_cast <uintptr_t> (player + 0x670), &f.state, 4);
     SafeRead (reinterpret_cast <uintptr_t> (player + 0x674), &f.sub,   4);
@@ -7315,7 +7315,7 @@ AutoplayFrame (void)
 
   const ULONGLONG now     = GetTickCount64 ();
   const bool      gap     = last_frame != 0 && now - last_frame > 500;
-  const bool      loading = gap || AutoplayLoading () || SK_FAR_Input_Player () == nullptr;
+  const bool      loading = gap || AutoplayLoading () || SK_FAR_Game_Player () == nullptr;
 
   last_frame = now;
 
@@ -7448,7 +7448,7 @@ AutoplayGame (void)
 {
   autoplay_game_s out;
 
-  const auto& g = SK_FAR_Input_GameGlobals ();
+  const auto& g = SK_FAR_Game_Globals ();
 
   if (! g.ready)
     return out;
@@ -7477,7 +7477,7 @@ AutoplayPlayerPos (float& x, float& y, float& z)
 {
   float pos [3] = { };
 
-  if (void* player = SK_FAR_Input_Player (); player != nullptr &&
+  if (void* player = SK_FAR_Game_Player (); player != nullptr &&
         SafeRead (reinterpret_cast <uintptr_t> (player) + 0x50, pos, sizeof (pos)))
   {
     x = pos [0]; y = pos [1]; z = pos [2];
@@ -7595,7 +7595,7 @@ AutoplayLine (const std::string& raw)
       {
         const ULONGLONG now     = GetTickCount64 ();
         const bool      loading = AutoplayLoading ();
-        const bool      player  = SK_FAR_Input_Player () != nullptr;
+        const bool      player  = SK_FAR_Game_Player () != nullptr;
 
         null_since = player ? 0 : (null_since != 0 ? null_since : now);
 
@@ -9313,12 +9313,12 @@ StartMotionLog (uintptr_t blend, double seconds)
 
 } // namespace
 
-bool SK_FAR_Replay_Active  (void)     { return ReplayActive  ();     }
-bool SK_FAR_Replay_KeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
+bool SK_FAR_DebugTools_ReplayActive  (void)     { return ReplayActive  ();     }
+bool SK_FAR_DebugTools_ReplayKeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 
 
 bool
-SK_FAR_Actors_ControlPanel (void)
+SK_FAR_DebugTools_ControlPanel (void)
 {
   if (! tracker.found)
     return false;
@@ -9349,7 +9349,7 @@ SK_FAR_Actors_ControlPanel (void)
 
 // Every frame (SK's plug-in window hook), whether or not the control panel is open
 void
-SK_FAR_Actors_DrawWindows (bool control_panel_open)
+SK_FAR_DebugTools_DrawWindows (bool control_panel_open)
 {
   // An overlay, not a window: drawn whether or not the debug tools are open
   DrawMenuOverlay ();
@@ -10006,7 +10006,7 @@ StageAlive (void)
 void
 SetInvulnerable (bool on)
 {
-  const auto& g = SK_FAR_Input_GameGlobals ();
+  const auto& g = SK_FAR_Game_Globals ();
 
   if (g.flags == nullptr)
     return;
@@ -10481,7 +10481,7 @@ StartEnemySweep (void)
   w.saved_fps          = __target_fps;
   w.saved_invulnerable = false;
 
-  if (const auto& g = SK_FAR_Input_GameGlobals (); g.flags != nullptr)
+  if (const auto& g = SK_FAR_Game_Globals (); g.flags != nullptr)
     w.saved_invulnerable = (g.flags [1] & 0x4000) != 0;
 
   SetInvulnerable (true);
@@ -10520,7 +10520,7 @@ EnemySweepFrame (void)
 
   const double now = Now ();
 
-  if (SK_FAR_Input_Player () == nullptr)
+  if (SK_FAR_Game_Player () == nullptr)
   {
     StopEnemySweep ("no player (left the Debug Room or loading)");
     return;
@@ -11048,7 +11048,7 @@ HackStageId (int n)
 void
 HackStartOnGameThread (void)
 {
-  const auto& g = SK_FAR_Input_GameGlobals ();
+  const auto& g = SK_FAR_Game_Globals ();
 
   if (g.flags != nullptr)
   {
@@ -11411,7 +11411,7 @@ struct home_s
 uintptr_t
 HomeTarget (std::string& what)
 {
-  auto* player = static_cast <uint8_t *> (SK_FAR_Input_Player ());
+  auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ());
   float p [4]  = { };
 
   if (player == nullptr || ! SafeRead (reinterpret_cast <uintptr_t> (player) + 0x50, p, sizeof (p)))
@@ -11590,11 +11590,11 @@ public:
       {
         // For A/B tests only: the setting itself (FAR.FrameRate/PlayerStateTiming) is not changed
         if (std::string arg = take (); arg == "sub")
-          SK_FAR_Input_SetStateTimingSub (ParseOnOff (take (), true));
+          SK_FAR_FPSFixes_SetStateTimingSub (ParseOnOff (take (), true));
         else if (! arg.empty ())
-          SK_FAR_Input_SetStateTiming (ParseOnOff (arg, true));
+          SK_FAR_FPSFixes_SetStateTiming (ParseOnOff (arg, true));
 
-        result = SK_FAR_Input_StateTimingStatus ();
+        result = SK_FAR_FPSFixes_StateTimingStatus ();
       }
 
       else if (cmd == "log")
@@ -12169,7 +12169,7 @@ public:
 } // namespace
 
 void
-SK_FAR_Actors_RegisterCommands (void)
+SK_FAR_DebugTools_RegisterCommands (void)
 {
   static bool registered = false;
 

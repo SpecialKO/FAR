@@ -313,23 +313,14 @@ void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse 
 float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (game.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
-void SK_FAR_Input_SetStateTiming           (bool enable); // Player state changes cost 1/60 s above 60 FPS
-void SK_FAR_Input_StateTimingTick          (void);        // Once per frame, after the game's update
-std::string SK_FAR_Input_StateTimingStatus (void);
-void SK_FAR_Input_SetStateTimingSub        (bool enable); // ... also for sub-state changes (test only)        // On/off, changes seen, frames held back
-bool        SK_FAR_Input_RateFixesAvailable (void);        // Frame-rate fixes for animations that count frames
-void        SK_FAR_Input_SetRateFixes       (bool enable);
-std::string SK_FAR_Input_RateFixesSummary   (void);        // One line per fix, + installed / - not found
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
 bool        SK_FAR_Input_OpenDebugMenu      (void);                                  // As the Debug Menu key, at the next input update
 bool        SK_FAR_Input_RunOnGameThread    (void (*call)(void));                    // Once, at the next input update (game thread)
 bool        SK_FAR_Input_HoldKeys           (const uint32_t* mask);                  // Hold the game's key indexes in mask (192 bits, MSB first as the game's arrays) until changed; nullptr releases
-void*       SK_FAR_Input_Player             (void);                                  // The controlled player (position at +50h), nullptr outside its input updates
-bool        SK_FAR_Replay_Active            (void);                                  // A test script is replaying recorded input
-bool        SK_FAR_Replay_KeyHeld           (int vKey);                              // ... and this virtual key (or mouse button) is held in it
 bool        SK_FAR_Input_InjectKey          (int index, int frames);                 // Hold the game's key index for N input updates (pressed on the first)
 
-// Game globals found by the input patches (on their own thread: ready once they are done)
+// Game state (defined in input.cpp: its start-up scan finds the globals, and its hook on the player's
+//   input update is where the player shows up).  Globals: on that scan's own thread, ready once it is done
 struct SK_FAR_GameGlobals
 {
   using timer_get_pfn = float (*)(void* timer);   // Time step, in 60 FPS frames
@@ -343,7 +334,11 @@ struct SK_FAR_GameGlobals
   volatile bool            ready       = false;
 };
 
-// One script event trigger (event_trigger), see input.cpp
+const SK_FAR_GameGlobals& SK_FAR_Game_Globals         (void);
+void*                     SK_FAR_Game_Player          (void); // The controlled player (position at +50h), nullptr outside its input updates
+void*                     SK_FAR_Game_PlayerThisFrame (void); // The player, if its input update ran since the last call, else nullptr (once a frame)
+
+// One script event trigger (event_trigger), see fps_fixes.cpp
 struct SK_FAR_ScriptTrigger
 {
   uintptr_t trigger  = 0;
@@ -359,16 +354,31 @@ struct SK_FAR_ScriptTrigger
 // Called with each frame's signal read list as it rotates out (signal store locked)
 using SK_FAR_SignalSink_pfn = void (*)(const uint8_t* list);
 
-const SK_FAR_GameGlobals& SK_FAR_Input_GameGlobals    (void);
-bool                      SK_FAR_Input_SetSignalSink  (SK_FAR_SignalSink_pfn sink); // false: signal hooks not installed
-size_t                    SK_FAR_Input_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max);
+
+// Frame-rate fixes (fps_fixes.cpp)
+void        SK_FAR_FPSFixes_Install            (uint8_t* frametime_site, uint8_t* ui_frame_time); // By input.cpp: the camera turn's frame time call, the UI frame time
+bool        SK_FAR_FPSFixes_Available          (void);        // Frame-rate fixes for animations that count frames
+void        SK_FAR_FPSFixes_Enable             (bool enable);
+std::string SK_FAR_FPSFixes_Summary            (void);        // One line per fix, + installed / - not found
+void        SK_FAR_FPSFixes_SetStateTiming     (bool enable); // Player state changes cost 1/60 s above 60 FPS
+void        SK_FAR_FPSFixes_SetStateTimingSub  (bool enable); // ... also for sub-state changes (test only)
+void        SK_FAR_FPSFixes_StateTimingTick    (void);        // Once per frame, after the game's update
+std::string SK_FAR_FPSFixes_StateTimingStatus  (void);        // On/off, changes seen, frames held back
+
+// Script signals and event triggers (fps_fixes.cpp hooks them for its fixes; the debug tools watch them)
+bool        SK_FAR_FPSFixes_SetSignalSink      (SK_FAR_SignalSink_pfn sink); // false: signal hooks not installed
+size_t      SK_FAR_FPSFixes_ScriptTriggers     (SK_FAR_ScriptTrigger* out, size_t max);
+
+// Test script input replay (debug_tools.cpp)
+bool        SK_FAR_DebugTools_ReplayActive     (void);        // A test script is replaying recorded input
+bool        SK_FAR_DebugTools_ReplayKeyHeld    (int vKey);    // ... and this virtual key (or mouse button) is held in it
 
 // Actor tracker, a debugging aid (debug_tools.cpp)
-void SK_FAR_Actors_Init         (void);
-void SK_FAR_Actors_Tick         (void); // Once per frame
-bool SK_FAR_Actors_ControlPanel (void); // "Open Debug Tools"
-void SK_FAR_Actors_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
-void SK_FAR_Actors_RegisterCommands (void); // FAR.Debug console command
+void SK_FAR_DebugTools_Init         (void);
+void SK_FAR_DebugTools_Tick         (void); // Once per frame
+bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools"
+void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
+void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 
 // Manual culling (game.cpp): the debug tools' Manual Culling window
 bool SK_FAR_Culling_Available  (void);
@@ -377,7 +387,7 @@ std::string SK_FAR_Culling_Command (const std::string& what, const std::string& 
 
 // Debug pause / frame step: called once per frame with the game's time scale; returns true
 //   when it changed it (0 while paused, 1 for each stepped frame)
-bool SK_FAR_Debug_TimeScale (float& scale);
+bool SK_FAR_DebugTools_TimeScale (float& scale);
 
 
 #endif /* __SK__PlugIn__FAR_Game_H__ */

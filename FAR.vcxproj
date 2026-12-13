@@ -93,6 +93,7 @@
     <ClCompile Include="src\debug_tools.cpp" />
     <ClCompile Include="src\display.cpp" />
     <ClCompile Include="src\input.cpp" />
+    <ClCompile Include="src\fps_fixes.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />
@@ -102,6 +103,7 @@
   <ItemGroup>
     <ClInclude Include="src\sk_api.h" />
     <ClInclude Include="src\game.h" />
+    <ClInclude Include="src\patching.h" />
     <None Include="src\phases.inl" />
     <None Include="src\water.inl" />
     <ClInclude Include="src\sk\SpecialK\stdafx.h" />

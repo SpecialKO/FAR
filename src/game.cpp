@@ -1212,7 +1212,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_FAR_DrawLogEndFrame ();
 
-  SK_FAR_Actors_Tick ();
+  SK_FAR_DebugTools_Tick ();
 
   extern void SK_FAR_Culling_Tick (void);
               SK_FAR_Culling_Tick ();
@@ -1220,7 +1220,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   extern void SK_FAR_FollowWindowMonitor (void);
               SK_FAR_FollowWindowMonitor ();
 
-  SK_FAR_Input_StateTimingTick ();
+  SK_FAR_FPSFixes_StateTimingTick ();
 
   if (far_osd_disclaimer->get_value ())
     SK_DrawExternalOSD ( "FAR", "  Press Ctrl + Shift + O         to toggle In-Game OSD\n"
@@ -1477,7 +1477,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     {
       float scale = *game_state.pTimeScale;
 
-      if (SK_FAR_Debug_TimeScale (scale))
+      if (SK_FAR_DebugTools_TimeScale (scale))
       {
         *game_state.pTimeScale = scale;
 
@@ -7837,9 +7837,9 @@ SK_FAR_D3D11_InstallEvents (void)
 void
 SK_FAR_ReleaseTimeScale (void)
 {
-  extern bool SK_FAR_Debug_EndPause (void);
+  extern bool SK_FAR_DebugTools_EndPause (void);
 
-  const bool paused = SK_FAR_Debug_EndPause ();
+  const bool paused = SK_FAR_DebugTools_EndPause ();
 
   if (game_state.pTimeScale != nullptr && (paused || game_state.time_scaled))
   {
@@ -7928,7 +7928,7 @@ SK_FAR_InitPlugin (void)
     extern void SK_FAR_Culling_DrawMarker (bool);
 
     SK_ImGuiShim_Sync         ();
-    SK_FAR_Actors_DrawWindows (control_panel_open);
+    SK_FAR_DebugTools_DrawWindows (control_panel_open);
     SK_FAR_Input_DrawCursor   (control_panel_open);
     SK_FAR_Culling_DrawMarker (control_panel_open);
   });
@@ -8107,7 +8107,7 @@ SK_FAR_InitPlugin (void)
       far_state_timing->store (__FAR_StateTiming = true);
     }
 
-    SK_FAR_Input_SetStateTiming (__FAR_StateTiming);
+    SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
 
     far_fix_rates =
         dynamic_cast <sk::ParameterBool *>
@@ -8123,7 +8123,7 @@ SK_FAR_InitPlugin (void)
       far_fix_rates->store (__FAR_FixRates = true);
     }
 
-    SK_FAR_Input_SetRateFixes (__FAR_FixRates);
+    SK_FAR_FPSFixes_Enable (__FAR_FixRates);
 
     // VSYNC is forced back on for Fast Load Mode in SK_FAR_PresentFirstFrame, once the build is known
 
@@ -8599,7 +8599,7 @@ SK_FAR_InitPlugin (void)
     SK_FAR_Input_Init ();
 
     // Actor tracker (debugging aid, off until enabled in the control panel)
-    SK_FAR_Actors_Init ();
+    SK_FAR_DebugTools_Init ();
 
 
 
@@ -9158,7 +9158,7 @@ SK_FAR_PlugInCfg (void)
           changed = true;
 
           far_state_timing->store     (__FAR_StateTiming);
-          SK_FAR_Input_SetStateTiming (__FAR_StateTiming);
+          SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
         }
 
         if (ImGui::IsItemHovered ())
@@ -9171,14 +9171,14 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Animations and movement that step a fixed amount every frame (input.cpp)
-      if (game_state.is2021 () && SK_FAR_Input_RateFixesAvailable ())
+      if (game_state.is2021 () && SK_FAR_FPSFixes_Available ())
       {
         if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
         {
           changed = true;
 
           far_fix_rates->store      (__FAR_FixRates);
-          SK_FAR_Input_SetRateFixes (__FAR_FixRates);
+          SK_FAR_FPSFixes_Enable (__FAR_FixRates);
         }
 
         if (ImGui::IsItemHovered ())
@@ -9187,7 +9187,7 @@ SK_FAR_PlugInCfg (void)
           ImGui::TextUnformatted ( "Some animations and movement step a fixed amount every frame, so above 60 FPS "
                                    "they run faster.  This scales them by the frame time:" );
           ImGui::Separator       ();
-          ImGui::TextUnformatted (SK_FAR_Input_RateFixesSummary ().c_str ());
+          ImGui::TextUnformatted (SK_FAR_FPSFixes_Summary ().c_str ());
           ImGui::TextUnformatted ("At 60 FPS they are unchanged.");
           ImGui::EndTooltip      ();
         }
@@ -9544,7 +9544,7 @@ SK_FAR_PlugInCfg (void)
     }
 
     changed |= SK_FAR_Input_ControlPanel ();
-    changed |= SK_FAR_Actors_ControlPanel ();
+    changed |= SK_FAR_DebugTools_ControlPanel ();
 
     // (The ReShade section that was here moved out with FAR: ReShade is set up in
     //   Special K's own plug-in list, Control Panel > Plug-Ins.)
