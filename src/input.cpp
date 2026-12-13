@@ -544,6 +544,291 @@ CanReadKeys (void)
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// FAR's key binding prompt
+//////////////////////////////////////////////////////////////////////////////
+
+// Special K's prompt takes Shift, Ctrl and Alt only as modifiers of another key, and no mouse
+//   buttons.  FAR reads its keys with IsKeyHeld (the key's state), so any key works: Left
+//     Shift on its own, or Mouse 3-5.  Mouse 1 and 2 stay with the control panel.
+
+namespace far_keybind
+{
+  const wchar_t*
+  MouseName (USHORT vKey)
+  {
+    switch (vKey)
+    {
+      case VK_MBUTTON:  return L"Mouse 3";
+      case VK_XBUTTON1: return L"Mouse 4";
+      case VK_XBUTTON2: return L"Mouse 5";
+      default:          return nullptr;
+    }
+  }
+
+  bool
+  IsModifier (int vKey)
+  {
+    switch (vKey)
+    {
+      case VK_LSHIFT:   case VK_RSHIFT:
+      case VK_LCONTROL: case VK_RCONTROL:
+      case VK_LMENU:    case VK_RMENU:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  // A modifier bound as the key is not also its own modifier (Left Shift, not Shift+Left Shift)
+  void
+  DropOwnModifier (SK_Keybind& kb)
+  {
+    if (kb.vKey == VK_LSHIFT   || kb.vKey == VK_RSHIFT)   kb.shift = FALSE;
+    if (kb.vKey == VK_LCONTROL || kb.vKey == VK_RCONTROL) kb.ctrl  = FALSE;
+    if (kb.vKey == VK_LMENU    || kb.vKey == VK_RMENU)    kb.alt   = FALSE;
+  }
+
+  void
+  MaskCode (SK_Keybind& kb)
+  {
+    kb.masked_code =
+      static_cast <UINT> ( (kb.vKey & 0xFF) | ((kb.ctrl  != 0) <<  9) |
+                                              ((kb.shift != 0) << 10) |
+                                              ((kb.alt   != 0) << 11) );
+  }
+}
+
+// Keys -> text (Special K names the keys, FAR the mouse buttons)
+void
+SK_FAR_Keybind_Update (SK_Keybind& kb)
+{
+  far_keybind::DropOwnModifier (kb);
+
+  if (const wchar_t* mouse = far_keybind::MouseName (kb.vKey))
+  {
+    std::wstring text;
+
+    if (kb.ctrl)  text += L"Ctrl+";
+    if (kb.alt)   text += L"Alt+";
+    if (kb.shift) text += L"Shift+";
+
+    kb.human_readable = text + mouse;
+
+    far_keybind::MaskCode (kb);
+
+    return;
+  }
+
+  kb.update ();
+}
+
+// Text -> keys
+void
+SK_FAR_Keybind_Parse (SK_Keybind& kb)
+{
+  USHORT mouse = 0;
+  bool   ctrl  = false,
+         shift = false,
+         alt   = false;
+
+  // "Ctrl+Mouse 4": Special K does not know the mouse buttons
+  std::wstring rest = kb.human_readable;
+
+  while (! rest.empty ())
+  {
+    const size_t plus = rest.find (L'+');
+
+    std::wstring word = rest.substr (0, plus);
+
+    rest = (plus == std::wstring::npos) ? L"" : rest.substr (plus + 1);
+
+    while (! word.empty () && iswspace (word.front ())) word.erase (word.begin ());
+    while (! word.empty () && iswspace (word.back  ())) word.pop_back ();
+
+         if (_wcsicmp (word.c_str (), L"Ctrl")    == 0) ctrl  = true;
+    else if (_wcsicmp (word.c_str (), L"Shift")   == 0) shift = true;
+    else if (_wcsicmp (word.c_str (), L"Alt")     == 0) alt   = true;
+    else if (_wcsicmp (word.c_str (), L"Mouse 3") == 0) mouse = VK_MBUTTON;
+    else if (_wcsicmp (word.c_str (), L"Mouse 4") == 0) mouse = VK_XBUTTON1;
+    else if (_wcsicmp (word.c_str (), L"Mouse 5") == 0) mouse = VK_XBUTTON2;
+  }
+
+  if (mouse != 0)
+  {
+    kb.vKey  = mouse;
+    kb.ctrl  = ctrl;
+    kb.shift = shift;
+    kb.alt   = alt;
+
+    far_keybind::MaskCode (kb);
+
+    return;
+  }
+
+  kb.parse ();
+
+  far_keybind::DropOwnModifier (kb);
+}
+
+// The prompt, a modal popup named after the binding (ImGui::OpenPopup (kb->bind_name) opens it).
+//   A key binds as it is pressed, with the modifiers held then; a modifier binds as it is
+//     released if no other key was pressed meanwhile (so Ctrl+Shift+F10 still works).  Escape
+//       clears the binding.  Returns true when the binding changed.
+bool
+SK_FAR_KeybindDialog (SK_Keybind* kb)
+{
+  static const char* open_for = nullptr; // The binding the prompt was opened for
+  static bool        down [256];         // Keys down last frame
+  static int         modifier = 0;       // A modifier pressed with no other key since
+
+  auto& io = ImGui::GetIO ();
+
+  const float font_size = ImGui::GetFont ()->FontSize * io.FontGlobalScale;
+
+  // Room for its text and the Cancel button without scrolling
+  ImGui::SetNextWindowSizeConstraints ( ImVec2 (font_size * 24.0f, font_size *  8.0f),
+                                        ImVec2 (font_size * 48.0f, font_size * 20.0f) );
+
+  if (! ImGui::BeginPopupModal (kb->bind_name, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
+                                                        ImGuiWindowFlags_NoCollapse       |
+                                                        ImGuiWindowFlags_NoSavedSettings))
+  {
+    if (open_for == kb->bind_name)
+        open_for = nullptr;
+
+    return false;
+  }
+
+  // FAR's and Special K's own key handling stay out while the prompt is open
+  WriteULong64Release (&SK_FAR_KeybindPromptFrame, SK_GetFramesDrawn ());
+
+  io.WantCaptureKeyboard = true;
+
+  bool now [256] = { };
+
+  for ( int vk = 1 ; vk < 256 ; ++vk )
+    now [vk] = (SK_GetAsyncKeyState (vk) & 0x8000) != 0;
+
+  // Just opened: keys already down (the click that opened it) count once released
+  if (open_for != kb->bind_name)
+  {
+    open_for = kb->bind_name;
+    modifier = 0;
+
+    memcpy (down, now, sizeof (down));
+  }
+
+  SK_Keybind result  = *kb;
+  bool       bound   = false;
+  bool       cleared = false;
+
+  auto Bind = [&](int vk)
+  {
+    SK_Keybind candidate = *kb;
+
+    candidate.vKey  = static_cast <USHORT> (vk);
+    candidate.ctrl  = now [VK_CONTROL];
+    candidate.shift = now [VK_SHIFT];
+    candidate.alt   = now [VK_MENU];
+
+    SK_FAR_Keybind_Update (candidate);
+
+    // A key Special K has no name for (it could not be written to FAR.ini)
+    if (candidate.human_readable.empty () || candidate.human_readable == L"<Not Bound>")
+      return;
+
+    result = candidate;
+    bound  = true;
+  };
+
+  for ( int vk = VK_MBUTTON ; vk < 256 && (! bound) && (! cleared) ; ++vk )
+  {
+    // The generic modifiers duplicate their left and right keys
+    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU)
+      continue;
+
+    const bool pressed  =    now [vk]  && (! down [vk]);
+    const bool released = (! now [vk]) &&    down [vk];
+
+    if (vk == VK_ESCAPE)
+    {
+      cleared = pressed;
+      continue;
+    }
+
+    if (far_keybind::IsModifier (vk))
+    {
+      if (pressed)
+        modifier = vk;
+
+      else if (released && modifier == vk)
+        Bind (vk);
+    }
+
+    else if (pressed)
+    {
+      modifier = 0;
+
+      Bind (vk);
+    }
+  }
+
+  memcpy (down, now, sizeof (down));
+
+  if (cleared)
+  {
+    result.vKey  = 0;
+    result.ctrl  = FALSE;
+    result.shift = FALSE;
+    result.alt   = FALSE;
+
+    SK_FAR_Keybind_Update (result);
+
+    bound = true;
+  }
+
+  const bool changed = bound && result.human_readable != kb->human_readable;
+
+  if (bound)
+  {
+    if (changed)
+    {
+      kb->vKey           = result.vKey;
+      kb->ctrl           = result.ctrl;
+      kb->shift          = result.shift;
+      kb->alt            = result.alt;
+      kb->masked_code    = result.masked_code;
+      kb->human_readable = result.human_readable;
+    }
+
+    open_for = nullptr;
+
+    ImGui::CloseCurrentPopup ();
+  }
+
+  else
+  {
+    ImGui::TextUnformatted ("Press a key or a mouse button (Mouse 3 to 5).");
+    ImGui::TextDisabled    ("Shift, Ctrl and Alt bind on their own when released alone;");
+    ImGui::TextDisabled    ("held with another key, they become its modifiers.");
+    ImGui::Separator       ();
+    ImGui::Text            ("Bound to:  %s", SK_WideCharToUTF8 (kb->human_readable).c_str ());
+    ImGui::TextDisabled    ("Escape clears it.");
+
+    if (ImGui::Button ("Cancel"))
+    {
+      open_for = nullptr;
+
+      ImGui::CloseCurrentPopup ();
+    }
+  }
+
+  ImGui::EndPopup ();
+
+  return changed;
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Stub builders
 //////////////////////////////////////////////////////////////////////////////
 
@@ -3346,12 +3631,12 @@ LoadSettings (void)
 
     if (! static_cast <sk::iParameter *> (p)->load ())
     {
-      binding.parse ();
+      SK_FAR_Keybind_Parse (binding);
       p->store (binding.human_readable);
     }
 
     binding.human_readable = p->get_value ();
-    binding.parse ();
+    SK_FAR_Keybind_Parse (binding);
 
     return p;
   };
@@ -4418,20 +4703,15 @@ SK_FAR_Input_ControlPanel (void)
     if (SK_ImGui_KeybindSelect (binding, label.c_str ()))
       ImGui::OpenPopup (        binding->bind_name);
 
-    std::wstring original_binding =
-                            binding->human_readable;
-
-    SK_ImGui_KeybindDialog (binding);
+    const bool changed =
+      SK_FAR_KeybindDialog (binding);
 
     ImGui::PopID ();
 
-    if (original_binding != binding->human_readable)
-    {
+    if (changed)
       param->store (binding->human_readable);
-      return true;
-    }
 
-    return false;
+    return changed;
   };
 
   auto Unavailable = [](bool available)

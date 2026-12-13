@@ -701,7 +701,10 @@ SK_ImGui_KeybindSelect (SK_Keybind* keybind, const char* szLabel)
 ULONG64
 SK_ImGui_GetLastKeybindEditorFrame (void)
 {
-  return SK_PLUGIN_READY ? SK_PlugIn_API->keybind_editor_frame () : 0;
+  const ULONG64 far_prompt = ReadULong64Acquire (&SK_FAR_KeybindPromptFrame);
+  const ULONG64 sk_prompt  = SK_PLUGIN_READY ? SK_PlugIn_API->keybind_editor_frame () : 0;
+
+  return std::max (far_prompt, sk_prompt);
 }
 
 // -- Screenshots ------------------------------------------------------------------------

@@ -374,7 +374,9 @@ struct SK_Keybind
 
 void    __stdcall SK_ImGui_KeybindDialog             (SK_Keybind* keybind);
 bool              SK_ImGui_KeybindSelect             (SK_Keybind* keybind, const char* szLabel);
-ULONG64           SK_ImGui_GetLastKeybindEditorFrame (void);
+ULONG64           SK_ImGui_GetLastKeybindEditorFrame (void); // Special K's or FAR's prompt (input.cpp)
+
+inline volatile ULONG64 SK_FAR_KeybindPromptFrame = 0; // The last frame FAR's key binding prompt was open
 
 // -- ImGui extras ----------------------------------------------------------------
 
