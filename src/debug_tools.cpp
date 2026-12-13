@@ -2610,6 +2610,186 @@ Screenshot (const std::string& what)
 } // namespace
 
 
+namespace {
+
+// -- Mount log ---------------------------------------------------------------
+//
+// Why a ride on a moose or boar ended, in Special K's log, for testers: a mount
+//   that ends at once (the animal rears up and throws the rider) is the moose's
+//   per-frame check finding its rider link broken (+2BE0 set, rider handle at +2C80
+//   no longer a live player), or a player state that drops the ride.  Each line
+//   has the time since the mount, the game's step and who called.
+
+const char* mount_start_pattern =   // The player mounts what it interacts with (rdx)
+  "48 85 D2 0F 84 ?? ?? ?? ?? 55 56 57 48 8D 6C 24 B9 48 81 EC C0 00 00 00 48 8B 01 48 8B F2 48 8B F9 FF 90 E8 00 00 00";
+const char* mount_player_end_pattern = // The player leaves its mount (does nothing unless riding: +12AEC)
+  "48 8B C4 55 57 41 55 48 8D 6C 24 90 48 81 EC 70 01 00 00 83 B9 EC 2A 01 00 00 44 8B EA 48 8B F9 0F 84";
+const char* mount_animal_end_pattern = // The animal drops its rider (does nothing unless it has one: +2BE0)
+  "40 53 48 83 EC 50 83 B9 E0 2B 00 00 00 48 8B D9 0F 84 ?? ?? ?? ?? 48 89 7C 24 60 48 81 C1 80 2C 00 00";
+
+using MountStart_pfn     = void (__fastcall *)(uint8_t* player, uint8_t* target);
+using MountPlayerEnd_pfn = void (__fastcall *)(uint8_t* player, int how);
+using MountAnimalEnd_pfn = void (__fastcall *)(uint8_t* animal);
+
+MountStart_pfn     MountStart_Original     = nullptr;
+MountPlayerEnd_pfn MountPlayerEnd_Original = nullptr;
+MountAnimalEnd_pfn MountAnimalEnd_Original = nullptr;
+
+struct mount_log_s {
+  std::atomic <double> started = -1.0; // Now () at the last mount
+  std::atomic <int>    lines   = 0;    // Capped, in case something calls these every frame
+} mount_log;
+
+constexpr int mount_log_max = 200;
+
+float
+MountGameStep (void)
+{
+  const auto& g = SK_FAR_Game_Globals ();
+
+  return (g.ready && g.timer != nullptr && g.timer_get != nullptr) ? g.timer_get (g.timer) : 0.0f;
+}
+
+std::string
+MountCallers (void)
+{
+  void*        stack [8] = { };
+  const USHORT depth     = RtlCaptureStackBackTrace (2, 6, stack, nullptr); // Past this and the detour
+
+  std::string out;
+
+  for (USHORT i = 0; i < depth; ++i)
+  {
+    const uintptr_t at = reinterpret_cast <uintptr_t> (stack [i]);
+
+    out += i == 0 ? "" : " <- ";
+    out += (at >= tracker.exe_base && at < tracker.exe_base + 0x4000000)
+             ? std::format ("exe+{:X}", at - tracker.exe_base)
+             : std::format ("{:X}",     at);
+  }
+
+  return out;
+}
+
+std::string
+MountPlayerState (void)
+{
+  uint32_t state = 0, sub = 0;
+
+  if (auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ()); player != nullptr)
+  {
+    Read (reinterpret_cast <uintptr_t> (player + 0x670), state);
+    Read (reinterpret_cast <uintptr_t> (player + 0x674), sub);
+  }
+
+  return std::format ("player state {}/{}", state, sub);
+}
+
+std::string
+MountSince (void)
+{
+  const double started = mount_log.started.load ();
+
+  return started < 0.0 ? std::string ("no mount seen")
+                       : std::format ("{:.3f} s after mounting", Now () - started);
+}
+
+bool
+MountLogLine (void)
+{
+  return mount_log.lines.fetch_add (1) < mount_log_max;
+}
+
+void
+__fastcall
+MountStart_Detour (uint8_t* player, uint8_t* target)
+{
+  uint32_t before = 0;
+  Read (reinterpret_cast <uintptr_t> (player + 0x12AEC), before);
+
+  MountStart_Original (player, target);
+
+  uint32_t after = 0;
+  Read (reinterpret_cast <uintptr_t> (player + 0x12AEC), after);
+
+  if (before == 0 && after != 0)
+  {
+    mount_log.started = Now ();
+
+    if (MountLogLine ())
+      SK_LOGi0 (L"[Mount] Mounted: %hs, game step %.3f",
+                MountPlayerState ().c_str (), MountGameStep ());
+  }
+}
+
+void
+__fastcall
+MountPlayerEnd_Detour (uint8_t* player, int how)
+{
+  uint32_t riding = 0;
+  Read (reinterpret_cast <uintptr_t> (player + 0x12AEC), riding);
+
+  if (riding != 0 && MountLogLine ())
+    SK_LOGi0 (L"[Mount] Player leaves the mount (%d): %hs, %hs, game step %.3f, called from %hs",
+              how, MountSince ().c_str (), MountPlayerState ().c_str (), MountGameStep (),
+              MountCallers ().c_str ());
+
+  MountPlayerEnd_Original (player, how);
+}
+
+void
+__fastcall
+MountAnimalEnd_Detour (uint8_t* animal)
+{
+  uint32_t rider = 0, state = 0, sub = 0, handle = 0;
+  Read (reinterpret_cast <uintptr_t> (animal + 0x2BE0), rider);
+
+  if (rider != 0 && MountLogLine ())
+  {
+    Read (reinterpret_cast <uintptr_t> (animal + 0x670),  state);
+    Read (reinterpret_cast <uintptr_t> (animal + 0x674),  sub);
+    Read (reinterpret_cast <uintptr_t> (animal + 0x2C80), handle);
+
+    SK_LOGi0 (L"[Mount] Animal drops its rider: %hs, animal state %u/%u, rider handle %08X, %hs, game step %.3f, called from %hs",
+              MountSince ().c_str (), state, sub, handle, MountPlayerState ().c_str (), MountGameStep (),
+              MountCallers ().c_str ());
+  }
+
+  MountAnimalEnd_Original (animal);
+}
+
+void
+InitMountLog (void)
+{
+  struct hook_s { const wchar_t* name; const char* what; const char* pattern; void* detour; void** original; };
+
+  const hook_s hooks [] = {
+    { L"NieR:Automata Mount (log)",            "Mount start",       mount_start_pattern,
+      reinterpret_cast <void *> (&MountStart_Detour),     reinterpret_cast <void **> (&MountStart_Original)     },
+    { L"NieR:Automata Dismount (log)",         "Mount player end",  mount_player_end_pattern,
+      reinterpret_cast <void *> (&MountPlayerEnd_Detour), reinterpret_cast <void **> (&MountPlayerEnd_Original) },
+    { L"NieR:Automata Animal Drops Rider (log)", "Mount animal end", mount_animal_end_pattern,
+      reinterpret_cast <void *> (&MountAnimalEnd_Detour), reinterpret_cast <void **> (&MountAnimalEnd_Original) },
+  };
+
+  int installed = 0;
+
+  for (const auto& h : hooks)
+  {
+    uint8_t* at = SK_FAR_Input_FindPattern (h.what, h.pattern);
+
+    if (at != nullptr && MH_OK == SK_CreateFuncHook (h.name, at, h.detour, h.original))
+    {
+      MH_QueueEnableHook (at);
+      ++installed;
+    }
+  }
+
+  SK_LOGi0 (L"[Mount] Mount log: %d of 3 hooks", installed);
+}
+
+} // namespace
+
 void
 SK_FAR_DebugTools_Init (void)
 {
@@ -2683,6 +2863,9 @@ SK_FAR_DebugTools_Init (void)
 
   // Menu hit boxes and mouse input from the console
   InitMenuDebug ();
+
+  // Why a ride on an animal ended, in Special K's log
+  InitMountLog ();
 }
 
 bool
@@ -11991,6 +12174,25 @@ HomeApply (void)
 std::string
 HomeCommand (const std::string& what)
 {
+  // home set <x> <y> <z> <heading>: a home given outright (one from before a reload)
+  if (what.starts_with ("set "))
+  {
+    float p [4] = { };
+
+    if (sscanf (what.c_str () + 4, "%f %f %f %f", &p [0], &p [1], &p [2], &p [3]) != 4)
+      return "home set <x> <y> <z> <heading>";
+
+    std::string target;
+    HomeTarget (target);
+
+    home.pos [0] = p [0]; home.pos [1] = p [1]; home.pos [2] = p [2];
+    home.yaw     = p [3];
+    home.set     = true;
+    home.what    = target;
+
+    return std::format ("Home: ({:.2f} {:.2f} {:.2f}), heading {:.3f}", home.pos [0], home.pos [1], home.pos [2], home.yaw);
+  }
+
   if (what == "set")
   {
     std::string target;
@@ -12006,7 +12208,7 @@ HomeCommand (const std::string& what)
   }
 
   if (! what.empty ())
-    return "home set | home";
+    return "home set [<x> <y> <z> <heading>] | home";
 
   if (! home.set)
     return "No home yet: home set";
@@ -12029,7 +12231,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -12463,7 +12665,12 @@ public:
 
       // home set | home
       else if (cmd == "home")
-        result = HomeCommand (take ());
+      {
+        std::string what = take ();
+        std::string more = rest ();
+
+        result = HomeCommand (more.empty () ? what : what + " " + more);
+      }
 
       // pause [on|off] | step [n] | scripts hold|run
       else if (cmd == "pause")
@@ -12695,4 +12902,20 @@ SK_FAR_DebugTools_RegisterCommands (void)
 
   if (! std::exchange (registered, true))
     SK_GetCommandProcessor ()->AddCommand ("FAR.Debug", new SK_FAR_DebugCmd ());
+}
+
+// FAR is unloading (exit, or a reload): close the files it writes.  They are opened deny-write,
+//   so a reloaded copy could not open them again while this copy still held them.
+void
+SK_FAR_DebugTools_Shutdown (void)
+{
+  delete std::exchange (tracker.log, nullptr);
+
+  if (tracker.csv    != nullptr) { fclose (tracker.csv);    tracker.csv    = nullptr; }
+  if (motion_log.csv != nullptr) { fclose (motion_log.csv); motion_log.csv = nullptr; }
+  if (obj_log.csv    != nullptr) { fclose (obj_log.csv);    obj_log.csv    = nullptr; }
+
+  std::scoped_lock lock (hw_break.lock);
+
+  if (hw_break.log != nullptr) { fclose (hw_break.log); hw_break.log = nullptr; }
 }

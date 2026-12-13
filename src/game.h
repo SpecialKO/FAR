@@ -379,6 +379,7 @@ void SK_FAR_DebugTools_Tick         (void); // Once per frame
 bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools"
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
+void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
 void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (game.cpp)
 bool SK_FAR_ShowAdvancedSettings (void); // The control panel shows every setting (this session only)
 bool SK_FAR_AdvancedHeader (const char* label, int flags = 0); // A section shown only then (its own colour)

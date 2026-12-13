@@ -12,6 +12,7 @@ extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
 extern bool     SK_FAR_LateLoad;
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game.cpp)
+void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
@@ -45,6 +46,8 @@ namespace
   {
     if (far_prefs != nullptr)
       far_prefs->write (far_prefs_file);
+
+    SK_FAR_DebugTools_Shutdown ();
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
     if (reason != SK_UNLOAD_EXIT)

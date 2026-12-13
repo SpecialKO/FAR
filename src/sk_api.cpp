@@ -49,6 +49,18 @@ namespace
     explicit file_log_s (const std::wstring& path)
     {
       fp = _wfsopen (path.c_str (), L"wtc,ccs=UTF-8", _SH_DENYWR);
+
+      // Still held by an earlier copy of FAR (a live reload of a build that kept it open):
+      //   name-1.log, name-2.log ... instead
+      const size_t dot = path.find_last_of (L'.');
+
+      for ( int i = 1 ; fp == nullptr && i < 10 && dot != std::wstring::npos ; ++i )
+      {
+        const std::wstring alt =
+          path.substr (0, dot) + L"-" + std::to_wstring (i) + path.substr (dot);
+
+        fp = _wfsopen (alt.c_str (), L"wtc,ccs=UTF-8", _SH_DENYWR);
+      }
     }
 
     ~file_log_s (void) override
