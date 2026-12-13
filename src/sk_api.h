@@ -81,6 +81,22 @@ inline SK_PlugIn_Config config;
 inline constexpr SK_CfgKey SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT = static_cast <SK_CfgKey> (9);
 inline constexpr SK_CfgKey SK_FAR_CFG_NVAPI_DISABLE_HDR     = static_cast <SK_CfgKey> (10);
 
+// The game's display, from Windows' display configuration (read-only; also newer than the SDK)
+inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_SUPPORTED = static_cast <SK_CfgKey> (11);
+inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_ENABLED   = static_cast <SK_CfgKey> (12);
+
+// Whether the game's display can show HDR, and whether HDR is on for it in Windows; false
+//   with a Special K that does not tell
+inline bool
+SK_PlugIn_DisplayHDR (bool& supported, bool& enabled)
+{
+  supported = enabled = false;
+
+  return SK_PlugIn_API != nullptr &&
+         SK_PlugIn_API->get_cfg (SK_FAR_CFG_DISPLAY_HDR_SUPPORTED, &supported, sizeof (supported)) &&
+         SK_PlugIn_API->get_cfg (SK_FAR_CFG_DISPLAY_HDR_ENABLED,   &enabled,   sizeof (enabled));
+}
+
 inline bool
 SK_PlugIn_HDRHideAvailable (void)
 {

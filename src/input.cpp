@@ -4548,219 +4548,242 @@ SK_FAR_Input_ControlPanel (void)
       ImGui::TreePop ();
     }
 
-    // Hacking mouse aim
-    ImGui::BeginDisabled (! has_hackaim);
-#if 0 // Steering
-    int hack_mode = settings.hack_aim ? 3 : (! settings.hack_stick) ? 0 : settings.hack_knob ? 2 : 1;
-    if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Steering (hidden cursor)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+    // The less used mouse options: with Advanced Settings only
+    if (SK_FAR_ShowAdvancedSettings ())
     {
-      changed = true;
-      settings.hack_aim   = (hack_mode == 3);
-      settings.hack_stick = (hack_mode == 1 || hack_mode == 2);
-      settings.hack_knob  = (hack_mode == 2);
-      settings.ini.hack_aim->store   (settings.hack_aim);
-      settings.ini.hack_stick->store (settings.hack_stick);
-      settings.ini.hack_knob->store  (settings.hack_knob);
-    }
-#elif 0 // Game: the original mouse aim as an option
-    int hack_mode = settings.hack_aim ? 2 : settings.hack_stick ? 1 : 0;
-    if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
-    {
-      changed = true;
-      settings.hack_aim   = (hack_mode == 2);
-      settings.hack_stick = (hack_mode == 1);
-      settings.ini.hack_aim->store   (settings.hack_aim);
-      settings.ini.hack_stick->store (settings.hack_stick);
-    }
-#else
-    int hack_mode = settings.hack_aim ? 1 : 0;
-    if (ImGui::Combo ("Ship Mouse Aim", &hack_mode, "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
-    {
-      changed = true;
-      settings.hack_aim   = (hack_mode == 1);
-      settings.hack_stick = (hack_mode == 0);
-      settings.ini.hack_aim->store   (settings.hack_aim);
-      settings.ini.hack_stick->store (settings.hack_stick);
-    }
-#endif
-    ImGui::EndDisabled ();
-#if 0 // Steering
-    if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
-                          "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
-                          "Steering: the aim turns toward the direction the mouse moves, by how far it moves.\n\n"
-                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise).\n\n"
-                          "Both turning modes hide the cursor and keep the aim while the mouse rests.\n\n"
-                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
-                          "The mouse aims once it moves, until the gamepad's stick is used." );
-#elif 0 // Game: the original mouse aim as an option
-    if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
-                          "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
-                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
-                          "the cursor is hidden and the aim stays while the mouse rests.\n\n"
-                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
-                          "The mouse aims once it moves, until the gamepad's stick is used." );
-#else
-    if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Hacking and the flight unit's 360 degree sections.\n\n"
-                          "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
-                          "the cursor is hidden and the aim stays while the mouse rests.\n\n"
-                          "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
-                          "The mouse aims once it moves, until the gamepad's stick is used." );
-#endif
-    Unavailable (has_hackaim);
-
-    if ((! settings.hack_aim) && has_hackaim)
-    {
-      ImGui::TreePush ("");
-
-      if (ImGui::SliderFloat ("Aim Turn Distance", &settings.hack_stick_radius, 20.0f, 1000.0f, "%.0f counts / radian"))
+      // Pod mouse aim in the 2D views
+      ImGui::BeginDisabled (! has_podaim);
+      if (ImGui::Checkbox ("Pod Aims at the Mouse Cursor in 2D Views", &settings.pod_aim))
       {
         changed = true;
-        settings.ini.hack_stick_radius->store (settings.hack_stick_radius);
-      }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ( "How far the mouse moves (in counts) to turn the aim by one radian (57 degrees).\n\n"
-                            "Smaller turns faster; larger turns slower and finer." );
-
-      ImGui::TreePop ();
-    }
-
-    // Pod mouse aim in the 2D views
-    ImGui::BeginDisabled (! has_podaim);
-    if (ImGui::Checkbox ("Pod Aims at the Mouse Cursor in 2D Views", &settings.pod_aim))
-    {
-      changed = true;
-      settings.ini.pod_aim->store (settings.pod_aim);
-    }
-    ImGui::EndDisabled ();
-
-    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ( "Side-scrolling and top-down sections: the cursor stays visible and the Pod "
-                          "turns toward it, keeping its aim while the mouse rests.\n\n"
-                          "The game's own mouse aim follows only each frame's movement, so the Pod "
-                          "snapped back to 2B's facing as soon as the mouse stopped.\n\n"
-                          "The mouse aims once it moves, until the gamepad's stick is used." );
-    Unavailable (has_podaim);
-
-    // Needs the per-frame input update hook (installed with the mouse button support) and the
-    //   game's cursor visibility
-    const bool has_softcursor = soft_cursor::Available ();
-
-    ImGui::BeginDisabled (! has_softcursor);
-    if (ImGui::Checkbox ("Draw the Game's Dart as the Mouse Cursor", &settings.soft_cursor))
-    {
-      changed = true;
-      settings.ini.soft_cursor->store (settings.soft_cursor);
-    }
-    ImGui::EndDisabled ();
-    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
-                          "the game wherever the game shows the mouse cursor (menus, map, hacking, the Pod's "
-                          "aim...), in place of the Windows arrow.\n\n"
-                          "The art is read from the game's files (data\\data009.cpk); a plain dart is drawn "
-                          "if it cannot be.  The Windows cursor returns while Special K's control panel is open." );
-    Unavailable (has_softcursor);
-
-    if (settings.soft_cursor && has_softcursor)
-    {
-      ImGui::TreePush ("");
-
-      if (ImGui::SliderFloat ("Cursor Size", &settings.soft_cursor_size, 0.5f, 2.5f, "%.2fx"))
-      {
-        changed = true;
-        settings.ini.soft_cursor_size->store (settings.soft_cursor_size);
-      }
-
-      if (ImGui::Checkbox ("Match the Game's HDR Brightness", &settings.soft_cursor_match))
-      {
-        changed = true;
-        settings.ini.soft_cursor_match->store (settings.soft_cursor_match);
-      }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the game's white "
-                            "(200 nits, as its menus).  Otherwise the brightness below is used." );
-
-      const float game_white = SK_FAR_HDRGameWhiteNits ();
-
-      if (settings.soft_cursor_match && game_white > 0.0f)
-      {
-        ImGui::SameLine     ();
-        ImGui::TextDisabled ("(%.0f nits)", game_white);
-      }
-
-      ImGui::BeginDisabled (settings.soft_cursor_match && game_white > 0.0f);
-      if (ImGui::SliderFloat ("Cursor Brightness (HDR)", &settings.soft_cursor_nits, 80.0f, 1500.0f, "%.0f nits"))
-      {
-        changed = true;
-        settings.ini.soft_cursor_nits->store (settings.soft_cursor_nits);
+        settings.ini.pod_aim->store (settings.pod_aim);
       }
       ImGui::EndDisabled ();
 
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ( "The dart's white while the game shows HDR (no effect in SDR).  The Windows "
-                            "cursor is drawn at the SDR content brightness set in Windows' HDR settings." );
+      if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip ( "Side-scrolling and top-down sections: the cursor stays visible and the Pod "
+                            "turns toward it, keeping its aim while the mouse rests.\n\n"
+                            "The game's own mouse aim follows only each frame's movement, so the Pod "
+                            "snapped back to 2B's facing as soon as the mouse stopped.\n\n"
+                            "The mouse aims once it moves, until the gamepad's stick is used." );
+      Unavailable (has_podaim);
 
-      if (ReadAcquire (&soft_cursor::load_state) == 3 || soft_cursor::tex_failed)
-        ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.4f, 1.0f), "The game's dart could not be loaded: drawing a plain one (see SpecialK.log)");
-
-      ImGui::TreePop ();
-    }
-
-    ImGui::BeginDisabled ((! has_mouse) || (settings.soft_cursor && has_softcursor));
-    if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
-    {
-      changed = true;
-      settings.ini.custom_cursor->store (settings.custom_cursor);
-    }
-    ImGui::EndDisabled ();
-    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
-                          "shows the cursor.  Only this game's window is affected.\n\n"
-                          "Not used while the game's dart is drawn as the cursor." );
-    Unavailable (has_mouse);
-
-    if (settings.custom_cursor && has_mouse && (! (settings.soft_cursor && has_softcursor)))
-    {
-      ImGui::TreePush ("");
-
-      static char file [MAX_PATH * 3] = { };
-      static bool init                = false;
-
-      if (! init)
+      // The ship's mouse aim (hacking and the flight unit)
+      if (ImGui::TreeNode ("Hacking & Ship Aim"))
       {
-        strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
-        init = true;
+        // Hacking mouse aim
+        ImGui::BeginDisabled (! has_hackaim);
+    #if 0 // Steering
+        int hack_mode = settings.hack_aim ? 3 : (! settings.hack_stick) ? 0 : settings.hack_knob ? 2 : 1;
+        if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Steering (hidden cursor)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+        {
+          changed = true;
+          settings.hack_aim   = (hack_mode == 3);
+          settings.hack_stick = (hack_mode == 1 || hack_mode == 2);
+          settings.hack_knob  = (hack_mode == 2);
+          settings.ini.hack_aim->store   (settings.hack_aim);
+          settings.ini.hack_stick->store (settings.hack_stick);
+          settings.ini.hack_knob->store  (settings.hack_knob);
+        }
+    #elif 0 // Game: the original mouse aim as an option
+        int hack_mode = settings.hack_aim ? 2 : settings.hack_stick ? 1 : 0;
+        if (ImGui::Combo ("Hacking: Mouse Aim", &hack_mode, "Game (flick direction)\0" "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+        {
+          changed = true;
+          settings.hack_aim   = (hack_mode == 2);
+          settings.hack_stick = (hack_mode == 1);
+          settings.ini.hack_aim->store   (settings.hack_aim);
+          settings.ini.hack_stick->store (settings.hack_stick);
+        }
+    #else
+        int hack_mode = settings.hack_aim ? 1 : 0;
+        if (ImGui::Combo ("Ship Mouse Aim", &hack_mode, "Knob (hidden cursor)\0" "Mouse Cursor\0\0"))
+        {
+          changed = true;
+          settings.hack_aim   = (hack_mode == 1);
+          settings.hack_stick = (hack_mode == 0);
+          settings.ini.hack_aim->store   (settings.hack_aim);
+          settings.ini.hack_stick->store (settings.hack_stick);
+        }
+    #endif
+        ImGui::EndDisabled ();
+    #if 0 // Steering
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+                              "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
+                              "Steering: the aim turns toward the direction the mouse moves, by how far it moves.\n\n"
+                              "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise).\n\n"
+                              "Both turning modes hide the cursor and keep the aim while the mouse rests.\n\n"
+                              "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                              "The mouse aims once it moves, until the gamepad's stick is used." );
+    #elif 0 // Game: the original mouse aim as an option
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+                              "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
+                              "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
+                              "the cursor is hidden and the aim stays while the mouse rests.\n\n"
+                              "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                              "The mouse aims once it moves, until the gamepad's stick is used." );
+    #else
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ( "Hacking and the flight unit's 360 degree sections.\n\n"
+                              "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
+                              "the cursor is hidden and the aim stays while the mouse rests.\n\n"
+                              "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
+                              "The mouse aims once it moves, until the gamepad's stick is used." );
+    #endif
+        Unavailable (has_hackaim);
+
+        if ((! settings.hack_aim) && has_hackaim)
+        {
+          ImGui::TreePush ("");
+
+          if (ImGui::SliderFloat ("Aim Turn Distance", &settings.hack_stick_radius, 20.0f, 1000.0f, "%.0f counts / radian"))
+          {
+            changed = true;
+            settings.ini.hack_stick_radius->store (settings.hack_stick_radius);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ( "How far the mouse moves (in counts) to turn the aim by one radian (57 degrees).\n\n"
+                                "Smaller turns faster; larger turns slower and finer." );
+
+          ImGui::TreePop ();
+        }
+
+        ImGui::TreePop ();
       }
 
-      if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+      // Drawing the mouse cursor
+      if (ImGui::TreeNode ("Mouse Cursor"))
       {
-        changed = true;
-        settings.cursor_file = SK_UTF8ToWideChar (file);
-        settings.ini.cursor_file->store (settings.cursor_file);
+        // Needs the per-frame input update hook (installed with the mouse button support) and the
+        //   game's cursor visibility
+        const bool has_softcursor = soft_cursor::Available ();
+
+        ImGui::BeginDisabled (! has_softcursor);
+        if (ImGui::Checkbox ("Draw the Game's Dart as the Mouse Cursor", &settings.soft_cursor))
+        {
+          changed = true;
+          settings.ini.soft_cursor->store (settings.soft_cursor);
+        }
+        ImGui::EndDisabled ();
+        if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+          ImGui::SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
+                              "the game wherever the game shows the mouse cursor (menus, map, hacking, the Pod's "
+                              "aim...), in place of the Windows arrow.\n\n"
+                              "The art is read from the game's files (data\\data009.cpk); a plain dart is drawn "
+                              "if it cannot be.  The Windows cursor returns while Special K's control panel is open." );
+        Unavailable (has_softcursor);
+
+        if (settings.soft_cursor && has_softcursor)
+        {
+          ImGui::TreePush ("");
+
+          if (ImGui::SliderFloat ("Cursor Size", &settings.soft_cursor_size, 0.5f, 2.5f, "%.2fx"))
+          {
+            changed = true;
+            settings.ini.soft_cursor_size->store (settings.soft_cursor_size);
+          }
+
+          if (ImGui::Checkbox ("Match the Game's HDR Brightness", &settings.soft_cursor_match))
+          {
+            changed = true;
+            settings.ini.soft_cursor_match->store (settings.soft_cursor_match);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the game's white "
+                                "(200 nits, as its menus).  Otherwise the brightness below is used." );
+
+          const float game_white = SK_FAR_HDRGameWhiteNits ();
+
+          if (settings.soft_cursor_match && game_white > 0.0f)
+          {
+            ImGui::SameLine     ();
+            ImGui::TextDisabled ("(%.0f nits)", game_white);
+          }
+
+          // Matching the game: set by the game, while it outputs HDR (this brightness is used otherwise)
+          ImGui::BeginDisabled (settings.soft_cursor_match);
+          if (ImGui::SliderFloat ("Cursor Brightness (HDR)", &settings.soft_cursor_nits, 80.0f, 1500.0f, "%.0f nits"))
+          {
+            changed = true;
+            settings.ini.soft_cursor_nits->store (settings.soft_cursor_nits);
+          }
+          ImGui::EndDisabled ();
+
+          if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+          {
+            if (settings.soft_cursor_match)
+              ImGui::SetTooltip ( "Uncheck Match the Game's HDR Brightness to set the dart's brightness yourself.  While\n"
+                                  "the game does not output HDR itself (Special K's HDR), the dart uses this brightness." );
+            else
+              ImGui::SetTooltip ( "The dart's white while the game shows HDR (no effect in SDR).  The Windows "
+                                  "cursor is drawn at the SDR content brightness set in Windows' HDR settings." );
+          }
+
+          if (ReadAcquire (&soft_cursor::load_state) == 3 || soft_cursor::tex_failed)
+            ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.4f, 1.0f), "The game's dart could not be loaded: drawing a plain one (see SpecialK.log)");
+
+          ImGui::TreePop ();
+        }
+
+        ImGui::BeginDisabled ((! has_mouse) || (settings.soft_cursor && has_softcursor));
+        if (ImGui::Checkbox ("Use a Custom Mouse Cursor", &settings.custom_cursor))
+        {
+          changed = true;
+          settings.ini.custom_cursor->store (settings.custom_cursor);
+        }
+        ImGui::EndDisabled ();
+        if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+          ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+                              "shows the cursor.  Only this game's window is affected.\n\n"
+                              "Not used while the game's dart is drawn as the cursor." );
+        Unavailable (has_mouse);
+
+        if (settings.custom_cursor && has_mouse && (! (settings.soft_cursor && has_softcursor)))
+        {
+          ImGui::TreePush ("");
+
+          static char file [MAX_PATH * 3] = { };
+          static bool init                = false;
+
+          if (! init)
+          {
+            strncpy_s (file, SK_WideCharToUTF8 (settings.cursor_file).c_str (), _TRUNCATE);
+            init = true;
+          }
+
+          if (ImGui::InputText ("Cursor File", file, sizeof (file), ImGuiInputTextFlags_EnterReturnsTrue))
+          {
+            changed = true;
+            settings.cursor_file = SK_UTF8ToWideChar (file);
+            settings.ini.cursor_file->store (settings.cursor_file);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+                                "folder.  Press Enter to load it." );
+
+          if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
+          {
+            ImGui::SameLine     ();
+            ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
+          }
+
+          ImGui::TreePop ();
+        }
+
+        ImGui::TreePop ();
       }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
-                            "folder.  Press Enter to load it." );
-
-      if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
-      {
-        ImGui::SameLine     ();
-        ImGui::TextColored  (ImVec4 (1.0f, 0.4f, 0.4f, 1.0f), "(could not be loaded)");
-      }
-
-      ImGui::TreePop ();
     }
 
     ImGui::TreePop ();
   }
 
   // Changes to how the game itself behaves
-  if (ImGui::CollapsingHeader ("Fixes"))
+  if (SK_FAR_ShowAdvancedSettings () && ImGui::CollapsingHeader ("Gameplay Fixes"))
   {
     ImGui::TreePush ("");
 

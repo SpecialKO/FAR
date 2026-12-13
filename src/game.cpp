@@ -49,7 +49,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
-         bool   __FAR_NoIdleMovie  = true; // The title screen does not play the intro movie when idle
+         bool   __FAR_NoIdleMovie  = false; // The title screen does not play the intro movie when idle
          bool   __FAR_AutoLoad     = false; // At startup, load the save slot written last instead of waiting at the title screen
 
 
@@ -8488,7 +8488,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_no_idle_movie->load (__FAR_NoIdleMovie))
     {
-      far_no_idle_movie->store (__FAR_NoIdleMovie = true);
+      far_no_idle_movie->store (__FAR_NoIdleMovie = false);
     }
 
     far_auto_load =
@@ -9061,6 +9061,344 @@ SK_FAR_ShutdownPlugin (const wchar_t* backend)
   return true;
 }
 
+// Presets: the Graphics and Frame Rate settings together, and whether the control panel shows
+//   each setting (Advanced Settings, for this session only: off whenever the game starts)
+static bool far_show_advanced = false;
+
+bool
+SK_FAR_ShowAdvancedSettings (void)
+{
+  return far_show_advanced;
+}
+
+// The shadow, lighting and detail settings of each Graphics preset; Default is the game's own.
+//   Global illumination is at its highest in the game already: every preset keeps it there.
+struct SK_FAR_GraphicsPreset
+{
+  const char* name;
+  int         shadow_scale;   // Sun Shadow Resolution: 1, 2, 4 (x 2048)
+  int         shadow_dist;    // Sun Shadow Distance, %
+  int         shadow_casters; // Extra Shadow Casters: 0 none, 1 map geometry, 2 all objects
+  int         shaft_steps;    // Sun Shaft Quality: 1, 2, 4, 8
+  int         lod_dist;       // Detail Distance, %
+  bool        shadow_sharpen; // Sharper Shadows with Higher Resolution
+  bool        shadow_fit;     // Fix Distant Shadows Cut Off at an Angle
+  bool        fullres_ao;     // Full-Resolution Ambient Occlusion
+  bool        no_culling;     // Disable Manual Culling
+};
+
+static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
+  //  name         scale dist casters shafts lod   sharpen fit    AO     culling
+  { "Default",     1,    100, 0,      1,     100,  false,  false, false, false },
+  { "High",        2,    150, 1,      2,     150,  true,   true,  true,  false },
+  { "Very High",   4,    200, 1,      4,     200,  true,   true,  true,  false },
+  { "Ultra",       4,    300, 2,      8,     300,  true,   true,  true,  true  }
+};
+
+// The preset the settings match, or -1 (Custom); settings this game version lacks are not compared
+static int
+SK_FAR_GetGraphicsPreset (void)
+{
+  for ( int i = 0 ; i < static_cast <int> (std::size (far_graphics_presets)) ; ++i )
+  {
+    const auto& p = far_graphics_presets [i];
+
+    if ( __FAR_ShadowScale != p.shadow_scale || __FAR_ShaftSteps != p.shaft_steps ||
+         __FAR_FullResAO   != p.fullres_ao   || __FAR_GlobalIllumWorkGroupSize != 128 ||
+         __FAR_MINIMUM_EXT != 0.0f )
+      continue;
+
+    // No effect at the game's resolution
+    if (p.shadow_scale > 1 && __FAR_ShadowSharpen != p.shadow_sharpen)
+      continue;
+
+    if (game_state.pShadowFitDiag   != nullptr && __FAR_ShadowFit            != p.shadow_fit)     continue;
+    if (game_state.pShadowFarSplit  != nullptr && __FAR_ShadowDistance       != p.shadow_dist)    continue;
+    if (game_state.pShadowNoCast    != nullptr && __FAR_ShadowCasters        != p.shadow_casters) continue;
+    if (game_state.pLODDistance     != nullptr && __FAR_LODDistance          != p.lod_dist)       continue;
+    if (far_culling.pChanged        != nullptr && __FAR_DisableManualCulling != p.no_culling)     continue;
+
+    return i;
+  }
+
+  return -1;
+}
+
+static void
+SK_FAR_SetGraphicsPreset (int preset)
+{
+  const auto& p = far_graphics_presets [preset];
+
+  __FAR_ShadowScale    = p.shadow_scale;   far_shadow_scale->store   (__FAR_ShadowScale);
+  __FAR_ShadowSharpen  = p.shadow_sharpen; far_shadow_sharpen->store (__FAR_ShadowSharpen);
+  __FAR_ShadowFit      = p.shadow_fit;     far_shadow_fit->store     (__FAR_ShadowFit);
+  __FAR_ShadowDistance = p.shadow_dist;    far_shadow_dist->store    (__FAR_ShadowDistance);
+  __FAR_ShadowCasters  = p.shadow_casters; far_shadow_casters->store (__FAR_ShadowCasters);
+  __FAR_ShaftSteps     = p.shaft_steps;    far_shaft_steps->store    (__FAR_ShaftSteps);
+  __FAR_FullResAO      = p.fullres_ao;     far_ao_fullres->store     (__FAR_FullResAO);
+
+  __FAR_GlobalIllumWorkGroupSize = 128;    far_gi_workgroups->store       (__FAR_GlobalIllumWorkGroupSize);
+  __FAR_MINIMUM_EXT              = 0.0f;   far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
+
+  __FAR_LODDistance = p.lod_dist;          far_lod_dist->store (__FAR_LODDistance);
+
+  // Installed: change the copy's multiplier; otherwise the next frame installs it
+  if (__FAR_LODDistanceScale != nullptr)
+     *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
+
+  if (__FAR_DisableManualCulling != p.no_culling)
+  {
+    __FAR_DisableManualCulling = p.no_culling;
+    far_manual_culling->store (__FAR_DisableManualCulling);
+
+    SK_FAR_RecheckCulling ();
+  }
+}
+
+// Which Frame Rate options this game version has (as the Frame Rate section shows them)
+struct SK_FAR_FrameRateOptions
+{
+  bool fast_screens = game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ();
+  bool fast_loads   = (! game_state.is2017 ()) && (! fast_screens); // Fast Load Mode instead
+  bool timing       = game_state.is2021 ();
+  bool rates        = game_state.is2021 () && SK_FAR_FPSFixes_Available ();
+};
+
+// 0: 60 FPS (every option off), 1: Unlocked (every option on), -1: Custom.  Both keep Faster
+//   Loading Screens on: it works at 60 FPS too.  Failsafe: Cap Menus to 60 FPS
+//   is left as it is: it keeps menus at 60 FPS while unlocked.
+static int
+SK_FAR_GetFrameRatePreset (void)
+{
+  const SK_FAR_FrameRateOptions has;
+
+  const bool uncap = far_uncap_fps->get_value ();
+
+  auto all = [&](bool on) {
+    return uncap == on && ((! has.fast_screens) || __FAR_FastScreens)
+                       && ((! has.fast_loads)   || __FAR_FastLoads   == on)
+                       && ((! has.timing)       || __FAR_StateTiming == on)
+                       && ((! has.rates)        || __FAR_FixRates    == on);
+  };
+
+  return all (false) ? 0 : all (true) ? 1 : -1;
+}
+
+static void
+SK_FAR_SetFrameRatePreset (bool unlocked)
+{
+  const SK_FAR_FrameRateOptions has;
+
+  SK_FAR_SetFramerateCap (unlocked);
+  far_uncap_fps->store   (unlocked);
+
+  if (has.fast_loads)
+  {
+    __FAR_FastLoads = unlocked;
+    far_fastload->store (__FAR_FastLoads);
+  }
+
+  if (has.fast_screens)
+  {
+    __FAR_FastScreens = true;
+    far_fast_screens->store         (__FAR_FastScreens);
+    SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
+  }
+
+  if (has.timing)
+  {
+    __FAR_StateTiming = unlocked;
+    far_state_timing->store        (__FAR_StateTiming);
+    SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
+  }
+
+  if (has.rates)
+  {
+    __FAR_FixRates = unlocked;
+    far_fix_rates->store   (__FAR_FixRates);
+    SK_FAR_FPSFixes_Enable (__FAR_FixRates);
+  }
+}
+
+// One row of preset radio buttons; returns the one clicked, or -1
+static int
+SK_FAR_PresetRow (const char* label, const char* const* names, int count, int current, const char* tooltip)
+{
+  int clicked = -1;
+
+  // The buttons start in one column, past the longest label (with the section's indent)
+  const float column =
+    ImGui::GetCursorPosX () + ImGui::CalcTextSize ("Frame Rate").x + ImGui::GetStyle ().ItemSpacing.x * 3.0f;
+
+  ImGui::PushID                  (label);
+  ImGui::AlignTextToFramePadding ();
+  ImGui::TextUnformatted         (label);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("%s", tooltip);
+
+  for ( int i = 0 ; i < count ; ++i )
+  {
+    ImGui::SameLine (i == 0 ? column : 0.0f);
+
+    if (ImGui::RadioButton (names [i], current == i) && current != i)
+      clicked = i;
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("%s", tooltip);
+  }
+
+  if (current < 0)
+  {
+    ImGui::SameLine     ();
+    ImGui::TextDisabled ("(Custom)");
+  }
+
+  ImGui::PopID ();
+
+  return clicked;
+}
+
+static bool
+SK_FAR_DrawPresets (void)
+{
+  bool changed = false;
+
+  if (! game_state.is2017 ())
+  {
+    const char* names [std::size (far_graphics_presets)];
+
+    for ( size_t i = 0 ; i < std::size (far_graphics_presets) ; ++i )
+      names [i] = far_graphics_presets [i].name;
+
+    const int pick =
+      SK_FAR_PresetRow ( "Graphics", names, static_cast <int> (std::size (names)), SK_FAR_GetGraphicsPreset (),
+                           "The shadow, lighting and detail settings together.  Default is the game's own;\n"
+                           "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
+                           "Sun Shadow Resolution takes effect when the game is restarted." );
+
+    if (pick >= 0)
+    {
+      SK_FAR_SetGraphicsPreset (pick);
+      changed = true;
+    }
+
+    if (static_cast <UINT> (__FAR_ShadowScale) != __FAR_ShadowScaleUsed)
+    {
+      ImGui::SameLine     ();
+      ImGui::TextDisabled ("(shadow resolution: when the game restarts)");
+    }
+  }
+
+  if (game_state.patchable)
+  {
+    static const char* names [] = { "60 FPS", "Unlocked" };
+
+    const int pick =
+      SK_FAR_PresetRow ( "Frame Rate", names, 2, SK_FAR_GetFrameRatePreset (),
+                           "60 FPS: the game's frame rate limit and none of the frame-rate fixes, with faster loading screens.\n"
+                           "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
+                           "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
+                           "Faster Loading Screens is on in both." );
+
+    if (pick >= 0)
+    {
+      SK_FAR_SetFrameRatePreset (pick == 1);
+      changed = true;
+    }
+  }
+
+  ImGui::Checkbox ("Advanced Settings", &far_show_advanced);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Shows every setting, the graphics and frame rate ones one by one, and the debug tools.\n"
+                       "Off again whenever the game starts.");
+
+  ImGui::Spacing ();
+
+  return changed;
+}
+
+// A header inside one of FAR's sections (Graphics > Shadows): slate blue, not the sections' red
+static bool
+SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags = 0)
+{
+  ImGui::PushStyleColor (ImGuiCol_Header,        ImVec4 (0.35f, 0.40f, 0.55f, 0.45f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderHovered, ImVec4 (0.40f, 0.46f, 0.63f, 0.80f));
+  ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.46f, 0.53f, 0.71f, 0.80f));
+
+  const bool open =
+    ImGui::CollapsingHeader (label, flags);
+
+  ImGui::PopStyleColor (3);
+
+  return open;
+}
+
+// Manual culling's state, under Debug Tools in the control panel (debug_tools.cpp)
+void
+SK_FAR_DrawCullingStatus (void)
+{
+  if (! __FAR_DisableManualCulling)
+    return;
+
+  ImGui::TextDisabled ("Manual Culling (disabled)");
+
+  AcquireSRWLockShared (&far_culling.lock);
+
+  if (far_culling.list_file.empty ())
+    ImGui::TextColored (ImVec4 (1.f, .8f, .3f, 1.f), "No LodMod.ini found: no culling lists");
+  else
+  {
+    ImGui::Text ("%zu soft, %zu hard culling list entries", far_culling.soft_count, far_culling.hard_count);
+
+    if (ImGui::IsItemHovered ())
+      ImGui::SetTooltip ("%hs", SK_WideCharToUTF8 (far_culling.list_file).c_str ());
+  }
+
+  ReleaseSRWLockShared (&far_culling.lock);
+
+  ImGui::SameLine ();
+
+  if (ImGui::Button ("Reload"))
+  {
+    SK_FAR_LoadCullingLists ();
+    SK_FAR_RecheckCulling   ();
+  }
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Looked for in Special K's profile folder, the game's folder, and\n"
+                       "Documents\\My Games\\NieR_Automata[_PC].");
+
+  ImGui::Text ( "Player area %04x, %ld of %ld models hidden",
+                  SK_FAR_GetCullingPlayerArea (), ReadAcquire (&far_culling.hidden),
+                                                  ReadAcquire (&far_culling.calls) );
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Player area: the current map cell, as [HardFilteredModels] lists it.\n"
+                       "Models: counted since the game was started.");
+
+  ImGui::Checkbox ("Log Culling Decisions", &far_culling.log);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Writes each model's area, name and whether it is hidden to the log\n"
+                       "whenever the game checks them (moving between culling areas).");
+
+  AcquireSRWLockShared (&far_culling.lock);
+  const size_t overrides = SK_FAR_CountCullingOverrides ();
+  ReleaseSRWLockShared (&far_culling.lock);
+
+  if (const uint64_t trig = SK_FAR_GetCullingTrigger (); trig != UINT64_MAX)
+    ImGui::Text ( "Culling trigger 0x%x:%u, %zu FAR_Culling.ini overrides",
+                    static_cast <uint32_t> (trig >> 16), static_cast <uint32_t> (trig & 0xFFFF), overrides );
+  else
+    ImGui::Text ("No culling trigger here, %zu FAR_Culling.ini overrides", overrides);
+
+  if (ImGui::IsItemHovered ())
+    ImGui::SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides\n"
+                       "to draw or hide it: Debug Tools > View > Manual Culling.");
+}
+
 bool
 __stdcall
 SK_FAR_PlugInCfg (void)
@@ -9084,8 +9422,12 @@ SK_FAR_PlugInCfg (void)
     ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.87f, 0.53f, 0.53f, 0.80f));
     ImGui::TreePush       ("");
 
+    changed |= SK_FAR_DrawPresets ();
+
+    const bool advanced = SK_FAR_ShowAdvancedSettings ();
+
     // Bloom and AO size fixes for the 2017 code's fixed-size buffers; the 2021+ code sizes both to the resolution
-    if (game_state.is2017 () && ImGui::CollapsingHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
+    if (advanced && game_state.is2017 () && ImGui::CollapsingHeader ("Post-Processing", ImGuiTreeNodeFlags_DefaultOpen))
     {
 #if 0
       if (game_state.patchable)
@@ -9223,244 +9565,436 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop  ();
     }
 
-    if (ImGui::CollapsingHeader ("Lighting", ImGuiTreeNodeFlags_DefaultOpen))
+    if (advanced && ImGui::CollapsingHeader ("Graphics", ImGuiTreeNodeFlags_DefaultOpen))
     {
       ImGui::TreePush ("");
 
       if (! game_state.is2017 ())
       {
-        if (ImGui::Checkbox ("Full-Resolution Ambient Occlusion", &__FAR_FullResAO))
+        if (SK_FAR_SubHeader ("Shadows"))
+        {
+          ImGui::TreePush ("");
+
+          int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
+
+          if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
+                                                                    "4096x4096\0"
+                                                                    "8192x8192\0\0", 3 ) )
+          {
+            changed = true;
+
+            __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
+
+            far_shadow_scale->store (__FAR_ShadowScale);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
+                               "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
+                               "Takes effect when the game is restarted.");
+
+          if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
+          {
+            if (ImGui::Checkbox ("Sharper Shadows with Higher Resolution", &__FAR_ShadowSharpen))
+            {
+              changed = true;
+
+              far_shadow_sharpen->store (__FAR_ShadowSharpen);
+            }
+
+            if (ImGui::IsItemHovered ())
+              ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
+                                 "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
+                                 "Off: the shadows keep the game's softness, only smoother.");
+          }
+
+          if (game_state.pShadowFitDiag != nullptr)
+          {
+            if (ImGui::Checkbox ("Fix Distant Shadows Cut Off at an Angle", &__FAR_ShadowFit))
+            {
+              changed = true;
+
+              far_shadow_fit->store (__FAR_ShadowFit);
+            }
+
+            if (ImGui::IsItemHovered ())
+              ImGui::SetTooltip ("The game makes each shadow cascade too narrow for the part of the view it\n"
+                                 "covers, so shadows at the sides of the screen end along a straight line.\n"
+                                 "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
+                                 "softer shadows; a higher Sun Shadow Resolution makes up for it).");
+          }
+
+          if (game_state.pShadowFarSplit != nullptr)
+          {
+            int dist = (__FAR_ShadowDistance >= 300) ? 4 : (__FAR_ShadowDistance >= 250) ? 3 :
+                       (__FAR_ShadowDistance >= 200) ? 2 : (__FAR_ShadowDistance >= 150) ? 1 : 0;
+
+            if ( ImGui::Combo ( "Sun Shadow Distance", &dist, "1x (Game Default)\0"
+                                                               "1.5x\0"
+                                                               "2x\0"
+                                                               "2.5x\0"
+                                                               "3x\0\0", 5 ) )
+            {
+              changed = true;
+
+              __FAR_ShadowDistance = 100 + 50 * dist;
+
+              far_shadow_dist->store (__FAR_ShadowDistance);
+            }
+
+            if (ImGui::IsItemHovered ())
+              ImGui::SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city).\n"
+                                 "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
+                                 "The three farther shadow cascades grow, evenly spaced from the first,\n"
+                                 "so their shadows get softer; a higher Sun Shadow Resolution makes up\n"
+                                 "for it. The nearest, with the characters' shadows, stays as it is.");
+          }
+
+          if (game_state.pShadowNoCast != nullptr)
+          {
+            if ( ImGui::Combo ( "Extra Shadow Casters", &__FAR_ShadowCasters, "None (Game Default)\0"
+                                                                              "Map Geometry\0"
+                                                                              "All Objects\0\0", 3 ) )
+            {
+              changed = true;
+
+              far_shadow_casters->store (__FAR_ShadowCasters);
+            }
+
+            if (ImGui::IsItemHovered ())
+              ImGui::SetTooltip ("The game leaves some objects out of the sun shadows, among them the low-detail\n"
+                                 "buildings drawn beyond the area around the camera that is loaded in full detail.\n"
+                                 "Their shadows then appear and disappear as that area moves while walking.\n\n"
+                                 "Map Geometry lets the city's own geometry cast shadows; All Objects also\n"
+                                 "includes the few props the game leaves out. Both add shadow drawing work.");
+          }
+
+          ImGui::TreePop ();
+        }
+      }
+
+      if (SK_FAR_SubHeader ("Lighting"))
+      {
+        ImGui::TreePush ("");
+
+        // Only the 2021 release has been looked at
+        if (! game_state.is2017 ())
+        {
+          if (ImGui::Checkbox ("Full-Resolution Ambient Occlusion", &__FAR_FullResAO))
+          {
+            changed = true;
+
+            far_ao_fullres->store (__FAR_FullResAO);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
+                               "which reduces shimmering on fine detail at a small GPU cost.");
+
+          int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
+                            (__FAR_ShaftSteps >= 2) ? 1 : 0;
+
+          if ( ImGui::Combo ( "Sun Shaft Quality", &shaft_steps, "Game Default\0"
+                                                                 "2x Steps\0"
+                                                                 "4x Steps\0"
+                                                                 "8x Steps\0\0", 4 ) )
+          {
+            changed = true;
+
+            __FAR_ShaftSteps = 1 << shaft_steps;
+
+            far_shaft_steps->store (__FAR_ShaftSteps);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game ray marches its sun shafts in only 4 to 12 steps per shadow cascade,\n"
+                               "which makes them blocky. More steps give smoother, more detailed shafts at\n"
+                               "some GPU cost; the brightness stays the same.");
+        }
+
+        int quality = 0;
+
+        if (__FAR_GlobalIllumWorkGroupSize < 16)
+          quality = 0;
+        else if (__FAR_GlobalIllumWorkGroupSize < 32)
+          quality = 1;
+        else if (__FAR_GlobalIllumWorkGroupSize < 64)
+          quality = 2;
+        else if (__FAR_GlobalIllumWorkGroupSize < 128)
+          quality = 3;
+        else
+          quality = 4;
+
+        if ( ImGui::Combo ( "Global Illumination Quality", &quality, "Off (High Performance)\0"
+                                                                     "Low\0"
+                                                                     "Medium\0"
+                                                                     "High\0"
+                                                                     "Ultra (Game Default)\0\0", 5 ) )
         {
           changed = true;
 
-          far_ao_fullres->store (__FAR_FullResAO);
-        }
-
-        if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
-                             "which reduces shimmering on fine detail at a small GPU cost.");
-
-        int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
-
-        if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
-                                                                  "4096x4096\0"
-                                                                  "8192x8192\0\0", 3 ) )
-        {
-          changed = true;
-
-          __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
-
-          far_shadow_scale->store (__FAR_ShadowScale);
-        }
-
-        if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
-                             "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
-                             "Takes effect when the game is restarted.");
-
-        if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
-        {
-          if (ImGui::Checkbox ("Sharper Shadows with Higher Resolution", &__FAR_ShadowSharpen))
+          switch (quality)
           {
-            changed = true;
+            case 0:
+              __FAR_GlobalIllumWorkGroupSize = 0;
+              break;
 
-            far_shadow_sharpen->store (__FAR_ShadowSharpen);
+            case 1:
+              __FAR_GlobalIllumWorkGroupSize = 16;
+              break;
+
+            case 2:
+              __FAR_GlobalIllumWorkGroupSize = 32;
+              break;
+
+            case 3:
+              __FAR_GlobalIllumWorkGroupSize = 64;
+              break;
+
+            default:
+            case 4:
+              __FAR_GlobalIllumWorkGroupSize = 128;
+              break;
           }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
-                               "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
-                               "Off: the shadows keep the game's softness, only smoother.");
         }
 
-        if (game_state.pShadowFitDiag != nullptr)
-        {
-          if (ImGui::Checkbox ("Fix Distant Shadows Cut Off at an Angle", &__FAR_ShadowFit))
-          {
-            changed = true;
-
-            far_shadow_fit->store (__FAR_ShadowFit);
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game makes each shadow cascade too narrow for the part of the view it\n"
-                               "covers, so shadows at the sides of the screen end along a straight line.\n"
-                               "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
-                               "softer shadows; a higher Sun Shadow Resolution makes up for it).");
-        }
-
-        if (game_state.pShadowFarSplit != nullptr)
-        {
-          int dist = (__FAR_ShadowDistance >= 300) ? 4 : (__FAR_ShadowDistance >= 250) ? 3 :
-                     (__FAR_ShadowDistance >= 200) ? 2 : (__FAR_ShadowDistance >= 150) ? 1 : 0;
-
-          if ( ImGui::Combo ( "Sun Shadow Distance", &dist, "1x (Game Default)\0"
-                                                             "1.5x\0"
-                                                             "2x\0"
-                                                             "2.5x\0"
-                                                             "3x\0\0", 5 ) )
-          {
-            changed = true;
-
-            __FAR_ShadowDistance = 100 + 50 * dist;
-
-            far_shadow_dist->store (__FAR_ShadowDistance);
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city).\n"
-                               "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
-                               "The three farther shadow cascades grow, evenly spaced from the first,\n"
-                               "so their shadows get softer; a higher Sun Shadow Resolution makes up\n"
-                               "for it. The nearest, with the characters' shadows, stays as it is.");
-        }
-
-        if (game_state.pShadowNoCast != nullptr)
-        {
-          if ( ImGui::Combo ( "Extra Shadow Casters", &__FAR_ShadowCasters, "None (Game Default)\0"
-                                                                            "Map Geometry\0"
-                                                                            "All Objects\0\0", 3 ) )
-          {
-            changed = true;
-
-            far_shadow_casters->store (__FAR_ShadowCasters);
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game leaves some objects out of the sun shadows, among them the low-detail\n"
-                               "buildings drawn beyond the area around the camera that is loaded in full detail.\n"
-                               "Their shadows then appear and disappear as that area moves while walking.\n\n"
-                               "Map Geometry lets the city's own geometry cast shadows; All Objects also\n"
-                               "includes the few props the game leaves out. Both add shadow drawing work.");
-        }
-      }
-
-      // Only the 2021 release has been looked at
-      if (! game_state.is2017 ())
-      {
-        int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
-                          (__FAR_ShaftSteps >= 2) ? 1 : 0;
-
-        if ( ImGui::Combo ( "Sun Shaft Quality", &shaft_steps, "Game Default\0"
-                                                               "2x Steps\0"
-                                                               "4x Steps\0"
-                                                               "8x Steps\0\0", 4 ) )
-        {
-          changed = true;
-
-          __FAR_ShaftSteps = 1 << shaft_steps;
-
-          far_shaft_steps->store (__FAR_ShaftSteps);
-        }
-
-        if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game ray marches its sun shafts in only 4 to 12 steps per shadow cascade,\n"
-                             "which makes them blocky. More steps give smoother, more detailed shafts at\n"
-                             "some GPU cost; the brightness stays the same.");
-      }
-
-      int quality = 0;
-
-      if (__FAR_GlobalIllumWorkGroupSize < 16)
-        quality = 0;
-      else if (__FAR_GlobalIllumWorkGroupSize < 32)
-        quality = 1;
-      else if (__FAR_GlobalIllumWorkGroupSize < 64)
-        quality = 2;
-      else if (__FAR_GlobalIllumWorkGroupSize < 128)
-        quality = 3;
-      else
-        quality = 4;
-
-      if ( ImGui::Combo ( "Global Illumination Quality", &quality, "Off (High Performance)\0"
-                                                                   "Low\0"
-                                                                   "Medium\0"
-                                                                   "High\0"
-                                                                   "Ultra (Game Default)\0\0", 5 ) )
-      {
-        changed = true;
-
-        switch (quality)
-        {
-          case 0:
-            __FAR_GlobalIllumWorkGroupSize = 0;
-            break;
-
-          case 1:
-            __FAR_GlobalIllumWorkGroupSize = 16;
-            break;
-
-          case 2:
-            __FAR_GlobalIllumWorkGroupSize = 32;
-            break;
-
-          case 3:
-            __FAR_GlobalIllumWorkGroupSize = 64;
-            break;
-
-          default:
-          case 4:
-            __FAR_GlobalIllumWorkGroupSize = 128;
-            break;
-        }
-      }
-
-      far_gi_workgroups->store (__FAR_GlobalIllumWorkGroupSize);
-
-      if (ImGui::IsItemHovered ())
-      {
-        ImGui::BeginTooltip ();
-        ImGui::Text         ("Global Illumination Simulates Indirect Light Bouncing");
-        ImGui::Separator    ();
-        ImGui::BulletText   ("Lower quality for better performance, but less realistic lighting in shadows.");
-        ImGui::BulletText   ("Please direct thanks for this feature to DrDaxxy ;)");
-        ImGui::EndTooltip   ();
-      }
-
-      if (__FAR_GlobalIllumWorkGroupSize > 64)
-      {
-        ImGui::SameLine ();
-        ImGui::TextColored (ImVec4 (0.5f, 1.0f, 0.1f, 1.0f), " Adjust this for Performance Boost");
-        //ImGui::Checkbox ("Compatibility Mode", &__FAR_GlobalIllumCompatMode);
-      }
-
-      {
-        float extent = __FAR_MINIMUM_EXT * 100.0f;
-
-        if (ImGui::SliderFloat ("Minimum Light Extent", &extent, 0.0f, 100.0f, "%0.2f%%"))
-        {
-          __FAR_MINIMUM_EXT = std::min (1.0f, std::max (0.0f, extent / 100.0f));
-
-          far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
-        }
+        far_gi_workgroups->store (__FAR_GlobalIllumWorkGroupSize);
 
         if (ImGui::IsItemHovered ())
         {
           ImGui::BeginTooltip ();
-          ImGui::Text         ("Fine-tune Light Culling");
+          ImGui::Text         ("Global Illumination Simulates Indirect Light Bouncing");
           ImGui::Separator    ();
-          ImGui::BulletText   ("Higher values are faster, but will produce visible artifacts.");
-          ImGui::BulletText   ("Use Park Ruins: Attraction Sq. as a reference when adjusting this.");
+          ImGui::BulletText   ("Lower quality for better performance, but less realistic lighting in shadows.");
+          ImGui::BulletText   ("Please direct thanks for this feature to DrDaxxy ;)");
           ImGui::EndTooltip   ();
         }
+
+        {
+          float extent = __FAR_MINIMUM_EXT * 100.0f;
+
+          if (ImGui::SliderFloat ("Minimum Light Extent", &extent, 0.0f, 100.0f, "%0.2f%%"))
+          {
+            __FAR_MINIMUM_EXT = std::min (1.0f, std::max (0.0f, extent / 100.0f));
+
+            far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
+          }
+
+          if (ImGui::IsItemHovered ())
+          {
+            ImGui::BeginTooltip ();
+            ImGui::Text         ("Fine-tune Light Culling");
+            ImGui::Separator    ();
+            ImGui::BulletText   ("Higher values are faster, but will produce visible artifacts.");
+            ImGui::BulletText   ("Use Park Ruins: Attraction Sq. as a reference when adjusting this.");
+            ImGui::EndTooltip   ();
+          }
+        }
+
+        ImGui::TreePop ();
       }
 
-      if (ImGui::Checkbox ("Fix Water Refraction Speckles", &__FAR_WaterFix))
+      if ((game_state.is2021 () || game_state.pLODDistance != nullptr) &&
+          SK_FAR_SubHeader ("Level of Detail"))
       {
-        changed = true;
+        ImGui::TreePush ("");
 
-        far_water_fix->store (__FAR_WaterFix);
+        if (game_state.pLODDistance != nullptr)
+        {
+          int dist = (__FAR_LODDistance >= 400) ? 4 : (__FAR_LODDistance >= 300) ? 3 :
+                     (__FAR_LODDistance >= 200) ? 2 : (__FAR_LODDistance >= 150) ? 1 : 0;
+
+          if ( ImGui::Combo ( "Detail Distance", &dist, "1x (Game Default)\0"
+                                                         "1.5x\0"
+                                                         "2x\0"
+                                                         "3x\0"
+                                                         "4x\0\0", 5 ) )
+          {
+            changed = true;
+
+            static constexpr int percent [] = { 100, 150, 200, 300, 400 };
+
+            __FAR_LODDistance = percent [dist];
+
+            far_lod_dist->store (__FAR_LODDistance);
+
+            // Installed: change the copy's multiplier; otherwise the next frame installs it
+            if (__FAR_LODDistanceScale != nullptr)
+               *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("How far away objects keep their detailed models. The game picks them by size\n"
+                               "on screen, so turning the camera, which moves it around the player, swaps\n"
+                               "nearby buildings between their detailed and simple models.\n\n"
+                               "Higher values draw more detailed models.");
+        }
+
+        if (far_culling.pChanged != nullptr)
+        {
+          if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))
+          {
+            changed = true;
+
+            far_manual_culling->store (__FAR_DisableManualCulling);
+
+            SK_FAR_RecheckCulling ();
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game hides map models by hand-made lists while the camera is in some\n"
+                               "places, which shows as buildings and terrain popping in. Disabled, only\n"
+                               "simple (distant) models stay hidden.\n\n"
+                               "Some places overlap in space; the culling lists of LodMod.ini hide what\n"
+                               "would show through ([SoftFilteredModels] and [HardFilteredModels]).");
+
+        }
+
+
+        ImGui::TreePop ();
       }
 
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The water splits colour as it refracts what is behind it, which turns see-through\n"
-                           "objects such as the chair while fishing into pink, red and blue speckles. FAR's\n"
-                           "copy of the water shader evens out that colour split, keeping the effect.");
+      // Fix Water Refraction Speckles, Fix MSAA Edge Artifacts and Smooth Menu Grid: on by default,
+      //   set in FAR.ini only ([FAR.Lighting] FixWaterRefraction, [FAR.AntiAliasing] PerSampleShadows,
+      //     [FAR.UI] SmoothGrid)
 
       ImGui::TreePop ();
     }
 
-    if (game_state.patchable && ImGui::CollapsingHeader ("Framerate"))
+    // Special K hides the display's HDR support from the game (as its own "Disable This Game's
+    //   Native HDR" does, which also turns off the NVIDIA driver's HDR for the game); needs a
+    //     Special K whose plug-in API has that setting
+    const bool hdr_hide_available = SK_PlugIn_HDRHideAvailable ();
+    const bool hdr_hidden         = hdr_hide_available && SK_PlugIn_HDRHidden ();
+
+    // As the game started (it asks about HDR then): a change applies at the next start
+    static const bool hdr_hidden_at_start = hdr_hidden;
+
+    // Whether the game's display can show HDR, as Windows has it (hiding HDR from the game does
+    //   not change it)
+    bool       display_hdr         = false,
+               display_hdr_on      = false;
+    const bool display_hdr_known   = SK_PlugIn_DisplayHDR (display_hdr, display_hdr_on);
+
+    // Shown while the game's display can show HDR, or the game writes HDR10 output (it then uses
+    //   FAR's, unless set to the game's).  A Special K that does not tell about the display:
+    //     once the game has written HDR10 output or while HDR is hidden, so it can be turned back
+    //       on, and then for the session, as ticking the checkbox in SDR changes nothing until
+    //         the game restarts
+    static bool hdr_seen = false;
+
+    hdr_seen |= (far_hdr.game_cs.p != nullptr || hdr_hidden);
+
+    const bool hdr_section =
+      display_hdr_known ? (display_hdr || far_hdr.game_cs.p != nullptr)
+                        : hdr_seen;
+
+    if ((! game_state.is2017 ()) && hdr_section &&
+        ImGui::CollapsingHeader ("HDR", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+      ImGui::TreePush ("");
+
+      bool hdr = (! hdr_hidden);
+
+      if (hdr_hide_available && ImGui::Checkbox ("High Dynamic Range", &hdr))
+      {
+        SK_PlugIn_SetHDRHidden (! hdr);
+      }
+
+      if (hdr_hide_available && ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Unchecked, Special K hides the display's HDR support from the game, so it\n"
+                           "shows in SDR and offers no HDR in its options (Special K's \"Disable This\n"
+                           "Game's Native HDR\").\n\n"
+                           "Takes effect the next time the game starts.");
+
+      if (hdr_hide_available && hdr_hidden != hdr_hidden_at_start)
+      {
+        ImGui::SameLine     ();
+        ImGui::TextDisabled ("(applies when the game restarts)");
+      }
+
+      // The game can only use HDR once Windows has it on for the display
+      if (display_hdr_known && display_hdr && (! display_hdr_on) && (! hdr_hidden))
+      {
+        ImGui::TextDisabled ("HDR is off in Windows for this display: turn on \"Use HDR\" in Windows' display settings.");
+      }
+
+      // Usable once the game has written HDR10 output (it still does until it restarts, if HDR was
+      //   just hidden); shown but disabled before that while the display can show HDR
+      const bool peak_usable = (far_hdr.game_cs.p != nullptr);
+
+      if (peak_usable || (display_hdr_known && display_hdr))
+      {
+        ImGui::BeginDisabled (! peak_usable);
+
+        // Each new value rebuilds two shaders, so it is applied when the slider is let go
+        static int  peak    = 0;
+        static bool editing = false;
+
+        const bool display = (__FAR_HDRPeak == FAR_HDR_PEAK_DISPLAY);
+
+        if (! editing)
+          peak = std::max (FAR_HDR_GAME_PEAK, SK_FAR_GetHDRPeak ());
+
+        ImGui::SliderInt ( "Peak Brightness", &peak, FAR_HDR_GAME_PEAK, 1500,
+                             peak <= FAR_HDR_GAME_PEAK ? "Game Default"
+                                           : display ? "%d nits (Display)"
+                                                     : "%d nits" );
+
+        editing = ImGui::IsItemActive ();
+
+        // Ctrl+Click can type in any value
+        peak = std::clamp (peak, 0, FAR_HDR_PEAK_MAX);
+
+        if (ImGui::IsItemDeactivatedAfterEdit ())
+        {
+          changed = true;
+
+          __FAR_HDRPeak = peak <= FAR_HDR_GAME_PEAK ? 0 : peak;
+
+          far_hdr_peak->store (__FAR_HDRPeak);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights\n"
+                             "end at 200-300 nits (its white is 200), whatever its own peak brightness.\n\n"
+                             "FAR keeps everything up to that white as the game has it, and lets brighter\n"
+                             "highlights (sky, sun, lights) rise smoothly up to this; pick about your\n"
+                             "display's peak brightness. Replaces the game's peak brightness setting.\n\n"
+                             "Follows the display's peak brightness (Special K's HDR calibration, or\n"
+                             "else what the display reports) until set. Ctrl+Click to type in a value,\n"
+                             "up to 4000 nits.");
+
+        if ((! peak_usable) && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+          ImGui::SetTooltip ("Available once the game shows HDR: High Dynamic Range checked, \"Use HDR\"\n"
+                             "on in Windows' display settings, and the game's own HDR option on.");
+
+        if (! display)
+        {
+          ImGui::SameLine ();
+
+          if (ImGui::Button ("Use Display's"))
+          {
+            changed = true;
+
+            __FAR_HDRPeak = FAR_HDR_PEAK_DISPLAY;
+
+            far_hdr_peak->store (__FAR_HDRPeak);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
+                               "calibration, or else what the display reports.",
+                                 static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
+        }
+
+        ImGui::EndDisabled ();
+      }
+
+      ImGui::TreePop ();
+    }
+
+    if (advanced && game_state.patchable && ImGui::CollapsingHeader ("Frame Rate"))
     {
       ImGui::TreePush ("");
 
@@ -9501,9 +10035,9 @@ SK_FAR_PlugInCfg (void)
         else
         {
           if (SK_FAR_Input_MenuRepeatFixed ())
-            ImGui::BulletText ("Menus run uncapped too, unless Cap Menus to 60 FPS is checked");
+            ImGui::BulletText ("Menus run uncapped too, unless Failsafe: Cap Menus to 60 FPS is checked");
           else
-            ImGui::BulletText ("Menus stay capped to 60 FPS: their key repeat counts frames (see Fixes > Menu Key Repeat Independent of Frame Rate)");
+            ImGui::BulletText ("Menus stay capped to 60 FPS: their key repeat counts frames (see Gameplay Fixes > Menu Key Repeat Independent of Frame Rate)");
         }
 
         ImGui::TreePop       ();
@@ -9535,23 +10069,6 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      // Menus run uncapped once their key repeat follows the time step (input.cpp)
-      if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
-      {
-        if (ImGui::Checkbox ("Cap Menus to 60 FPS", &__FAR_CapMenus))
-        {
-          changed = true;
-
-          far_cap_menus->store (__FAR_CapMenus);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Menus run uncapped, with held keys repeating at the same speed at any framerate, "
-                              "but their animations still play faster above 60 FPS, so scrolling a held list "
-                              "is somewhat faster.  This brings back the 60 FPS limit in menus." );
-        }
-      }
 #endif
 
       // Loading screens wait for their animations, not only for the load (input.cpp)
@@ -9616,271 +10133,30 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
-      ImGui::TreePop ();
-    }
-
-    if (ImGui::CollapsingHeader ("Anti-Aliasing", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-      ImGui::TreePush ("");
-
-      if (ImGui::Checkbox ("Fix MSAA Edge Artifacts", &__FAR_MSAAShadows))
+#ifdef WORKING_FPS_UNCAP
+      // Menus run uncapped once their key repeat follows the time step (input.cpp)
+      if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
       {
-        changed = true;
-
-        far_msaa_shadows->store (__FAR_MSAAShadows);
-      }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Computes sun shadows for each MSAA sample instead of each pixel, which removes\n"
-                           "the bright and dark dots along the edges of objects. Costs GPU time that grows\n"
-                           "with the MSAA level. No effect without MSAA.");
-
-      ImGui::TreePop ();
-    }
-
-    if (ImGui::CollapsingHeader ("User Interface", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-      ImGui::TreePush ("");
-
-      if (ImGui::Checkbox ("Smooth Menu Grid", &__FAR_SmoothUIGrid))
-      {
-        changed = true;
-
-        far_ui_smooth_grid->store (__FAR_SmoothUIGrid);
-      }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Draws the grid behind menus and loading screens with linear filtering,\n"
-                           "so its lines are evenly spaced at resolutions other than 1600x900.");
-
-      ImGui::TreePop ();
-    }
-
-    // Special K hides the display's HDR support from the game (as its own "Disable This Game's
-    //   Native HDR" does, which also turns off the NVIDIA driver's HDR for the game); needs a
-    //     Special K whose plug-in API has that setting
-    const bool hdr_hide_available = SK_PlugIn_HDRHideAvailable ();
-    const bool hdr_hidden         = hdr_hide_available && SK_PlugIn_HDRHidden ();
-
-    // As the game started (it asks about HDR then): a change applies at the next start
-    static const bool hdr_hidden_at_start = hdr_hidden;
-
-    // Shown once the game has written HDR10 output (it then uses FAR's, unless set to the game's),
-    //   or while HDR is hidden, so it can be turned back on; then it stays for the session, as
-    //     ticking the checkbox in SDR changes nothing until the game restarts
-    static bool hdr_section = false;
-
-    hdr_section |= (far_hdr.game_cs.p != nullptr || hdr_hidden);
-
-    if ((! game_state.is2017 ()) && hdr_section &&
-        ImGui::CollapsingHeader ("HDR", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-      ImGui::TreePush ("");
-
-      bool hdr = (! hdr_hidden);
-
-      if (hdr_hide_available && ImGui::Checkbox ("High Dynamic Range", &hdr))
-      {
-        SK_PlugIn_SetHDRHidden (! hdr);
-      }
-
-      if (hdr_hide_available && ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Unchecked, Special K hides the display's HDR support from the game, so it\n"
-                           "shows in SDR and offers no HDR in its options (Special K's \"Disable This\n"
-                           "Game's Native HDR\").\n\n"
-                           "Takes effect the next time the game starts.");
-
-      if (hdr_hide_available && hdr_hidden != hdr_hidden_at_start)
-      {
-        ImGui::SameLine     ();
-        ImGui::TextDisabled ("(applies when the game restarts)");
-      }
-
-      // Once the game has written HDR10 output (it still does until it restarts, if HDR was just hidden)
-      if (far_hdr.game_cs.p != nullptr)
-      {
-        // Each new value rebuilds two shaders, so it is applied when the slider is let go
-        static int  peak    = 0;
-        static bool editing = false;
-
-        const bool display = (__FAR_HDRPeak == FAR_HDR_PEAK_DISPLAY);
-
-        if (! editing)
-          peak = std::max (FAR_HDR_GAME_PEAK, SK_FAR_GetHDRPeak ());
-
-        ImGui::SliderInt ( "Peak Brightness", &peak, FAR_HDR_GAME_PEAK, 1500,
-                             peak <= FAR_HDR_GAME_PEAK ? "Game Default"
-                                           : display ? "%d nits (Display)"
-                                                     : "%d nits" );
-
-        editing = ImGui::IsItemActive ();
-
-        // Ctrl+Click can type in any value
-        peak = std::clamp (peak, 0, FAR_HDR_PEAK_MAX);
-
-        if (ImGui::IsItemDeactivatedAfterEdit ())
+        if (ImGui::Checkbox ("Failsafe: Cap Menus to 60 FPS", &__FAR_CapMenus))
         {
           changed = true;
 
-          __FAR_HDRPeak = peak <= FAR_HDR_GAME_PEAK ? 0 : peak;
-
-          far_hdr_peak->store (__FAR_HDRPeak);
+          far_cap_menus->store (__FAR_CapMenus);
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights\n"
-                             "end at 200-300 nits (its white is 200), whatever its own peak brightness.\n\n"
-                             "FAR keeps everything up to that white as the game has it, and lets brighter\n"
-                             "highlights (sky, sun, lights) rise smoothly up to this; pick about your\n"
-                             "display's peak brightness. Replaces the game's peak brightness setting.\n\n"
-                             "Follows the display's peak brightness (Special K's HDR calibration, or\n"
-                             "else what the display reports) until set. Ctrl+Click to type in a value,\n"
-                             "up to 4000 nits.");
-
-        if (! display)
         {
-          ImGui::SameLine ();
-
-          if (ImGui::Button ("Use Display's"))
-          {
-            changed = true;
-
-            __FAR_HDRPeak = FAR_HDR_PEAK_DISPLAY;
-
-            far_hdr_peak->store (__FAR_HDRPeak);
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
-                               "calibration, or else what the display reports.",
-                                 static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
+          ImGui::SetTooltip ( "Menus run uncapped, with held keys repeating at the same speed at any framerate, "
+                              "but their animations still play faster above 60 FPS, so scrolling a held list "
+                              "is somewhat faster.  This brings back the 60 FPS limit in menus." );
         }
       }
+#endif
 
       ImGui::TreePop ();
     }
 
-    if ((game_state.is2021 () || game_state.pLODDistance != nullptr) &&
-        ImGui::CollapsingHeader ("Level of Detail"))
-    {
-      ImGui::TreePush ("");
-
-      if (game_state.pLODDistance != nullptr)
-      {
-        int dist = (__FAR_LODDistance >= 400) ? 4 : (__FAR_LODDistance >= 300) ? 3 :
-                   (__FAR_LODDistance >= 200) ? 2 : (__FAR_LODDistance >= 150) ? 1 : 0;
-
-        if ( ImGui::Combo ( "Detail Distance", &dist, "1x (Game Default)\0"
-                                                       "1.5x\0"
-                                                       "2x\0"
-                                                       "3x\0"
-                                                       "4x\0\0", 5 ) )
-        {
-          changed = true;
-
-          static constexpr int percent [] = { 100, 150, 200, 300, 400 };
-
-          __FAR_LODDistance = percent [dist];
-
-          far_lod_dist->store (__FAR_LODDistance);
-
-          // Installed: change the copy's multiplier; otherwise the next frame installs it
-          if (__FAR_LODDistanceScale != nullptr)
-             *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
-        }
-
-        if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("How far away objects keep their detailed models. The game picks them by size\n"
-                             "on screen, so turning the camera, which moves it around the player, swaps\n"
-                             "nearby buildings between their detailed and simple models.\n\n"
-                             "Higher values draw more detailed models.");
-      }
-
-      if (far_culling.pChanged != nullptr)
-      {
-        if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))
-        {
-          changed = true;
-
-          far_manual_culling->store (__FAR_DisableManualCulling);
-
-          SK_FAR_RecheckCulling ();
-        }
-
-        if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game hides map models by hand-made lists while the camera is in some\n"
-                             "places, which shows as buildings and terrain popping in. Disabled, only\n"
-                             "simple (distant) models stay hidden.\n\n"
-                             "Some places overlap in space; the culling lists of LodMod.ini hide what\n"
-                             "would show through ([SoftFilteredModels] and [HardFilteredModels]).");
-
-        if (__FAR_DisableManualCulling)
-        {
-          ImGui::TreePush ("");
-
-          AcquireSRWLockShared (&far_culling.lock);
-
-          if (far_culling.list_file.empty ())
-            ImGui::TextColored (ImVec4 (1.f, .8f, .3f, 1.f), "No LodMod.ini found: no culling lists");
-          else
-          {
-            ImGui::Text ("%zu soft, %zu hard culling list entries", far_culling.soft_count, far_culling.hard_count);
-
-            if (ImGui::IsItemHovered ())
-              ImGui::SetTooltip ("%hs", SK_WideCharToUTF8 (far_culling.list_file).c_str ());
-          }
-
-          ReleaseSRWLockShared (&far_culling.lock);
-
-          ImGui::SameLine ();
-
-          if (ImGui::Button ("Reload"))
-          {
-            SK_FAR_LoadCullingLists ();
-            SK_FAR_RecheckCulling   ();
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Looked for in Special K's profile folder, the game's folder, and\n"
-                               "Documents\\My Games\\NieR_Automata[_PC].");
-
-          ImGui::Text ( "Player area %04x, %ld of %ld models hidden",
-                          SK_FAR_GetCullingPlayerArea (), ReadAcquire (&far_culling.hidden),
-                                                          ReadAcquire (&far_culling.calls) );
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Player area: the current map cell, as [HardFilteredModels] lists it.\n"
-                               "Models: counted since the game was started.");
-
-          ImGui::Checkbox ("Log Culling Decisions", &far_culling.log);
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Writes each model's area, name and whether it is hidden to the log\n"
-                               "whenever the game checks them (moving between culling areas).");
-
-          AcquireSRWLockShared (&far_culling.lock);
-          const size_t overrides = SK_FAR_CountCullingOverrides ();
-          ReleaseSRWLockShared (&far_culling.lock);
-
-          if (const uint64_t trig = SK_FAR_GetCullingTrigger (); trig != UINT64_MAX)
-            ImGui::Text ( "Culling trigger 0x%x:%u, %zu FAR_Culling.ini overrides",
-                            static_cast <uint32_t> (trig >> 16), static_cast <uint32_t> (trig & 0xFFFF), overrides );
-          else
-            ImGui::Text ("No culling trigger here, %zu FAR_Culling.ini overrides", overrides);
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides\n"
-                               "to draw or hide it: Debug Tools > View > Manual Culling.");
-
-          ImGui::TreePop ();
-        }
-      }
-
-
-      ImGui::TreePop ();
-    }
-
-    if ((game_state.is2017 () /*|| game_state.is2021 ()*/) && ImGui::CollapsingHeader ("Camera and HUD"))
+    if (advanced && (game_state.is2017 () /*|| game_state.is2021 ()*/) && ImGui::CollapsingHeader ("Camera and HUD"))
     {
       auto Keybinding = [](SK_Keybind* binding, sk::ParameterStringW* param) ->
         auto
@@ -9951,8 +10227,10 @@ SK_FAR_PlugInCfg (void)
       ImGui::TreePop        ();
     }
 
-    if ((far_logo_call != nullptr || far_idle_jbe != nullptr || SK_FAR_LoadAndPlay != nullptr) &&
-          ImGui::CollapsingHeader ("Title Screen"))
+    changed |= SK_FAR_Input_ControlPanel ();
+
+    if ((far_logo_call != nullptr || far_idle_jbe != nullptr || SK_FAR_LoadAndPlay != nullptr ||
+         far_save_owner_je != nullptr) && ImGui::CollapsingHeader ("Startup & Saves"))
     {
       ImGui::TreePush ("");
 
@@ -10003,33 +10281,29 @@ SK_FAR_PlugInCfg (void)
         ImGui::TextDisabled ("(loaded slot %d this time)", far_auto_load_slot + 1);
       }
 
-      ImGui::TreePop ();
-    }
-
-    if (far_save_owner_je != nullptr && ImGui::CollapsingHeader ("Save Games"))
-    {
-      ImGui::TreePush ("");
-
-      if (ImGui::Checkbox ("Load Other Users' Saves", &__FAR_ForeignSaves))
+      if (far_save_owner_je != nullptr)
       {
-        changed = true;
+        if (ImGui::Checkbox ("Load Other Users' Saves", &__FAR_ForeignSaves))
+        {
+          changed = true;
 
-        far_foreign_saves->store   (__FAR_ForeignSaves);
-        SK_FAR_ApplySaveOwnerPatch ();
+          far_foreign_saves->store   (__FAR_ForeignSaves);
+          SK_FAR_ApplySaveOwnerPatch ();
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("The game hides save games written by another user, such as saves copied from\n"
+                             "a friend, from another account, or between the Steam and Microsoft Store\n"
+                             "versions.  This shows and loads them anyway.\n\n"
+                             "Saving again makes them yours: the game writes your user ID into them.\n"
+                             "Takes effect the next time the game reads its saves (e.g. the Load menu).");
       }
 
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game hides save games written by another user, such as saves copied from\n"
-                           "a friend, from another account, or between the Steam and Microsoft Store\n"
-                           "versions.  This shows and loads them anyway.\n\n"
-                           "Saving again makes them yours: the game writes your user ID into them.\n"
-                           "Takes effect the next time the game reads its saves (e.g. the Load menu).");
-
       ImGui::TreePop ();
     }
 
-    changed |= SK_FAR_Input_ControlPanel ();
-    changed |= SK_FAR_DebugTools_ControlPanel ();
+    if (advanced)
+      changed |= SK_FAR_DebugTools_ControlPanel ();
 
     // (The ReShade section that was here moved out with FAR: ReShade is set up in
     //   Special K's own plug-in list, Control Panel > Plug-Ins.)

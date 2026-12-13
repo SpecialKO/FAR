@@ -9852,6 +9852,8 @@ SK_FAR_DebugTools_ControlPanel (void)
       ImGui::TextDisabled ("Entity tracking is off");
   }
 
+  SK_FAR_DrawCullingStatus ();
+
   ImGui::TreePop ();
 
   return false;
