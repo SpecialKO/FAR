@@ -6720,7 +6720,10 @@ EnemySpawnFrame (void)
   const float pos [4] = { p [0] + fx * r.dist + fz * r.side, p [1] + 1.0f,
                           p [2] + fz * r.dist - fx * r.side, 1.0f };
 
-  float face = yaw + 3.14159265f;
+  // Facing the player
+  const float ox = pos [0] - p [0], oz = pos [2] - p [2];
+
+  float face = (ox != 0.0f || oz != 0.0f) ? atan2f (-ox, -oz) : yaw + 3.14159265f;
   if (face > 3.14159265f) face -= 6.28318531f;
 
   const bool ok = EnemySet (0x20000u | static_cast <uint32_t> (r.id), pos, face, r.variant, r.level);
@@ -6776,6 +6779,36 @@ QueueEnemy (int id, int variant, int level, int copies, float dist)
   }
 
   return std::format ("Queued {} x {} variant {} level {}", copies, EnemyLabel (*e), variant, level);
+}
+
+// Copies in a ring around the player, facing her; copy i at levels [i / per_level % levels]
+std::string
+QueueEnemyRing (int id, int variant, const std::vector <int>& levels, int per_level, int copies, float radius)
+{
+  auto& s = enemy_spawn;
+
+  std::scoped_lock lock (s.lock);
+
+  const enemy_entry_s* e = FindEnemyEntry (id);
+
+  if (e == nullptr)
+    return std::format ("em{:04x} is not an enemy model of this game", id);
+
+  if (std::none_of (e->variants.begin (), e->variants.end (), [&](const auto& v) { return v.n == variant; }))
+    return std::format ("em{:04x} has no variant {}", id, variant);
+
+  copies    = std::clamp (copies, 1, enemy_record_limit);
+  per_level = std::max  (per_level, 1);
+
+  for (int i = 0; i < copies; ++i)
+  {
+    const float a     = 6.28318531f * static_cast <float> (i) / static_cast <float> (copies);
+    const int   level = levels.empty () ? 1 : levels [static_cast <size_t> (i / per_level) % levels.size ()];
+
+    s.queue.push_back ({ id, variant, std::clamp (level, 1, 99), radius * cosf (a), radius * sinf (a) });
+  }
+
+  return std::format ("Queued {} x {} variant {} in a ring of {:.0f} m", copies, EnemyLabel (*e), variant, radius);
 }
 
 bool
@@ -10717,21 +10750,33 @@ SetTargetFPS (int fps)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Enemy frame-rate sweep (debug): every enemy variant of the Debug Menu's list, spawned a few at a time in
-//   front of the player, while the frame limit switches between 60 and 120 FPS every few seconds.
-//     On a fixed 20 Hz real-time grid, every 4-byte field of every actor that appeared with them (the enemies,
-//       their weapons, bullets, effects) is compared with its last sample: the summed change per second, per
-//         class and offset, at each rate. A field that changes about twice as fast at 120 FPS (or half as fast)
-//           in both halves of the run is counted per frame. Results: logs\far_enemy_sweep.log.
+// Enemy frame-rate sweep (debug): every enemy variant of the Debug Menu's list, spawned 20 at a time in a
+//   ring around the player (10 for the Goliaths and the Multi-tier), while the frame limit switches between
+//     60 and 120 FPS every few seconds.
+//       On a fixed 20 Hz real-time grid, every 4-byte field of every actor that appeared with them (the enemies,
+//         their weapons, bullets, effects) is compared with its last sample: the summed change per second, per
+//           class and offset, at each rate. A field that changes about twice as fast at 120 FPS (or half as fast)
+//             in every block of the run (up to 4, each with time at both rates) is counted per frame.
+//               Results: logs\far_enemy_sweep.log.
+//   The copies come in groups: HP (5, 25, 50, 75, 100 % of their maximum, set once they have spawned) and level
+//     (1 and 99), and every frame each copy's state (+670) and sub-state (+674) count towards its group, per rate:
+//       which states low health or a high level brings, and whether an enemy spends its time differently at 120.
+//   The player is held in place (unless "free"): invulnerable, she still takes the hits' knockback, and the
+//     enemies would push her into the arena wall. She moves between a few spots around the start point, and at
+//       each one both rates run, in turns, so that the moments right after a move fall to both rates alike.
 //////////////////////////////////////////////////////////////////////////////
+
+// The run is split into blocks (a spot each when the player moves; at most 4), each with time at both rates:
+//   a field counts only if the difference between the rates shows in every block
+constexpr int sweep_blocks = 4;
 
 struct sweep_class_s
 {
   size_t                words = 0;
-  std::vector <double>  fsum [2][2];   // [rate][half]: summed |change| as float
-  std::vector <double>  isum [2][2];   // ... as integer
-  std::vector <uint16_t> changes [2][2]; // samples that changed
-  double                time [2][2] = { };
+  std::vector <double>  fsum [2][sweep_blocks];   // [rate][block]: summed |change| as float
+  std::vector <double>  isum [2][sweep_blocks];   // ... as integer
+  std::vector <uint16_t> changes [2][sweep_blocks]; // samples that changed
+  double                time [2][sweep_blocks] = { };
   uint32_t              actors      = 0;
   std::vector <uint32_t> last;         // last sample seen (for the value column)
 };
@@ -10753,6 +10798,24 @@ struct sweep_job_s
   int variant = 0;
 };
 
+// One spawned enemy and its group, for the state counts
+struct sweep_tag_s
+{
+  uint32_t    handle = 0;
+  uintptr_t   obj    = 0;
+  std::string cls;
+  int         hp     = 100;   // percent
+  int         level  = 0;
+  uint32_t    pair   = 0xFFFFFFFF;  // state << 16 | sub-state, last frame
+  bool        dead   = false;
+};
+
+struct sweep_state_s
+{
+  double   time    [2] = { };   // seconds in this state, per rate
+  uint32_t entries [2] = { };   // times it was entered
+};
+
 struct enemy_sweep_s
 {
   enum step_e { off, despawn, spawn, settle, measure };
@@ -10765,16 +10828,32 @@ struct enemy_sweep_s
   size_t   job       = 0;
 
   // Settings
-  double   period    = 3.0;     // seconds per rate
+  double   period    = 4.0;     // seconds per rate
   int      periods   = 8;       // rate switches per variant (even)
-  int      copies    = 3;
-  float    dist      = 8.0f;
+  int      copies    = 20;      // in a ring around the player (the big ones: at most 10)
+  float    dist      = 8.0f;    // the ring's radius (the big ones: at least 12 m)
   bool     models    = false;   // also the model files outside the tool's list
   bool     models_only = false; // ... and only those
   int      from_id   = -1;
   int      only_id   = -1;
+  bool     pin       = true;    // hold the player in place (hits push her into a wall)
+  int      spots     = 4;       // places the player moves between, per variant (1: she stays at the start point)
+  float    spot_dist = 5.0f;    // ... metres from the start point
+  std::vector <int> hp_groups = { 5, 25, 50, 75, 100 }; // the enemies' HP, in percent of their maximum
+  std::vector <int> levels    = { 1, 99 };
 
   // Running
+  float    home_pos [3] = { };  // the start point
+  float    pin_pos [3] = { };
+  float    pin_yaw   = 0.0f;
+  bool     pinned    = false;
+  int      spot      = 0;
+  int      start_rate = 0;
+  int      job_copies = 0;      // this variant's
+  float    job_radius = 0.0f;
+  std::vector <sweep_tag_s> tags;
+  std::map <std::tuple <std::string, int, int>, std::map <uint32_t, sweep_state_s>> states; // (class, hp, level)
+  std::map <std::tuple <std::string, int, int>, int> group_copies;
   double   wait      = 0.0;
   double   deadline  = 0.0;
   double   next_sample = 0.0;
@@ -10831,13 +10910,13 @@ SweepRead (uintptr_t obj, size_t bytes, std::vector <uint32_t>& data, std::vecto
 
 void
 SweepAccumulate (sweep_class_s& c, const sweep_actor_s& a, const std::vector <uint32_t>& now_data,
-                 const std::vector <uint8_t>& now_ok, int rate, int half, double dt)
+                 const std::vector <uint8_t>& now_ok, int rate, int block, double dt)
 {
   const size_t words = std::min ({ c.words, a.data.size (), now_data.size () });
 
-  auto& fs = c.fsum    [rate][half];
-  auto& is = c.isum    [rate][half];
-  auto& ch = c.changes [rate][half];
+  auto& fs = c.fsum    [rate][block];
+  auto& is = c.isum    [rate][block];
+  auto& ch = c.changes [rate][block];
 
   for (size_t i = 0; i < words; ++i)
   {
@@ -10882,7 +10961,20 @@ SweepAccumulate (sweep_class_s& c, const sweep_actor_s& a, const std::vector <ui
     }
   }
 
-  c.time [rate][half] += dt;
+  c.time [rate][block] += dt;
+}
+
+int
+SweepBlocks (void)
+{
+  return std::clamp (enemy_sweep.periods / 2, 1, sweep_blocks);
+}
+
+int
+SweepBlock (void)
+{
+  const auto& w = enemy_sweep;
+  return std::min (w.period_n * SweepBlocks () / std::max (1, w.periods), SweepBlocks () - 1);
 }
 
 // Game thread, every 50 ms of measuring: every actor that appeared with the enemies
@@ -10903,7 +10995,7 @@ SweepSample (double now, bool count)
   for (auto& [handle, a] : w.actors)
     a.seen = false;
 
-  const int half = w.period_n < w.periods / 2 ? 0 : 1;
+  const int block = SweepBlock ();
 
   std::vector <uint32_t> data;
   std::vector <uint8_t>  ok;
@@ -10949,7 +11041,7 @@ SweepSample (double now, bool count)
         c.words = (it->second.cls.starts_with ("Em") ? 0x30000 : 0x8000) / 4;
 
         for (int r = 0; r < 2; ++r)
-          for (int h = 0; h < 2; ++h)
+          for (int h = 0; h < sweep_blocks; ++h)
           {
             c.fsum    [r][h].assign (c.words, 0.0);
             c.isum    [r][h].assign (c.words, 0.0);
@@ -10970,7 +11062,7 @@ SweepSample (double now, bool count)
     const double dt = now - a.time;
 
     if (count && a.bucket == w.rate && dt > 0.0 && dt < 0.12 && ! a.data.empty ())
-      SweepAccumulate (c, a, data, ok, w.rate, half, dt);
+      SweepAccumulate (c, a, data, ok, w.rate, block, dt);
 
     a.data.swap    (data);
     a.page_ok.swap (ok);
@@ -10981,6 +11073,225 @@ SweepSample (double now, bool count)
   }
 
   std::erase_if (w.actors, [](const auto& kv) { return ! kv.second.seen; });
+
+  // An enemy that is gone (killed or despawned) no longer counts: its memory may hold another object
+  for (auto& t : w.tags)
+    if (auto a = w.actors.find (t.handle); a == w.actors.end () || a->second.obj != t.obj)
+      t.dead = true;
+}
+
+// A write into the game's memory that may fault (no C++ objects here: __try)
+bool
+SweepWrite (uintptr_t addr, const void* src, size_t bytes)
+{
+  __try
+  {
+    memcpy (reinterpret_cast <void *> (addr), src, bytes);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Game thread, every frame: the player back where the sweep started.  Invulnerable, she still takes
+//   the hits' knockback, and the enemies' attacks push her into the arena wall within a minute or two.
+//     The enemies then crowd against the wall too, and move differently from one period to the next.
+void
+SweepPin (void)
+{
+  auto& w = enemy_sweep;
+
+  if (! w.pinned)
+    return;
+
+  if (auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ()); player != nullptr)
+  {
+    const auto obj = reinterpret_cast <uintptr_t> (player);
+
+    SweepWrite (obj + 0x50, w.pin_pos,  sizeof (w.pin_pos));
+    SweepWrite (obj + 0x94, &w.pin_yaw, sizeof (w.pin_yaw));
+  }
+}
+
+// Game thread, once the enemies have spawned: each enemy (Em*, not their parts) into a group of HP and level.
+//   The level is the one it spawned with (+594); within a level, the HP groups go round in turn, and the HP
+//     (+858) is set to that share of its maximum (+85C).  Returns a summary for the log.
+std::string
+SweepTagEnemies (void)
+{
+  auto& w = enemy_sweep;
+
+  w.tags.clear ();
+
+  uint32_t  capacity = 0;
+  uintptr_t table    = 0;
+
+  if ((! Read (reinterpret_cast <uintptr_t> (tracker.capacity), capacity)) ||
+      (! Read (reinterpret_cast <uintptr_t> (tracker.table),    table)) || table == 0)
+    return "no entity table";
+
+  capacity = std::min (capacity, max_slots);
+
+  std::map <int, std::vector <sweep_tag_s>> by_level;
+
+  for (uint32_t slot = 0; slot < capacity; ++slot)
+  {
+    struct { uint32_t handle; uint32_t pad; uintptr_t info; } entry;
+
+    if (! Read (table + static_cast <uintptr_t> (slot) * 16, entry))
+      break;
+
+    if (entry.handle == 0 || entry.info == 0 || w.baseline.contains (entry.handle))
+      continue;
+
+    uint8_t   flags = 0;
+    uintptr_t obj48 = 0, obj60 = 0, vtable = 0;
+
+    if (! (Read (entry.info + 0x2C, flags) && Read (entry.info + 0x48, obj48) && Read (entry.info + 0x60, obj60)) || (flags & 3) != 0)
+      continue;
+
+    const uintptr_t obj = obj60 != 0 ? obj60 : obj48;
+
+    if (obj == 0 || ! Read (obj, vtable))
+      continue;
+
+    char type [64];
+    ClassName (vtable, type, sizeof (type));
+
+    if (strncmp (type, "Em", 2) != 0 || strstr (type, "Parts") != nullptr)
+      continue;
+
+    int32_t hp = 0, hp_max = 0, level = 0;
+
+    if (! (Read (obj + 0x858, hp) && Read (obj + 0x85C, hp_max) && Read (obj + 0x594, level)) || hp_max <= 0 || hp_max > 100000000)
+      continue;
+
+    sweep_tag_s t;
+    t.handle = entry.handle;
+    t.obj    = obj;
+    t.cls    = type;
+    t.level  = level;
+
+    by_level [level].push_back (std::move (t));
+  }
+
+  const auto& groups = w.hp_groups.empty () ? std::vector <int> { 100 } : w.hp_groups;
+
+  std::map <int, int> per_hp;
+  std::string         levels;
+
+  for (auto& [level, list] : by_level)
+  {
+    std::sort (list.begin (), list.end (), [](const auto& x, const auto& y) { return x.handle < y.handle; });
+
+    for (size_t i = 0; i < list.size (); ++i)
+    {
+      auto& t = list [i];
+
+      t.hp = groups [i % groups.size ()];
+
+      int32_t hp_max = 0;
+
+      if (t.hp < 100 && Read (t.obj + 0x85C, hp_max))
+      {
+        const int32_t target = std::max (1, static_cast <int32_t> (static_cast <int64_t> (hp_max) * t.hp / 100));
+        SweepWrite (t.obj + 0x858, &target, sizeof (target));
+      }
+
+      per_hp [t.hp]++;
+      w.group_copies [{ t.cls, t.hp, t.level }]++;
+      w.tags.push_back (t);
+    }
+
+    levels += std::format ("{}{} x{}", levels.empty () ? "" : ", ", level, list.size ());
+  }
+
+  std::string hps;
+
+  for (const auto& [hp, n] : per_hp)
+    hps += std::format ("{}{}% x{}", hps.empty () ? "" : ", ", hp, n);
+
+  return std::format ("{} enemies: HP {}; level {}", w.tags.size (), hps.empty () ? "-" : hps, levels.empty () ? "-" : levels);
+}
+
+// Game thread, every counted frame: each tagged enemy's state and sub-state, for its group
+void
+SweepTrackStates (double dt)
+{
+  auto& w = enemy_sweep;
+
+  for (auto& t : w.tags)
+  {
+    if (t.dead)
+      continue;
+
+    int32_t st [2] = { };
+
+    if (! SafeRead (t.obj + 0x670, st, sizeof (st)))
+    {
+      t.dead = true;
+      continue;
+    }
+
+    const uint32_t pair = static_cast <uint32_t> (st [0]) << 16 | (static_cast <uint32_t> (st [1]) & 0xFFFF);
+
+    auto& s = w.states [{ t.cls, t.hp, t.level }] [pair];
+
+    if (pair != t.pair)
+    {
+      if (t.pair != 0xFFFFFFFF)
+        s.entries [w.rate]++;
+
+      t.pair = pair;
+    }
+
+    s.time [w.rate] += dt;
+  }
+}
+
+// One variant's state counts: per group, the share of time in each state at 60 / 120 FPS and how often it was
+//   entered (state.sub-state, hexadecimal)
+void
+SweepStatesReport (void)
+{
+  auto& w = enemy_sweep;
+
+  for (const auto& [key, map] : w.states)
+  {
+    const auto& [cls, hp, level] = key;
+
+    double total [2] = { };
+
+    for (const auto& [pair, s] : map)
+      for (int r = 0; r < 2; ++r)
+        total [r] += s.time [r];
+
+    if (total [0] <= 0.0 || total [1] <= 0.0)
+      continue;
+
+    std::string line = std::format ("   states {} hp {}% lv {} ({}):", cls, hp, level, w.group_copies [key]);
+
+    for (const auto& [pair, s] : map)
+      line += std::format (" {:X}.{:X} {:.0f}/{:.0f}% {}/{}", pair >> 16, pair & 0xFFFF,
+                             100.0 * s.time [0] / total [0], 100.0 * s.time [1] / total [1], s.entries [0], s.entries [1]);
+
+    SweepLog (line);
+  }
+}
+
+// The player's spot: 0 is the start point, the others around it
+void
+SweepMoveTo (int spot)
+{
+  auto& w = enemy_sweep;
+
+  w.spot = spot;
+
+  const float a = spot == 0 ? 0.0f : w.pin_yaw + 6.28318531f * static_cast <float> (spot - 1) / static_cast <float> (std::max (1, w.spots - 1));
+  const float d = spot == 0 ? 0.0f : w.spot_dist;
+
+  w.pin_pos [0] = w.home_pos [0] + d * sinf (a);
+  w.pin_pos [1] = w.home_pos [1];
+  w.pin_pos [2] = w.home_pos [2] + d * cosf (a);
 }
 
 // One variant's results
@@ -11015,11 +11326,20 @@ SweepReport (const sweep_job_s& job)
 
   int flagged = 0;
 
+  const int blocks = SweepBlocks ();
+
   for (auto& [cls, c] : w.classes)
   {
-    const double t [2] = { c.time [0][0] + c.time [0][1], c.time [1][0] + c.time [1][1] };
+    double t [2] = { }, shortest = 1e9;
 
-    if (std::min ({ c.time [0][0], c.time [0][1], c.time [1][0], c.time [1][1] }) < 0.8)
+    for (int r = 0; r < 2; ++r)
+      for (int b = 0; b < blocks; ++b)
+      {
+        t [r]   += c.time [r][b];
+        shortest = std::min (shortest, c.time [r][b]);
+      }
+
+    if (shortest < 0.8)
     {
       if (t [0] + t [1] > 0.0)
         SweepLog (std::format ("   {:<34} {} entities, too short ({:.1f} s at 60, {:.1f} s at 120)", cls, c.actors, t [0], t [1]));
@@ -11034,29 +11354,49 @@ SweepReport (const sweep_job_s& job)
       {
         const auto& s = kind == 0 ? c.fsum : c.isum;
 
-        const double a0 = s [0][0][i] / c.time [0][0], a1 = s [0][1][i] / c.time [0][1];
-        const double b0 = s [1][0][i] / c.time [1][0], b1 = s [1][1][i] / c.time [1][1];
-        const double a  = (s [0][0][i] + s [0][1][i]) / t [0];
-        const double b  = (s [1][0][i] + s [1][1][i]) / t [1];
+        double sum [2] = { };
+
+        for (int r = 0; r < 2; ++r)
+          for (int bl = 0; bl < blocks; ++bl)
+            sum [r] += s [r][bl][i];
+
+        const double a = sum [0] / t [0];
+        const double b = sum [1] / t [1];
 
         const double floor = kind == 0 ? 1e-3 : 0.5;
 
         if (std::max (a, b) < floor)
           continue;
 
-        // Enough changes at both rates, in both halves (one-off events say nothing about the rate)
+        // Enough changes at both rates, in every block (one-off events say nothing about the rate)
         const auto& n = c.changes;
 
-        if (std::min ({ n [0][0][i], n [0][1][i], n [1][0][i], n [1][1][i] }) < 3 ||
-            n [0][0][i] + n [0][1][i] < 8 || n [1][0][i] + n [1][1][i] < 8)
+        int  total [2] = { };
+        bool few       = false;
+
+        for (int r = 0; r < 2; ++r)
+          for (int bl = 0; bl < blocks; ++bl)
+          {
+            total [r] += n [r][bl][i];
+            few      |= n [r][bl][i] < (blocks > 2 ? 2 : 3);
+          }
+
+        if (few || total [0] < 8 || total [1] < 8)
           continue;
 
         auto ratio = [](double x, double y) { return x > 0.0 ? y / x : 1e9; };
 
-        const double r = ratio (a, b), r0 = ratio (a0, b0), r1 = ratio (a1, b1);
+        const double r = ratio (a, b);
 
-        const bool faster = r >= hi       && r0 >= hi_half       && r1 >= hi_half;
-        const bool slower = r <= 1.0 / hi && r0 <= 1.0 / hi_half && r1 <= 1.0 / hi_half;
+        double rb [sweep_blocks] = { };
+        bool   faster = r >= hi, slower = r <= 1.0 / hi;
+
+        for (int bl = 0; bl < blocks; ++bl)
+        {
+          rb [bl]  = ratio (s [0][bl][i] / c.time [0][bl], s [1][bl][i] / c.time [1][bl]);
+          faster  &= rb [bl] >= hi_half;
+          slower  &= rb [bl] <= 1.0 / hi_half;
+        }
 
         if (! (faster || slower))
           continue;
@@ -11068,9 +11408,15 @@ SweepReport (const sweep_job_s& job)
         const std::string value = kind == 0 ? std::format ("{:.4g}", f) : std::format ("{}", static_cast <int32_t> (raw));
 
         if (++class_flags <= 40)
-          SweepLog (std::format ("   {:<34} +{:05X} {}  60: {:<10.4g} 120: {:<10.4g} x{:<5.2f} (halves {:.2f} {:.2f})  now {}",
-                                   cls, i * 4, kind == 0 ? "f" : "i", a, b, r > 1e8 ? 99.0 : r, r0 > 1e8 ? 99.0 : r0,
-                                   r1 > 1e8 ? 99.0 : r1, value));
+        {
+          std::string per_block;
+
+          for (int bl = 0; bl < blocks; ++bl)
+            per_block += std::format ("{}{:.2f}", bl == 0 ? "" : " ", rb [bl] > 1e8 ? 99.0 : rb [bl]);
+
+          SweepLog (std::format ("   {:<34} +{:05X} {}  60: {:<10.4g} 120: {:<10.4g} x{:<5.2f} (blocks {})  now {}",
+                                   cls, i * 4, kind == 0 ? "f" : "i", a, b, r > 1e8 ? 99.0 : r, per_block, value));
+        }
 
         const std::string key = std::format ("{} +{:05X} {} {}", cls, i * 4, kind == 0 ? "f" : "i", faster ? "faster" : "slower");
 
@@ -11094,6 +11440,22 @@ SweepReport (const sweep_job_s& job)
   SK_LOGi0 (L"Enemy sweep: %hs", w.last.c_str ());
 }
 
+std::string
+SweepOptions (void)
+{
+  auto& w = enemy_sweep;
+
+  auto list = [](const std::vector <int>& v)
+  {
+    std::string out;
+    for (int x : v) out += std::format ("{}{}", out.empty () ? "" : ",", x);
+    return out;
+  };
+
+  return std::format ("{}secs {} periods {} copies {} hp {} levels {} spots {}{}", w.models_only ? "models only " : w.models ? "models " : "",
+                        w.period, w.periods, w.copies, list (w.hp_groups), list (w.levels), w.spots, w.pin ? "" : " free");
+}
+
 void
 StopEnemySweep (const std::string& why)
 {
@@ -11102,7 +11464,8 @@ StopEnemySweep (const std::string& why)
   if (w.step == enemy_sweep_s::off)
     return;
 
-  w.step = enemy_sweep_s::off;
+  w.step   = enemy_sweep_s::off;
+  w.pinned = false;
   enemy_spawn.despawn = true;
 
   SetTargetFPS     (static_cast <int> (w.saved_fps));
@@ -11132,6 +11495,9 @@ StopEnemySweep (const std::string& why)
 
   w.actors.clear  ();
   w.classes.clear ();
+  w.tags.clear    ();
+  w.states.clear  ();
+  w.group_copies.clear ();
 
   w.last = "stopped: " + why;
   SK_LOGi0 (L"Enemy sweep %hs", w.last.c_str ());
@@ -11179,6 +11545,17 @@ StartEnemySweep (void)
 
   SetInvulnerable (true);
 
+  w.pinned = false;
+
+  if (auto* player = static_cast <uint8_t *> (SK_FAR_Game_Player ()); w.pin && player != nullptr)
+  {
+    const auto obj = reinterpret_cast <uintptr_t> (player);
+
+    w.pinned = SafeRead (obj + 0x50, w.home_pos, sizeof (w.home_pos)) && Read (obj + 0x94, w.pin_yaw);
+
+    SweepMoveTo (0);
+  }
+
   w.job      = 0;
   w.after_cancel = false;
   w.started  = Now ();
@@ -11186,8 +11563,11 @@ StartEnemySweep (void)
   w.totals.clear   ();
   w.examples.clear ();
 
-  SweepLog (std::format ("\n==== Enemy sweep: {} variants, {} x {:.1f} s per variant, {} copies, {:.0f} m away",
-                           w.jobs.size (), w.periods, w.period, w.copies, w.dist));
+  SweepLog (std::format ("\n==== Enemy sweep: {} variants, {} x {:.1f} s per variant, {} copies in a ring of {:.0f} m; {}; options: {}",
+                           w.jobs.size (), w.periods, w.period, w.copies, w.dist,
+                           w.pinned ? std::format ("player held at ({:.2f} {:.2f} {:.2f}), {} spots {:.0f} m apart", w.home_pos [0], w.home_pos [1],
+                                                     w.home_pos [2], w.spots, w.spot_dist)
+                                    : std::string ("player free to move"), SweepOptions ()));
 
   w.step     = enemy_sweep_s::despawn;
   w.wait     = 0.0;
@@ -11218,6 +11598,8 @@ EnemySweepFrame (void)
     StopEnemySweep ("no player (left the Debug Room or loading)");
     return;
   }
+
+  SweepPin ();
 
   if (now < w.wait)
     return;
@@ -11284,15 +11666,36 @@ EnemySweepFrame (void)
 
       SetTargetFPS (60);
 
-      // Before the spawn: if the game crashes on this one, the log says which it was
-      SweepLog (std::format ("-- em{:04x} variant {}: spawning ({} of {})", job.id, job.variant, w.job + 1, w.jobs.size ()));
+      // The big ones: fewer, further out
+      bool big = false;
+      {
+        std::scoped_lock lock (enemy_spawn.lock);
 
-      const std::string queued = QueueEnemy (job.id, job.variant, 1, w.copies, w.dist);
+        if (const enemy_entry_s* e = FindEnemyEntry (job.id); e != nullptr)
+          big = e->name.find ("GOLIATH") != std::string::npos || e->name.find ("MULTI-TIER") != std::string::npos;
+      }
+
+      w.job_copies = big ? std::min (w.copies, 10)  : w.copies;
+      w.job_radius = big ? std::max (w.dist, 12.0f) : w.dist;
+
+      // The player back at the start point, the ring around her
+      if (w.pinned)
+      {
+        SweepMoveTo (0);
+        SweepPin    ();
+      }
+
+      // Before the spawn: if the game crashes on this one, the log says which it was
+      SweepLog (std::format ("-- em{:04x} variant {}: spawning {} ({} of {})", job.id, job.variant, w.job_copies, w.job + 1, w.jobs.size ()));
+
+      const int per_level = std::max (1, static_cast <int> (w.hp_groups.size ()));
+
+      const std::string queued = QueueEnemyRing (job.id, job.variant, w.levels, per_level, w.job_copies, w.job_radius);
 
       SK_LOGi0 (L"Enemy sweep %zu/%zu: %hs", w.job + 1, w.jobs.size (), queued.c_str ());
 
       w.step     = enemy_sweep_s::spawn;
-      w.deadline = now + 20.0;
+      w.deadline = now + 30.0;
       w.wait     = now + 0.5;
       break;
     }
@@ -11308,7 +11711,7 @@ EnemySweepFrame (void)
         idle    = enemy_spawn.queue.empty () && ! enemy_spawn.busy;
       }
 
-      if (! (idle && spawned >= w.copies && in_use >= w.copies))
+      if (! (idle && spawned >= w.job_copies && in_use >= w.job_copies))
       {
         if (now > w.deadline)
         {
@@ -11341,8 +11744,8 @@ EnemySweepFrame (void)
           // The game's model loader waits for this model for good, and nothing spawns after it
           //   (clearing the spawner's busy flag doesn't help): only a restart frees it
           const std::string next =
-            w.job + 1 < w.jobs.size () ? std::format ("; restart the game, then resume with: enemysweep start{} from em{:04x}",
-                                                        w.models_only ? " models only" : w.models ? " models" : "", w.jobs [w.job + 1].id)
+            w.job + 1 < w.jobs.size () ? std::format ("; restart the game, then resume with: enemysweep start {} from em{:04x}",
+                                                        SweepOptions (), w.jobs [w.job + 1].id)
                                        : "; it was the last one";
 
           StopEnemySweep (std::format ("em{:04x} did not spawn and the spawner stays stuck{}", job.id, next));
@@ -11364,7 +11767,13 @@ EnemySweepFrame (void)
     }
 
     case enemy_sweep_s::settle:
-      w.rate         = static_cast <int> (w.job % 2);  // alternate which rate goes first
+      w.states.clear       ();
+      w.group_copies.clear ();
+
+      SweepLog ("   " + SweepTagEnemies ());
+
+      w.start_rate   = static_cast <int> (w.job % 2);  // alternate which rate goes first
+      w.rate         = w.start_rate;
       w.period_n     = 0;
       w.period_end   = now + w.period;
       w.settle_until = now + 0.6;
@@ -11388,6 +11797,8 @@ EnemySweepFrame (void)
         {
           w.frames     [w.rate]++;
           w.frame_time [w.rate] += now - w.last_frame;
+
+          SweepTrackStates (now - w.last_frame);
         }
 
         w.last_frame = now;
@@ -11403,9 +11814,18 @@ EnemySweepFrame (void)
         if (now >= w.period_end)
         {
           w.period_n++;
-          w.rate        ^= 1;
+
+          // A few periods at each spot, the rates in turns; each spot starts with the other rate than the last
+          //   one did, so that the moments right after a move fall to both rates alike
+          const int per_spot = std::max (1, w.periods / std::max (1, w.spots));
+          const int spot     = std::min (w.period_n / per_spot, std::max (1, w.spots) - 1);
+
+          w.rate         = (w.start_rate + w.period_n % per_spot + spot) & 1;
           w.period_end   = now + w.period;
           w.settle_until = now + 0.6;
+
+          if (w.pinned && spot != w.spot && w.period_n < w.periods)
+            SweepMoveTo (spot);
 
           SetTargetFPS (w.rate == 0 ? 60 : 120);
         }
@@ -11414,10 +11834,14 @@ EnemySweepFrame (void)
       }
 
       if (! w.classes.empty ())
-        SweepReport (job);
+      {
+        SweepReport       (job);
+        SweepStatesReport ();
+      }
 
       w.classes.clear ();
       w.actors.clear  ();
+      w.tags.clear    ();
 
       if (++w.job >= w.jobs.size ())
       {
@@ -11456,7 +11880,7 @@ EnemySweepCommand (const std::vector <std::string>& words)
     if (w.step == enemy_sweep_s::off)
       return "Enemy sweep: off" + (w.last.empty () ? std::string () : "; last: " + w.last);
 
-    const double per = w.periods * w.period + 6.0;
+    const double per = w.periods * w.period + 10.0;
     const sweep_job_s& job = w.jobs [w.job];
 
     return std::format ("Enemy sweep: {} of {} (em{:04x} variant {}), step {}, period {}/{}, {:.0f} min left; last: {}",
@@ -11465,7 +11889,7 @@ EnemySweepCommand (const std::vector <std::string>& words)
   }
 
   if (what != "start")
-    return "enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] | stop | status";
+    return "enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] | stop | status";
 
   if (w.step != enemy_sweep_s::off)
     return "The enemy sweep is already running";
@@ -11477,8 +11901,46 @@ EnemySweepCommand (const std::vector <std::string>& words)
 
   auto id_of = [](const std::string& s) { return static_cast <int> (strtol (s.c_str () + (s.starts_with ("em") ? 2 : 0), nullptr, 16)); };
 
+  // Every start begins from the defaults: a short test run's settings must not carry over
   w.from_id = w.only_id = -1;
   w.models  = w.models_only = false;
+  w.pin     = true;
+  w.period  = 4.0;
+  w.periods = 8;
+  w.copies  = 20;
+  w.dist    = 8.0f;
+  w.spots   = 4;
+  w.hp_groups = { 5, 25, 50, 75, 100 };
+  w.levels    = { 1, 99 };
+
+  // "5,25,50" or "5 25 50": numbers up to the next option
+  auto numbers = [&](size_t& i, int lo, int hi)
+  {
+    std::vector <int> out;
+
+    while (i + 1 < words.size ())
+    {
+      const std::string& v = words [i + 1];
+
+      if (v.empty () || ! isdigit (static_cast <unsigned char> (v [0])))
+        break;
+
+      for (size_t at = 0; at < v.size (); )
+      {
+        out.push_back (std::clamp (atoi (v.c_str () + at), lo, hi));
+
+        at = v.find (',', at);
+        at = at == std::string::npos ? v.size () : at + 1;
+      }
+
+      ++i;
+    }
+
+    std::sort (out.begin (), out.end ());
+    out.erase (std::unique (out.begin (), out.end ()), out.end ());
+
+    return out;
+  };
 
   for (size_t i = 1; i < words.size (); ++i)
   {
@@ -11489,15 +11951,20 @@ EnemySweepCommand (const std::vector <std::string>& words)
     else if (k == "only")    { w.only_id = id_of (v); ++i; }
     else if (k == "secs")    { w.period  = std::clamp (atof (v.c_str ()), 1.0, 30.0); ++i; }
     else if (k == "periods") { w.periods = std::clamp (atoi (v.c_str ()) & ~1, 2, 40); ++i; }
-    else if (k == "copies")  { w.copies  = std::clamp (atoi (v.c_str ()), 1, 6); ++i; }
+    else if (k == "copies")  { w.copies  = std::clamp (atoi (v.c_str ()), 1, enemy_record_limit); ++i; }
+    else if (k == "radius")  { w.dist    = static_cast <float> (std::clamp (atof (v.c_str ()), 2.0, 20.0)); ++i; }
+    else if (k == "spots")   { w.spots   = std::clamp (atoi (v.c_str ()), 1, 8); ++i; }
     else if (k == "models")  { w.models  = true; if (v == "only") { w.models_only = true; ++i; } }
+    else if (k == "free")    { w.pin     = false; }
+    else if (k == "hp")      { if (auto n = numbers (i, 1, 100); ! n.empty ()) w.hp_groups = n; }
+    else if (k == "levels" || k == "level") { if (auto n = numbers (i, 1, 99); ! n.empty ()) w.levels = n; }
     else return "Unknown option: " + k;
   }
 
   w.start_wanted = true;
 
-  return std::format ("Enemy sweep starts on the next frame ({} x {:.1f} s per variant, {} copies); results in logs\\far_enemy_sweep.log",
-                        w.periods, w.period, w.copies);
+  return std::format ("Enemy sweep starts on the next frame ({}; {}); results in logs\\far_enemy_sweep.log",
+                        SweepOptions (), w.pin ? std::format ("player held in place, {} spots", w.spots) : std::string ("player free to move"));
 }
 
 void
@@ -12229,7 +12696,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [models [only]] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
