@@ -127,6 +127,10 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_flyers    { "Et0005 sky flyers" },
              rate_bossgun   { "Engels gun stream (one shot per frame)" },
              rate_em4laser  { "Em4000 laser wait and sweep" },
+             rate_empcore   { "Em4000 EMP core turn, spin and bone ease" },
+             rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
+             rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
+             rate_adampull  { "Em5000 (Adam) pull toward a point (state 3F0)" },
              rate_fxcache   { "Effect model cache (kept 5 frames)" },
              rate_slowmo    { "Slow motion and hit-stop lengths (frames)" },
              rate_camsnap   { "Camera snap after a reset (frames)" },
@@ -167,7 +171,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_eases     { "Per-frame eases, ramps and spins (entities)" },
              rate_menulist  { "Menu list scrolling" },
              rate_marquee   { "Settings text scrolling (long values)" },
-             rate_marqueepp { "Settings text scrolling (back and forth, delays)" };
+             rate_marqueepp { "Settings text scrolling (back and forth, delays)" },
+             rate_uifade    { "UI fades (menus, HUD, dialogs)" },
+             rate_uitimers  { "UI timers (weapon menus, novel window)" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -189,6 +195,34 @@ FindAll (const char* name, const char* pattern, ptrdiff_t offset, size_t count =
   if (found.size () != count)
   {
     SK_LOGi0 (L"Signature %hs: %zu matches, expected %zu", name, found.size (), count);
+    found.clear ();
+  }
+
+  return found;
+}
+
+// The calls (E8 rel32, 'call' bytes into a match) to 'target' among all matches of a pattern,
+//   or none unless there are exactly 'count'
+std::vector <uint8_t *>
+FindCallsTo (const char* name, const char* pattern, ptrdiff_t call, const uint8_t* target, size_t count)
+{
+  std::vector <uint8_t> bytes, mask;
+  std::vector <uint8_t *> found;
+
+  if (target == nullptr || ! ParsePattern (pattern, bytes, mask) || mask [0] == 0x00)
+    return found;
+
+  for ( uint8_t* p = ScanCode (bytes, mask);
+                 p != nullptr;
+                 p = ScanCode (bytes, mask, p + 1) )
+  {
+    if (p [call] == 0xE8 && DecodeRipTarget (p + call, 1, 5) == target)
+      found.push_back (p + call);
+  }
+
+  if (found.size () != count)
+  {
+    SK_LOGi0 (L"Signature %hs: %zu calls, expected %zu", name, found.size (), count);
     found.clear ();
   }
 
@@ -840,6 +874,26 @@ BuildRateGateShot (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// <compare, cmp_len bytes> | jne rel8: a per-frame roll that hits on equal (the code after the
+//   jne).  A hit is also let through only with chance 'step', so it hits as often per second.
+//     Uses eax and the flags, which must be dead on both paths.
+uint8_t*
+BuildRateGateCmpJne (emitter_s& e, uint8_t* site, size_t cmp_len)
+{
+  SK_ReleaseAssert (site [cmp_len] == 0x75);
+
+  uint8_t* miss = site + cmp_len + 2 + static_cast <int8_t> (site [cmp_len + 1]);
+  uint8_t* stub = e.p;
+
+  CopyCode (e, site, cmp_len);
+  e.jcc   (cc_ne, miss);
+  EmitRateGate (e);
+  e.jcc   (cc_ae, miss);
+  e.jmp   (site + cmp_len + 2);
+
+  return stub;
+}
+
 // mov eax,[...] (first bytes) <rest> -> the same with shl eax,8: a frame count loaded x 256
 uint8_t*
 BuildRateLoadX256 (emitter_s& e, uint8_t* site, size_t first, size_t total)
@@ -1031,16 +1085,33 @@ BuildRateWholeFrames (emitter_s& e, float* acc)
 //       2^(step x log2 (1 - t)) in x87: fyl2x, then 2^x = 2^int x (2^frac - 1 + 1).
 //   'inverse' raises to 1 / step instead: the game's own factor back from a corrected one,
 //     where the game mixes it with other factors or keeps it for the next frame.
+//   'ui' uses the UI step (EmitRateUiStep), which keeps running in menus, in place of the world's.
 uint8_t*
-BuildRateChase (emitter_s& e, bool inverse = false)
+BuildRateChase (emitter_s& e, bool inverse = false, bool ui = false)
 {
+  const float* step = &rate->step;
+
+  if (ui)
+  {
+    auto* slot = reinterpret_cast <float *> (e.p);                // This chase's UI step
+    *slot = 1.0f;
+    e.p += 16;
+    step  = slot;
+  }
+
   uint8_t* fn = e.p;
 
-  e.call  (rate_step_fn);
+  if (! ui)
+    e.call (rate_step_fn);
   e.bytes ({ 0x9C });                                             // pushfq
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
   e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
-  SseRip  (e, sse_movss, 1, &rate->step);
+  if (ui)
+  {
+    EmitRateUiStep (e, 1);
+    SseRip (e, sse_store, 1, step);
+  }
+  SseRip  (e, sse_movss, 1, step);
   e.bytes ({ 0x0F, 0x2E, 0x0D }); e.rip (&rate->one);            // ucomiss xmm1,[one]
   auto at_one = e.jcc8 (cc_e);
   e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
@@ -1052,9 +1123,9 @@ BuildRateChase (emitter_s& e, bool inverse = false)
   e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                           // subss xmm1,xmm0
   e.bytes ({ 0xF3, 0x0F, 0x11, 0x0C, 0x24 });                     // movss [rsp],xmm1      (1 - t)
   if (inverse) {
-    e.bytes ({ 0xD9, 0xE8, 0xD8, 0x35 }); e.rip (&rate->step);    // fld1 | fdiv [step]
+    e.bytes ({ 0xD9, 0xE8, 0xD8, 0x35 }); e.rip (step);           // fld1 | fdiv [step]
   } else {
-    e.bytes ({ 0xD9, 0x05 }); e.rip (&rate->step);                // fld [step]
+    e.bytes ({ 0xD9, 0x05 }); e.rip (step);                       // fld [step]
   }
   e.bytes ({ 0xD9, 0x04, 0x24 });                                 // fld [rsp]
   e.bytes ({ 0xD9, 0xF1 });                                       // fyl2x                 x = step log2 (1 - t)
@@ -1104,6 +1175,50 @@ BuildRateChaseAfter (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, st
   e.jmp   (site + len);
 
   return stub;
+}
+
+// mulss xmmN,[rip+k]  (8 bytes at 'site', N 1-7): a chase share k, once per frame.  xmmN *=
+//   chase (k) instead; keeps xmm0 and the flags.
+uint8_t*
+BuildRateChaseRipMul (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x59 &&
+                    (site [3] & 0xC7) == 0x05 && (site [3] & 0x38) != 0);
+
+  const uint8_t n    = (site [3] >> 3) & 7;
+  uint8_t*      stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  SseRip  (e, sse_movss, 0, DecodeRipTarget (site, 4, 8));        // xmm0 = k
+  e.call  (chase);
+  e.bytes ({ 0xF3, 0x0F, 0x59,
+             static_cast <uint8_t> (0xC0 | (n << 3)) });          // mulss xmmN,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// For calls of the game's time scale getter where UI code steps a timer by its result once per
+//   frame: calls it, then x UI step (1.0 while the setting is off).  The getter writes rax, xmm0
+//     and the flags; so does this.
+uint8_t*
+BuildRateUiScaleCall (emitter_s& e, uint8_t* getter)
+{
+  uint8_t* fn = e.p;
+
+  e.call  (getter);                                               // xmm0 = time scale
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
+  EmitRateUiStep (e, 1);                                          // xmm1 = UI step
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC1 });                           // mulss xmm0,xmm1
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0xC3 });                                             // ret
+
+  return fn;
 }
 
 // A call to the angle ease exe+262910 (xmm0 = cur, xmm1 = target, xmm2 = share, xmm3 = cap per frame)
@@ -3079,6 +3194,96 @@ InstallRateFixes (void)
     finish (rate_em4laser, ok);
   }
 
+  // Em4000's EMP unit core (Em4000Core, flight battle; its turn plays wp1700_EMP_unit_move_loop).
+  //   exe+6B8E50 aims bone yaw [+88] at +2D2C through the angle ease exe+262910, with a share
+  //     already x step (exe+4939E0 x 0.1) but a cap of 1 degree a frame, so only the cap is
+  //       scaled here (the angle ease group's stub would correct the share twice).  Idle, it adds
+  //         +2C10 to the yaw every frame while +2C10 eases 2% a frame toward +2C14 (+-1 degree or
+  //           0).  exe+6842E0 eases bone [+48] 10% a frame toward +2D00 / +2D04, by at most 1.0 or
+  //             0.25 a frame; its clamped step x step scales the share and the cap alike.  All of
+  //               it ran twice as fast at 120 FPS (emulated, not yet measured in game: the aim
+  //                 turned 0.8 rad in 0.75 s at 60 FPS and in 0.375 s at 120).
+  {
+    auto cap  = FindAll ("EMP core aim cap (1 deg)",   "F3 0F 10 1D ?? ?? ?? ?? F3 0F 10 8B 2C 2D 00 00", 0);
+    auto spin = FindAll ("EMP core idle spin",         "F3 0F 10 83 10 2C 00 00 F3 0F 58 87 88 00 00 00", 0);
+    auto ease = FindAll ("EMP core idle spin ease",    "F3 0F 59 15 ?? ?? ?? ?? F3 0F 58 D1 F3 0F 11 93 10 2C 00 00", 0);
+    auto bone = FindAll ("EMP core bone +48 ease",     "F3 0F 5D C1 0F 57 0D ?? ?? ?? ?? F3 0F 5F C1 F3 0F 58 C2 F3 0F 11 43 48", 15);
+
+    const bool ok = all ({ &cap, &spin, &ease, &bone });
+
+    if (ok)
+    {
+      jumps.push_back ({ cap  [0], BuildRateRipScale     (e, cap  [0], 3),    8 }); // movss xmm3,[1 deg]  | * step
+      jumps.push_back ({ spin [0], BuildRateLoadScale    (e, spin [0], 8, 0), 8 }); // movss xmm0,[rbx+2C10h] | * step
+      jumps.push_back ({ ease [0], BuildRateRipScale     (e, ease [0], 2),    8 }); // mulss xmm2,[0.02]   | * step
+      jumps.push_back ({ bone [0], BuildRateScaleThenAdd (e, bone [0], 9, 0), 9 }); // * step | addss xmm0,xmm2 | movss [rbx+48h],xmm0
+    }
+
+    finish (rate_empcore, ok);
+  }
+
+  // Em2000 (the machine that burrows through sand and rock; em2002 parts), following a path
+  //   (exe+6B0DA0): its head moves +2CAC0 x +C84 x exe+4939E0 () x +2CDA0 a frame, and +C84 and
+  //     exe+4939E0 are both its time step, so the step was taken twice and it moved half as far
+  //       per second at 120 FPS (emulated, not yet measured in game: 162, 85.5 and 43.9 path units
+  //         in 1 s at 60, 120 and 240 FPS).  The segments behind keep a fixed spacing, so the whole
+  //           body slowed down.  The first factor is divided by step again, which keeps any time
+  //             scale of its own.  The speed multiplier +2CDA0 eases 10% a frame toward its target
+  //               (toward 0.1 while +2CF08 counts down, 0.1 then being both target and share):
+  //                 the shares are scaled by step.
+  {
+    auto twice = FindAll ("Em2000 path speed (step twice)", "F3 44 0F 59 83 84 0C 00 00 FF 92 00 01 00 00", 0);
+    auto ease  = FindAll ("Em2000 path speed ease",         "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8B A0 CD 02 00", 0);
+    auto slow  = FindAll ("Em2000 path speed ease (slow)",  "C7 83 00 CF 02 00 00 00 70 42 F3 0F 59 C8 F3 0F 58 CA EB", 10);
+
+    const bool ok = all ({ &twice, &ease, &slow });
+
+    if (ok)
+    {
+      jumps.push_back ({ twice [0], BuildRateLoadDivide   (e, twice [0], 9, 8), 9 }); // mulss xmm8,[rbx+0C84h] | / step
+      jumps.push_back ({ ease  [0], BuildRateRipScale     (e, ease  [0], 1),    8 }); // mulss xmm1,[0.1] | * step
+      jumps.push_back ({ slow  [0], BuildRateScaleThenAdd (e, slow  [0], 8, 1), 8 }); // * step | mulss xmm1,xmm0 | addss xmm1,xmm2
+    }
+
+    finish (rate_em2000, ok);
+  }
+
+  // Enemy target drop (the shared enemy AI exe+6AC7B0: every EmBase class, bosses included).
+  //   While the enemy manager holds an enemy at +14BC (set from exe+4F75A0, which looks like
+  //     9S taking control of a machine) and the player is within 5 m (or the enemy's own radius
+  //       +61E8), ([+D440] + rand ()) % 100 == 0 is rolled every frame and a hit drops the enemy's
+  //         target (exe+3E6C70): about every 1.7 s at 60 FPS, 0.8 s at 120 (emulated, not yet
+  //           measured in game: 220 rolls in 2 s at 60 FPS, 456 at 120).  The roll adds the
+  //             enemy's own +D440, so rand () can't be gated as for Et0005: the hit is.
+  {
+    auto roll = FindAll ("Enemy target drop roll", "6B CA 64 44 3B C1 75 0D 49 8B CC E8", 3);
+
+    const bool ok = all ({ &roll });
+
+    if (ok) // cmp r8d,ecx | jne (no drop)
+      jumps.push_back ({ roll [0], BuildRateGateCmpJne (e, roll [0], 3), 5 });
+
+    finish (rate_dropgate, ok);
+  }
+
+  // Em5000 (Adam), state 3F0 (exe+5C6066; the chapter 3-3 fight never enters it, most likely the
+  //   Copied City one): every frame he moves the share +275C4 of the way from his position +50
+  //     to the point +27600 (exe+266010 / 266080 / 266000).  The share starts at 0.1 and, once
+  //       he is within the radius, ramps by +C84 x 0.01 (already per second) to 1.0; the state
+  //         ends when he is within 0.01.  Unscaled, he closed 99% of the distance in 0.73 s at
+  //           60 FPS and in 0.36 s at 120 (emulated, not yet measured in game).  The share is
+  //             chase-corrected after the load, which leaves 1.0 as it is.
+  {
+    auto pull = FindAll ("Em5000 state 3F0 pull share", "F3 0F 10 97 C4 75 02 00 48 8D 54 24 40 48 8D 4C 24 50 E8", 0);
+
+    const bool ok = all ({ &pull });
+
+    if (ok) // movss xmm2,[rdi+275C4h] | chase
+      jumps.push_back ({ pull [0], BuildRateChaseAfter (e, BuildRateChase (e), pull [0], 8, { 2 }), 8 });
+
+    finish (rate_adampull, ok);
+  }
+
   // Instant turns: see BuildTurnSnap.  Two copies of the turn function (Pl0000 and another class).
   {
     auto turn = FindAll ("Turn blend clamp", "F3 0F 5D 35 ?? ?? ?? ?? 0F 2F 35 ?? ?? ?? ?? 72 14 44 0F 2F 05", 0, 2);
@@ -4606,6 +4811,79 @@ InstallRateFixes (void)
     finish (rate_marqueepp, ok);
   }
 
+  // UI fades: the update shared by about 170 UI classes (menus, HUD, dialogs; UIAppWorkBase,
+  //   exe+870C90 in the 2026 Steam build) eases the alpha +74 10% of the way to +78 a frame, so
+  //     every fade ran twice as fast at 120 FPS (emulated, not yet measured in game).  The share
+  //       is chase-corrected with the UI step, which keeps running in menus.  movss xmm6,[rbx+78h] |
+  //         ucomiss | je | subss xmm6,xmm0 | ... | mulss xmm6,[0.1] | addss xmm6,xmm0 | movss
+  //           [rbx+74h],xmm6.  One match in every build.
+  {
+    auto fade = FindAll ("UI fade share",
+      "F3 0F 10 73 78 0F 2E F0 74 ?? F3 0F 5C F0 48 89 7C 24 40 48 8D 4B 40 F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 F0 F3 0F 11 73 74", 23);
+
+    bool ok = ui_frame_time != nullptr && all ({ &fade });
+
+    ok = ok && ReadRipFloat (fade [0], 4, 8) == 0.1f;
+
+    if (ok) // mulss xmm6,[0.1] | chase (UI step)
+      jumps.push_back ({ fade [0], BuildRateChaseRipMul (e, BuildRateChase (e, false, true), fade [0]), 8 });
+
+    finish (rate_uifade, ok);
+  }
+
+  // UI timers stepped once per frame by the game's time scale getter (exe+14BB20 in the 2026 Steam
+  //   build): it returns the global timer's +10, which stays 1.0 at any frame rate (measured in
+  //     game: 1.0 at 120 FPS, while the step +1C was 0.5), so they ran twice as fast at 120 FPS
+  //       (emulated, not yet measured in game).  Ten calls, each after lea rcx,[timer]: the novel
+  //         window (UICoreMenuItemNovelWindow, +348), the weapon exchange (+98, +9C) and weapon
+  //           list (+9A4, +998) menus, and exe+8B7560 (+3A0).  Each goes to a wrapper that
+  //             multiplies the result by the UI step.  The getter's one other user, a thunk on an
+  //               object's own timer (exe+7519B0), is left alone.  Same ten calls in every build.
+  {
+    auto getter = FindAll ("Time scale getter",
+      "48 8B 01 48 85 C0 75 09 F3 0F 10 05 ?? ?? ?? ?? C3 F3 0F 10 40 10 C3", 0);
+
+    uint8_t* get = getter.empty () ? nullptr : getter [0];
+
+    auto up    = FindCallsTo ("UI timer count-up",
+      "E8 ?? ?? ?? ?? F3 0F 58 ?? ?? ?? 00 00 48 8D ?? 40 F3 0F 11", 0, get, 6);
+    auto down  = FindCallsTo ("UI timer countdown",
+      "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 0F 10 ?? ?? ?? 00 00 F3 0F 5C C8", 7, get, 2);
+    auto down8 = FindCallsTo ("UI timer countdown (xmm8)",
+      "48 8D 0D ?? ?? ?? ?? 44 0F 29 44 24 20 E8 ?? ?? ?? ?? F3 0F 10 ?? ?? ?? 00 00 45 0F 57 C0 F3 0F 5C C8", 13, get, 2);
+
+    bool ok = ui_frame_time != nullptr && all ({ &getter, &up, &down, &down8 });
+
+    // Each call is on the global timer: lea rcx,[timer] right before it, or before a
+    //   movaps [rsp+20h],xmm8
+    auto on_timer = [&](uint8_t* call)
+    {
+      static constexpr uint8_t movaps [] = { 0x44, 0x0F, 0x29, 0x44, 0x24, 0x20 };
+
+      uint8_t* lea = (memcmp (call - 6, movaps, sizeof (movaps)) == 0) ? call - 13 : call - 7;
+
+      return lea [0] == 0x48 && lea [1] == 0x8D && lea [2] == 0x0D && DecodeRipTarget (lea, 3, 7) == timer;
+    };
+
+    for (auto* list : { &up, &down, &down8 })
+      for (auto* c : *list)
+        ok = ok && on_timer (c);
+
+    if (ok)
+    {
+      uint8_t* wrap = BuildRateUiScaleCall (e, get);
+
+      for (auto* list : { &up, &down, &down8 })
+        for (auto* c : *list)
+        {
+          const auto rel32 = static_cast <int32_t> (wrap - (c + 5));
+          WriteCode (c + 1, &rel32, 4);
+        }
+    }
+
+    finish (rate_uitimers, ok);
+  }
+
   SK_ReleaseAssert (e.p < mem + rate_mem_size);
 
   FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
@@ -4781,11 +5059,11 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_matclock, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
-                        &rate_menulist, &rate_marquee, &rate_marqueepp } )
+                        &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
