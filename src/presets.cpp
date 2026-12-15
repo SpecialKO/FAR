@@ -50,6 +50,9 @@ struct SK_FAR_GraphicsPreset
   int         shadow_scale;   // Sun Shadow Resolution: 1, 2, 4 (x 2048)
   int         shadow_dist;    // Sun Shadow Distance, %
   int         shadow_casters; // Extra Shadow Casters: 0 none, 1 map geometry, 2 all objects
+  int         cascades;       // Sun Shadow Cascades: FAR_ShadowCascades_*
+  int         finest_dist;    // Finest Sun Shadows Up To, metres (not set with the game's cascades)
+  int         sharp_dist;     // Sharp Sun Shadows Up To, metres (not set with the game's cascades)
   int         shaft_steps;    // Sun Shaft Quality: 1, 2, 4, 8
   int         lod_dist;       // Detail Distance, %
   bool        shadow_sharpen; // Sharper Shadows with Higher Resolution
@@ -59,12 +62,22 @@ struct SK_FAR_GraphicsPreset
 };
 
 static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
-  //  name         scale dist casters shafts lod   sharpen fit    AO     culling
-  { "Default",     1,    100, 0,      1,     100,  false,  false, false, false },
-  { "High",        2,    150, 1,      2,     150,  true,   true,  true,  false },
-  { "Very High",   4,    200, 1,      4,     200,  true,   true,  true,  false },
-  { "Ultra",       4,    300, 2,      8,     300,  true,   true,  true,  false }
+  //  name         scale dist casters cascades                     finest sharp shafts lod   sharpen fit    AO     culling
+  { "Default",     1,    100, 0,      FAR_ShadowCascades_Game,     0,     0,    1,     100,  false,  false, false, false },
+  { "High",        2,    150, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   2,     150,  true,   true,  true,  false },
+  { "Very High",   4,    200, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   4,     200,  true,   true,  true,  false },
+  { "Ultra",       4,    300, 2,      FAR_ShadowCascades_Sharpest, 10,    30,   8,     300,  true,   true,  true,  false }
 };
+
+// A preset's Sun Shadow Cascades, By Distance where the game's code has no Sharpest
+static int
+SK_FAR_GetPresetCascades (const SK_FAR_GraphicsPreset& p)
+{
+  if (p.cascades == FAR_ShadowCascades_Sharpest && game_state.pShadowCascadeCasters == nullptr)
+    return FAR_ShadowCascades_Distance;
+
+  return p.cascades;
+}
 
 // The preset the settings match, or -1 (Custom); settings this game version lacks are not compared
 static int
@@ -81,6 +94,16 @@ SK_FAR_GetGraphicsPreset (void)
 
     // No effect at the game's resolution
     if (p.shadow_scale > 1 && __FAR_ShadowSharpen != p.shadow_sharpen)
+      continue;
+
+    const int cascades = SK_FAR_GetPresetCascades (p);
+
+    if (SK_FAR_ShadowCascadesUsed () != cascades)
+      continue;
+
+    // The distances: not with the game's cascades
+    if ( cascades != FAR_ShadowCascades_Game && game_state.pShadowFarCopy != nullptr &&
+         (__FAR_ShadowNearDistance != p.finest_dist || __FAR_ShadowSharpDistance != p.sharp_dist) )
       continue;
 
     if (game_state.pShadowFitDiag   != nullptr && __FAR_ShadowFit            != p.shadow_fit)     continue;
@@ -105,6 +128,17 @@ SK_FAR_SetGraphicsPreset (int preset)
   __FAR_ShadowFit      = p.shadow_fit;     far_shadow_fit->store     (__FAR_ShadowFit);
   __FAR_ShadowDistance = p.shadow_dist;    far_shadow_dist->store    (__FAR_ShadowDistance);
   __FAR_ShadowCasters  = p.shadow_casters; far_shadow_casters->store (__FAR_ShadowCasters);
+
+  __FAR_ShadowCascades = SK_FAR_GetPresetCascades (p);
+  far_shadow_cascades->store (__FAR_ShadowCascades);
+
+  // With the game's cascades the distances do nothing: kept as they are
+  if (__FAR_ShadowCascades != FAR_ShadowCascades_Game)
+  {
+    __FAR_ShadowNearDistance  = p.finest_dist; far_shadow_near->store  (__FAR_ShadowNearDistance);
+    __FAR_ShadowSharpDistance = p.sharp_dist;  far_shadow_sharp->store (__FAR_ShadowSharpDistance);
+  }
+
   __FAR_ShaftSteps     = p.shaft_steps;    far_shaft_steps->store    (__FAR_ShaftSteps);
   __FAR_FullResAO      = p.fullres_ao;     far_ao_fullres->store     (__FAR_FullResAO);
 
