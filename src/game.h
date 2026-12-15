@@ -898,6 +898,11 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx,
                 UINT count,
                 UINT start,
                 INT base );
+void
+SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx,
+                    UINT x,
+                    UINT y,
+                    UINT z );
 void SK_FAR_DrawLogEndFrame (void);
 
 // culling.cpp

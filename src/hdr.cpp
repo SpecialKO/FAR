@@ -289,6 +289,9 @@ SK_FAR_Dispatch (
   _In_ UINT                 ThreadGroupCountY,
   _In_ UINT                 ThreadGroupCountZ )
 {
+  if (SK_FAR_DrawLog_Active ())
+    SK_FAR_LogDispatch (This, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+
   auto& state = far_hdr;
 
   SK_ComPtr <ID3D11ComputeShader> pCS;
