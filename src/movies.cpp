@@ -21,13 +21,18 @@
 //
 
 //
-// NieR:Automata - H.264 movies (part of the FAR plug-in)
+// NieR:Automata - H.264 and VP9 movies (part of the FAR plug-in)
 //
 //   The game plays its pre-rendered movies (data\movie\*.usm) with CRI Mana 2.09, which
-//     only has CRI's MPEG-1 decoder ("MPV").  The USM container also allows H.264 video
-//       (the @SFV header's mpeg_codec = 5), but the game has no decoder for it, so H.264
-//         movies made with CRI's tools fail to play.  This adds one: FAR's own, on top of
-//           Windows' Media Foundation H.264 decoder.  No CRI code is used.
+//     only has CRI's MPEG-1 decoder ("MPV").  The USM container also allows H.264 and VP9
+//       video (the @SFV header's mpeg_codec = 5 and 9), but the game has no decoder for
+//         them, so such movies made with CRI's tools fail to play.  This adds FAR's own, on
+//           top of Windows' Media Foundation decoders.  No CRI code is used.
+//
+//   VP9 is one raw frame (or superframe) per USM data chunk, as H.264 is one access unit,
+//     so both go the same way; only the Media Foundation decoder differs.  Windows' VP9
+//       decoder is the Store's "VP9 Video Extensions" (in Windows by default): an MFT its
+//         package registers, found by enumerating decoders, not by its class id.
 //
 //   How CRI Mana picks a decoder:
 //
@@ -37,8 +42,9 @@
 //           (criVdec) drives the codec only through the video interface: a table of ~30
 //             function pointers (create, destroy, decode one picture, get a frame, ...).
 //
-//   FAR attaches id 5 with a copy of MPV's video interface, in which only the slots that
-//     touch the bitstream are FAR's.  MPV's own slots still create the decoder handle,
+//   FAR attaches ids 5 and 9, each with a copy of MPV's video interface, in which only the
+//     slots that touch the bitstream are FAR's (the table holds 10 codecs in every release;
+//       the next variable is 0xF0 bytes after it).  MPV's own slots still create the decoder handle,
 //       its frame pool (planar YUV 4:2:0, pitch aligned to 128) and its queues, and hand
 //         frames to the player, so everything the player sees stays as it is for MPEG-1:
 //
@@ -118,6 +124,7 @@ extern bool                                 SK_FAR_Reloaded;
 extern bool                                 SK_FAR_LateLoad;
 
 bool __FAR_H264Movies   = true;
+bool __FAR_VP9Movies    = true;
 bool __FAR_H264Hardware = true;  // decode on the GPU, if it can
 bool __FAR_RTXVideoSR   = true;  // NVIDIA RTX Video Super Resolution, on GPU-decoded movies
 bool __FAR_RTXVideoHDR  = true;  // NVIDIA RTX Video HDR, while the game outputs HDR10
@@ -126,6 +133,7 @@ namespace
 {
 
 sk::ParameterBool* far_h264_movies   = nullptr;
+sk::ParameterBool* far_vp9_movies    = nullptr;
 sk::ParameterBool* far_h264_hardware = nullptr;
 sk::ParameterBool* far_rtx_video_sr  = nullptr;
 sk::ParameterBool* far_rtx_video_hdr = nullptr;
@@ -282,6 +290,8 @@ struct mf_api_s
   HRESULT (STDAPICALLTYPE *CreateMemoryBuffer) (DWORD, IMFMediaBuffer**)         = nullptr;
   HRESULT (STDAPICALLTYPE *CreateAlignedMemoryBuffer) (DWORD, DWORD, IMFMediaBuffer**) = nullptr;
   HRESULT (STDAPICALLTYPE *CreateDXGIDeviceManager)   (UINT*, IMFDXGIDeviceManager**)  = nullptr;
+  HRESULT (STDAPICALLTYPE *TEnumEx) (GUID, UINT32, const MFT_REGISTER_TYPE_INFO*, const MFT_REGISTER_TYPE_INFO*,
+                                     IMFActivate***, UINT32*)                     = nullptr;
 
   bool load (void)
   {
@@ -303,11 +313,12 @@ struct mf_api_s
            Get (CreateSample,              "MFCreateSample")        &&
            Get (CreateMemoryBuffer,        "MFCreateMemoryBuffer")  &&
            Get (CreateAlignedMemoryBuffer, "MFCreateAlignedMemoryBuffer") &&
-          (Get (CreateDXGIDeviceManager,   "MFCreateDXGIDeviceManager"), true); // optional: GPU decoding
+          (Get (CreateDXGIDeviceManager,   "MFCreateDXGIDeviceManager"), true) && // optional: GPU decoding
+          (Get (TEnumEx,                   "MFTEnumEx"),                 true);   // optional: VP9
   }
 
   // Loaded once, by whichever comes first: the load started after FAR's init (mfplat.dll
-  //   and what it loads took ~20 ms, too long for the init), or the first H.264 decoder
+  //   and what it loads took ~20 ms, too long for the init), or the first movie decoder
   bool ready (void)
   {
     InitOnceExecuteOnce (&once, [](PINIT_ONCE, PVOID self, PVOID*) -> BOOL
@@ -315,7 +326,7 @@ struct mf_api_s
       auto* api = static_cast <mf_api_s *> (self);
 
       if (! (api->loaded = api->load ()))
-        SK_LOGi0 (L"H.264 movies: Media Foundation could not be loaded");
+        SK_LOGi0 (L"Movies: Media Foundation could not be loaded");
 
       return TRUE;
     }, this, nullptr);
@@ -383,6 +394,7 @@ struct cri_codec_entry_s
 };
 
 constexpr uint32_t cri_codec_h264 = 5;
+constexpr uint32_t cri_codec_vp9  = 9;
 constexpr size_t   cri_vdec_slots = 0x108 / 8; // MPV's table, with the zeroed tail the layer reads
 
 template <typename T> T& Field (void* h, size_t off) { return *reinterpret_cast <T *> (static_cast <uint8_t *> (h) + off); }
@@ -427,9 +439,9 @@ ParseUsmChunk (const cri_chunk_s& c, usm_chunk_s& out)
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// FAR's H.264 decoder for one Mana decoder handle
+// FAR's H.264 or VP9 decoder for one Mana decoder handle
 //////////////////////////////////////////////////////////////////////////////
-struct h264_format_s
+struct far_format_s
 {
   GUID     subtype = { };
   UINT32   width   = 0, height = 0;   // the buffer's frame size
@@ -437,23 +449,25 @@ struct h264_format_s
   LONG     stride  = 0;
 };
 
-struct h264_frame_s
+struct far_frame_s
 {
   IMFSample*    sample = nullptr;
-  h264_format_s format;
+  far_format_s format;
   int           rtx_slot = -1;   // the ring slice with its processed copy, -1 none
   uint8_t       rtx_id   = 0;
 };
 
 void CopyPlane (uint8_t* dst, size_t dst_pitch, const uint8_t* src, size_t src_pitch, size_t width, size_t rows);
 
-class far_h264_decoder_s
+class far_decoder_s
 {
 public:
   static constexpr size_t max_frames = 4; // decoded and waiting for the frame pool
 
-  bool start (UINT32 width, UINT32 height, UINT32 fr_n, UINT32 fr_d)
+  bool start (uint32_t codec, UINT32 width, UINT32 height, UINT32 fr_n, UINT32 fr_d)
   {
+    vp9_    = (codec == cri_codec_vp9);
+    name_   = vp9_ ? L"VP9" : L"H.264";
     width_  = width;  height_ = height;
     fr_n_   = fr_n != 0 ? fr_n : 30000;
     fr_d_   = fr_d != 0 ? fr_d : 1000;
@@ -461,14 +475,14 @@ public:
     thread_ =
       CreateThread (nullptr, 0, [](LPVOID p) -> DWORD
       {
-        static_cast <far_h264_decoder_s *> (p)->run ();
+        static_cast <far_decoder_s *> (p)->run ();
         return 0;
       }, this, 0, nullptr);
 
     if (thread_ == nullptr)
       return false;
 
-    SetThreadDescription (thread_, L"[FAR] H.264 Movie Decoder");
+    SetThreadDescription (thread_, vp9_ ? L"[FAR] VP9 Movie Decoder" : L"[FAR] H.264 Movie Decoder");
 
     std::unique_lock lock (lock_);
     cv_.wait (lock, [&] { return started_; });
@@ -476,7 +490,7 @@ public:
     return (! failed_);
   }
 
-  ~far_h264_decoder_s (void)
+  ~far_decoder_s (void)
   {
     {
       std::scoped_lock lock (lock_);
@@ -553,7 +567,7 @@ public:
     return drained_ && out_.empty () && in_.empty () && (! flush_req_);
   }
 
-  bool pop (h264_frame_s& frame)
+  bool pop (far_frame_s& frame)
   {
     std::scoped_lock lock (lock_);
 
@@ -568,7 +582,7 @@ public:
     return true;
   }
 
-  void release (h264_frame_s& frame)
+  void release (far_frame_s& frame)
   {
     std::scoped_lock lock (lock_);
     recycle (frame.sample);
@@ -585,11 +599,53 @@ private:
     }
   }
 
+  bool create (void)
+  {
+    if (! vp9_)
+      return SUCCEEDED (CoCreateInstance (CLSID_FAR_MSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS (&mft_)));
+
+    // The VP9 Video Extensions' decoder is registered by its package: enumerated, not made by class id
+    if (mf.TEnumEx == nullptr)
+      return false;
+
+    MFT_REGISTER_TYPE_INFO in  = { MFMediaType_Video, MFVideoFormat_VP90 };
+    IMFActivate**          all = nullptr;
+    UINT32                 n   = 0;
+
+    if (FAILED (mf.TEnumEx (MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                              &in, nullptr, &all, &n)))
+      return false;
+
+    for (UINT32 i = 0; i < n; ++i)
+    {
+      if (mft_ == nullptr && SUCCEEDED (all [i]->ActivateObject (IID_PPV_ARGS (&mft_))))
+        activate_ = all [i];
+      else
+        all [i]->Release ();
+    }
+
+    CoTaskMemFree (all);
+
+    return mft_ != nullptr;
+  }
+
+  void destroy (void)
+  {
+    SafeRelease (mft_);
+
+    if (activate_ != nullptr)
+    {
+      activate_->ShutdownObject ();
+      SafeRelease (activate_);
+    }
+  }
+
   bool configure (void)
   {
-    if (FAILED (CoCreateInstance (CLSID_FAR_MSH264DecoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS (&mft_))))
+    if (! create ())
     {
-      SK_LOGi0 (L"Media Foundation's H.264 decoder is not installed");
+      SK_LOGi0 ( L"Media Foundation's %ws decoder is not installed%ws", name_,
+                   vp9_ ? L" (the Microsoft Store's VP9 Video Extensions)" : L"" );
       return false;
     }
 
@@ -601,7 +657,7 @@ private:
       if (! hw_)
         return false;
 
-      SK_LOGi0 (L"The GPU's H.264 decoder refused %ux%u; decoding on the CPU", width_, height_);
+      SK_LOGi0 (L"The GPU's %ws decoder refused %ux%u; decoding on the CPU", name_, width_, height_);
 
       release_hardware ();
 
@@ -612,12 +668,12 @@ private:
     mft_->ProcessMessage (MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     mft_->ProcessMessage (MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
-    static bool once = false;
+    static bool once [2] = { };
 
-    if (! std::exchange (once, true))
-      SK_LOGi0 (L"H.264 decoder: %ws", hw_ ? (L"GPU (" + gpu_name_ + L")").c_str () : L"CPU");
+    if (! std::exchange (once [vp9_], true))
+      SK_LOGi0 (L"%ws decoder: %ws", name_, hw_ ? (L"GPU (" + gpu_name_ + L")").c_str () : L"CPU");
 
-    SetStatus (decoder_status, hw_ ? L"GPU (" + gpu_name_ + L")" : std::wstring (L"CPU"));
+    SetStatus (decoder_status, std::wstring (name_) + (hw_ ? L", GPU (" + gpu_name_ + L")" : std::wstring (L", CPU")));
 
     return true;
   }
@@ -630,7 +686,7 @@ private:
       return false;
 
     in_type->SetGUID   (MF_MT_MAJOR_TYPE,     MFMediaType_Video);
-    in_type->SetGUID   (MF_MT_SUBTYPE,        MFVideoFormat_H264);
+    in_type->SetGUID   (MF_MT_SUBTYPE,        vp9_ ? MFVideoFormat_VP90 : MFVideoFormat_H264);
     in_type->SetUINT32 (MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     MFSetAttributeSize  (in_type, MF_MT_FRAME_SIZE, width_, height_);
     MFSetAttributeRatio (in_type, MF_MT_FRAME_RATE, fr_n_,  fr_d_);
@@ -641,7 +697,7 @@ private:
     in_type->Release ();
 
     if (FAILED (hr) && ! hw_)
-      SK_LOGi0 (L"The H.264 decoder refused %ux%u: %x", width_, height_, hr);
+      SK_LOGi0 (L"The %ws decoder refused %ux%u: %x", name_, width_, height_, hr);
 
     return SUCCEEDED (hr);
   }
@@ -766,7 +822,7 @@ private:
   //   with the game's device.  Only on an NVIDIA GPU, once the game has drawn a movie frame
   //     (so FAR's replacement is ready and the size it draws at is known), and when there is
   //       something to do: a larger picture to scale up to, or HDR10 output.
-  void setup_rtx (const h264_format_s& f)
+  void setup_rtx (const far_format_s& f)
   {
     release_rtx ();
 
@@ -1024,7 +1080,7 @@ private:
     IMFSample*       cpu = nullptr;
     UINT             sub = 0;
 
-    h264_format_s f;
+    far_format_s f;
     {
       std::scoped_lock lock (lock_);
       f = format_;
@@ -1161,11 +1217,11 @@ private:
     if (best == nullptr || FAILED (mft_->SetOutputType (0, best, 0)))
     {
       SafeRelease (best);
-      SK_LOGi0 (L"The H.264 decoder has no planar 4:2:0 output");
+      SK_LOGi0 (L"The %ws decoder has no 8-bit planar 4:2:0 output", name_);
       return false;
     }
 
-    h264_format_s f;
+    far_format_s f;
 
     best->GetGUID (MF_MT_SUBTYPE, &f.subtype);
     MFGetAttributeSize (best, MF_MT_FRAME_SIZE, &f.width, &f.height);
@@ -1199,7 +1255,7 @@ private:
     {
       if (f.subtype != MFVideoFormat_NV12)
       {
-        SK_LOGi0 (L"The GPU's H.264 decoder has no NV12 output");
+        SK_LOGi0 (L"The GPU's %ws decoder has no NV12 output", name_);
         return false;
       }
 
@@ -1220,10 +1276,10 @@ private:
     if (hw_)
       setup_rtx (f);
 
-    static bool once = false;
+    static bool once [2] = { };
 
-    if (! std::exchange (once, true))
-      SK_LOGi0 ( L"H.264 decoder output: %ux%u (picture %ux%u), %hs",
+    if (! std::exchange (once [vp9_], true))
+      SK_LOGi0 ( L"%ws decoder output: %ux%u (picture %ux%u), %hs", name_,
                    f.width, f.height, f.disp_w, f.disp_h,
                    f.subtype == MFVideoFormat_NV12 ? "NV12" : "planar 4:2:0" );
 
@@ -1309,7 +1365,7 @@ private:
 
           if (out == nullptr)
           {
-            SK_LOGi0 (L"H.264 decoder: a GPU frame could not be read back");
+            SK_LOGi0 (L"%ws decoder: a GPU frame could not be read back", name_);
             return pull_e::error;
           }
 
@@ -1337,7 +1393,7 @@ private:
         continue;
       }
 
-      SK_LOGi0 (L"H.264 decoder output failed: %x (picture %lld)", hr, fed_);
+      SK_LOGi0 (L"%ws decoder output failed: %x (picture %lld)", name_, hr, fed_);
       return pull_e::error;
     }
 
@@ -1384,7 +1440,7 @@ private:
       return false;
 
     if (FAILED (hr))
-      SK_LOGi0 (L"H.264 decoder input failed: %x", hr);
+      SK_LOGi0 (L"%ws decoder input failed: %x", name_, hr);
 
     ++fed_;
 
@@ -1537,8 +1593,9 @@ private:
     {
       mft_->ProcessMessage (MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
       release_hardware ();
-      SafeRelease (mft_);
     }
+
+    destroy ();
 
     {
       std::scoped_lock lock (lock_);
@@ -1565,11 +1622,14 @@ private:
   bool flush_req_ = false, drain_req_ = false, draining_ = false, drained_ = false;
 
   std::deque <std::vector <uint8_t>> in_;
-  std::deque <h264_frame_s>          out_;
+  std::deque <far_frame_s>          out_;
   std::vector <IMFSample *>          spare_;
 
   // The worker's own
   IMFTransform* mft_              = nullptr;
+  IMFActivate*  activate_         = nullptr;  // VP9's: what made mft_
+  bool          vp9_              = false;
+  const wchar_t* name_            = L"H.264";
   bool          provides_samples_ = false;
   DWORD         sample_size_      = 0;
 
@@ -1600,21 +1660,21 @@ private:
   bool                            rtx_hdr_     = false;
   bool                            blt_failed_  = false;
   UINT                            rtx_gen_     = 0;     // rtx_target_gen when set up
-  h264_format_s                   rtx_format_;          // what it was set up for
+  far_format_s                   rtx_format_;          // what it was set up for
   LONGLONG      fed_              = 0;
   UINT32        width_ = 0, height_ = 0, fr_n_ = 0, fr_d_ = 0;
-  h264_format_s format_;  // under lock_
+  far_format_s format_;  // under lock_
 };
 
 //////////////////////////////////////////////////////////////////////////////
-// The codec: id 5 in CRI Mana's table
+// The codecs: ids 5 and 9 in CRI Mana's table
 //////////////////////////////////////////////////////////////////////////////
 using slot_void_pfn = void    (*)(void* h);
 using slot_int_pfn  = int32_t (*)(void* h);
 
 void*         mpv_slots   [cri_vdec_slots] = { };   // MPV's video interface, as it was
-void**        h264_slots  = nullptr;                // FAR's copy, attached as id 5: outlives FAR
-                                                    //   (open movies call through it, see Shutdown)
+void**        h264_slots  = nullptr;                // FAR's copies, attached as ids 5 and 9: outlive
+void**        vp9_slots   = nullptr;                //   FAR (open movies call through them, see Shutdown)
 slot_void_pfn mpv_destroy = nullptr;
 slot_void_pfn mpv_execute = nullptr;
 slot_void_pfn mpv_reset   = nullptr;
@@ -1628,11 +1688,13 @@ bool          mpv_wrapped = false;
 void    (*cri_AttachCodec) (cri_codec_entry_s*) = nullptr;
 uint16_t*          cri_codec_count = nullptr;
 cri_codec_entry_s* cri_codec_table = nullptr;
-bool               codec_attached  = false;
+bool               codec_attached  = false;   // either
+bool               h264_attached   = false;
+bool               vp9_attached    = false;
 
-struct h264_handle_s
+struct far_handle_s
 {
-  far_h264_decoder_s* decoder   = nullptr;
+  far_decoder_s* decoder   = nullptr;
   bool                failed    = false;
   bool                accounted = false; // the end of the movie's frame count is settled
   uint32_t            received  = 0;     // pictures sent to the decoder since the last reset
@@ -1640,7 +1702,7 @@ struct h264_handle_s
 };
 
 std::mutex                                 handles_lock;
-std::unordered_map <void*, h264_handle_s> handles;
+std::unordered_map <void*, far_handle_s> handles;
 
 // Threads in FAR's slots (Shutdown waits for none before FAR's code goes away)
 std::atomic <int32_t> slots_running = 0;
@@ -1651,7 +1713,7 @@ struct slot_guard_s
   ~slot_guard_s (void) { --slots_running; }
 };
 
-h264_handle_s*
+far_handle_s*
 GetHandle (void* h)
 {
   std::scoped_lock lock (handles_lock);
@@ -1682,7 +1744,7 @@ Slot_Destroy (void* h)
 {
   slot_guard_s guard;
 
-  far_h264_decoder_s* decoder = nullptr;
+  far_decoder_s* decoder = nullptr;
 
   {
     std::scoped_lock lock (handles_lock);
@@ -1758,7 +1820,7 @@ ReleaseNonPictureChunks (cri_sj_s* in)
 // One picture's USM chunk from input lane 2 (two units if it wrapped around the
 //   demuxer's ring buffer) to the decoder; its units go back to the free lane
 bool
-TakePicture (void* h, h264_handle_s& s)
+TakePicture (void* h, far_handle_s& s)
 {
   cri_sj_s* in = HandleSj (h, 0x180);
 
@@ -1877,7 +1939,7 @@ struct pool_layout_s
 
 // A decoded frame into a free frame of the pool, queued for the player
 void
-OutputFrame (void* h, h264_frame_s& f, cri_chunk_s& unit)
+OutputFrame (void* h, far_frame_s& f, cri_chunk_s& unit)
 {
   uint8_t*       entry = unit.data;
   uint8_t*       buf   = Field <uint8_t*> (entry, 0x0);
@@ -1991,8 +2053,14 @@ OutputFrame (void* h, h264_frame_s& f, cri_chunk_s& unit)
 }
 
 // Slot 0x40: decode one picture.  Returns 1 if a frame was queued.
+const wchar_t*
+CodecName (uint32_t codec)
+{
+  return codec == cri_codec_vp9 ? L"VP9" : L"H.264";
+}
+
 int32_t
-Slot_Decode (void* h)
+Decode (void* h, uint32_t codec)
 {
   slot_guard_s guard;
 
@@ -2004,7 +2072,7 @@ Slot_Decode (void* h)
   if (frames->total (0) == 0)
     return 0;
 
-  h264_handle_s* s = nullptr;
+  far_handle_s* s = nullptr;
 
   {
     std::scoped_lock lock (handles_lock);
@@ -2017,17 +2085,17 @@ Slot_Decode (void* h)
 
   if (s->decoder == nullptr)
   {
-    s->decoder = new far_h264_decoder_s;
+    s->decoder = new far_decoder_s;
 
-    if (! s->decoder->start (HandleU32 (h, 0x28), HandleU32 (h, 0x2C), HandleU32 (h, 0x38), HandleU32 (h, 0x3C)))
+    if (! s->decoder->start (codec, HandleU32 (h, 0x28), HandleU32 (h, 0x2C), HandleU32 (h, 0x38), HandleU32 (h, 0x3C)))
     {
-      SK_LOGi0 (L"H.264 movie: the decoder did not start; the movie cannot play");
+      SK_LOGi0 (L"%ws movie: the decoder did not start; the movie cannot play", CodecName (codec));
       s->failed = true;
       HandleI32 (h, 0x18) = 4;
       return 0;
     }
 
-    SK_LOGi0 ( L"H.264 movie: %ux%u at %.3f FPS", HandleU32 (h, 0x28), HandleU32 (h, 0x2C),
+    SK_LOGi0 ( L"%ws movie: %ux%u at %.3f FPS", CodecName (codec), HandleU32 (h, 0x28), HandleU32 (h, 0x2C),
                  HandleU32 (h, 0x3C) != 0 ? double (HandleU32 (h, 0x38)) / HandleU32 (h, 0x3C) : 0.0 );
   }
 
@@ -2045,7 +2113,7 @@ Slot_Decode (void* h)
     s->decoder->drain ();
 
   int32_t      result = 0;
-  h264_frame_s frame;
+  far_frame_s frame;
 
   while (result == 0 && s->decoder->pop (frame))
   {
@@ -2074,7 +2142,7 @@ Slot_Decode (void* h)
 
   if (s->decoder->failed ())
   {
-    SK_LOGi0 (L"H.264 movie: decoding failed");
+    SK_LOGi0 (L"%ws movie: decoding failed", CodecName (codec));
     s->failed = true;
     HandleI32 (h, 0x18) = 4;
   }
@@ -2092,6 +2160,9 @@ Slot_Decode (void* h)
 
   return result;
 }
+
+int32_t Slot_DecodeH264 (void* h) { return Decode (h, cri_codec_h264); }
+int32_t Slot_DecodeVP9  (void* h) { return Decode (h, cri_codec_vp9);  }
 
 bool
 FindCodecTable (void)
@@ -2206,33 +2277,42 @@ WrapMpvDecode (void)
 void
 AttachCodec (void)
 {
+  // Both codecs' interfaces, in one allocation
   h264_slots =
-    static_cast <void **> (VirtualAlloc (nullptr, sizeof (mpv_slots), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    static_cast <void **> (VirtualAlloc (nullptr, 2 * sizeof (mpv_slots), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 
   if (h264_slots == nullptr)
     return;
 
-  memcpy (h264_slots, mpv_slots, sizeof (mpv_slots));
+  vp9_slots = h264_slots + cri_vdec_slots;
 
   mpv_destroy = static_cast <slot_void_pfn> (mpv_slots [0x20 / 8]);
   mpv_execute = static_cast <slot_void_pfn> (mpv_slots [0x38 / 8]);
   mpv_reset   = static_cast <slot_void_pfn> (mpv_slots [0x50 / 8]);
 
-  h264_slots [0x00 / 8] = reinterpret_cast <void *> (&Slot_Nothing);
-  h264_slots [0x08 / 8] = reinterpret_cast <void *> (&Slot_Nothing);
-  h264_slots [0x20 / 8] = reinterpret_cast <void *> (&Slot_Destroy);
-  h264_slots [0x38 / 8] = reinterpret_cast <void *> (&Slot_Execute);
-  h264_slots [0x40 / 8] = reinterpret_cast <void *> (&Slot_Decode);
-  h264_slots [0x50 / 8] = reinterpret_cast <void *> (&Slot_Reset);
+  auto Attach = [](void** slots, uint32_t id, slot_int_pfn decode)
+  {
+    memcpy (slots, mpv_slots, sizeof (mpv_slots));
 
-  // A copy of this goes into the table (no alpha channel decoder)
-  cri_codec_entry_s entry = { cri_codec_h264, h264_slots, nullptr };
+    slots [0x00 / 8] = reinterpret_cast <void *> (&Slot_Nothing);
+    slots [0x08 / 8] = reinterpret_cast <void *> (&Slot_Nothing);
+    slots [0x20 / 8] = reinterpret_cast <void *> (&Slot_Destroy);
+    slots [0x38 / 8] = reinterpret_cast <void *> (&Slot_Execute);
+    slots [0x40 / 8] = reinterpret_cast <void *> (decode);
+    slots [0x50 / 8] = reinterpret_cast <void *> (&Slot_Reset);
 
-  cri_AttachCodec (&entry);
+    // A copy of this goes into the table (no alpha channel decoder)
+    cri_codec_entry_s entry = { id, slots, nullptr };
 
-  codec_attached = true;
+    cri_AttachCodec (&entry);
 
-  SK_LOGi0 (L"H.264 movies: decoder attached as CRI Mana codec %u (%u codec(s))", cri_codec_h264, *cri_codec_count);
+    SK_LOGi0 (L"%ws movies: decoder attached as CRI Mana codec %u (%u codec(s))", CodecName (id), id, *cri_codec_count);
+  };
+
+  if (__FAR_H264Movies) { Attach (h264_slots, cri_codec_h264, &Slot_DecodeH264); h264_attached = true; }
+  if (__FAR_VP9Movies)  { Attach (vp9_slots,  cri_codec_vp9,  &Slot_DecodeVP9);  vp9_attached  = true; }
+
+  codec_attached = h264_attached || vp9_attached;
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -3052,8 +3132,10 @@ struct movie_scan_s
 {
   size_t   count      = 0,   // movies the game will play
            h264       = 0,
+           vp9        = 0,
            from_far   = 0,   // of them, in FAR's folder
-           far_h264   = 0;
+           far_h264   = 0,
+           far_vp9    = 0;
   uint32_t max_pixels = 0;   // of the largest
   double   ms         = 0.0;
 };
@@ -3114,6 +3196,14 @@ ScanMovies (const std::wstring& far_root)
             if (from_far)
               ++scan.far_h264;
           }
+
+          else if (info.codec == cri_codec_vp9)
+          {
+            ++scan.vp9;
+
+            if (from_far)
+              ++scan.far_vp9;
+          }
         }
       }
     }
@@ -3130,7 +3220,7 @@ ScanMovies (const std::wstring& far_root)
 int
 MemoryScaleFor (uint32_t max_pixels)
 {
-  // The game's movie memory fits 1080p; H.264 stores 1080p as 1088 lines (16-line blocks)
+  // The game's movie memory fits 1080p; H.264 stores 1080p as 1088 lines (16-line blocks, VP9 8)
   constexpr uint32_t stock_pixels = 1920 * 1088;
 
   return static_cast <int> ((max_pixels + (stock_pixels - 1)) / stock_pixels);
@@ -3188,8 +3278,16 @@ SK_FAR_Movies_Init (void)
   if (! far_h264_movies->load (__FAR_H264Movies))
         far_h264_movies->store (__FAR_H264Movies = true);
 
+  far_vp9_movies =
+    dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (L"Play VP9 movies"));
+
+  far_vp9_movies->register_to_ini (far_prefs, L"FAR.Movies", L"VP9");
+
+  if (! far_vp9_movies->load (__FAR_VP9Movies))
+        far_vp9_movies->store (__FAR_VP9Movies = true);
+
   far_h264_hardware =
-    dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (L"Decode H.264 movies on the GPU"));
+    dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (L"Decode H.264 and VP9 movies on the GPU"));
 
   far_h264_hardware->register_to_ini (far_prefs, L"FAR.Movies", L"HardwareDecoding");
 
@@ -3262,8 +3360,8 @@ SK_FAR_Movies_Setup (const std::wstring& folder)
   HookCriOpen    ();
   UseMovieFolder (folder);
 
-  SK_LOGi0 ( L"Movies: %zu read in %.1f ms, %zu H.264, largest %u pixels",
-               movie_scan.count, movie_scan.ms, movie_scan.h264, movie_scan.max_pixels );
+  SK_LOGi0 ( L"Movies: %zu read in %.1f ms, %zu H.264, %zu VP9, largest %u pixels",
+               movie_scan.count, movie_scan.ms, movie_scan.h264, movie_scan.vp9, movie_scan.max_pixels );
 
   const uint32_t max_pixels = movie_scan.max_pixels;
 
@@ -3276,12 +3374,12 @@ SK_FAR_Movies_Setup (const std::wstring& folder)
   if (codecs)
     WrapMpvDecode ();
 
-  if (! __FAR_H264Movies)
+  if (! (__FAR_H264Movies || __FAR_VP9Movies))
     return;
 
   if (! mf.installed ())
   {
-    SK_LOGi0 (L"H.264 movies: Windows has no Media Foundation (an N edition without the Media Feature Pack)");
+    SK_LOGi0 (L"H.264 and VP9 movies: Windows has no Media Foundation (an N edition without the Media Feature Pack)");
     return;
   }
 
@@ -3289,7 +3387,7 @@ SK_FAR_Movies_Setup (const std::wstring& folder)
   {
     AttachCodec ();
 
-    // Not waited for: the first H.264 decoder waits for it, if it has to
+    // Not waited for: the first movie decoder waits for it, if it has to
     SK_FAR_Pool_Start ([] { mf.ready (); }, L"[SK] NieR:Automata Media Foundation", false);
   }
 }
@@ -3327,23 +3425,25 @@ SK_FAR_Movies_Shutdown (void)
   if (! codec_attached || cri_codec_count == nullptr)
     return;
 
-  const uint16_t n = *cri_codec_count;
-
-  for (uint16_t i = 0; i < n; ++i)
+  for (uint16_t i = 0; i < *cri_codec_count; )
   {
-    if (cri_codec_table [i].video == h264_slots)
+    const uint16_t n = *cri_codec_count;
+
+    if (cri_codec_table [i].video == h264_slots || cri_codec_table [i].video == vp9_slots)
     {
       memmove (&cri_codec_table [i], &cri_codec_table [i + 1], sizeof (cri_codec_entry_s) * (n - i - 1));
       *cri_codec_count = n - 1;
-      break;
     }
+
+    else
+      ++i;
   }
 
-  codec_attached = false;
+  codec_attached = h264_attached = vp9_attached = false;
 
   // Movies still open keep calling the slots through FAR's table, which stays: they go to
   //   MPV's destroy and execute, and to "return 0" for the rest (no init, nothing decoded,
-  //     and no reset: MPV's would start parsing the H.264 data as MPEG-1)
+  //     and no reset: MPV's would start parsing the H.264 or VP9 data as MPEG-1)
   auto* stub =
     static_cast <uint8_t *> (VirtualAlloc (nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
 
@@ -3357,20 +3457,23 @@ SK_FAR_Movies_Shutdown (void)
     GetModuleHandleExW ( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast <LPCWSTR> (&SK_FAR_Movies_Shutdown), &self );
 
-    SK_LOGi0 (L"H.264 movies: no memory for the unload stub; FAR's code stays loaded");
+    SK_LOGi0 (L"Movies: no memory for the unload stub; FAR's code stays loaded");
     return;
   }
 
   FlushInstructionCache (GetCurrentProcess (), stub, 16);
 
-  auto Set = [](size_t slot, void* fn) { InterlockedExchangePointer (&h264_slots [slot / 8], fn); };
+  for (void** slots : { h264_slots, vp9_slots })
+  {
+    auto Set = [&](size_t slot, void* fn) { InterlockedExchangePointer (&slots [slot / 8], fn); };
 
-  Set (0x00, stub);
-  Set (0x08, stub);
-  Set (0x20, mpv_slots [0x20 / 8]);
-  Set (0x38, mpv_slots [0x38 / 8]);
-  Set (0x40, stub);
-  Set (0x50, stub);
+    Set (0x00, stub);
+    Set (0x08, stub);
+    Set (0x20, mpv_slots [0x20 / 8]);
+    Set (0x38, mpv_slots [0x38 / 8]);
+    Set (0x40, stub);
+    Set (0x50, stub);
+  }
 
   // A thread may still be in one of FAR's slots (or about to enter one it already read)
   for (int quiet = 0; quiet < 3; )
@@ -3380,7 +3483,7 @@ SK_FAR_Movies_Shutdown (void)
   }
 
   // Their decoders stop, and the movies end as a decoding error would end them
-  std::vector <far_h264_decoder_s *> decoders;
+  std::vector <far_decoder_s *> decoders;
 
   {
     std::scoped_lock lock (handles_lock);
@@ -3398,7 +3501,7 @@ SK_FAR_Movies_Shutdown (void)
     delete decoder;
 
   if (! decoders.empty ())
-    SK_LOGi0 (L"H.264 movies: %zu open movie(s) stopped as FAR unloads", decoders.size ());
+    SK_LOGi0 (L"Movies: %zu of FAR's open movie(s) stopped as FAR unloads", decoders.size ());
 }
 
 int
@@ -4452,7 +4555,7 @@ SK_FAR_Movies_DrawSettings (void)
       if (movie_scan.from_far == 0)
         ImGui::TextColored (warn, "No movies (.usm) in its movie folders yet.");
       else
-        ImGui::TextDisabled ("%zu movie(s) replace the game's, %zu of them H.264.", movie_scan.from_far, movie_scan.far_h264);
+        ImGui::TextDisabled ("%zu movie(s) replace the game's: %zu H.264, %zu VP9.", movie_scan.from_far, movie_scan.far_h264, movie_scan.far_vp9);
 
       if (movie_check.state == state_e::adjusted)
         ImGui::TextColored (warn, "Its movie folder was found in %s; set to that.", UTF8 (SettingFor (movie_check.full)).c_str ());
@@ -4472,20 +4575,21 @@ SK_FAR_Movies_DrawSettings (void)
   //
   // Decoding
   //
-  const bool h264 = __FAR_H264Movies && codec_attached;
+  const bool decoding = codec_attached;
 
-  ImGui::BeginDisabled (! h264);
+  ImGui::BeginDisabled (! decoding);
 
-  if (ImGui::Checkbox ("Decode H.264 on the GPU", &__FAR_H264Hardware))
+  if (ImGui::Checkbox ("Decode on the GPU", &__FAR_H264Hardware))
   {
     far_h264_hardware->store (__FAR_H264Hardware);
     changed = true;
   }
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("The GPU's video decoder decodes H.264 movies, instead of the CPU's cores (a 4K\n"
-                       "movie at 60 FPS keeps several busy).  If the GPU cannot take a movie, the CPU\n"
-                       "decodes it.  The game's own movies (MPEG-1) are always decoded by the game.\n\n"
+    ImGui::SetTooltip ("The GPU's video decoder decodes H.264 and VP9 movies, instead of the CPU's\n"
+                       "cores (a 4K movie at 60 FPS keeps several busy).  If the GPU cannot take a\n"
+                       "movie, the CPU decodes it.  The game's own movies (MPEG-1) are always\n"
+                       "decoded by the game.\n\n"
                        "Applies from the next movie.");
 
   if (const std::wstring status = GetStatus (decoder_status); ! status.empty ())
@@ -4496,9 +4600,13 @@ SK_FAR_Movies_DrawSettings (void)
 
   ImGui::EndDisabled ();
 
-  if (! h264)
-    ImGui::TextDisabled (__FAR_H264Movies ? "H.264 movies are not available (see the log)."
-                                          : "H.264 movies are off (FAR.ini: [FAR.Movies] H264).");
+  if (! decoding)
+    ImGui::TextDisabled ((__FAR_H264Movies || __FAR_VP9Movies) ? "H.264 and VP9 movies are not available (see the log)."
+                                                               : "H.264 and VP9 movies are off (FAR.ini: [FAR.Movies] H264, VP9).");
+
+  else if (! (h264_attached && vp9_attached))
+    ImGui::TextDisabled (h264_attached ? "VP9 movies are off (FAR.ini: [FAR.Movies] VP9)."
+                                       : "H.264 movies are off (FAR.ini: [FAR.Movies] H264).");
 
   //
   // RTX Video
