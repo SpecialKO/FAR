@@ -42,12 +42,19 @@
 //        the first 8 floats of constant buffer 12, where the game's post-processing passes keep
 //          the size of their target; reading them waits for the GPU, so only those draws do.
 //
+//  dsv is the depth target as texture@WxH/array slice (the shadow cascades are drawn with
+//    depth only), ib and vb0 the index and first vertex buffer with their offsets, to tell
+//      the same mesh apart in different passes. FAR.Debug drawlog <frames> <slot> [<floats>]
+//        also dumps that PS constant buffer of full-screen draws in ps_cbx (64 floats by default).
+//
 //  A dispatch has kind Dispatch, the thread groups in count, start and base, the compute shader
 //    in ps (and its cb12 in ps_cb12), its textures in srv0 and srvs, and its first UAV in rtv0.
 static volatile LONG far_drawlog_frames = 0;
 static FILE*         far_drawlog        = nullptr;
 static LONG          far_drawlog_frame  = 0;
 static UINT          far_drawlog_n      = 0;
+static UINT          far_drawlog_slot   = UINT_MAX; // a PS constant buffer to dump at full-screen draws
+static UINT          far_drawlog_floats = 0;
 
 template <class T>
 static uint32_t
@@ -65,7 +72,7 @@ SK_FAR_ShaderCrc (T* pShader)
 }
 
 std::string
-SK_FAR_StartDrawLog (int frames)
+SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats)
 {
   if (far_drawlog != nullptr)
     return "A draw log is already running";
@@ -79,7 +86,10 @@ SK_FAR_StartDrawLog (int frames)
 
   fputs ( "frame,n,kind,count,start,base,topology,vs,ps,srv0,srv0_fmt,srv0_w,srv0_h,"
           "rtv0,rtv0_fmt,rtv0_w,rtv0_h,vp_x,vp_y,vp_w,vp_h,blend,src,dst,op,src_a,dst_a,write_mask,"
-          "srv0_res,rtv0_res,srvs,vs_cb12,ps_cb12\n", far_drawlog );
+          "srv0_res,rtv0_res,srvs,vs_cb12,ps_cb12,dsv,ib,vb0,ps_cbx\n", far_drawlog );
+
+  far_drawlog_slot   = (cb_slot >= 0 && cb_slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) ? cb_slot : UINT_MAX;
+  far_drawlog_floats = static_cast <UINT> (std::clamp (cb_floats, 1, 1024));
 
   far_drawlog_frame = 0;
   far_drawlog_n     = 0;
@@ -132,7 +142,7 @@ SK_FAR_DrawLog_ViewTex (ID3D11View* view, UINT& w, UINT& h)
 
 // The first 8 floats of a constant buffer, through a staging copy (waits for the GPU)
 static std::string
-SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB)
+SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB, UINT floats = 8)
 {
   if (pCB == nullptr)
     return "";
@@ -145,7 +155,7 @@ SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB)
     pDevCtx->GetDevice (&pDev.p);
 
     D3D11_BUFFER_DESC desc = { };
-    desc.ByteWidth      = 32;
+    desc.ByteWidth      = 4096;
     desc.Usage          = D3D11_USAGE_STAGING;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 
@@ -156,7 +166,7 @@ SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB)
   D3D11_BUFFER_DESC cb_desc = { };
   pCB->GetDesc (&cb_desc);
 
-  const UINT bytes = std::min (cb_desc.ByteWidth, 32U);
+  const UINT bytes = std::min ({ cb_desc.ByteWidth, floats * 4, 4096U });
   D3D11_BOX  box   = { 0, 0, 0, bytes, 1, 1 };
 
   pDevCtx->CopySubresourceRegion (pStaging.p, 0, 0, 0, 0, pCB, 0, &box);
@@ -166,7 +176,7 @@ SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB)
   if (FAILED (pDevCtx->Map (pStaging.p, 0, D3D11_MAP_READ, 0, &mapped)))
     return "?";
 
-  float values [8] = { };
+  float values [1024] = { };
   memcpy (values, mapped.pData, bytes);
 
   pDevCtx->Unmap (pStaging.p, 0);
@@ -209,7 +219,11 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   SK_ComPtr <ID3D11PixelShader>        pPS;
   SK_ComPtr <ID3D11ShaderResourceView> pSRVs [8];
   SK_ComPtr <ID3D11RenderTargetView>   pRTV;
+  SK_ComPtr <ID3D11DepthStencilView>   pDSV;
   SK_ComPtr <ID3D11BlendState>         pBlend;
+  SK_ComPtr <ID3D11Buffer>             pIB, pVB;
+  DXGI_FORMAT                          ib_fmt   = DXGI_FORMAT_UNKNOWN;
+  UINT                                 ib_off   = 0, vb_stride = 0, vb_off = 0;
   D3D11_PRIMITIVE_TOPOLOGY             topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
   FLOAT                                factor [4];
   UINT                                 mask     = 0;
@@ -217,7 +231,9 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   pDevCtx->VSGetShader            (&pVS.p, nullptr, nullptr);
   pDevCtx->PSGetShader            (&pPS.p, nullptr, nullptr);
   pDevCtx->PSGetShaderResources   (0, 8, &pSRVs [0].p);
-  pDevCtx->OMGetRenderTargets     (1, &pRTV.p, nullptr);
+  pDevCtx->OMGetRenderTargets     (1, &pRTV.p, &pDSV.p);
+  pDevCtx->IAGetIndexBuffer       (&pIB.p, &ib_fmt, &ib_off);
+  pDevCtx->IAGetVertexBuffers     (0, 1, &pVB.p, &vb_stride, &vb_off);
   pDevCtx->OMGetBlendState        (&pBlend.p, factor, &mask);
   pDevCtx->IAGetPrimitiveTopology (&topology);
 
@@ -227,6 +243,19 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   UINT srv_w, srv_h, rtv_w, rtv_h;
   ID3D11Resource* srv_res = SK_FAR_DrawLog_ViewTex (srvs [0], srv_w, srv_h);
   ID3D11Resource* rtv_res = SK_FAR_DrawLog_ViewTex (pRTV.p,   rtv_w, rtv_h);
+
+  // The depth target as texture@WxH, with the array slice it is a view of, if any
+  UINT dsv_w, dsv_h;
+  ID3D11Resource* dsv_res = SK_FAR_DrawLog_ViewTex (pDSV.p, dsv_w, dsv_h);
+
+  D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc = { };
+  if (pDSV.p != nullptr) pDSV->GetDesc (&dsv_desc);
+
+  const UINT dsv_slice =
+    (dsv_desc.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY) ? dsv_desc.Texture2DArray.FirstArraySlice : 0;
+
+  const std::string dsv = (dsv_res == nullptr) ? std::string ()
+    : std::format ("{:p}@{}x{}/{}", (void *)dsv_res, dsv_w, dsv_h, dsv_slice);
 
   D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
   D3D11_RENDER_TARGET_VIEW_DESC   rtv_desc = { };
@@ -241,7 +270,7 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   D3D11_VIEWPORT vp     = { };
   pDevCtx->RSGetViewports (&num_vp, &vp);
 
-  std::string vs_cb12, ps_cb12;
+  std::string vs_cb12, ps_cb12, ps_cbx;
 
   if (count <= 6)
   {
@@ -251,9 +280,17 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
 
     vs_cb12 = SK_FAR_DrawLog_ReadCB (pDevCtx, pVSCB.p);
     ps_cb12 = SK_FAR_DrawLog_ReadCB (pDevCtx, pPSCB.p);
+
+    if (far_drawlog_slot != UINT_MAX)
+    {
+      SK_ComPtr <ID3D11Buffer> pCBX;
+      pDevCtx->PSGetConstantBuffers (far_drawlog_slot, 1, &pCBX.p);
+
+      ps_cbx = SK_FAR_DrawLog_ReadCB (pDevCtx, pCBX.p, far_drawlog_floats);
+    }
   }
 
-  fprintf ( far_drawlog, "%ld,%u,%s,%u,%u,%d,%d,%08x,%08x,%p,%d,%u,%u,%p,%d,%u,%u,%.0f,%.0f,%.0f,%.0f,%d,%d,%d,%d,%d,%d,%x,%p,%p,%s,%s,%s\n",
+  fprintf ( far_drawlog, "%ld,%u,%s,%u,%u,%d,%d,%08x,%08x,%p,%d,%u,%u,%p,%d,%u,%u,%.0f,%.0f,%.0f,%.0f,%d,%d,%d,%d,%d,%d,%x,%p,%p,%s,%s,%s,%s,%p:%u,%p:%u,%s\n",
               far_drawlog_frame, far_drawlog_n++, kind, count, start, base, (int)topology,
                 SK_FAR_ShaderCrc (pVS.p), SK_FAR_ShaderCrc (pPS.p),
                   srvs [0], (int)srv_desc.Format, srv_w, srv_h,
@@ -261,7 +298,8 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
                       vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
                         (int)rt0.BlendEnable, (int)rt0.SrcBlend, (int)rt0.DestBlend, (int)rt0.BlendOp,
                           (int)rt0.SrcBlendAlpha, (int)rt0.DestBlendAlpha, (unsigned)rt0.RenderTargetWriteMask,
-                            srv_res, rtv_res, SK_FAR_DrawLog_SRVs (srvs).c_str (), vs_cb12.c_str (), ps_cb12.c_str () );
+                            srv_res, rtv_res, SK_FAR_DrawLog_SRVs (srvs).c_str (), vs_cb12.c_str (), ps_cb12.c_str (),
+                              dsv.c_str (), pIB.p, ib_off, pVB.p, vb_off, ps_cbx.c_str () );
 }
 
 void
@@ -294,7 +332,7 @@ SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx, UINT x, UINT y, UINT z)
 
   const std::string cs_cb12 = SK_FAR_DrawLog_ReadCB (pDevCtx, pCB.p);
 
-  fprintf ( far_drawlog, "%ld,%u,Dispatch,%u,%u,%u,0,00000000,%08x,%p,%d,%u,%u,%p,%d,%u,%u,0,0,0,0,0,0,0,0,0,0,0,%p,%p,%s,,%s\n",
+  fprintf ( far_drawlog, "%ld,%u,Dispatch,%u,%u,%u,0,00000000,%08x,%p,%d,%u,%u,%p,%d,%u,%u,0,0,0,0,0,0,0,0,0,0,0,%p,%p,%s,,%s,,,,\n",
               far_drawlog_frame, far_drawlog_n++, x, y, z,
                 SK_FAR_ShaderCrc (pCS.p),
                   srvs [0], (int)srv_desc.Format, srv_w, srv_h,

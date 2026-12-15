@@ -12965,12 +12965,16 @@ public:
         result = HwBreakCommand (a, b2, c, d);
       }
 
-      // drawlog [<frames, default 2>]
+      // drawlog [<frames, default 2> [<PS constant buffer slot to dump> [<floats, default 64>]]]
       else if (cmd == "drawlog")
       {
-        extern std::string SK_FAR_StartDrawLog (int frames);
-        const std::string n = take ();
-        result = SK_FAR_StartDrawLog (n.empty () ? 2 : atoi (n.c_str ()));
+        extern std::string SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats);
+        const std::string n      = take ();
+        const std::string slot   = take ();
+        const std::string floats = take ();
+        result = SK_FAR_StartDrawLog ( n.empty      () ?  2 : atoi (n.c_str      ()),
+                                       slot.empty   () ? -1 : atoi (slot.c_str   ()),
+                                       floats.empty () ? 64 : atoi (floats.c_str ()) );
       }
 
       // motionlog <blend hex> [<s>]
