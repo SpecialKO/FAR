@@ -458,6 +458,11 @@ struct far_game_state_s
   BYTE*  pShadowNoCast  = nullptr; // 2021+ code only: cmp [rsi+80h],0 | jne that keeps objects whose
                                    //   material says so out of the sun shadow cascades
   int    shadow_nocast_stage = 0;  // 0: game's code, 1: check skipped while FAR writes its jump, 2: FAR's
+  BYTE*  pShadowFarCopy = nullptr; // 2021+ code only: movups xmm1,[1st's far] | movups [rsi+174h],xmm1
+                                   //   that copies the four sun shadow cascades' distances for the frame
+  float* pShadowFars    = nullptr; // Its source: the four cascades' far distances (read before
+                                   //   FAR's jump replaces the instruction that says where they are)
+  int    shadow_sharp_stage = 0;   // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
   BYTE*  pLODDistance   = nullptr; // 2021+ code only: divss xmm1,xmm0 | maxss xmm1,xmm8 that computes an
                                    //   object's size on screen (radius / distance) to pick its LOD
   int    lod_dist_stage = 0;       // 0: game's code, 1: skipped while FAR writes its jump, 2: FAR's
@@ -711,10 +716,16 @@ extern volatile LONG                          __FAR_FramesEnded;
 extern sk::ParameterBool*                     far_shadow_sharpen;
 extern bool                                   __FAR_ShadowSharpen;
 extern sk::ParameterBool*                     far_shadow_fit;
+extern sk::ParameterBool*                     far_shadow_cascade_fix;
+extern bool                                   __FAR_ShadowCascadeFix;
 extern bool                                   __FAR_ShadowFit;
 extern sk::ParameterInt*                      far_shadow_dist;
 extern int                                    __FAR_ShadowDistance;
 extern float                                  __FAR_ShadowDistanceScale;
+extern sk::ParameterInt*                      far_shadow_sharp;
+extern int                                    __FAR_ShadowSharpDistance;
+extern float                                  __FAR_ShadowSharpFar;
+extern bool                                   __FAR_ShadowCascadeOverlay; // Debug: cascades in use as colours
 extern sk::ParameterInt*                      far_shadow_casters;
 extern int                                    __FAR_ShadowCasters;
 extern sk::ParameterInt*                      far_hdr_peak;
@@ -850,6 +861,30 @@ SK_FAR_DrawMSAAShadowMask (ID3D11DeviceContext *pDevCtx,
 void SK_FAR_InstallShadowCasters (void);
 void SK_FAR_InstallShadowDistance (void);
 void SK_FAR_SetShadowSplits (void);
+void SK_FAR_SetShadowSharp (void);
+void SK_FAR_InstallShadowSharp (void);
+
+// shadows.cpp
+
+// Puts the game's pixel shader back after a draw that FAR drew with its own
+struct SK_FAR_PixelShaderScope {
+  ID3D11DeviceContext*          pDevCtx = nullptr;
+  SK_ComPtr <ID3D11PixelShader> game_ps;
+
+ ~SK_FAR_PixelShaderScope (void)
+  {
+    if (pDevCtx != nullptr)
+        pDevCtx->PSSetShader (game_ps.p, nullptr, 0);
+  }
+};
+
+void
+SK_FAR_UseShadowMaskShader (ID3D11DeviceContext     *pDevCtx,
+                            SK_FAR_PixelShaderScope& scope );
+
+// Debug overlay of the sun shadow cascades in use: drawn at the mask's draw, shown every frame
+void SK_FAR_DrawShadowCascadeOverlay      (ID3D11DeviceContext* pDevCtx, UINT VertexCount, UINT StartVertexLocation);
+void SK_FAR_DrawShadowCascadeOverlayImGui (void);
 
 // effects.cpp
 

@@ -24,8 +24,8 @@
 // NieR:Automata - sun shadows (part of the FAR plug-in)
 //
 //   Larger sun shadow targets and their viewports, how far the cascades reach, which
-//     objects cast shadows, multisampled shadow masks without edge artifacts, and the
-//       Shadows settings in the control panel.
+//     objects cast shadows, which cascade each pixel reads, multisampled shadow masks
+//       without edge artifacts, and the Shadows settings in the control panel.
 //
 
 #include <SpecialK/stdafx.h>
@@ -347,6 +347,143 @@ SK_FAR_InstallShadowCasters (void)
     game_state.shadow_nocast_stage = 2;
 
     dll_log->Log ( L"[ FARState ]  Sun shadow caster check at %08zX now jumps to %p",
+                     reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+  }
+}
+
+
+// 2021+ code: every cascade has a shadow map of the same size, so one that ends closer has
+//   sharper shadows. Picked by distance (__FAR_ShadowCascadeFix), the 1st (the characters')
+//     ends 5-15 m from the camera and the 3rd 50-150 m, so beyond the 1st shadows soon soften.
+//       FAR ends the 3rd a third past __FAR_ShadowSharpDistance (the mask fades it into the
+//         last over that third) and the 2nd halfway (by ratio) from the 1st to the 3rd; the 1st
+//           and last stay as they are.
+//
+//  The game sets the distances on one of four paths, then copies them for the frame with
+//    movups xmm1,[1st's far] | movups [rsi+174h],xmm1 (14 bytes). FAR jumps from there to code
+//      that writes the 2nd and 3rd first, when __FAR_ShadowSharpFar (the 3rd's) is set. It is
+//        installed like the others: a 2-byte jmp over both moves first (the frame keeps last
+//          frame's distances), then a frame later the 14-byte jump, its first two bytes last.
+
+// Every frame: the 3rd cascade's distance for that code, from the 1st and last as the game
+//   set them last frame (they change only with the area or the settings)
+void
+SK_FAR_SetShadowSharp (void)
+{
+  const volatile float* pFar = game_state.pShadowFars;
+
+  float third = 0.0f;
+
+  if (pFar != nullptr && __FAR_ShadowCascadeFix && __FAR_ShadowSharpDistance > 0)
+  {
+    const float first = pFar [0];
+    const float last  = pFar [3];
+
+    // Between the 1st and the last, with room for the 2nd and for the fade
+    if (first > 0.0f && last > 4.0f * first)
+    {
+      third = std::clamp ( static_cast <float> (__FAR_ShadowSharpDistance) * 4.0f / 3.0f,
+                             2.0f * first, 0.5f * last );
+    }
+  }
+
+  __FAR_ShadowSharpFar = third;
+}
+
+void
+SK_FAR_InstallShadowSharp (void)
+{
+  BYTE* pCode = game_state.pShadowFarCopy;
+
+  static constexpr size_t code_len = 14;
+
+  static BYTE* pCopy = nullptr;
+
+  if (game_state.shadow_sharp_stage == 0)
+  {
+    const uint64_t pFar   = reinterpret_cast <uint64_t> (game_state.pShadowFars);
+    const uint64_t pSharp = reinterpret_cast <uint64_t> (&__FAR_ShadowSharpFar);
+    const uint64_t pBack  = reinterpret_cast <uint64_t> (pCode + code_len);
+
+    pCopy =
+      static_cast <BYTE *> (VirtualAlloc (nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+
+    if (pCopy == nullptr)
+    {
+      game_state.pShadowFarCopy = nullptr;
+      return;
+    }
+
+    BYTE* p = pCopy;
+
+    auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+    auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
+    auto jcc8   = [&](BYTE op) -> BYTE*                   { *p++ = op; *p++ = 0; return p - 1; };
+    auto bind8  = [&](BYTE* rel)                          { *rel = static_cast <BYTE> (p - (rel + 1)); };
+
+    // rax, xmm0 and xmm2 are overwritten after the code before being read (a call follows)
+    emit ({ 0x48, 0xB8 }); emit64 (pSharp);        // mov    rax,&__FAR_ShadowSharpFar
+    emit ({ 0xF3, 0x0F, 0x10, 0x00 });             // movss  xmm0,[rax]       (3rd's far)
+    emit ({ 0x48, 0xB8 }); emit64 (pFar);          // mov    rax,1st's far
+    emit ({ 0x0F, 0x57, 0xD2 });                   // xorps  xmm2,xmm2
+    emit ({ 0x0F, 0x2F, 0xC2 });                   // comiss xmm0,xmm2
+    BYTE* toCopy = jcc8 (0x76);                    // jbe    copy             (off)
+    emit ({ 0xF3, 0x0F, 0x10, 0x10 });             // movss  xmm2,[rax]       (1st's far)
+    emit ({ 0xF3, 0x0F, 0x59, 0xD0 });             // mulss  xmm2,xmm0
+    emit ({ 0xF3, 0x0F, 0x51, 0xD2 });             // sqrtss xmm2,xmm2        (2nd's far)
+    emit ({ 0xF3, 0x0F, 0x11, 0x50, 0x04 });       // movss  [rax+4],xmm2
+    emit ({ 0xF3, 0x0F, 0x11, 0x40, 0x08 });       // movss  [rax+8],xmm0
+    bind8 (toCopy);                                // copy:  (the game's two moves)
+    emit ({ 0x0F, 0x10, 0x08 });                   // movups xmm1,[rax]
+    emit ({ 0x0F, 0x11, 0x8E, 0x74, 0x01, 0x00, 0x00 }); // movups [rsi+174h],xmm1
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 });             // jmp    [back]
+    emit64 (pBack);
+
+    DWORD dwOldProt = 0;
+
+    VirtualProtect (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+    FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      game_state.pShadowFarCopy = nullptr;
+      return;
+    }
+
+    // jmp +12 (past both moves): the game keeps last frame's distances meanwhile
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x0CEB));
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_sharp_stage = 1;
+  }
+
+  else if (game_state.shadow_sharp_stage == 1)
+  {
+    DWORD dwOldProt = 0;
+
+    if (! VirtualProtect (pCode, code_len, PAGE_EXECUTE_READWRITE, &dwOldProt))
+      return;
+
+    BYTE jump [code_len] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    const uint64_t dest = reinterpret_cast <uint64_t> (pCopy);
+    memcpy (jump + 6, &dest, 8);
+
+    memcpy (pCode + 2, jump + 2, code_len - 2);
+    FlushInstructionCache (GetCurrentProcess (), pCode, code_len);
+
+    SHORT head = 0;
+    memcpy (&head, jump, sizeof (head));
+
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), head);
+    FlushInstructionCache (GetCurrentProcess (), pCode, 2);
+
+    VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
+
+    game_state.shadow_sharp_stage = 2;
+
+    dll_log->Log ( L"[ FARState ]  Sun shadow distances copy at %08zX now jumps to %p",
                      reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
   }
 }
@@ -1076,6 +1213,471 @@ SK_FAR_DrawMSAAShadowMask ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
+// The sun shadow mask (2021+ code): one full-screen quad works out how lit each pixel is from
+//   the four cascades of the shadow atlas. For each pixel it takes the first cascade whose
+//     square (and depth range) holds the pixel, or none (lit) if no cascade does.
+//
+//  But the casters drawn into a cascade are those of the view up to that cascade's distance
+//    (5, 10, 50 and 350 m in some streets of the City Ruins), and towards the sun from
+//      there, while its square is wider than the view at that distance (1.9x as wide, to fit its
+//        far corners), so it also holds ground and walls further away, whose casters it may not
+//          have. Their shadows then end along the edges of the square, as straight lines a few to
+//            tens of metres from the camera, and move as the camera turns: a railing's shadow cut
+//              off on the ground, the shadows on a wall missing below a line across it.
+//
+//  FAR draws the mask with a copy of the game's shader (a3bac940) that takes a cascade only if
+//    the pixel is also within its distance (g_ShadowFarInv holds the distances, despite the
+//      name), so the pixels past it read the next cascade, which has their casters, fading into
+//        it over the last quarter of the distance. The last cascade is taken as the game takes
+//          it, so the shadows reach as far as before. How sharp shadows are then depends only on
+//            the distance from the camera; the thin shadows of railings near the camera, thrown
+//              far by a low sun, are as soft as the rest at that distance.
+static constexpr uint32_t FAR_SHADOW_MASK_PS_CRC = 0xa3bac940;
+
+// The game's shader, but for the distance check; it runs once per sample, as the game's does.
+//   OVERLAY 1: the colour of the cascades used instead (FAR.ShadowCascadeOverlay); GAME_RULE 1:
+//     those the game's shader uses
+static constexpr char far_shadow_mask_hlsl [] =
+    "cbuffer SceneBuffer            : register (b0)  { float4 g_Scene [15]; }  // [12-14]: view to world \n"
+    "cbuffer ShadowView_Buffer      : register (b10)                                                   \n"
+    "{                                                                                                \n"
+    "  float4 g_ShadowFarInv;      // each cascade's distance                                          \n"
+    "  float4 g_DepthOffset;                                                                          \n"
+    "  float4 g_BokeOffset;        // each cascade's filter step                                       \n"
+    "  float4 g_ShadowView     [4];                                                                   \n"
+    "  float4 g_ShadowViewProj [16];                                                                  \n"
+    "};                                                                                               \n"
+    "cbuffer CamParam_HPixel_Buffer : register (b13) { float4 g_CameraParam; }                        \n"
+    "                                                                                                 \n"
+    "Texture2D              g_Z_Tex             : register (t6);                                      \n"
+    "SamplerState           g_Z_TexSampler      : register (s6);                                      \n"
+    "Texture2D              g_Shadow_Tex        : register (t11);                                     \n"
+    "SamplerComparisonState g_Shadow_TexSampler : register (s11);                                     \n"
+    "                                                                                                 \n"
+    "float Tap (float2 uv, float step, float2 offset, float z)                                        \n"
+    "{                                                                                                \n"
+    "  return g_Shadow_Tex.SampleCmpLevelZero (g_Shadow_TexSampler, uv + offset * step, z);           \n"
+    "}                                                                                                \n"
+    "                                                                                                 \n"
+    "// The game's filter: how lit the point p (in the cascade's square) is in cascade c              \n"
+    "float Lit (uint c, float3 p)                                                                     \n"
+    "{                                                                                                \n"
+    "  // The cascade's quarter of the atlas                                                          \n"
+    "  const float2 tc   = float2 ((p.x + 1.0) * 0.25 + (c &  1) * 0.5,                               \n"
+    "                              (1.0 - p.y) * 0.25 + (c >> 1) * 0.5);                              \n"
+    "  const float  step = g_BokeOffset [c];                                                          \n"
+    "                                                                                                 \n"
+    "  float shadow = Tap (tc, step, float2 ( 0.0,  0.0), p.z)                                        \n"
+    "        + 0.80 * ( Tap (tc, step, float2 ( 0.5,  0.5), p.z) + Tap (tc, step, float2 (-0.5, -0.5), p.z) \n"
+    "                 + Tap (tc, step, float2 (-0.5,  0.5), p.z) + Tap (tc, step, float2 ( 0.5, -0.5), p.z) ) \n"
+    "        + 0.45 * ( Tap (tc, step, float2 (-1.5,  0.5), p.z) + Tap (tc, step, float2 ( 1.5, -0.5), p.z) \n"
+    "                 + Tap (tc, step, float2 (-0.5,  1.5), p.z) + Tap (tc, step, float2 ( 0.5, -1.5), p.z) ); \n"
+    "                                                                                                 \n"
+    "  if (shadow != 0.0)                                                                             \n"
+    "  {                                                                                              \n"
+    "    shadow += 0.15 * ( Tap (tc, step, float2 ( 1.5,  1.5), p.z) + Tap (tc, step, float2 (-1.5, -1.5), p.z) \n"
+    "                     + Tap (tc, step, float2 (-1.5,  1.5), p.z) + Tap (tc, step, float2 ( 1.5, -1.5), p.z) ) \n"
+    "            + 0.45 * ( Tap (tc, step, float2 ( 1.5,  0.5), p.z) + Tap (tc, step, float2 (-1.5, -0.5), p.z) \n"
+    "                     + Tap (tc, step, float2 ( 0.5,  1.5), p.z) + Tap (tc, step, float2 (-0.5, -1.5), p.z) ); \n"
+    "    shadow *= 0.119048;                                                                          \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "  return 1.0 - shadow;                                                                           \n"
+    "}                                                                                                \n"
+    "                                                                                                 \n"
+    "#ifndef OVERLAY                                                                                  \n"
+    "#define OVERLAY   0                                                                              \n"
+    "#endif                                                                                           \n"
+    "#ifndef GAME_RULE                                                                                \n"
+    "#define GAME_RULE 0                                                                              \n"
+    "#endif                                                                                           \n"
+    "                                                                                                 \n"
+    "float4 OneHot (uint c)                                                                           \n"
+    "{                                                                                                \n"
+    "  return float4 (c == 0, c == 1, c == 2, c == 3);                                                \n"
+    "}                                                                                                \n"
+    "                                                                                                 \n"
+    "float4 main ( float4 pos : SV_Position, sample float2 uv  : TEXCOORD0,                           \n"
+    "                                        sample float4 ray : TEXCOORD1 ) : SV_Target              \n"
+    "{                                                                                                \n"
+    "  const float  depth = g_Z_Tex.Sample (g_Z_TexSampler, uv).x * g_CameraParam.y + g_CameraParam.x; \n"
+    "  const float4 view  = float4 (depth * ray.xy * ray.zw, -depth, 1.0);                            \n"
+    "  const float4 world = float4 (dot (view, g_Scene [12]), dot (view, g_Scene [13]),               \n"
+    "                               dot (view, g_Scene [14]), 1.0);                                   \n"
+    "  const float4 bias  = g_ShadowFarInv * g_DepthOffset * 0.1;                                     \n"
+    "                                                                                                 \n"
+    "  float3 q     [4];                                                                              \n"
+    "  bool   inbox [4];                                                                              \n"
+    "                                                                                                 \n"
+    "  [unroll] for (uint i = 0; i < 4; ++i)                                                          \n"
+    "  {                                                                                              \n"
+    "    const float4 s = float4 (dot (world, g_ShadowViewProj [i * 4 + 0]),                          \n"
+    "                             dot (world, g_ShadowViewProj [i * 4 + 1]),                          \n"
+    "                             dot (world, g_ShadowViewProj [i * 4 + 2]),                          \n"
+    "                             dot (world, g_ShadowViewProj [i * 4 + 3]));                         \n"
+    "    q     [i] = float3 (s.xy / s.w, s.z / s.w - bias [i]);                                       \n"
+    "    inbox [i] = max (max (abs (q [i].z), abs (q [i].y)), abs (q [i].x)) <= 0.99;                 \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "  // The game takes the first cascade whose square holds the pixel (fine). FAR takes the first   \n"
+    "  //   that also has the pixel within its distance (full): its casters are drawn up to there     \n"
+    "  uint fine = 4;                                                                                 \n"
+    "  uint full = 4;                                                                                 \n"
+    "                                                                                                 \n"
+    "  [unroll] for (uint j = 0; j < 4; ++j)                                                          \n"
+    "  {                                                                                              \n"
+    "    if (fine == 4 && inbox [j])                                             fine = j;            \n"
+    "    if (full == 4 && inbox [j] && (j == 3 || depth <= g_ShadowFarInv [j])) full = j;             \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "#if GAME_RULE                                                                                    \n"
+    "  full = fine;                                                                                   \n"
+    "#endif                                                                                           \n"
+    "                                                                                                 \n"
+    "  if (full == 4)                                                                                 \n"
+    "    return OVERLAY ? 0.0 : 1.0;                                                                  \n"
+    "                                                                                                 \n"
+    "  float  lit = Lit (full, q [full]);                                                             \n"
+    "  float4 use = OneHot (full); // how much each cascade is used                                   \n"
+    "                                                                                                 \n"
+    "#if ! GAME_RULE                                                                                  \n"
+    "  // Over the last quarter of a cascade's distance, fade into the next one, which holds all of   \n"
+    "  //   this one's casters (its square holds all the view up to its distance)                     \n"
+    "  if (full < 3)                                                                                  \n"
+    "  {                                                                                              \n"
+    "    const float far  = g_ShadowFarInv [full];                                                    \n"
+    "    const float fade = saturate ((depth - far * 0.75) / (far * 0.25));                           \n"
+    "                                                                                                 \n"
+    "    if (fade > 0.0 && inbox [full + 1])                                                          \n"
+    "    {                                                                                            \n"
+    "      lit = lerp (lit, Lit (full + 1, q [full + 1]), fade);                                      \n"
+    "      use = lerp (use, OneHot (full + 1),            fade);                                      \n"
+    "    }                                                                                            \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "#endif                                                                                           \n"
+    "                                                                                                 \n"
+    "#if OVERLAY                                                                                      \n"
+    "  // Red, green, blue and yellow for cascades 0-3, mixed where they fade; darker in shadow       \n"
+    "  const float3 color = use.x * float3 (1.00, 0.25, 0.20) + use.y * float3 (0.25, 0.85, 0.25)     \n"
+    "                     + use.z * float3 (0.25, 0.50, 1.00) + use.w * float3 (1.00, 0.85, 0.15);    \n"
+    "                                                                                                 \n"
+    "  return float4 (color * lerp (0.35, 1.0, lit), 1.0);                                            \n"
+    "#else                                                                                            \n"
+    "  return lit;                                                                                    \n"
+    "#endif                                                                                           \n"
+    "}                                                                                                \n";
+
+struct far_shadow_mask_s {
+  SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
+
+  // FAR's mask; its overlay (FAR's rule); its overlay with the game's rule
+  SK_ComPtr <ID3D11PixelShader> ps     [3];
+  bool                          failed [3] = { };
+
+  // The overlay: drawn into this at the mask's draw, onto the screen by ImGui
+  SK_ComPtr <ID3D11Texture2D>          overlay_tex;
+  SK_ComPtr <ID3D11RenderTargetView>   overlay_rtv;
+  SK_ComPtr <ID3D11ShaderResourceView> overlay_srv;
+  ID3D11Device*                        overlay_dev   = nullptr; // not held
+  float                                overlay_uv [2] = { 1.0f, 1.0f }; // the viewport's part
+  ULONG64                              overlay_frame = 0;
+  bool                                 overlay_game  = false;   // drawn with the game's rule
+  float                                overlay_far [4] = { };   // the cascades' distances
+} static far_shadow_mask;
+
+// 0: FAR's mask, 1: the overlay of FAR's choice, 2: of the game's
+static ID3D11PixelShader*
+SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int variant = 0)
+{
+  auto& state = far_shadow_mask;
+
+  if (state.ps [variant].p != nullptr || state.failed [variant])
+    return state.ps [variant].p;
+
+  state.failed [variant] = true;
+
+  const D3D_SHADER_MACRO defines [] = {
+    { "OVERLAY",   variant != 0 ? "1" : "0" },
+    { "GAME_RULE", variant == 2 ? "1" : "0" }, { nullptr, nullptr }
+  };
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (far_shadow_mask_hlsl, sizeof (far_shadow_mask_hlsl) - 1, "FAR_ShadowMask",
+                                defines, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the shadow mask shader (%d): %hs", variant,
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps [variant].p)))
+  {
+    SK_LOG0 ( ( L"Could not create the shadow mask shader (%d)", variant ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  state.failed [variant] = false;
+
+  return state.ps [variant].p;
+}
+
+// Is the draw the game's sun shadow mask? Its shader is looked up by its CRC until it has been
+//   seen, then by pointer
+static bool
+SK_FAR_IsShadowMaskDraw ( ID3D11DeviceContext            *pDevCtx,
+                          SK_ComPtr <ID3D11PixelShader>&  pPS )
+{
+  auto& state = far_shadow_mask;
+
+  if (state.game_ps.p == nullptr)
+  {
+    if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_SHADOW_MASK_PS_CRC)
+      return false;
+
+    state.game_ps = pPS;
+
+    return true;
+  }
+
+  pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+  return pPS.p == state.game_ps.p;
+}
+
+// Called at every full-screen draw; binds FAR's copy of the sun shadow mask shader if it is the
+//   game's, until scope ends
+void
+SK_FAR_UseShadowMaskShader ( ID3D11DeviceContext     *pDevCtx,
+                             SK_FAR_PixelShaderScope& scope )
+{
+  auto& state = far_shadow_mask;
+
+  if (state.failed [0])
+    return;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  if (! SK_FAR_IsShadowMaskDraw (pDevCtx, pPS))
+    return;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    (pDev.p != nullptr) ? SK_FAR_GetShadowMaskShader (pDev.p) : nullptr;
+
+  if (pOurPS == nullptr)
+    return;
+
+  pDevCtx->PSSetShader (pOurPS, nullptr, 0);
+
+  scope.pDevCtx = pDevCtx;
+  scope.game_ps = pPS;
+}
+
+
+// The sun shadow cascades in use, as colours over the screen (FAR.ShadowCascadeOverlay): before
+//   the game draws the mask, the same full-screen quad is drawn into FAR's own texture, with the
+//     overlay variant of the mask shader (the rule the mask uses: FAR's, or the game's when Fix
+//       Shadows Cut Off Between Cascades is off); ImGui then draws that over the screen.
+bool __FAR_ShadowCascadeOverlay = false;
+
+void
+SK_FAR_DrawShadowCascadeOverlay ( ID3D11DeviceContext *pDevCtx,
+                                  UINT                 VertexCount,
+                                  UINT                 StartVertexLocation )
+{
+  auto& state = far_shadow_mask;
+
+  if (pDevCtx->GetType () != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    return;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  if (! SK_FAR_IsShadowMaskDraw (pDevCtx, pPS))
+    return;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return;
+
+  const bool game_rule = ! __FAR_ShadowCascadeFix;
+
+  ID3D11PixelShader* pOverlayPS =
+    SK_FAR_GetShadowMaskShader (pDev.p, game_rule ? 2 : 1);
+
+  if (pOverlayPS == nullptr)
+    return;
+
+  ID3D11RenderTargetView* pRTVs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = { };
+  SK_ComPtr <ID3D11DepthStencilView> pDSV;
+
+  pDevCtx->OMGetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, &pDSV.p);
+
+  SK_ComPtr <ID3D11RenderTargetView> rtvs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+
+  for ( UINT i = 0 ; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ; ++i )
+    rtvs [i].Attach (pRTVs [i]);
+
+  if (rtvs [0].p == nullptr)
+    return;
+
+  SK_ComPtr <ID3D11Resource> pRT;
+  rtvs [0]->GetResource (&pRT.p);
+
+  D3D11_TEXTURE2D_DESC rt_desc = { };
+
+  if (! SK_FAR_GetTex2DDesc (pRT.p, &rt_desc))
+    return;
+
+  // A single-sample texture of the mask's size
+  D3D11_TEXTURE2D_DESC desc = { };
+
+  if (state.overlay_tex.p != nullptr)
+    state.overlay_tex->GetDesc (&desc);
+
+  if ( state.overlay_tex.p == nullptr || state.overlay_dev != pDev.p ||
+       desc.Width != rt_desc.Width    || desc.Height     != rt_desc.Height )
+  {
+    state.overlay_srv = nullptr;
+    state.overlay_rtv = nullptr;
+    state.overlay_tex = nullptr;
+    state.overlay_dev = pDev.p;
+
+    desc                  = { };
+    desc.Width            = rt_desc.Width;
+    desc.Height           = rt_desc.Height;
+    desc.MipLevels        = 1;
+    desc.ArraySize        = 1;
+    desc.Format           = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage            = D3D11_USAGE_DEFAULT;
+    desc.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if ( FAILED (pDev->CreateTexture2D          (&desc, nullptr,                   &state.overlay_tex.p)) ||
+         FAILED (pDev->CreateRenderTargetView   (state.overlay_tex.p, nullptr,     &state.overlay_rtv.p)) ||
+         FAILED (pDev->CreateShaderResourceView (state.overlay_tex.p, nullptr,     &state.overlay_srv.p)) )
+    {
+      state.overlay_srv = nullptr;
+      state.overlay_rtv = nullptr;
+      state.overlay_tex = nullptr;
+      return;
+    }
+  }
+
+  // The part of it the viewport covers
+  UINT           num_vp = 1;
+  D3D11_VIEWPORT vp     = { };
+  pDevCtx->RSGetViewports (&num_vp, &vp);
+
+  state.overlay_uv [0] = (num_vp > 0 && vp.Width  > 0.0f) ? std::min (1.0f, vp.Width  / (float)desc.Width)  : 1.0f;
+  state.overlay_uv [1] = (num_vp > 0 && vp.Height > 0.0f) ? std::min (1.0f, vp.Height / (float)desc.Height) : 1.0f;
+
+  SK_ComPtr <ID3D11BlendState> pBlend;
+  FLOAT                        blend_factor [4] = { };
+  UINT                         sample_mask      = 0;
+  pDevCtx->OMGetBlendState (&pBlend.p, blend_factor, &sample_mask);
+
+  static constexpr FLOAT clear [4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+  // No depth-stencil: every pixel, sky included (no cascade holds it: left clear)
+  pDevCtx->ClearRenderTargetView (state.overlay_rtv.p, clear);
+  pDevCtx->OMSetRenderTargets    (1, &state.overlay_rtv.p, nullptr);
+  pDevCtx->OMSetBlendState       (nullptr, nullptr, 0xFFFFFFFF);
+  pDevCtx->PSSetShader           (pOverlayPS, nullptr, 0);
+
+  _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+
+  pDevCtx->PSSetShader        (pPS.p, nullptr, 0);
+  pDevCtx->OMSetBlendState    (pBlend.p, blend_factor, sample_mask);
+  pDevCtx->OMSetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, pDSV.p);
+
+  state.overlay_frame = SK_GetFramesDrawn ();
+  state.overlay_game  = game_rule;
+
+  if (const volatile float* pFar = game_state.pShadowFars; pFar != nullptr)
+  {
+    for ( int i = 0 ; i < 4 ; ++i )
+      state.overlay_far [i] = pFar [i];
+  }
+}
+
+// Every frame (SK's plug-in window hook): the overlay over the screen, and what its colours are
+void
+SK_FAR_DrawShadowCascadeOverlayImGui (void)
+{
+  auto& state = far_shadow_mask;
+
+  if ((! __FAR_ShadowCascadeOverlay) || state.overlay_srv.p == nullptr)
+    return;
+
+  // Drawn this frame or the last (none while the game draws no sun shadows)
+  if (SK_GetFramesDrawn () > state.overlay_frame + 1)
+    return;
+
+  auto& rb = SK_GetCurrentRenderBackend ();
+
+  if (rb.api != SK_RenderAPI::D3D11)
+    return;
+
+  SK_ComQIPtr <ID3D11Device> pDev (rb.device);
+
+  if (pDev.p != state.overlay_dev)
+    return;
+
+  const ImVec2 size = ImGui::GetIO ().DisplaySize;
+  ImDrawList*  draw = ImGui::GetBackgroundDrawList ();
+
+  draw->AddImage ( (ImTextureID)state.overlay_srv.p, ImVec2 (0.0f, 0.0f), size,
+                     ImVec2 (0.0f, 0.0f), ImVec2 (state.overlay_uv [0], state.overlay_uv [1]),
+                       IM_COL32 (255, 255, 255, 140) );
+
+  // What the colours are
+  static constexpr ImU32 colors [4] = {
+    IM_COL32 (255,  64,  51, 255), IM_COL32 ( 64, 217,  64, 255),
+    IM_COL32 ( 64, 128, 255, 255), IM_COL32 (255, 217,  38, 255)
+  };
+
+  const float  line = ImGui::GetTextLineHeightWithSpacing ();
+  const ImVec2 at (size.x * 0.02f, size.y * 0.70f);
+
+  char text [128] = { };
+
+  auto Text = [&](ImVec2 pos, ImU32 color, const char* str)
+  {
+    draw->AddText (ImVec2 (pos.x + 1.0f, pos.y + 1.0f), IM_COL32 (0, 0, 0, 220), str);
+    draw->AddText (pos,                                 color,                   str);
+  };
+
+  Text (at, IM_COL32_WHITE, state.overlay_game ? "Sun shadow cascades: the game's choice"
+                                               : "Sun shadow cascades: FAR's choice");
+
+  float from = 0.0f;
+
+  for ( int i = 0 ; i < 4 ; ++i )
+  {
+    const ImVec2 pos (at.x, at.y + line * (i + 1));
+
+    draw->AddRectFilled (ImVec2 (pos.x, pos.y + 2.0f), ImVec2 (pos.x + line - 4.0f, pos.y + line - 2.0f), colors [i]);
+
+    snprintf ( text, sizeof (text), "Cascade %d: %.1f - %.1f m from the camera%s", i, from, state.overlay_far [i],
+                 state.overlay_game && i < 3 ? " (and beyond, as far as its square reaches)" : "" );
+
+    Text (ImVec2 (pos.x + line + 2.0f, pos.y), IM_COL32_WHITE, text);
+
+    from = state.overlay_far [i];
+  }
+
+  Text ( ImVec2 (at.x, at.y + line * 5), IM_COL32 (210, 210, 210, 255),
+           "Mixed colours: fading from one cascade into the next.  Darker: in shadow." );
+}
+
 // Graphics > Shadows: the control panel (in the control panel's order; true when a setting changed)
 bool
 SK_FAR_Shadows_DrawSettings (void)
@@ -1139,6 +1741,62 @@ SK_FAR_Shadows_DrawSettings (void)
                              "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
                              "softer shadows; a higher Sun Shadow Resolution makes up for it).");
       }
+
+      if (ImGui::Checkbox ("Fix Shadows Cut Off Between Cascades", &__FAR_ShadowCascadeFix))
+      {
+        changed = true;
+
+        far_shadow_cascade_fix->store (__FAR_ShadowCascadeFix);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Each shadow cascade only has the objects that cast shadows up to its distance from\n"
+                           "the camera, but the game also uses it well beyond that distance, as far as its\n"
+                           "square seen from the sun reaches. Shadows there end along slanted lines, and come\n"
+                           "and go as the camera moves.\n\n"
+                           "Fixing it picks each cascade by distance from the camera, and fades each one into\n"
+                           "the next over the last quarter of its distance.");
+
+      if (game_state.pShadowFarCopy != nullptr)
+      {
+        ImGui::BeginDisabled (! __FAR_ShadowCascadeFix);
+
+        int sharp = (__FAR_ShadowSharpDistance >= 60) ? 4 : (__FAR_ShadowSharpDistance >= 45) ? 3 :
+                    (__FAR_ShadowSharpDistance >= 30) ? 2 : (__FAR_ShadowSharpDistance >= 20) ? 1 : 0;
+
+        if ( ImGui::Combo ( "Sharp Sun Shadows Up To", &sharp, "Game Default\0"
+                                                               "20 m\0"
+                                                               "30 m\0"
+                                                               "45 m\0"
+                                                               "60 m\0\0", 5 ) )
+        {
+          static constexpr int distances [] = { 0, 20, 30, 45, 60 };
+
+          changed = true;
+
+          __FAR_ShadowSharpDistance = distances [sharp];
+
+          far_shadow_sharp->store (__FAR_ShadowSharpDistance);
+        }
+
+        if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+          ImGui::SetTooltip ("How far from the camera the sharp shadows reach, before they fade over another\n"
+                             "third of that distance into the last cascade, which is much softer.\n\n"
+                             "Every cascade has a shadow map of the same size, so the closer the nearer ones\n"
+                             "end, the sharper their shadows. The nearest, with the characters' shadows, and\n"
+                             "the last (Sun Shadow Distance) stay as they are.\n\n"
+                             "Needs Fix Shadows Cut Off Between Cascades.");
+
+        ImGui::EndDisabled ();
+      }
+
+      ImGui::Checkbox ("Show Shadow Cascades", &__FAR_ShadowCascadeOverlay);
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("Debug: colours the screen by the shadow cascade each pixel reads: red, green, blue\n"
+                           "and yellow for the 1st to the 4th (the nearest to the farthest), mixed where one fades\n"
+                           "into the next, darker in shadow. It shows the game's choice while Fix Shadows Cut\n"
+                           "Off Between Cascades is off. Not saved.");
 
       if (game_state.pShadowFarSplit != nullptr)
       {

@@ -1394,6 +1394,19 @@ void far_game_state_s::findAddresses2021 (void)
                     0xF3, 0x41, 0x0F, 0x59, 0xC5, 0xF3, 0x0F, 0x58, 0xC2,
                     0xF3, 0x0F, 0x11, 0x05, X, X, X, X, 0xF3, 0x0F, 0x11, 0x0D, X, X, X, X });
 
+    // The four distances, copied for the frame after every path that sets them (FAR's above
+    //   among them): movups xmm1,[1st's far] | movups [rsi+174h],xmm1
+    pShadowFarCopy =
+      findUnique ({ 0x0F, 0x10, 0x0D, X, X, X, X, 0x0F, 0x11, 0x8E, 0x74, 0x01, 0x00, 0x00 });
+
+    if (pShadowFarCopy != nullptr)
+    {
+      int32_t disp = 0;
+      memcpy (&disp, pShadowFarCopy + 3, sizeof (disp));
+
+      pShadowFars = reinterpret_cast <float *> (pShadowFarCopy + 7 + disp);
+    }
+
     // Sun shadow casters whose object has +80h set (from its material) are skipped:
     //   test eax,eax | je | cmp dword [rsi+80h],0 | jne skip | mov rax,[rbp+8] | test rax,rax
     //   je | cmp dword [rax+0E4h],1
@@ -1430,9 +1443,9 @@ void far_game_state_s::findAddresses2021 (void)
 
   dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
                    SK_FAR_MillisecondsSince (start) );
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Casters: %08zX, LOD Distance: %08zX",
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Distances Copied: %08zX, Shadow Casters: %08zX, LOD Distance: %08zX",
                    rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
-                   rva (pShadowNoCast), rva (pLODDistance) );
+                   rva (pShadowFarCopy), rva (pShadowNoCast), rva (pLODDistance) );
   dll_log->Log ( L"[ FARState ]  Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pNotLoading), rva (pShortcuts),
                      rva (pCursorVisible), rva (pWorldActive), rva (far_cam.pCamera) );
