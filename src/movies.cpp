@@ -2435,12 +2435,264 @@ FindHeapSize (const char* name)
 }
 
 // The game's function that makes a root heap (memory of its own)
-using heap_root_pfn  = int32_t (*)(void* heap, uint64_t size, uint32_t kind, const char* name);
+using heap_root_pfn      = int32_t (*)(void* heap, uint64_t size, uint32_t kind, const char* name);
+
+// The 2017 code's takes the same, one register later (it does not use rcx)
+using heap_root_2017_pfn = int32_t (*)(void* unused, void* heap, uint64_t size, uint32_t kind, const char* name);
+
+heap_root_2017_pfn heap_root_2017 = nullptr;
+
+int32_t
+CreateRoot2017 (void* heap, uint64_t size, uint32_t kind, const char* name)
+{
+  return heap_root_2017 (nullptr, heap, size, kind, name);
+}
 
 constexpr size_t heap_handle_size = 0x30;  // what the game keeps of a heap (cleared by its own code)
 
 // FAR's two movie heaps outlive a reload of FAR: the next copy finds them here
 constexpr wchar_t far_heaps_variable [] = L"SK_FAR_MOVIE_HEAPS";
+
+// FAR's heaps (kinds 1 and 4, as FILE ROOT and TEXTURE ROOT): made once a game, found again after
+//   a reload. The 2017 code refers to its heaps by 32-bit offsets, so for it they are kept within
+//     2 GiB of the game (near_game)
+bool
+MakeFarHeaps ( heap_root_pfn create,    bool      near_game, int    scale,
+               uint64_t      file_size, uint64_t  vram_size,
+               void*&        far_file,  void*&    far_vram,  bool&  made )
+{
+  far_file = nullptr;
+  far_vram = nullptr;
+  made     = false;
+
+  wchar_t found [64] = { };
+
+  if (GetEnvironmentVariableW (far_heaps_variable, found, _countof (found)) > 0)
+    swscanf_s (found, L"%p;%p", &far_file, &far_vram);
+
+  if (far_file != nullptr && far_vram != nullptr)
+    return true;
+
+  if (near_game)
+  {
+    auto* block =
+      AllocNear (reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr)), 0x1000);
+
+    DWORD                                                           dwOldProt = 0;
+    if (block != nullptr && VirtualProtect (block, 0x1000, PAGE_READWRITE, &dwOldProt))
+    {
+      far_file = block;
+      far_vram = block + 0x40;
+    }
+  }
+
+  else
+  {
+    far_file = HeapAlloc (GetProcessHeap (), HEAP_ZERO_MEMORY, heap_handle_size);
+    far_vram = HeapAlloc (GetProcessHeap (), HEAP_ZERO_MEMORY, heap_handle_size);
+  }
+
+  // Room for each slot's heap and its bookkeeping (1 MiB each)
+  if (far_file == nullptr || far_vram == nullptr ||
+      ! create (far_file, file_size + 0x400000, 1, "FAR MOVIE FILE") || // kind 1, as FILE ROOT
+      ! create (far_vram, vram_size,            4, "FAR MOVIE VRAM"))   // kind 4, as TEXTURE ROOT
+  {
+    SK_LOGi0 (L"Movie memory: %dx (%llu MiB) could not be reserved", scale, (file_size + vram_size) >> 20);
+    return false;
+  }
+
+  made = true;
+
+  swprintf_s (found, L"%p;%p", far_file, far_vram);
+  SetEnvironmentVariableW (far_heaps_variable, found);
+
+  return true;
+}
+
+// A heap the 2017 code makes: where, and the heap it makes (the lea at heap_lea)
+struct heap_site_2017_s
+{
+  uint8_t* site = nullptr;
+  uint8_t* heap = nullptr;
+};
+
+heap_site_2017_s
+FindHeapSite2017 (const char* name, const char* pattern, size_t heap_lea)
+{
+  uint8_t* str =
+    FindString (name);
+
+  if (str == nullptr)
+    return { };
+
+  std::vector <uint8_t> bytes, mask;
+  ParsePattern (pattern, bytes, mask);
+
+  uint8_t* found = nullptr;
+
+  for (uint8_t* p = ScanCode (bytes, mask); p != nullptr; p = ScanCode (bytes, mask, p + 1))
+  {
+    if (DecodeRipTarget (p, 3, 7) == str)
+    {
+      if (found != nullptr)
+        return { }; // not unique
+
+      found = p;
+    }
+  }
+
+  if (found == nullptr)
+  {
+    SK_LOGi0 (L"Heap not found: %hs", name);
+    return { };
+  }
+
+  return { found, DecodeRipTarget (found + heap_lea, 3, 7) };
+}
+
+// The one rip-relative lea or mov whose target is one of targets, at offset in a match of pattern
+uint8_t*
+FindHeapRef2017 (const char* pattern, size_t offset, std::initializer_list <uint8_t *> targets)
+{
+  std::vector <uint8_t> bytes, mask;
+  ParsePattern (pattern, bytes, mask);
+
+  uint8_t* found = nullptr;
+
+  for (uint8_t* p = ScanCode (bytes, mask); p != nullptr; p = ScanCode (bytes, mask, p + 1))
+  {
+    uint8_t* target =
+      DecodeRipTarget (p + offset, 3, 7);
+
+    if (std::find (targets.begin (), targets.end (), target) != targets.end ())
+    {
+      if (found != nullptr)
+        return nullptr; // not unique
+
+      found = p + offset;
+    }
+  }
+
+  return found;
+}
+
+// A 7-byte rip-relative instruction (lea or mov), pointed at target
+bool
+RetargetRip (uint8_t* instr, const void* target)
+{
+  const int64_t disp =
+    reinterpret_cast <const uint8_t *> (target) - (instr + 7);
+
+  if (disp < INT32_MIN || disp > INT32_MAX)
+    return false;
+
+  const int32_t disp32 = static_cast <int32_t> (disp);
+
+  WriteCode (instr + 3, &disp32, sizeof (disp32));
+
+  return true;
+}
+
+// The 2017 code (the March and April 2017 Steam releases) makes the same heaps, with code of its own:
+//
+//   The movie heaps, children of FILE ROOT and TEXTURE ROOT:
+//     lea rax,[name] | lea r8d,[rbx+1] | lea rdx,[heap] | mov [rsp+30h],rax | mov r9d,size | ...
+//   The root heaps:
+//     lea rax,[name] | lea rdx,[heap] | mov r9d,kind | mov r8d,size | mov [rsp+20h],rax | call create root
+//
+//  It has no getter: the movie code picks its heap itself, in two places
+//
+//   by kind:     lea rbx,[MOVIE VRAM] | jmp +7 | lea rbx,[MOVIE FILE]
+//   its slots:   lea r13,[MOVIE FILE]      (each slot is a child heap of it)
+//                mov rdi,[MOVIE FILE]      (its largest free block / the slot count is each slot's size)
+//
+//  All four go to FAR's heaps: with the size still read from the game's own, the slots stay as
+//    small as for 1080p however large FAR's heap is (verified live, April 2017 build)
+void
+SupplyMovieMemory2017 (int scale)
+{
+  static constexpr const char* child =
+    "48 8D 05 ?? ?? ?? ?? 44 8D 43 01 48 8D 15 ?? ?? ?? ?? 48 89 44 24 30 41 B9";
+
+  static constexpr const char* root =
+    "48 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 41 B9 ?? 00 00 00 41 B8 ?? ?? ?? ?? 48 89 44 24 20 E8";
+
+  const auto movie_file = FindHeapSite2017 ("MOVIE FILE", child, 0x0B);
+  const auto movie_vram = FindHeapSite2017 ("MOVIE VRAM", child, 0x0B);
+  const auto file_root  = FindHeapSite2017 ("FILE ROOT",  root,  0x07);
+
+  if (! (movie_file.site && movie_vram.site && file_root.site))
+    return;
+
+  heap_root_2017 =
+    reinterpret_cast <heap_root_2017_pfn> (DecodeRipTarget (file_root.site + 0x1F, 1, 5));
+
+  // FAR's heaps from before a reload: the references point there already
+  void* prev_file = nullptr;
+  void* prev_vram = nullptr;
+
+  wchar_t found [64] = { };
+
+  if (GetEnvironmentVariableW (far_heaps_variable, found, _countof (found)) > 0)
+    swscanf_s (found, L"%p;%p", &prev_file, &prev_vram);
+
+  auto* far_file_was = static_cast <uint8_t *> (prev_file);
+  auto* far_vram_was = static_cast <uint8_t *> (prev_vram);
+
+  uint8_t* by_kind =
+    FindHeapRef2017 ("48 8D 1D ?? ?? ?? ?? EB 07 48 8D 1D ?? ?? ?? ??", 0, { movie_vram.heap, far_vram_was });
+
+  uint8_t* slots =
+    FindHeapRef2017 ("4C 8D 2D ?? ?? ?? ??", 0, { movie_file.heap, far_file_was });
+
+  uint8_t* slot_size =
+    FindHeapRef2017 ("48 8B 3D ?? ?? ?? ??", 0, { movie_file.heap, far_file_was });
+
+  if ( by_kind   == nullptr || slots == nullptr || slot_size == nullptr ||
+       memcmp (by_kind + 9, "\x48\x8D\x1D", 3) != 0 )
+  {
+    SK_LOGi0 (L"Movie memory: the 2017 code's movie heap references not found");
+    return;
+  }
+
+  const uint8_t* by_kind_file = DecodeRipTarget (by_kind + 9, 3, 7);
+
+  if (by_kind_file != movie_file.heap && by_kind_file != far_file_was)
+  {
+    SK_LOGi0 (L"Movie memory: the 2017 code's movie heap references not found");
+    return;
+  }
+
+  const uint64_t file_size = uint64_t (*reinterpret_cast <uint32_t *> (movie_file.site + 0x19)) * scale;
+  const uint64_t vram_size = uint64_t (*reinterpret_cast <uint32_t *> (movie_vram.site + 0x19)) * scale;
+
+  void* far_file = nullptr;
+  void* far_vram = nullptr;
+  bool  made     = false;
+
+  if (! MakeFarHeaps (CreateRoot2017, true, scale, file_size, vram_size, far_file, far_vram, made))
+    return;
+
+  if (! (RetargetRip (by_kind,     far_vram) &&
+         RetargetRip (by_kind + 9, far_file) &&
+         RetargetRip (slots,       far_file) &&
+         RetargetRip (slot_size,   far_file)))
+  {
+    SK_LOGi0 (L"Movie memory: FAR's heaps are too far from the game's code");
+    return;
+  }
+
+  // The slots the game made already are child heaps of its own MOVIE FILE (its newest child at +10h):
+  //   they stay as small until it restarts
+  const bool slots_made =
+    reinterpret_cast <void **> (movie_file.heap) [2] != nullptr;
+
+  if (slots_made && made)
+    SK_LOGi0 (L"Movie memory: the game made its movie memory before FAR loaded; restart the game for 4K movies");
+
+  SK_LOGi0 ( L"Movie memory: %dx from FAR (MOVIE FILE %llu MiB, MOVIE VRAM %llu MiB%hs; 2017 code)",
+               scale, file_size >> 20, vram_size >> 20, made ? "" : ", kept from before a reload" );
+}
 
 int MemoryScaleFor (uint32_t max_pixels);
 
@@ -2455,6 +2707,12 @@ SupplyMovieMemory (uint32_t max_pixels)
 
   if (scale <= 1)
     return;
+
+  if (game_state.is2017 ())
+  {
+    SupplyMovieMemory2017 (scale);
+    return;
+  }
 
   // The sizes the game gives its movie heaps, and the root heap function (called right after)
   //
@@ -2499,35 +2757,12 @@ SupplyMovieMemory (uint32_t max_pixels)
   const uint64_t file_size = uint64_t (*movie_file) * scale;
   const uint64_t vram_size = uint64_t (*movie_vram) * scale;
 
-  // FAR's heaps: made once a game, found again after a reload
   void* far_file = nullptr;
   void* far_vram = nullptr;
   bool  made     = false;
 
-  wchar_t found [64] = { };
-
-  if (GetEnvironmentVariableW (far_heaps_variable, found, _countof (found)) > 0)
-    swscanf_s (found, L"%p;%p", &far_file, &far_vram);
-
-  if (far_file == nullptr || far_vram == nullptr)
-  {
-    far_file = HeapAlloc (GetProcessHeap (), HEAP_ZERO_MEMORY, heap_handle_size);
-    far_vram = HeapAlloc (GetProcessHeap (), HEAP_ZERO_MEMORY, heap_handle_size);
-
-    // Room for each slot's heap and its bookkeeping (1 MiB each)
-    if (far_file == nullptr || far_vram == nullptr ||
-        ! CreateRoot (far_file, file_size + 0x400000, 1, "FAR MOVIE FILE") || // kind 1, as FILE ROOT
-        ! CreateRoot (far_vram, vram_size,            4, "FAR MOVIE VRAM"))   // kind 4, as TEXTURE ROOT
-    {
-      SK_LOGi0 (L"Movie memory: %dx (%llu MiB) could not be reserved", scale, (file_size + vram_size) >> 20);
-      return;
-    }
-
-    made = true;
-
-    swprintf_s (found, L"%p;%p", far_file, far_vram);
-    SetEnvironmentVariableW (far_heaps_variable, found);
-  }
+  if (! MakeFarHeaps (CreateRoot, false, scale, file_size, vram_size, far_file, far_vram, made))
+    return;
 
   // The getter hands out FAR's heaps: lea eax,[rcx-1] | cmp eax,1 | ja file |
   //   mov rax,vram | ret | file: mov rax,file | ret  (30 bytes, as the game's)
