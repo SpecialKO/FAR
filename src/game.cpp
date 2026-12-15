@@ -165,12 +165,13 @@ sk::ParameterBool*    far_shadow_fit                = nullptr;
 //       the far plane's diagonal instead.
 bool                  __FAR_ShadowFit               = true;
 
-sk::ParameterBool*    far_shadow_cascade_fix        = nullptr;
+sk::ParameterInt*     far_shadow_cascades           = nullptr;
 
 // The sun shadow mask uses a cascade for everything inside its square, but the casters drawn
 //   into it only cover the view up to its distance, so shadows beyond that end along the edges
-//     of the square. FAR's copy of the mask shader also checks the distance.
-bool                  __FAR_ShadowCascadeFix        = true;
+//     of the square. FAR either picks the cascades by distance too (its copy of the mask shader),
+//       or draws every caster into every cascade and keeps the game's choice (FAR_ShadowCascades_*).
+int                   __FAR_ShadowCascades          = FAR_ShadowCascades_Distance;
 
 sk::ParameterInt*     far_shadow_dist               = nullptr;
 
@@ -183,11 +184,21 @@ far_shadow_splits_s __FAR_ShadowSplits;
 
 sk::ParameterInt*     far_shadow_sharp              = nullptr;
 
-// How far the sharpest sun shadows reach (metres; 0: the game's cascades). With the cascades
-//   picked by distance (__FAR_ShadowCascadeFix), the 3rd ends a third further, fading into
-//     the last over that third, and the 2nd ends halfway (by ratio) from the 1st to the 3rd.
+// How far the sharpest sun shadows reach (metres; 0: the game's cascades). Unless the game picks
+//   the cascades with its own casters (FAR_ShadowCascades_Game), the 3rd ends a third further,
+//     fading into the last over that third, and the 2nd ends halfway (by ratio) from the 1st to
+//       the 3rd.
 int                   __FAR_ShadowSharpDistance     = 30;
-float                 __FAR_ShadowSharpFar          = 0.0f; // The 3rd's distance FAR sets; 0: off
+
+sk::ParameterInt*     far_shadow_near               = nullptr;
+
+// How far the 1st sun shadow cascade, the sharpest, reaches (metres; 0: the game's, 5-15 m).
+//   Its shadow map is the same size whatever its distance, so the further it reaches, the
+//     softer its shadows, the characters' own among them. Not with FAR_ShadowCascades_Game.
+int                   __FAR_ShadowNearDistance      = 0;
+
+// The 1st-3rd cascades' distances FAR sets every frame (0: the game's); the 4th is always 0
+float                 __FAR_ShadowFars [4]          = { };
 
 float          __FAR_ShadowDistanceScale     = 1.0f;
 
@@ -774,13 +785,20 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
       SK_FAR_InstallShadowDistance ();
     }
 
-    // 2021+ code: move the 2nd and 3rd sun shadow cascades to Sharp Sun Shadows Up To.
+    // 2021+ code: move the 1st sun shadow cascade to Finest Sun Shadows Up To, and the 2nd and
+    //   3rd to Sharp Sun Shadows Up To.
     SK_FAR_SetShadowSharp ();
 
     if (game_state.pShadowFarCopy != nullptr && game_state.shadow_sharp_stage < 2 &&
-        __FAR_ShadowSharpFar > 0.0f)
+        (__FAR_ShadowFars [0] > 0.0f || __FAR_ShadowFars [2] > 0.0f))
     {
       SK_FAR_InstallShadowSharp ();
+    }
+
+    // 2021+ code: draw every sun shadow caster into every cascade for Sharpest (or back).
+    if (game_state.pShadowCascadeCasters != nullptr)
+    {
+      SK_FAR_SetShadowCascadeCasters ();
     }
 
     // 2021+ code: let objects the game keeps out of the sun shadows cast them anyway.
@@ -1780,8 +1798,11 @@ SK_FAR_Draw (
   if ((! cull) && VertexCount == 4 && __FAR_ShadowCascadeOverlay && (! game_state.is2017 ()))
     SK_FAR_DrawShadowCascadeOverlay (This, VertexCount, StartVertexLocation);
 
-  if ((! cull) && VertexCount == 4 && __FAR_ShadowCascadeFix && (! game_state.is2017 ()))
+  if ((! cull) && VertexCount == 4 && (! game_state.is2017 ()) &&
+      SK_FAR_ShadowCascadesUsed () != FAR_ShadowCascades_Game)
+  {
     SK_FAR_UseShadowMaskShader (This, shadow_mask);
+  }
 
   if ((! cull) && VertexCount == 4 && __FAR_MSAAShadows)
   {
@@ -2415,20 +2436,37 @@ SK_FAR_InitPlugin (void)
     __FAR_ShadowFit = far_shadow_fit->get_value ();
 
 
-    far_shadow_cascade_fix =
-      dynamic_cast <sk::ParameterBool *>
-        (far_factory->create_parameter <bool> (L"Pick Sun Shadow Cascades by Distance Too"));
+    far_shadow_cascades =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Sun Shadow Cascades (0 = Game's, 1 = By Distance, 2 = Sharpest)"));
 
-    far_shadow_cascade_fix->register_to_ini ( far_prefs,
-                                                L"FAR.Lighting",
-                                                  L"FixShadowCascades" );
+    far_shadow_cascades->register_to_ini ( far_prefs,
+                                             L"FAR.Lighting",
+                                               L"ShadowCascades" );
 
-    if (! static_cast <sk::iParameter *> (far_shadow_cascade_fix)->load ())
+    if (! static_cast <sk::iParameter *> (far_shadow_cascades)->load ())
     {
-      far_shadow_cascade_fix->store (true);
+      // FAR 2.0.5 had FixShadowCascades (true: by distance)
+      auto* old_fix =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (L"Pick Sun Shadow Cascades by Distance Too"));
+
+      old_fix->register_to_ini (far_prefs, L"FAR.Lighting", L"FixShadowCascades");
+
+      const bool was_off =
+        static_cast <sk::iParameter *> (old_fix)->load () && (! old_fix->get_value ());
+
+      far_shadow_cascades->store (was_off ? FAR_ShadowCascades_Game
+                                          : FAR_ShadowCascades_Distance);
     }
 
-    __FAR_ShadowCascadeFix = far_shadow_cascade_fix->get_value ();
+    __FAR_ShadowCascades = far_shadow_cascades->get_value ();
+
+    if (__FAR_ShadowCascades < FAR_ShadowCascades_Game || __FAR_ShadowCascades > FAR_ShadowCascades_Sharpest)
+    {
+      __FAR_ShadowCascades = FAR_ShadowCascades_Distance;
+      far_shadow_cascades->store (__FAR_ShadowCascades);
+    }
 
 
     far_shadow_dist =
@@ -2472,6 +2510,28 @@ SK_FAR_InitPlugin (void)
     {
       __FAR_ShadowSharpDistance = 30;
       far_shadow_sharp->store (__FAR_ShadowSharpDistance);
+    }
+
+
+    far_shadow_near =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Finest Sun Shadows Up To (Metres, 0 = Game's)"));
+
+    far_shadow_near->register_to_ini ( far_prefs,
+                                         L"FAR.Lighting",
+                                           L"NearShadowDistance" );
+
+    if (! static_cast <sk::iParameter *> (far_shadow_near)->load ())
+    {
+      far_shadow_near->store (0);
+    }
+
+    __FAR_ShadowNearDistance = far_shadow_near->get_value ();
+
+    if (__FAR_ShadowNearDistance < 0 || __FAR_ShadowNearDistance > 100)
+    {
+      __FAR_ShadowNearDistance = 0;
+      far_shadow_near->store (__FAR_ShadowNearDistance);
     }
 
 
@@ -2755,8 +2815,9 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.GIWorkgroups", SK_CreateVar (SK_IVariable::Int,     &__FAR_GlobalIllumWorkGroupSize));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
-    SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascadeFix", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowCascadeFix));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSharpDistance", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowSharpDistance));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowNearDistance", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowNearDistance));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascadeOverlay", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowCascadeOverlay));
     //SK_GetCommandProcessor ()->AddVariable ("FAR.BusyWait",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BusyWait));
 
