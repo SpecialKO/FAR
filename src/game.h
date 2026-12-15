@@ -451,6 +451,8 @@ struct far_game_state_s
   BYTE*  pShadowFitDiag = nullptr; // 2021+ code only: displacement (700h) of the lea that picks
                                    //   the near corner each cascade's size is measured to
   bool   shadow_fit_fixed = false; // pShadowFitDiag is patched to 6C0h (the far corner)
+  WORD   shadow_fit_orig  = 0x0700;// The displacement's low word, the game's and FAR's (the 2017
+  WORD   shadow_fit_far   = 0x06C0;//   code's are per build: game_2017.cpp)
   BYTE*  pShadowFarSplit = nullptr;// 2021+ code only: movss xmm1,[rcx+18h] that loads how far
                                    //   the last sun shadow cascade reaches, then the two stores
                                    //     of the 3rd and 4th cascades' far distances
@@ -924,6 +926,19 @@ void SK_FAR_PlaceWindowBeforeSwapChain (const SK_FAR_CodeScan& scan);
 void SK_FAR_SkipStartupWindow (const SK_FAR_CodeScan& scan);
 void SK_FAR_SpaceDisplayName (const SK_FAR_CodeScan& scan);
 void SK_FAR_PatchCode (uint8_t* pAddr, const uint8_t* pBytes, size_t len);
+void SK_FAR_SetTitlePatchSites (uint8_t* pLogoCall, uint8_t* pIdleJbe);
+void SK_FAR_InstallAutoLoad (uint8_t* pTitle, uint8_t* pLoad, volatile int* pMode);
+
+// game_2017.cpp
+bool SK_FAR_2017_IsBuild (DWORD dwTimeDateStamp); // The exe is one of the two 2017 Steam builds
+bool SK_FAR_2017_FindFrameTime (uint8_t** ppTimer, uint8_t** ppGetter); // The world's timer and the getter of its step
+void SK_FAR_2017_FindAddresses (void); // At the first frame, as findAddresses2021
+bool SK_FAR_2017_InputPattern (const char* site, const char*& pattern, ptrdiff_t& offset); // input.cpp's sites in the 2017 code
+size_t SK_FAR_2017_FindResetCameraGates (const uint8_t* pMain, uint8_t** ppGates, size_t max); // site_mmb1's inlined copies
+uint8_t* SK_FAR_2017_KeepRegisters (uint8_t*& code, const void* detour, const wchar_t* name); // A detour that keeps the registers 2017 callers keep
+void SK_FAR_2017_InitDisplay (void);
+void SK_FAR_2017_InitStartup (void);
+void SK_FAR_2017_InitTitle (void);
 
 // Control panel sections (true when a setting changed)
 bool SK_FAR_Shadows_DrawSettings (void); // shadows.cpp

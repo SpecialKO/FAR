@@ -46,7 +46,11 @@ SK_FAR_InstallLODDistance (void)
 {
   BYTE* pCode = game_state.pLODDistance;
 
-  static constexpr size_t code_len = 9;
+  // The 2017 code clamps with branches, divss xmm1,xmm0 | comiss xmm1,xmm8 | ja (game_2017.cpp):
+  //   8 bytes, its copy ends with the comiss for the ja, and the 2-byte jmp goes on to its
+  //     comiss xmm1,xmm7 | jae (the clamp to 1)
+  const bool   b2017    = game_state.is2017 ();
+  const size_t code_len = b2017 ? 8 : 9;
 
   static BYTE* pCopy = nullptr;
 
@@ -75,7 +79,10 @@ SK_FAR_InstallLODDistance (void)
     emit ({ 0xF3, 0x0F, 0x5E, 0xC8 });                     // divss xmm1,xmm0
     emit ({ 0xF3, 0x0F, 0x59, 0x0D });                     // mulss xmm1,[__FAR_LODDistanceScale]
     rel  (__FAR_LODDistanceScale);
-    emit ({ 0xF3, 0x41, 0x0F, 0x5F, 0xC8 });               // maxss xmm1,xmm8
+    if (b2017)
+      emit ({ 0x41, 0x0F, 0x2F, 0xC8 });                   // comiss xmm1,xmm8 (for the ja after)
+    else
+      emit ({ 0xF3, 0x41, 0x0F, 0x5F, 0xC8 });             // maxss xmm1,xmm8
     emit ({ 0xE9 }); rel (pCode + code_len);               // jmp   past them
 
     DWORD dwOldProt = 0;
@@ -90,8 +97,8 @@ SK_FAR_InstallLODDistance (void)
       return;
     }
 
-    // jmp +7 (past both)
-    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (0x07EB));
+    // jmp +7 (past both); in the 2017 code jmp +0Eh, to the comiss xmm1,xmm7
+    InterlockedExchange16 (reinterpret_cast <SHORT *> (pCode), static_cast <SHORT> (b2017 ? 0x0EEB : 0x07EB));
     FlushInstructionCache (GetCurrentProcess (), pCode, 2);
 
     VirtualProtect (pCode, code_len, dwOldProt, &dwOldProt);
@@ -111,7 +118,7 @@ SK_FAR_InstallLODDistance (void)
       static_cast <int32_t> (reinterpret_cast <intptr_t> (pCopy) -
                              reinterpret_cast <intptr_t> (pCode + 5));
 
-    BYTE jump [code_len] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
+    BYTE jump [9] = { 0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
     memcpy (jump + 1, &rel, sizeof (rel));
 
     memcpy (pCode + 2, jump + 2, code_len - 2);

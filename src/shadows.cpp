@@ -276,7 +276,11 @@ SK_FAR_InstallShadowCasters (void)
     auto jcc8   = [&](BYTE op) -> BYTE*                   { *p++ = op; *p++ = 0; return p - 1; };
     auto bind8  = [&](BYTE* rel)                          { *rel = static_cast <BYTE> (p - (rel + 1)); };
 
-    emit ({ 0x83, 0xBE, 0x80, 0x00, 0x00, 0x00, 0x00 });   // cmp  dword [rsi+80h],0
+    // The 2017 code keeps the object in rbp and the model in rsi (game_2017.cpp)
+    const bool b2017 = game_state.is2017 ();
+
+    emit ({ 0x83, static_cast <BYTE> (b2017 ? 0xBD : 0xBE),
+                  0x80, 0x00, 0x00, 0x00, 0x00 });         // cmp  dword [rsi+80h],0
     BYTE* toCont      = jcc8 (0x74);                       // je   cont
     emit ({ 0x50 });                                       // push rax  (holds a result the
                                                            //            game's skip returns)
@@ -286,7 +290,8 @@ SK_FAR_InstallShadowCasters (void)
     BYTE* toPopCont   = jcc8 (0x74);                       // je   pop_cont
     emit ({ 0x83, 0xF8, 0x01 });                           // cmp  eax,1
     BYTE* toPopSkip   = jcc8 (0x75);                       // jne  pop_skip
-    emit ({ 0x48, 0x8B, 0x47, 0x20 });                     // mov  rax,[rdi+20h]
+    emit ({ 0x48, 0x8B, static_cast <BYTE> (b2017 ? 0x46 : 0x47),
+                  0x20 });                                 // mov  rax,[rdi+20h]
     emit ({ 0x81, 0xB8, 0xB8, 0x05, 0x00, 0x00,
             0x01, 0x00, 0x09, 0x00 });                     // cmp  dword [rax+5B8h],90001h
     BYTE* toPopSkip2  = jcc8 (0x75);                       // jne  pop_skip
@@ -1085,43 +1090,48 @@ SK_FAR_Shadows_DrawSettings (void)
 
   UNREFERENCED_PARAMETER (advanced);
 
-  if (! game_state.is2017 ())
+  // The 2017 code: only the patches it was mapped for (game_2017.cpp), not the resolution
+  if ((! game_state.is2017 ()) || game_state.pShadowFitDiag != nullptr ||
+                                  game_state.pShadowNoCast  != nullptr)
   {
     if (SK_FAR_SubHeader ("Shadows"))
     {
       ImGui::TreePush ("");
 
-      int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
-
-      if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
-                                                                "4096x4096\0"
-                                                                "8192x8192\0\0", 3 ) )
+      if (! game_state.is2017 ())
       {
-        changed = true;
+        int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
 
-        __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
-
-        far_shadow_scale->store (__FAR_ShadowScale);
-      }
-
-      if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
-                           "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
-                           "Takes effect when the game is restarted.");
-
-      if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
-      {
-        if (ImGui::Checkbox ("Sharper Shadows with Higher Resolution", &__FAR_ShadowSharpen))
+        if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
+                                                                  "4096x4096\0"
+                                                                  "8192x8192\0\0", 3 ) )
         {
           changed = true;
 
-          far_shadow_sharpen->store (__FAR_ShadowSharpen);
+          __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
+
+          far_shadow_scale->store (__FAR_ShadowScale);
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
-                             "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
-                             "Off: the shadows keep the game's softness, only smoother.");
+          ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
+                             "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
+                             "Takes effect when the game is restarted.");
+
+        if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
+        {
+          if (ImGui::Checkbox ("Sharper Shadows with Higher Resolution", &__FAR_ShadowSharpen))
+          {
+            changed = true;
+
+            far_shadow_sharpen->store (__FAR_ShadowSharpen);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
+                               "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
+                               "Off: the shadows keep the game's softness, only smoother.");
+        }
       }
 
       if (game_state.pShadowFitDiag != nullptr)

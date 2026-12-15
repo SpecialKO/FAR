@@ -102,6 +102,7 @@
     <ClCompile Include="src\culling.cpp" />
     <ClCompile Include="src\presets.cpp" />
     <ClCompile Include="src\game_fixes.cpp" />
+    <ClCompile Include="src\game_2017.cpp" />
     <ClCompile Include="src\d3d11_events.cpp" />
     <ClCompile Include="src\draw_log.cpp" />
     <!-- From the Special K SDK -->

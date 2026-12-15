@@ -132,7 +132,7 @@ struct SK_FAR_FrameRateOptions
   bool fast_screens = game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ();
   bool fast_loads   = (! game_state.is2017 ()) && (! fast_screens); // Fast Load Mode instead
   bool timing       = game_state.is2021 ();
-  bool rates        = game_state.is2021 () && SK_FAR_FPSFixes_Available ();
+  bool rates        = SK_FAR_FPSFixes_Available ();
 };
 
 // 0: 60 FPS (every option off), 1: Unlocked (every option on), -1: Custom.  Both keep Faster

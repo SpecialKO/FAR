@@ -383,6 +383,9 @@ bool         sse41       = false;
 // Set by the worker thread once the signatures are scanned and the patches installed
 std::atomic <bool> ready = false;
 
+// The 2017 code's two more copies of site_mmb1's check (game_2017.cpp), flipped with it
+uint8_t* mmb_gates [2] = { };
+
 // Feature availability (all signatures for a feature were found and patched)
 #if 0 // Self-Destruct is the game's "B-Mode" key
 bool has_suicide = false;
@@ -830,41 +833,60 @@ SK_FAR_KeybindDialog (SK_Keybind* kb)
 // Stub builders
 //////////////////////////////////////////////////////////////////////////////
 
+// The offsets of the five jg rel8 of the tap-count check: the 2017 code compares through rcx
+//   (83 79 xx 01), one byte shorter than the 2021+ code's r10 (41 83 7A xx 01)
+const size_t*
+DodgeJumps (void)
+{
+  static constexpr size_t jg2021 [] = { 5, 12, 19, 26, 36 },
+                          jg2017 [] = { 4, 10, 16, 22, 31 };
+
+  return game_state.is2017 () ? jg2017 : jg2021;
+}
+
 // The five jg of the tap-count check all go to the "dodge" path, which is past the last one
 bool
 DodgeJumpsAgree (const uint8_t* site)
 {
-  static constexpr size_t jg [] = { 5, 12, 19, 26, 36 }; // offsets of the five jg rel8
+  const size_t* jg = DodgeJumps ();
 
   const uint8_t* dodge = site + jg [0] + 2 + static_cast <int8_t> (site [jg [0] + 1]);
 
-  for (size_t at : jg)
+  for (size_t i = 0; i < 5; ++i)
   {
+    const size_t at = jg [i];
+
     if (site [at] != 0x7F || site + at + 2 + static_cast <int8_t> (site [at + 1]) != dodge)
       return false;
   }
 
-  return dodge > site + 0x26;
+  return dodge > site + jg [4] + 2;
 }
 
 // Dodge: replaces the 5x tap-count check with
 //   (dodge key held) || (! no_double_tap && original tap-count check)
+//     The five compares are copied from the site (cmp [r10+14h],1 ... cmp [r10+84h],1).
 uint8_t*
 BuildDodgeStub (emitter_s& e, uint8_t* site)
 {
+  const size_t* jg = DodgeJumps ();
+
   uint8_t* stub    = e.p;
-  uint8_t* dodge   = site + 7 + static_cast <int8_t> (site [6]); // existing "dodge" path (the jg's target:
-                                                                  //   +2Ch, +2Eh in NieRAutomataCompat.exe)
-  uint8_t* nododge = site + 0x26;                                 // existing "no dodge" path
+  uint8_t* dodge   = site + jg [0] + 2 + static_cast <int8_t> (site [jg [0] + 1]); // existing "dodge" path (the jg's
+                                                                                  //   target: +2Ch, +2Eh in NieRAutomataCompat.exe)
+  uint8_t* nododge = site + jg [4] + 2;                                           // existing "no dodge" path
 
   e.cmp_byte0 (&cave->dodge_held);    e.jcc (cc_ne, dodge);
   e.cmp_byte0 (&cave->no_double_tap); e.jcc (cc_ne, nododge);
 
-  e.bytes ({ 0x41, 0x83, 0x7A, 0x14, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+14h],1
-  e.bytes ({ 0x41, 0x83, 0x7A, 0x30, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+30h],1
-  e.bytes ({ 0x41, 0x83, 0x7A, 0x4C, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+4Ch],1
-  e.bytes ({ 0x41, 0x83, 0x7A, 0x68, 0x01 });             e.jcc (cc_g, dodge); // cmp [r10+68h],1
-  e.bytes ({ 0x41, 0x83, 0xBA, 0x84, 0x00, 0x00, 0x00, 0x01 }); e.jcc (cc_g, dodge); // cmp [r10+84h],1
+  for (size_t i = 0, from = 0; i < 5; from = jg [i++] + 2)
+  {
+    for (size_t b = from; b < jg [i]; ++b)
+      e.bytes ({ site [b] });
+
+    e.jcc (cc_g, dodge);
+  }
+
   e.jmp   (nododge);
 
   return stub;
@@ -1315,20 +1337,22 @@ BuildDebugMenuStub (emitter_s& e, uint8_t* site)
 }
 
 // Pause decision: when FAR's key is armed, consumes it and picks the Pause Menu (ecx = 0)
-//   instead of the Pause Screen (ecx = 4)
+//   instead of the Pause Screen (ecx = 4).  The 2017 code returns it in eax: the register
+//     is the site's own (mov r32,4: B8 + register).
 uint8_t*
 BuildPauseMenuStub (emitter_s& e, uint8_t* site)
 {
   uint8_t* stub = e.p;
+  uint8_t  reg  = site [0] & 0x07;
 
   e.cmp_byte0 (&cave->pause_menu);
   auto orig = e.jcc8 (cc_e);
   e.clr_byte  (&cave->pause_menu);
-  e.bytes     ({ 0x33, 0xC9 });                                  // xor ecx,ecx: Pause Menu
+  e.bytes     ({ 0x33, static_cast <uint8_t> (0xC0 | (reg << 3) | reg) }); // xor ecx,ecx: Pause Menu
   e.jmp       (site + 5);
 
   e.bind8 (orig);
-  e.bytes ({ 0xB9, 0x04, 0x00, 0x00, 0x00 });                    // mov ecx,4: Pause Screen
+  e.bytes ({ site [0], 0x04, 0x00, 0x00, 0x00 });                // mov ecx,4: Pause Screen
   e.jmp   (site + 5);
 
   return stub;
@@ -2055,13 +2079,15 @@ WriteCall (uint8_t* site, const void* target, size_t len)
 
 // Key icons: each place that builds a key's icon name does
 //   mov r9d,eax (the key number) | lea r8,["key_%03d"]   (10 bytes)
-// and calls this instead, which uses the middle mouse icon for the mouse buttons.
+// and calls this instead, which uses the middle mouse icon for the mouse buttons.  The 2017
+//   code moves the key number to r9d after the lea, so there only the lea is replaced.
 uint8_t*
-BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon)
+BuildIconStub (emitter_s& e, const uint8_t* key_fmt, const uint8_t* mouse_icon, bool set_r9)
 {
   auto* stub = e.p;
 
-  e.bytes ({ 0x44, 0x8B, 0xC8 });                    // mov r9d, eax
+  if (set_r9)
+    e.bytes ({ 0x44, 0x8B, 0xC8 });                  // mov r9d, eax
   e.bytes ({ 0x4C, 0x8D, 0x05 }); e.rip (key_fmt);   // lea r8,  [key_fmt]
   e.cmp_byte0 (&cave->mouse_bind);
   auto* off = e.jcc8 (cc_e);
@@ -3512,6 +3538,10 @@ ApplySettings (void)
   {
     WriteByte (site_mmb1.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
     WriteByte (site_mmb2.addr, settings.no_mmb_camera_reset ? 0xEB : 0x74);
+
+    for (auto* gate : mmb_gates)
+      if (gate != nullptr)
+        WriteByte (gate, settings.no_mmb_camera_reset ? 0xEB : 0x74);
   }
 
   if (has_mmbrun)
@@ -3965,6 +3995,21 @@ InstallPatches (void)
 {
   const DWORD64 scan_start = SK_QueryPerf ().QuadPart;
 
+  // The 2017 code: its own patterns for the sites whose stubs and detours work there (game_2017.cpp)
+  if (game_state.is2017 ())
+  {
+    const std::pair <const char*, patch_site_s*> sites [] = {
+      { "input",   &site_input   }, { "dodge",   &site_dodge   }, { "pod1",      &site_pod1      },
+      { "pod2",    &site_pod2    }, { "taunt",   &site_taunt   }, { "mmb1",      &site_mmb1      },
+      { "mmb2",    &site_mmb2    }, { "mmbrun",  &site_mmbrun  }, { "podbits",   &site_podbits   },
+      { "keyupd",  &site_keyupd  }, { "keytbl",  &site_keytbl  }, { "msgfind",   &site_msgfind   },
+      { "pausemenu", &site_pausemenu }
+    };
+
+    for (const auto& [id, site] : sites)
+      SK_FAR_2017_InputPattern (id, site->pattern, site->offset);
+  }
+
   const bool found_dodge   = FindSite (site_dodge) && DodgeJumpsAgree (site_dodge.addr);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   const bool found_suicide = FindSite (site_suicide);
@@ -4000,7 +4045,7 @@ InstallPatches (void)
   {
     auto& g = game_globals;
 
-    if (found_pause)
+    if (found_pause && (! game_state.is2017 ())) // The 2017 code writes them elsewhere
     {
       uint8_t* match = site_pausemenu.addr - site_pausemenu.offset;
 
@@ -4019,12 +4064,22 @@ InstallPatches (void)
       g.timer_get = reinterpret_cast <SK_FAR_GameGlobals::timer_get_pfn> (DecodeRipTarget (site_frametime.addr + 7, 1, 5));
     }
 
+    // The 2017 code inlines the getter's call (game_2017.cpp)
+    else if (uint8_t* timer = nullptr, *getter = nullptr; game_state.is2017 () && SK_FAR_2017_FindFrameTime (&timer, &getter))
+    {
+      g.timer     = timer;
+      g.timer_get = reinterpret_cast <SK_FAR_GameGlobals::timer_get_pfn> (getter);
+    }
+
     g.ready = true;
   }
 
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
+
+  if (found_mmb && game_state.is2017 ())
+    SK_FAR_2017_FindResetCameraGates (site_mmb1.addr, mmb_gates, std::size (mmb_gates));
   const bool found_mmbrun  = FindSite (site_mmbrun);
   const bool found_cursor  = FindSite (site_cursor);
 
@@ -4051,20 +4106,27 @@ InstallPatches (void)
   uint8_t* key_fmt    = FindString ("key_%03d"); // Key icon names
   uint8_t* mouse_icon = FindString ("key_a03");  // The middle mouse button's icon
 
-  // The places that build key icon names: mov r9d,eax | lea r8,[key_fmt]
+  // The places that build key icon names: mov r9d,eax | lea r8,[key_fmt].  The 2017 code's
+  //   call (the key number) | lea r8,[key_fmt] | lea rcx,[rsp+n]: its mov r9d,eax comes after,
+  //     so there the lea alone is replaced.
   std::vector <uint8_t *> icon_sites;
+
+  const bool      icon_lea_only = game_state.is2017 ();
+  const size_t    icon_len      = icon_lea_only ? 7 : 10; // The bytes replaced
+  const ptrdiff_t icon_at       = icon_lea_only ? 5 : 0;  // Where they are in the match
 
   if (key_fmt != nullptr)
   {
     std::vector <uint8_t> bytes, mask;
-    ParsePattern ("44 8B C8 4C 8D 05", bytes, mask);
+    ParsePattern ( icon_lea_only ? "E8 ?? ?? ?? ?? 4C 8D 05 ?? ?? ?? ?? 48 8D 4C 24"
+                                 : "44 8B C8 4C 8D 05", bytes, mask );
 
     for ( uint8_t* p = ScanCode (bytes, mask);
                    p != nullptr;
                    p = ScanCode (bytes, mask, p + 1) )
     {
-      if (DecodeRipTarget (p + 3, 3, 7) == key_fmt)
-        icon_sites.push_back (p);
+      if (DecodeRipTarget (p + icon_at + icon_len - 7, 3, 7) == key_fmt)
+        icon_sites.push_back (p + icon_at);
     }
   }
 
@@ -4387,10 +4449,10 @@ InstallPatches (void)
             MH_QueueEnableHook (site_keyupd.addr);
             MH_QueueEnableHook (site_msgfind.addr);
 
-            auto* stub = BuildIconStub (e, key_fmt, mouse_icon);
+            auto* stub = BuildIconStub (e, key_fmt, mouse_icon, ! icon_lea_only);
 
             for (auto* site : icon_sites)
-              WriteCall (site, stub, 10);
+              WriteCall (site, stub, icon_len);
 
             has_mouse = true;
 

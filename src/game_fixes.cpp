@@ -227,6 +227,17 @@ SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[FAR Title ]  Title idle movie timer not found; the intro still plays when idle");
 }
 
+// The same two sites, found by the 2017 code's patterns (game_2017.cpp)
+void
+SK_FAR_SetTitlePatchSites (uint8_t* pLogoCall, uint8_t* pIdleJbe)
+{
+  far_logo_call = pLogoCall;
+  far_idle_jbe  = pIdleJbe;
+
+  if (far_logo_call != nullptr)
+    memcpy (far_logo_orig, far_logo_call, 5);
+}
+
 // Loading the last save at startup.
 //
 //  The title screen's update (this = the title screen, [this+4] its step): at startup it goes
@@ -413,8 +424,16 @@ SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan)
     return;
   }
 
-  far_save_mode =
-    reinterpret_cast <volatile int *> (pLoad + 0x4E + *reinterpret_cast <int32_t *> (pLoad + 0x46));
+  SK_FAR_InstallAutoLoad ( pTitle, pLoad,
+    reinterpret_cast <volatile int *> (pLoad + 0x4E + *reinterpret_cast <int32_t *> (pLoad + 0x46)) );
+}
+
+// The title screen's update, the save system's load and play, and its mode: found by the 2021+
+//   code's patterns above, or the 2017 code's (game_2017.cpp)
+void
+SK_FAR_InstallAutoLoad (uint8_t* pTitle, uint8_t* pLoad, volatile int* pMode)
+{
+  far_save_mode = pMode;
 
   SK_FAR_LoadAndPlay =
     reinterpret_cast <SK_FAR_LoadAndPlay_pfn> (pLoad);

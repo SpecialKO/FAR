@@ -172,7 +172,14 @@ Code (void)
 
     IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION (nt);
 
-    for ( WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec )
+    // In the 2017 exe the game's code, read-only data and data are the first three sections;
+    //   the ones after them belong to its copy protection (one is 75 MB of executable code),
+    //     and are not searched
+    const WORD sections =
+      SK_FAR_2017_IsBuild (c.stamp) ? std::min <WORD> (3, nt->FileHeader.NumberOfSections)
+                                    :                     nt->FileHeader.NumberOfSections;
+
+    for ( WORD i = 0; i < sections; ++i, ++sec )
     {
       uint8_t* begin = c.base + sec->VirtualAddress;
 

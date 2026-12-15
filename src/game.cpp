@@ -725,7 +725,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
         // lea rdx,[rsi+700h] (near corner 2) <-> lea rdx,[rsi+6C0h] (far corner 2); only the
         //   low two bytes of the displacement differ, and both are valid while it runs.
         InterlockedExchange16 ( reinterpret_cast <SHORT *> (pDisp),
-                                  static_cast <SHORT> (__FAR_ShadowFit ? 0x06C0 : 0x0700) );
+                                  static_cast <SHORT> (__FAR_ShadowFit ? game_state.shadow_fit_far
+                                                                       : game_state.shadow_fit_orig) );
         FlushInstructionCache (GetCurrentProcess (), pDisp, 2);
 
         VirtualProtect (pDisp, 2, dwOldProt, &dwOldProt);
@@ -1150,6 +1151,8 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
     if (game_state.is2021 ())
         game_state.findAddresses2021 ();
+    else
+        SK_FAR_2017_FindAddresses ();
 
     // Force VSYNC back on in case of a crash while fast loading; only where Fast Load Mode is
     //   used (the 2021+ code speeds up the loading screen instead, and keep the user's settings)
@@ -1795,17 +1798,6 @@ SK_FAR_InitPlugin (void)
   // First, before the game can enumerate its display outputs
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
-              SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
-              SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
-              SK_FAR_FindOptionsMenu            (SK_FAR_CodeScan { });
-              SK_FAR_SpaceDisplayName           (SK_FAR_CodeScan { });
-
-  // Code the game runs only while it starts
-  if (! SK_FAR_Reloaded)
-  {
-    SK_FAR_SkipStartupWindow     (SK_FAR_CodeScan { });
-    SK_FAR_DefaultKeyboardLayout (SK_FAR_CodeScan { });
-  }
 
   LARGE_INTEGER start;
   QueryPerformanceCounter (&start);
@@ -1843,6 +1835,32 @@ SK_FAR_InitPlugin (void)
                                                          : L"2017 code (April 2017 Steam update with the DLC)" )
                                           : L"2021+ code",
                      game_state.isMicrosoftStore () ? L" (Microsoft Store)" : L"" );
+
+  // Still before the game enumerates its display outputs: the display's index, options menu and
+  //   name, and the window's placement (the 2017 code's display list is laid out differently)
+  if (game_state.is2021 ())
+  {
+    SK_FAR_FindDisplayIndex           (SK_FAR_CodeScan { });
+    SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
+    SK_FAR_FindOptionsMenu            (SK_FAR_CodeScan { });
+    SK_FAR_SpaceDisplayName           (SK_FAR_CodeScan { });
+  }
+
+  else
+    SK_FAR_2017_InitDisplay ();
+
+  // Code the game runs only while it starts
+  if (! SK_FAR_Reloaded)
+  {
+    if (game_state.is2021 ())
+    {
+      SK_FAR_SkipStartupWindow     (SK_FAR_CodeScan { });
+      SK_FAR_DefaultKeyboardLayout (SK_FAR_CodeScan { });
+    }
+
+    else
+      SK_FAR_2017_InitStartup ();
+  }
 
   SK_SetPluginName (L"Special K Plug-In :: (" FAR_VERSION_STR ")");
 
@@ -2078,13 +2096,20 @@ SK_FAR_InitPlugin (void)
                 SK_FAR_Movies_Init ();
 
     // Before the swap chain exists: the logos start right after it is created
-    SK_FAR_FixRemoteWindowedMode (SK_FAR_CodeScan { });
+    if (game_state.is2021 ())
+    {
+      SK_FAR_FixRemoteWindowedMode (SK_FAR_CodeScan { });
 
-    SK_FAR_FindTitlePatches  (SK_FAR_CodeScan { });
+      SK_FAR_FindTitlePatches  (SK_FAR_CodeScan { });
+      SK_FAR_FindAutoLoad      (SK_FAR_CodeScan { });
+
+      SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
+    }
+
+    else
+      SK_FAR_2017_InitTitle ();
+
     SK_FAR_ApplyTitlePatches ();
-    SK_FAR_FindAutoLoad      (SK_FAR_CodeScan { });
-
-    SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
 
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
 
@@ -3068,7 +3093,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       // Animations and movement that step a fixed amount every frame (input.cpp)
-      if (game_state.is2021 () && SK_FAR_FPSFixes_Available ())
+      if (SK_FAR_FPSFixes_Available ())
       {
         if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
         {

@@ -2682,17 +2682,27 @@ MaterialClock_Detour (void)
 void
 InstallRateFixes (void)
 {
-  if (frametime_site == nullptr)
+  uint8_t* timer  = nullptr;
+  uint8_t* getter = nullptr;
+
+  if (frametime_site != nullptr)
+  {
+    timer  = DecodeRipTarget (frametime_site,     3, 7);
+    getter = DecodeRipTarget (frametime_site + 7, 1, 5);
+  }
+
+  // The 2017 code inlines the getter at the camera; game_2017.cpp finds the copy it kept
+  else if (game_state.is2017 ())
+    SK_FAR_2017_FindFrameTime (&timer, &getter);
+
+  if (timer == nullptr || getter == nullptr)
   {
     SK_LOGi0 (L"Frame-rate fixes: the frame time getter was not found");
     return;
   }
 
-  uint8_t* timer  = DecodeRipTarget (frametime_site,     3, 7);
-  uint8_t* getter = DecodeRipTarget (frametime_site + 7, 1, 5);
-
   auto* mem =
-    AllocNear (reinterpret_cast <uintptr_t> (frametime_site), rate_mem_size);
+    AllocNear (reinterpret_cast <uintptr_t> (getter), rate_mem_size);
 
   if (mem == nullptr)
   {
@@ -3800,9 +3810,15 @@ InstallRateFixes (void)
 
     if (ok)
     {
+      void* detour = reinterpret_cast <void *> (InputCountdown_Detour);
+
+      // The 2017 caller keeps rcx, rdx and r8 across this call (SK_FAR_2017_KeepRegisters)
+      if (game_state.is2017 ())
+        detour = SK_FAR_2017_KeepRegisters (e.p, detour, L"Input Buffer Countdown");
+
       ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Input Buffer Countdown",
                                           count [0],
-                                          InputCountdown_Detour,
+                                          detour,
                  static_cast_p2p <void> (&InputCountdown_Original) );
 
       if (ok)
