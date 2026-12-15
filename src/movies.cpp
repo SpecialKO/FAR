@@ -559,6 +559,7 @@ public:
   }
 
   bool failed  (void) { std::scoped_lock lock (lock_); return failed_; }
+  bool vp9     (void) const { return vp9_; }
 
   // The end of the movie: drained and every frame taken
   bool finished (void)
@@ -1817,6 +1818,26 @@ ReleaseNonPictureChunks (cri_sj_s* in)
   }
 }
 
+// CRI's tools (Sofdec2, CRI Codecs) store VP9 as IVF: the first chunk starts with
+//   the 32-byte file header, and every frame keeps its 12-byte frame header
+//   (size, time). The decoder takes the bare frame.
+void
+StripIvf (std::vector <uint8_t>& au)
+{
+  auto U16 = [&](size_t at) { uint16_t v; memcpy (&v, au.data () + at, sizeof (v)); return v; };
+  auto U32 = [&](size_t at) { uint32_t v; memcpy (&v, au.data () + at, sizeof (v)); return v; };
+
+  if (au.size () >= 32 && memcmp (au.data (), "DKIF", 4) == 0)
+  {
+    const size_t header = std::clamp <size_t> (U16 (6), 32, au.size ());
+
+    au.erase (au.begin (), au.begin () + header);
+  }
+
+  if (au.size () >= 12 && U32 (0) == au.size () - 12)
+    au.erase (au.begin (), au.begin () + 12);
+}
+
 // One picture's USM chunk from input lane 2 (two units if it wrapped around the
 //   demuxer's ring buffer) to the decoder; its units go back to the free lane
 bool
@@ -1858,6 +1879,9 @@ TakePicture (void* h, far_handle_s& s)
 
                               Append (c,    0);
     if (rest.data != nullptr) Append (rest, static_cast <uint32_t> (c.size));
+
+    if (s.decoder->vp9 ())
+      StripIvf (au);
 
     if (! au.empty ())
     {
