@@ -1197,7 +1197,6 @@ SK_FAR_UpscaleBloom ( ID3D11DeviceContext        *pDevCtx,
   UINT                                 sample_mask = 0;
   SK_ComPtr <ID3D11DepthStencilState>  pDepth;
   UINT                                 stencil_ref = 0;
-  SK_ComPtr <ID3D11RenderTargetView>   pRTV;
   SK_ComPtr <ID3D11DepthStencilView>   pDSV;
   D3D11_VIEWPORT                       viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
   UINT                                 num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -1211,8 +1210,19 @@ SK_FAR_UpscaleBloom ( ID3D11DeviceContext        *pDevCtx,
   pDevCtx->RSGetState             (&pRaster.p);
   pDevCtx->OMGetBlendState        (&pBlend.p, blend_factor, &sample_mask);
   pDevCtx->OMGetDepthStencilState (&pDepth.p, &stencil_ref);
-  pDevCtx->OMGetRenderTargets     (1, &pRTV.p, &pDSV.p);
   pDevCtx->RSGetViewports         (&num_viewports, viewports);
+
+  // Every render target: the composite is the game's tone mapper, which in HDR also writes the
+  //   HDR image to the second (its HDR10 output reads only that). Restoring only the first left
+  //     the second unbound, and the HDR picture kept whatever it last held: black, or a frozen frame.
+  ID3D11RenderTargetView* pRTVs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = { };
+
+  pDevCtx->OMGetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, &pDSV.p);
+
+  SK_ComPtr <ID3D11RenderTargetView> rtvs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+
+  for ( UINT i = 0 ; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ; ++i )
+    rtvs [i].Attach (pRTVs [i]);
 
   const D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast <float> (width),
                                           static_cast <float> (height), 0.0f, 1.0f };
@@ -1242,7 +1252,7 @@ SK_FAR_UpscaleBloom ( ID3D11DeviceContext        *pDevCtx,
   pDevCtx->VSSetShader            (pVS.p, nullptr, 0);
   pDevCtx->IASetPrimitiveTopology (topology);
   pDevCtx->IASetInputLayout       (pLayout.p);
-  pDevCtx->OMSetRenderTargets     (1, &pRTV.p, pDSV.p);
+  pDevCtx->OMSetRenderTargets     (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, pDSV.p);
 
   return true;
 }
