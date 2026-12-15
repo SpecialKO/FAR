@@ -26,7 +26,9 @@
 //   Ambient occlusion at full resolution, sun shafts with more steps and their shadow
 //     minimum, sharper leaf shadows, water refraction without speckles, and a smooth
 //       grid over menus and loading screens. Each draws with FAR's own copy of the game's
-//         shader, in place of the game's draw.
+//         shader, in place of the game's draw. Also bloom without flickering lights, which
+//           draws the game's shaders into a target of FAR's own, and smooth bloom, which
+//             upscales it with a cubic filter of FAR's own.
 //
 
 #include <SpecialK/stdafx.h>
@@ -866,3 +868,648 @@ SK_FAR_DrawWater ( ID3D11DeviceContext *pDevCtx,
   return true;
 }
 
+
+
+// Bloom (2021 release)
+//
+//  Each frame the game builds its bloom in a pyramid of R11G11B10 targets, each half the size
+//    of the one above it, with full-screen quads (the sizes are those at 3840x2160):
+//
+//    1. Downsample  scene                           -> A  (1920x1080)
+//    2. Bright pass A                               -> B  (1920x1080)
+//    3. Downsample  B -> C (960x540) -> L2 (480x268) -> L3 -> L4 (120x66)
+//    4. Blur        L2, L3 and L4, each into a temporary target of its size and back
+//    5. Combine     L2 + L3 + L4                    -> the bloom texture (480x268)
+//    6. Composite   scene + bloom texture           -> the picture (3840x2160)
+//
+//  L3's temporary target is 240x134, as it should be, but L3 itself is a 100x56 texture made
+//    at startup: the size of that level in the 2017 release, whose pyramid was always built
+//      from 1600x900. The game sets the viewport and cb12 (0.5/W, 0.5/H, W, H) of its draws to
+//        it from the texture, so it does render the whole of it. But the downsample shader is
+//          made to halve, and 480x268 to 100x56 in one pass skips most texels: small lights fall
+//            between its samples or not as they move across the screen, and their bloom flickers.
+//              The higher the resolution the larger the step (4.8x at 2160p, 3.2x at 1440p, 2.4x
+//                at 1080p), and the more it flickers.
+//
+//  After the combine, the game runs A -> C -> L2 -> 100x56 again for the exposure, and a compute
+//    shader reads the 100x56 texture in 13x7 tiles of 8x8, so the texture has to stay 100x56.
+//      FAR gives the bloom chain an L3 of its own instead, half the size of L2: from the bright
+//        pass to the combine, the two draws to the 100x56 texture (the downsample and the blur)
+//          draw to FAR's L3, with its viewport and cb12, and the three draws that read it (the
+//            downsample to L4, the blur and the combine) read FAR's L3.
+//
+//  The combine and the composite take one bilinear sample of each smaller texture, so the bloom
+//    is stretched 8x onto the screen (the bloom texture is an eighth of the resolution at any
+//      resolution), L3 16x and L4 32x. Bilinear magnification is straight lines between texels:
+//        a round glow comes out as a square with creases every 8, 16 and 32 pixels, and at 2160p
+//          those are plain to see. With smooth bloom on, the combine of L3 and L4 draws with FAR's
+//            copy of the game's shader (one sample times a weight) that takes a cubic B-spline
+//              sample instead, and FAR upscales the bloom texture to the size of the picture with
+//                the same filter, for the composite to read in its place. The B-spline is smooth to
+//                  the second derivative and never negative, so there are no creases and no dark
+//                    rings, and the bloom keeps its overall brightness and size.
+//
+static constexpr uint32_t FAR_BLOOM_BRIGHT_PS_CRC  = 0xc8299925;
+static constexpr uint32_t FAR_BLOOM_COMBINE_PS_CRC = 0xf14ae298;
+
+struct far_bloom_chain_s {
+  SK_ComPtr <ID3D11Texture2D>          l3_tex;            // FAR's L3
+  SK_ComPtr <ID3D11RenderTargetView>   l3_rtv;
+  SK_ComPtr <ID3D11ShaderResourceView> l3_srv;
+  SK_ComPtr <ID3D11Buffer>             l3_cb12;           // (0.5/W, 0.5/H, W, H)
+  UINT                                 l3_width    = 0;
+  UINT                                 l3_height   = 0;
+
+  SK_ComPtr <ID3D11Texture2D>          full_tex;          // the bloom at the size of the picture
+  SK_ComPtr <ID3D11RenderTargetView>   full_rtv;
+  SK_ComPtr <ID3D11ShaderResourceView> full_srv;
+  D3D11_TEXTURE2D_DESC                 full_desc   = { };
+
+  SK_ComPtr <ID3D11VertexShader>       upscale_vs;        // a triangle over the whole target
+  SK_ComPtr <ID3D11PixelShader>        upscale_ps;
+  SK_ComPtr <ID3D11PixelShader>        combine_ps;        // the game's combine, B-spline sample
+  SK_ComPtr <ID3D11SamplerState>       linear;            // bilinear, clamped
+  SK_ComPtr <ID3D11RasterizerState>    raster;            // no culling, no scissor
+  bool                                 shaders_tried = false;
+
+  ULONG64                              frame       = 0;       // of the last bright pass
+  ID3D11Resource*                      game_l3     = nullptr; // the game's 100x56 L3 this frame; only compared
+  ID3D11Resource*                      bloom_tex   = nullptr; // the combine's target this frame; only compared
+  int                                  writes      = 0;       // draws to the game's L3 since the bright pass
+  bool                                 active      = false;   // from the bright pass to the end of the combine
+  bool                                 combining   = false;   // a combine draw was seen
+  ULONG64                              composite_frame = 0;   // the bloom was upscaled for this frame
+} static far_bloom_chain;
+
+static void
+SK_FAR_LoadBloomShaders (ID3D11Device* pDev)
+{
+  auto& state = far_bloom_chain;
+
+  if (state.shaders_tried)
+    return;
+
+  state.shaders_tried = true;
+
+  static const char hlsl [] =
+    "Texture2D    g_Texture0 : register (t0);                                                   \n"
+    "SamplerState g_Linear   : register (s0);                                                   \n"
+    "                                                                                            \n"
+    "// A cubic B-spline through four bilinear samples (GPU Gems 2, chapter 20)                  \n"
+    "float4 SampleBSpline (float2 uv)                                                            \n"
+    "{                                                                                           \n"
+    "  float2 size;                                                                              \n"
+    "  g_Texture0.GetDimensions (size.x, size.y);                                                \n"
+    "                                                                                            \n"
+    "  const float2 p  = uv * size - 0.5;                                                        \n"
+    "  const float2 i  = floor (p);                                                              \n"
+    "  const float2 f  = p - i;                                                                  \n"
+    "  const float2 f2 = f  * f;                                                                 \n"
+    "  const float2 f3 = f2 * f;                                                                 \n"
+    "                                                                                            \n"
+    "  const float2 w0 = (       -f3 + 3.0 * f2 - 3.0 * f + 1.0) / 6.0;                          \n"
+    "  const float2 w1 = ( 3.0 * f3  - 6.0 * f2           + 4.0) / 6.0;                          \n"
+    "  const float2 w2 = (-3.0 * f3  + 3.0 * f2 + 3.0 * f + 1.0) / 6.0;                          \n"
+    "  const float2 w3 =          f3                              / 6.0;                          \n"
+    "                                                                                            \n"
+    "  // Each pair of texels in one bilinear sample, placed by their weights                    \n"
+    "  const float2 g0 = w0 + w1;                                                                \n"
+    "  const float2 g1 = w2 + w3;                                                                \n"
+    "  const float2 h0 = (i - 0.5 + w1 / g0) / size;                                             \n"
+    "  const float2 h1 = (i + 1.5 + w3 / g1) / size;                                             \n"
+    "                                                                                            \n"
+    "  return g0.y * (g0.x * g_Texture0.Sample (g_Linear, float2 (h0.x, h0.y))  +                \n"
+    "                 g1.x * g_Texture0.Sample (g_Linear, float2 (h1.x, h0.y))) +                \n"
+    "         g1.y * (g0.x * g_Texture0.Sample (g_Linear, float2 (h0.x, h1.y))  +                \n"
+    "                 g1.x * g_Texture0.Sample (g_Linear, float2 (h1.x, h1.y)));                 \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "// A triangle over the whole target                                                         \n"
+    "void upscale_vs (uint id : SV_VertexID, out float4 pos : SV_Position,                       \n"
+    "                                        out float2 uv  : TEXCOORD0)                         \n"
+    "{                                                                                           \n"
+    "  uv  = float2 ((id << 1) & 2, id & 2);                                                     \n"
+    "  pos = float4 (uv * float2 (2.0, -2.0) + float2 (-1.0, 1.0), 0.0, 1.0);                    \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "float4 upscale_ps (float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target             \n"
+    "{                                                                                           \n"
+    "  return SampleBSpline (uv);                                                                \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "// The game's combine (one sample times the level's weight), with a B-spline sample         \n"
+    "float4 combine_ps (float4 pos    : SV_Position, float2 uv : TEXCOORD0,                      \n"
+    "                   float4 weight : TEXCOORD1) : SV_Target                                   \n"
+    "{                                                                                           \n"
+    "  return SampleBSpline (uv) * weight;                                                       \n"
+    "}                                                                                           \n";
+
+  auto compile = [&](const char* entry, const char* target, SK_ComPtr <ID3DBlob>& code) -> bool
+  {
+    SK_ComPtr <ID3DBlob> errors;
+
+    if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_Bloom", nullptr, nullptr,
+                                  entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+    {
+      SK_LOG0 ( ( L"Could not compile the bloom shader %hs: %hs", entry,
+                    errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                        : "no compiler" ), L"FAR PlugIn" );
+      return false;
+    }
+
+    return true;
+  };
+
+  SK_ComPtr <ID3DBlob> vs, ps, combine;
+
+  D3D11_SAMPLER_DESC sampler_desc = { };
+                     sampler_desc.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+                     sampler_desc.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+                     sampler_desc.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+                     sampler_desc.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+                     sampler_desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+                     sampler_desc.MaxLOD         = D3D11_FLOAT32_MAX;
+
+  D3D11_RASTERIZER_DESC raster_desc = { };
+                        raster_desc.FillMode        = D3D11_FILL_SOLID;
+                        raster_desc.CullMode        = D3D11_CULL_NONE;
+                        raster_desc.DepthClipEnable = TRUE;
+
+  if ( (! compile ("upscale_vs", "vs_5_0", vs))      ||
+       (! compile ("upscale_ps", "ps_5_0", ps))      ||
+       (! compile ("combine_ps", "ps_5_0", combine)) ||
+       FAILED (pDev->CreateVertexShader    (vs->GetBufferPointer      (), vs->GetBufferSize      (), nullptr, &state.upscale_vs.p)) ||
+       FAILED (pDev->CreatePixelShader     (ps->GetBufferPointer      (), ps->GetBufferSize      (), nullptr, &state.upscale_ps.p)) ||
+       FAILED (pDev->CreatePixelShader     (combine->GetBufferPointer (), combine->GetBufferSize (), nullptr, &state.combine_ps.p)) ||
+       FAILED (pDev->CreateSamplerState    (&sampler_desc, &state.linear.p)) ||
+       FAILED (pDev->CreateRasterizerState (&raster_desc,  &state.raster.p)) )
+  {
+    state.upscale_vs = nullptr;
+    state.upscale_ps = nullptr;
+    state.combine_ps = nullptr;
+    state.linear     = nullptr;
+    state.raster     = nullptr;
+
+    SK_LOG0 ( ( L"Bloom: smooth bloom is not available" ), L"FAR PlugIn" );
+  }
+}
+
+static bool
+SK_FAR_MakeBloomL3 ( ID3D11DeviceContext        *pDevCtx,
+                     const D3D11_TEXTURE2D_DESC &game_desc,
+                     UINT                        width,
+                     UINT                        height )
+{
+  auto& state = far_bloom_chain;
+
+  if (state.l3_tex.p != nullptr && state.l3_width == width && state.l3_height == height)
+    return true;
+
+  state.l3_tex    = nullptr;
+  state.l3_rtv    = nullptr;
+  state.l3_srv    = nullptr;
+  state.l3_cb12   = nullptr;
+  state.l3_width  = 0;
+  state.l3_height = 0;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = game_desc;
+                       desc.Width          = width;
+                       desc.Height         = height;
+                       desc.MipLevels      = 1;
+                       desc.ArraySize      = 1;
+                       desc.SampleDesc     = { 1, 0 };
+                       desc.Usage          = D3D11_USAGE_DEFAULT;
+                       desc.BindFlags      = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                       desc.CPUAccessFlags = 0;
+                       desc.MiscFlags      = 0;
+
+  const float constants [4] = { 0.5f / static_cast <float> (width),
+                                0.5f / static_cast <float> (height),
+                                       static_cast <float> (width),
+                                       static_cast <float> (height) };
+
+  D3D11_BUFFER_DESC cb_desc = { };
+                    cb_desc.ByteWidth = sizeof (constants);
+                    cb_desc.Usage     = D3D11_USAGE_IMMUTABLE;
+                    cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+
+  D3D11_SUBRESOURCE_DATA cb_data = { };
+                         cb_data.pSysMem = constants;
+
+  if ( FAILED (pDev->CreateTexture2D          (&desc,          nullptr, &state.l3_tex.p)) ||
+       FAILED (pDev->CreateRenderTargetView   (state.l3_tex.p, nullptr, &state.l3_rtv.p)) ||
+       FAILED (pDev->CreateShaderResourceView (state.l3_tex.p, nullptr, &state.l3_srv.p)) ||
+       FAILED (pDev->CreateBuffer             (&cb_desc,      &cb_data, &state.l3_cb12.p)) )
+  {
+    state.l3_tex  = nullptr;
+    state.l3_rtv  = nullptr;
+    state.l3_srv  = nullptr;
+    state.l3_cb12 = nullptr;
+
+    SK_LOG0 ( ( L"Bloom: could not make a %lux%lu level", width, height ), L"FAR PlugIn" );
+
+    return false;
+  }
+
+  state.l3_width  = width;
+  state.l3_height = height;
+
+  SK_LOG0 ( ( L"Bloom: the pyramid's 100x56 level drawn at %lux%lu", width, height ),
+              L"FAR PlugIn" );
+
+  return true;
+}
+
+// The bloom texture upscaled to the size of the picture; false if it could not be
+static bool
+SK_FAR_UpscaleBloom ( ID3D11DeviceContext        *pDevCtx,
+                      ID3D11ShaderResourceView   *pBloomSRV,
+                      const D3D11_TEXTURE2D_DESC &bloom_desc,
+                      UINT                        width,
+                      UINT                        height )
+{
+  auto& state = far_bloom_chain;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return false;
+
+  SK_FAR_LoadBloomShaders (pDev.p);
+
+  if (state.upscale_ps.p == nullptr)
+    return false;
+
+  if ( state.full_tex.p == nullptr || state.full_desc.Width  != width ||
+       state.full_desc.Height != height || state.full_desc.Format != bloom_desc.Format )
+  {
+    state.full_tex = nullptr;
+    state.full_rtv = nullptr;
+    state.full_srv = nullptr;
+
+    D3D11_TEXTURE2D_DESC desc = { };
+                         desc.Width      = width;
+                         desc.Height     = height;
+                         desc.MipLevels  = 1;
+                         desc.ArraySize  = 1;
+                         desc.Format     = bloom_desc.Format;
+                         desc.SampleDesc = { 1, 0 };
+                         desc.Usage      = D3D11_USAGE_DEFAULT;
+                         desc.BindFlags  = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    if ( FAILED (pDev->CreateTexture2D          (&desc,            nullptr, &state.full_tex.p)) ||
+         FAILED (pDev->CreateRenderTargetView   (state.full_tex.p, nullptr, &state.full_rtv.p)) ||
+         FAILED (pDev->CreateShaderResourceView (state.full_tex.p, nullptr, &state.full_srv.p)) )
+    {
+      state.full_tex = nullptr;
+      state.full_rtv = nullptr;
+      state.full_srv = nullptr;
+
+      SK_LOG0 ( ( L"Bloom: could not make a %lux%lu texture to upscale it to", width, height ),
+                  L"FAR PlugIn" );
+
+      return false;
+    }
+
+    state.full_desc = desc;
+
+    SK_LOG0 ( ( L"Bloom: upscaled from %lux%lu to %lux%lu", bloom_desc.Width, bloom_desc.Height,
+                                                            width,            height ), L"FAR PlugIn" );
+  }
+
+  // Save what the pass changes
+  SK_ComPtr <ID3D11InputLayout>        pLayout;
+  D3D11_PRIMITIVE_TOPOLOGY             topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  SK_ComPtr <ID3D11VertexShader>       pVS;
+  SK_ComPtr <ID3D11PixelShader>        pPS;
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV0;
+  SK_ComPtr <ID3D11SamplerState>       pSampler0;
+  SK_ComPtr <ID3D11RasterizerState>    pRaster;
+  SK_ComPtr <ID3D11BlendState>         pBlend;
+  FLOAT                                blend_factor [4] = { };
+  UINT                                 sample_mask = 0;
+  SK_ComPtr <ID3D11DepthStencilState>  pDepth;
+  UINT                                 stencil_ref = 0;
+  SK_ComPtr <ID3D11RenderTargetView>   pRTV;
+  SK_ComPtr <ID3D11DepthStencilView>   pDSV;
+  D3D11_VIEWPORT                       viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT                                 num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+
+  pDevCtx->IAGetInputLayout       (&pLayout.p);
+  pDevCtx->IAGetPrimitiveTopology (&topology);
+  pDevCtx->VSGetShader            (&pVS.p, nullptr, nullptr);
+  pDevCtx->PSGetShader            (&pPS.p, nullptr, nullptr);
+  pDevCtx->PSGetShaderResources   (0, 1, &pSRV0.p);
+  pDevCtx->PSGetSamplers          (0, 1, &pSampler0.p);
+  pDevCtx->RSGetState             (&pRaster.p);
+  pDevCtx->OMGetBlendState        (&pBlend.p, blend_factor, &sample_mask);
+  pDevCtx->OMGetDepthStencilState (&pDepth.p, &stencil_ref);
+  pDevCtx->OMGetRenderTargets     (1, &pRTV.p, &pDSV.p);
+  pDevCtx->RSGetViewports         (&num_viewports, viewports);
+
+  const D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast <float> (width),
+                                          static_cast <float> (height), 0.0f, 1.0f };
+
+  pDevCtx->OMSetRenderTargets     (1, &state.full_rtv.p, nullptr);
+  pDevCtx->IASetInputLayout       (nullptr);
+  pDevCtx->IASetPrimitiveTopology (D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  pDevCtx->VSSetShader            (state.upscale_vs.p, nullptr, 0);
+  pDevCtx->PSSetShader            (state.upscale_ps.p, nullptr, 0);
+  pDevCtx->PSSetShaderResources   (0, 1, &pBloomSRV);
+  pDevCtx->PSSetSamplers          (0, 1, &state.linear.p);
+  pDevCtx->RSSetState             (state.raster.p);
+  pDevCtx->OMSetBlendState        (nullptr, nullptr, 0xFFFFFFFF);
+  pDevCtx->OMSetDepthStencilState (nullptr, 0);
+  pDevCtx->RSSetViewports         (1, &vp);
+
+  _D3D11_Draw_Original (pDevCtx, 3, 0);
+
+  // Restore the game's state
+  pDevCtx->RSSetViewports         (num_viewports, viewports);
+  pDevCtx->OMSetDepthStencilState (pDepth.p, stencil_ref);
+  pDevCtx->OMSetBlendState        (pBlend.p, blend_factor, sample_mask);
+  pDevCtx->RSSetState             (pRaster.p);
+  pDevCtx->PSSetSamplers          (0, 1, &pSampler0.p);
+  pDevCtx->PSSetShaderResources   (0, 1, &pSRV0.p);
+  pDevCtx->PSSetShader            (pPS.p, nullptr, 0);
+  pDevCtx->VSSetShader            (pVS.p, nullptr, 0);
+  pDevCtx->IASetPrimitiveTopology (topology);
+  pDevCtx->IASetInputLayout       (pLayout.p);
+  pDevCtx->OMSetRenderTargets     (1, &pRTV.p, pDSV.p);
+
+  return true;
+}
+
+// The composite: the first full-screen draw after the combine that reads the bloom texture,
+//   into a larger target. It reads FAR's upscaled bloom instead, until scope ends the draw.
+static void
+SK_FAR_BloomComposite ( ID3D11DeviceContext        *pDevCtx,
+                        SK_FAR_BloomCompositeScope &scope )
+{
+  auto& state = far_bloom_chain;
+
+  if ( state.bloom_tex == nullptr || state.active || state.frame != SK_GetFramesDrawn () ||
+       state.composite_frame == state.frame )
+    return;
+
+  SK_ComPtr <ID3D11RenderTargetView> pRTV;
+  pDevCtx->OMGetRenderTargets (1, &pRTV.p, nullptr);
+
+  if (pRTV.p == nullptr)
+    return;
+
+  SK_ComPtr <ID3D11Resource> pRT;
+  pRTV->GetResource (&pRT.p);
+
+  D3D11_TEXTURE2D_DESC rt_desc = { };
+
+  if (! SK_FAR_GetTex2DDesc (pRT.p, &rt_desc))
+    return;
+
+  ID3D11ShaderResourceView* pSRVs [8] = { };
+  pDevCtx->PSGetShaderResources (0, 8, pSRVs);
+
+  int slot = -1;
+
+  for ( int i = 0 ; i < 8 ; ++i )
+  {
+    if (pSRVs [i] != nullptr && slot == -1)
+    {
+      SK_ComPtr <ID3D11Resource> pRes;
+      pSRVs [i]->GetResource (&pRes.p);
+
+      if (pRes.p == state.bloom_tex)
+        slot = i;
+    }
+  }
+
+  SK_ComPtr <ID3D11ShaderResourceView> pBloomSRV;
+
+  if (slot != -1)
+    pBloomSRV = pSRVs [slot];
+
+  for ( auto* pSRV : pSRVs )
+    if (pSRV != nullptr)
+        pSRV->Release ();
+
+  if (slot == -1)
+    return;
+
+  D3D11_TEXTURE2D_DESC bloom_desc = { };
+
+  // Only where it is stretched
+  if ( (! SK_FAR_GetTex2DDesc (state.bloom_tex, &bloom_desc)) ||
+       rt_desc.Width <= bloom_desc.Width * 2 || rt_desc.Height <= bloom_desc.Height * 2 )
+    return;
+
+  state.composite_frame = state.frame;
+
+  if (! SK_FAR_UpscaleBloom (pDevCtx, pBloomSRV.p, bloom_desc, rt_desc.Width, rt_desc.Height))
+    return;
+
+  pDevCtx->PSSetShaderResources (slot, 1, &state.full_srv.p);
+
+  scope.pDevCtx  = pDevCtx;
+  scope.slot     = static_cast <UINT> (slot);
+  scope.game_srv = pBloomSRV;
+}
+
+SK_FAR_BloomCompositeScope::~SK_FAR_BloomCompositeScope (void)
+{
+  if (pDevCtx != nullptr)
+      pDevCtx->PSSetShaderResources (slot, 1, &game_srv.p);
+}
+
+// Called at every full-screen draw (4 vertices or indices); true if it was drawn here.
+//   A draw it lets through may read the upscaled bloom until scope ends.
+bool
+SK_FAR_DrawBloom ( ID3D11DeviceContext        *pDevCtx,
+                   bool                        indexed,
+                   UINT                        Count,
+                   UINT                        StartLocation,
+                   INT                         BaseVertexLocation,
+                   SK_FAR_BloomCompositeScope &scope )
+{
+  auto& state = far_bloom_chain;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  const uint32_t crc   = SK_FAR_GetBoundPSCrc (pDevCtx, pPS);
+  const ULONG64  frame = SK_GetFramesDrawn    ();
+
+  if (crc == FAR_BLOOM_BRIGHT_PS_CRC)
+  {
+    state.frame     = frame;
+    state.game_l3   = nullptr;
+    state.bloom_tex = nullptr;
+    state.writes    = 0;
+    state.active    = true;
+    state.combining = false;
+
+    return false;
+  }
+
+  if (state.frame != frame)
+    return false;
+
+  if (! state.active)
+  {
+    if (__FAR_BloomSmooth)
+      SK_FAR_BloomComposite (pDevCtx, scope);
+
+    return false;
+  }
+
+  // The first draw after the combine ends the bloom chain (the next is the exposure's)
+  if (state.combining && crc != FAR_BLOOM_COMBINE_PS_CRC)
+  {
+    state.active = false;
+
+    if (__FAR_BloomSmooth)
+      SK_FAR_BloomComposite (pDevCtx, scope);
+
+    return false;
+  }
+
+  SK_ComPtr <ID3D11RenderTargetView>   pRTV;
+  SK_ComPtr <ID3D11DepthStencilView>   pDSV;
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV0;
+
+  pDevCtx->OMGetRenderTargets   (1, &pRTV.p, &pDSV.p);
+  pDevCtx->PSGetShaderResources (0, 1, &pSRV0.p);
+
+  SK_ComPtr <ID3D11Resource> pRT, pT0;
+
+  if (pRTV.p  != nullptr) pRTV->GetResource  (&pRT.p);
+  if (pSRV0.p != nullptr) pSRV0->GetResource (&pT0.p);
+
+  D3D11_TEXTURE2D_DESC rt_desc = { },
+                       t0_desc = { };
+
+  const bool rt_is_tex2d = SK_FAR_GetTex2DDesc (pRT.p, &rt_desc);
+  const bool t0_is_tex2d = SK_FAR_GetTex2DDesc (pT0.p, &t0_desc);
+
+  // The first draw to the 100x56 texture is the downsample from L2: L3 is half of L2
+  if ( __FAR_BloomFix && state.game_l3 == nullptr && (! state.combining) &&
+       rt_is_tex2d && rt_desc.Width == 100 && rt_desc.Height == 56 &&
+       t0_is_tex2d && pT0.p != pRT.p )
+  {
+    const UINT width  = std::max (1U, t0_desc.Width  / 2);
+    const UINT height = std::max (1U, t0_desc.Height / 2);
+
+    // Already the right size (1600x900), or no L3 of FAR's own: the game's L3 is drawn this frame
+    if ( (width != rt_desc.Width || height != rt_desc.Height) &&
+         SK_FAR_MakeBloomL3 (pDevCtx, rt_desc, width, height) )
+    {
+      state.game_l3 = pRT.p;
+    }
+  }
+
+  bool writes = (state.game_l3 != nullptr && pRT.p != nullptr && pRT.p == state.game_l3);
+  bool reads  = (state.game_l3 != nullptr && pT0.p != nullptr && pT0.p == state.game_l3);
+
+  // The bloom chain draws to it twice; a third draw would be the exposure's, which keeps it
+  if (writes && ++state.writes > 2)
+  {
+    state.active = false;
+
+    return false;
+  }
+
+  // The combine: L2, L3 and L4 into the bloom texture
+  bool smooth = false;
+
+  if (crc == FAR_BLOOM_COMBINE_PS_CRC)
+  {
+    state.combining = true;
+    state.bloom_tex = pRT.p;
+
+    if (__FAR_BloomSmooth && rt_is_tex2d)
+    {
+      const UINT src_width = reads ? state.l3_width : (t0_is_tex2d ? t0_desc.Width : 0);
+
+      if (src_width != 0 && src_width < rt_desc.Width)
+      {
+        SK_ComPtr <ID3D11Device> pDev;
+        pDevCtx->GetDevice (&pDev.p);
+
+        if (pDev.p != nullptr)
+          SK_FAR_LoadBloomShaders (pDev.p);
+
+        smooth = (state.combine_ps.p != nullptr);
+      }
+    }
+  }
+
+  if (! (writes || reads || smooth))
+    return false;
+
+  D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT           num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+
+  SK_ComPtr <ID3D11Buffer>       pVSCB12, pPSCB12;
+  SK_ComPtr <ID3D11SamplerState> pSampler0;
+
+  if (writes)
+  {
+    pDevCtx->RSGetViewports       (&num_viewports, viewports);
+    pDevCtx->VSGetConstantBuffers (12, 1, &pVSCB12.p);
+    pDevCtx->PSGetConstantBuffers (12, 1, &pPSCB12.p);
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast <float> (state.l3_width),
+                                      static_cast <float> (state.l3_height), 0.0f, 1.0f };
+
+    if (num_viewports > 0)
+    {
+      vp.MinDepth = viewports [0].MinDepth;
+      vp.MaxDepth = viewports [0].MaxDepth;
+    }
+
+    pDevCtx->OMSetRenderTargets   (1, &state.l3_rtv.p, pDSV.p);
+    pDevCtx->RSSetViewports       (1, &vp);
+    pDevCtx->VSSetConstantBuffers (12, 1, &state.l3_cb12.p);
+    pDevCtx->PSSetConstantBuffers (12, 1, &state.l3_cb12.p);
+  }
+
+  if (reads)
+    pDevCtx->PSSetShaderResources (0, 1, &state.l3_srv.p);
+
+  if (smooth)
+  {
+    pDevCtx->PSGetSamplers (0, 1, &pSampler0.p);
+    pDevCtx->PSSetShader   (state.combine_ps.p, nullptr, 0);
+    pDevCtx->PSSetSamplers (0, 1, &state.linear.p);
+  }
+
+  if (indexed)
+    _D3D11_DrawIndexed_Original (pDevCtx, Count, StartLocation, BaseVertexLocation);
+  else
+    _D3D11_Draw_Original        (pDevCtx, Count, StartLocation);
+
+  // Restore the game's state
+  if (smooth)
+  {
+    pDevCtx->PSSetSamplers (0, 1, &pSampler0.p);
+    pDevCtx->PSSetShader   (pPS.p, nullptr, 0);
+  }
+
+  if (reads)
+    pDevCtx->PSSetShaderResources (0, 1, &pSRV0.p);
+
+  if (writes)
+  {
+    pDevCtx->PSSetConstantBuffers (12, 1, &pPSCB12.p);
+    pDevCtx->VSSetConstantBuffers (12, 1, &pVSCB12.p);
+    pDevCtx->RSSetViewports       (num_viewports, viewports);
+    pDevCtx->OMSetRenderTargets   (1, &pRTV.p, pDSV.p);
+  }
+
+  return true;
+}

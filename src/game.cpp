@@ -231,6 +231,19 @@ sk::ParameterBool*    far_water_fix                 = nullptr;
 //   (the fishing chair) into pink, red and blue speckles; FAR draws it with a fixed copy.
 bool                  __FAR_WaterFix                = true;
 
+sk::ParameterBool*    far_bloom_fix                 = nullptr;
+
+// One level of the bloom pyramid is still the 2017 release's 100x56, which makes the bloom
+//   of small lights flicker at high resolutions; FAR draws that level at its proper size.
+bool                  __FAR_BloomFix                = true;
+
+sk::ParameterBool*    far_bloom_smooth              = nullptr;
+
+// The bloom is an eighth of the resolution, stretched onto the screen with bilinear filtering,
+//   which leaves square glows with creases around lights at high resolutions; FAR upscales it
+//     with a smooth filter.
+bool                  __FAR_BloomSmooth             = true;
+
 sk::ParameterInt*     far_shaft_steps               = nullptr;
 
 // The sun shafts are ray marched through the shadow cascades in only 4 to 12 steps
@@ -1232,6 +1245,8 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 //
 // NOTE: The 2021+ code (Microsoft Store and later Steam) makes the pyramid half the render
 //   resolution (960x540 at 1920x1080), so FAR only resizes it for the 2017 code; see BloomWidth.
+//     All but one level: the 2021+ code still draws one into a 100x56 texture, which FAR
+//       replaces in its draws instead (SK_FAR_DrawBloom in effects.cpp).
 //
 
 __declspec (noinline)
@@ -1652,12 +1667,19 @@ SK_FAR_DrawIndexed (
 {
   bool cull = false;
 
+  // The bloom composite may read FAR's upscaled bloom until this returns
+  SK_FAR_BloomCompositeScope bloom_composite;
+
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDraw (This, "DrawIndexed", IndexCount, StartIndexLocation, BaseVertexLocation);
 
   if (IndexCount == 4 && StartIndexLocation == 0 && BaseVertexLocation == 0)
   {
     cull = SK_FAR_PreDraw (This);
+
+    if ( (! cull) && (__FAR_BloomFix || __FAR_BloomSmooth) && (! game_state.is2017 ()) &&
+         SK_FAR_DrawBloom (This, true, IndexCount, StartIndexLocation, BaseVertexLocation, bloom_composite) )
+      return;
 
     // A movie frame (RTX Video, movies.cpp)
     extern bool SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext*, UINT, UINT, INT,
@@ -1702,11 +1724,18 @@ SK_FAR_Draw (
 {
   bool cull = false;
 
+  // The bloom composite may read FAR's upscaled bloom until this returns
+  SK_FAR_BloomCompositeScope bloom_composite;
+
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDraw (This, "Draw", VertexCount, StartVertexLocation, 0);
 
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
+
+  if ( (! cull) && VertexCount == 4 && StartVertexLocation == 0 && (__FAR_BloomFix || __FAR_BloomSmooth) &&
+       (! game_state.is2017 ()) && SK_FAR_DrawBloom (This, false, VertexCount, StartVertexLocation, 0, bloom_composite) )
+    return;
 
   if ((! cull) && __FAR_ShaftSteps > 1 && (! game_state.is2017 ()))
   {
@@ -2492,6 +2521,38 @@ SK_FAR_InitPlugin (void)
     __FAR_WaterFix = far_water_fix->get_value ();
 
 
+    far_bloom_fix =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Fix Bloom Flicker"));
+
+    far_bloom_fix->register_to_ini ( far_prefs,
+                                       L"FAR.Lighting",
+                                         L"FixBloomFlicker" );
+
+    if (! static_cast <sk::iParameter *> (far_bloom_fix)->load ())
+    {
+      far_bloom_fix->store (true);
+    }
+
+    __FAR_BloomFix = far_bloom_fix->get_value ();
+
+
+    far_bloom_smooth =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Smooth Bloom"));
+
+    far_bloom_smooth->register_to_ini ( far_prefs,
+                                          L"FAR.Lighting",
+                                            L"SmoothBloom" );
+
+    if (! static_cast <sk::iParameter *> (far_bloom_smooth)->load ())
+    {
+      far_bloom_smooth->store (true);
+    }
+
+    __FAR_BloomSmooth = far_bloom_smooth->get_value ();
+
+
     far_shaft_steps =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Sun Shaft Ray March Step Multiplier"));
@@ -2619,6 +2680,8 @@ SK_FAR_InitPlugin (void)
     SK_ApplyQueuedHooks ();
 
     SK_GetCommandProcessor ()->AddVariable ("FAR.GIWorkgroups", SK_CreateVar (SK_IVariable::Int,     &__FAR_GlobalIllumWorkGroupSize));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
     //SK_GetCommandProcessor ()->AddVariable ("FAR.BusyWait",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BusyWait));
 
     if (game_state.is2017 ())
@@ -2831,6 +2894,30 @@ SK_FAR_PlugInCfg (void)
           if (ImGui::IsItemHovered ())
             ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
                                "which reduces shimmering on fine detail at a small GPU cost.");
+
+          if (ImGui::Checkbox ("Fix Bloom Flicker", &__FAR_BloomFix))
+          {
+            changed = true;
+
+            far_bloom_fix->store (__FAR_BloomFix);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("One level of the game's bloom is still sized for 1600x900, which makes the\n"
+                               "glow of small lights flicker as they move, more so at high resolutions.\n"
+                               "Draws that level at the size the rest of the bloom expects.");
+
+          if (ImGui::Checkbox ("Smooth Bloom", &__FAR_BloomSmooth))
+          {
+            changed = true;
+
+            far_bloom_smooth->store (__FAR_BloomSmooth);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The game's bloom is an eighth of the resolution and stretched onto the screen,\n"
+                               "which gives the glow around lights square, blocky edges at high resolutions.\n"
+                               "Upscales it with a smooth filter instead, at a small GPU cost.");
 
           int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
                             (__FAR_ShaftSteps >= 2) ? 1 : 0;

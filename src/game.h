@@ -730,6 +730,10 @@ extern sk::ParameterBool*                     far_msaa_shadows;
 extern bool                                   __FAR_MSAAShadows;
 extern sk::ParameterBool*                     far_water_fix;
 extern bool                                   __FAR_WaterFix;
+extern sk::ParameterBool*                     far_bloom_fix;
+extern bool                                   __FAR_BloomFix;
+extern sk::ParameterBool*                     far_bloom_smooth;
+extern bool                                   __FAR_BloomSmooth;
 extern sk::ParameterInt*                      far_shaft_steps;
 extern int                                    __FAR_ShaftSteps;
 extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
@@ -848,6 +852,23 @@ void SK_FAR_InstallShadowDistance (void);
 void SK_FAR_SetShadowSplits (void);
 
 // effects.cpp
+
+// Puts the game's bloom texture back in the slot where a draw read FAR's upscaled one
+struct SK_FAR_BloomCompositeScope {
+  ID3D11DeviceContext*                 pDevCtx = nullptr;
+  UINT                                 slot    = 0;
+  SK_ComPtr <ID3D11ShaderResourceView> game_srv;
+
+ ~SK_FAR_BloomCompositeScope (void);
+};
+
+bool
+SK_FAR_DrawBloom (ID3D11DeviceContext *pDevCtx,
+                  bool indexed,
+                  UINT Count,
+                  UINT StartLocation,
+                  INT BaseVertexLocation,
+                  SK_FAR_BloomCompositeScope& scope );
 bool
 SK_FAR_DrawFullResSAO (ID3D11DeviceContext *pDevCtx,
                        UINT VertexCount,
