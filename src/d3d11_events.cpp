@@ -106,19 +106,29 @@ namespace far_d3d11
         hdr->hr = SK_FAR_CreateShaderResourceView (a->pDevice, a->pResource, a->pDesc, a->ppSRView);
       } break;
 
+      // GPU timings (draw_log.cpp): FAR's hooks time the start of each draw, and here its end
       case SK_D3D11_EVENT_DRAW: {
         auto* a = reinterpret_cast <SK_D3D11_DrawArgs *> (hdr);
         SK_FAR_Draw (a->pDevCtx, a->VertexCount, a->StartVertexLocation);
+
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_DrawDone (a->pDevCtx);
       } break;
 
       case SK_D3D11_EVENT_DRAW_INDEXED: {
         auto* a = reinterpret_cast <SK_D3D11_DrawIndexedArgs *> (hdr);
         SK_FAR_DrawIndexed (a->pDevCtx, a->IndexCount, a->StartIndexLocation, a->BaseVertexLocation);
+
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_DrawDone (a->pDevCtx);
       } break;
 
       case SK_D3D11_EVENT_DISPATCH: {
         auto* a = reinterpret_cast <SK_D3D11_DispatchArgs *> (hdr);
         SK_FAR_Dispatch (a->pDevCtx, a->ThreadGroupCountX, a->ThreadGroupCountY, a->ThreadGroupCountZ);
+
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_DrawDone (a->pDevCtx);
       } break;
 
       case SK_D3D11_EVENT_RS_SET_VIEWPORTS: {
@@ -128,11 +138,22 @@ namespace far_d3d11
 
       case SK_D3D11_EVENT_OM_SET_RENDER_TARGETS: {
         auto* a = reinterpret_cast <SK_D3D11_OMSetRenderTargetsArgs *> (hdr);
+
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_Mark ( a->pDevCtx, "OMSetRenderTargets", a->NumViews,
+                                  (a->NumViews > 0 && a->ppRenderTargetViews != nullptr) ? a->ppRenderTargetViews [0]
+                                                                                         : nullptr,
+                                    a->pDepthStencilView );
+
         SK_FAR_OMSetRenderTargets (a->pDevCtx, a->NumViews, a->ppRenderTargetViews, a->pDepthStencilView);
       } break;
 
       case SK_D3D11_EVENT_RESOLVE_SUBRESOURCE: {
         auto* a = reinterpret_cast <SK_D3D11_ResolveSubresourceArgs *> (hdr);
+
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_Mark (a->pDevCtx, "ResolveSubresource", 0, nullptr, nullptr);
+
         SK_FAR_ResolveSubresource (a->pDevCtx, a->pDstResource, a->DstSubresource,
                                    a->pSrcResource, a->SrcSubresource, a->Format);
       } break;

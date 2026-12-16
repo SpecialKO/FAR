@@ -39,6 +39,7 @@ void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a r
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
 void            SK_FAR_Shadows_Shutdown (void); // The game's code stops calling FAR's (shadows.cpp)
+void            SK_FAR_GPUTime_Shutdown (void); // GPU timings put the context's method table back (draw_log.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
@@ -77,6 +78,7 @@ namespace
     SK_FAR_ScanCache_Save (L"exit");
 
     SK_FAR_DebugTools_Shutdown ();
+    SK_FAR_GPUTime_Shutdown    ();
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
     if (reason != SK_UNLOAD_EXIT)

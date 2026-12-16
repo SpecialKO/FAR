@@ -657,6 +657,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   InterlockedIncrement (&__FAR_FramesEnded);
 
   SK_FAR_DrawLogEndFrame ();
+  SK_FAR_GPUTimeEndFrame ();
 
   SK_FAR_DebugTools_Tick ();
 
@@ -2177,6 +2178,9 @@ SK_FAR_DrawIndexed (
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDraw (This, "DrawIndexed", IndexCount, StartIndexLocation, BaseVertexLocation);
 
+  if (SK_FAR_GPUTime_Active ())
+    SK_FAR_GPUTime_Draw (This, "DrawIndexed", IndexCount);
+
   if (IndexCount == 4 && StartIndexLocation == 0 && BaseVertexLocation == 0)
   {
     cull = SK_FAR_PreDraw (This);
@@ -2243,6 +2247,9 @@ SK_FAR_Draw (
 
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDraw (This, "Draw", VertexCount, StartVertexLocation, 0);
+
+  if (SK_FAR_GPUTime_Active ())
+    SK_FAR_GPUTime_Draw (This, "Draw", VertexCount);
 
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
@@ -3356,6 +3363,13 @@ SK_FAR_InitPlugin (void)
     //   (FAR detoured SK_BeginBufferSwapEx for this before it was a plug-in)
     SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_BEGIN_FRAME,
       reinterpret_cast <void *> (+[](void) { SK_FAR_EndFrameEx (TRUE); }));
+
+    // After the frame is presented: GPU timings (draw_log.cpp) mark where the present ends
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_END_FRAME,
+      reinterpret_cast <void *> (+[](void) {
+        if (SK_FAR_GPUTime_Active ())
+          SK_FAR_GPUTime_Mark (nullptr, "Present", 0, nullptr, nullptr);
+      }));
 
 
     // Special K's DXGI hooks go in only after this returns, while the game makes its device and

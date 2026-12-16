@@ -823,6 +823,7 @@ extern D3D11_ResolveSubresource_pfn  _D3D11_ResolveSubresource_Original;
 
 bool SK_FAR_HDR_GameShaderSeen (void); // hdr.cpp
 bool SK_FAR_DrawLog_Active     (void); // draw_log.cpp
+bool SK_FAR_GPUTime_Active     (void); // draw_log.cpp
 bool SK_FAR_Culling_Installed  (void); // culling.cpp
 void SK_FAR_InstallLODDistance (void);
 
@@ -1003,6 +1004,18 @@ SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx,
                     UINT y,
                     UINT z );
 void SK_FAR_DrawLogEndFrame (void);
+void
+SK_FAR_GPUTime_Draw (ID3D11DeviceContext* pDevCtx,
+                     const char* kind,
+                     UINT count );
+void SK_FAR_GPUTime_DrawDone (ID3D11DeviceContext* pDevCtx);
+void
+SK_FAR_GPUTime_Mark (ID3D11DeviceContext*    pDevCtx,
+                     const char*             kind,
+                     UINT                    count,
+                     ID3D11RenderTargetView* pRTV,
+                     ID3D11DepthStencilView* pDSV );
+void SK_FAR_GPUTimeEndFrame (void);
 
 // culling.cpp
 void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);
