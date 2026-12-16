@@ -56,6 +56,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastPauseMenu = far_framerate_defaults.fast_pause_menu; // The frozen world behind the pause menu is drawn once (2021+ code)
          bool   __FAR_SmallerUploads = far_framerate_defaults.smaller_uploads; // Buffer uploads send their data, not the zeros after it (2021+ code)
          bool   __FAR_SkipRepeatUploads = far_framerate_defaults.skip_repeat_uploads; // Uploads of the bytes a buffer already has are skipped (2021+ code)
+         bool   __FAR_KeepWorkersAwake  = far_framerate_defaults.keep_workers_awake; // The game's worker threads spin between jobs (2021+ code)
          bool   __FAR_StateTiming = far_framerate_defaults.state_timing; // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = far_framerate_defaults.fix_rates; // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
@@ -111,6 +112,7 @@ sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fast_pause_menu           = nullptr;
 sk::ParameterBool*    far_smaller_uploads           = nullptr;
 sk::ParameterBool*    far_skip_repeat_uploads       = nullptr;
+sk::ParameterBool*    far_keep_workers_awake        = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
@@ -673,6 +675,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_GPUTimeEndFrame ();
   SK_FAR_FrameProbe_EndFrame ();
   SK_FAR_RepeatUploads_EndFrame ();
+  SK_FAR_Jobs_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
 
@@ -2609,6 +2612,20 @@ SK_FAR_InitPlugin (void)
       far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads = far_framerate_defaults.skip_repeat_uploads);
     }
 
+    far_keep_workers_awake =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The game's worker threads spin between jobs instead of sleeping") );
+
+    far_keep_workers_awake->register_to_ini ( far_prefs,
+                                                L"FAR.FrameRate",
+                                                  L"KeepWorkersAwake" );
+
+    if (! far_keep_workers_awake->load (__FAR_KeepWorkersAwake))
+    {
+      far_keep_workers_awake->store (__FAR_KeepWorkersAwake = far_framerate_defaults.keep_workers_awake);
+    }
+
     far_fast_reflection_cubes =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3236,6 +3253,9 @@ SK_FAR_InitPlugin (void)
     if (! game_state.is2017 ())
       SK_FAR_InstallRepeatUploads ();
 
+    if (! game_state.is2017 ())
+      SK_FAR_InstallJobs ();
+
 
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
@@ -3457,6 +3477,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
@@ -4071,6 +4092,47 @@ SK_FAR_PlugInCfg (void)
                               "time.  This keeps a copy of what each buffer last got and skips the uploads "
                               "that would send it the same bytes, for the same result (about 0.4 ms less "
                               "of the render thread's time per frame in a quiet scene)." );
+        }
+      }
+
+      // The game's worker threads spin between jobs instead of sleeping (jobs.cpp)
+      if (SK_FAR_Jobs_Found ())
+      {
+        const bool enough = SK_FAR_Jobs_CpuThreads () >= SK_FAR_Jobs_MinThreads ();
+
+        ImGui::BeginDisabled (! enough);
+
+        if (ImGui::Checkbox ("Keep Worker Threads Awake", &__FAR_KeepWorkersAwake))
+        {
+          changed = true;
+
+          far_keep_workers_awake->store (__FAR_KeepWorkersAwake);
+        }
+
+        ImGui::EndDisabled ();
+
+        if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+        {
+          ImGui::BeginTooltip    ();
+          ImGui::TextUnformatted ( "About 50 times a frame the game splits work between 5 worker threads, and after "
+                                   "each piece the workers go to sleep: waking them again and waiting for them costs "
+                                   "about 7 microseconds each time, often more than the work.  This keeps the workers "
+                                   "(and the thread waiting for them) awake for up to 50 microseconds after each piece "
+                                   "instead, so the next one starts at once.\n\n"
+                                   "In a quiet scene at 3840x2160 with no frame rate limit: about 0.3 ms less of the "
+                                   "game's update per frame, 7 to 13 % more FPS, for about one more CPU core's worth "
+                                   "of time.  It gains nothing while the graphics card or a frame rate limit sets the "
+                                   "frame rate, yet still costs CPU time (about half a core at 60 FPS), so it is off "
+                                   "by default." );
+
+          if (! enough)
+          {
+            ImGui::Separator ();
+            ImGui::Text      ( "Needs %d or more CPU threads for the game; it may run on %d.",
+                                 SK_FAR_Jobs_MinThreads (), SK_FAR_Jobs_CpuThreads () );
+          }
+
+          ImGui::EndTooltip ();
         }
       }
 

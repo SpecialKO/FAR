@@ -679,6 +679,7 @@ extern bool                                   __FAR_FastScreens;
 extern bool                                   __FAR_FastPauseMenu;
 extern bool                                   __FAR_SmallerUploads;
 extern bool                                   __FAR_SkipRepeatUploads;
+extern bool                                   __FAR_KeepWorkersAwake;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
@@ -703,6 +704,7 @@ extern sk::ParameterBool*                     far_fast_screens;
 extern sk::ParameterBool*                     far_fast_pause_menu;
 extern sk::ParameterBool*                     far_smaller_uploads;
 extern sk::ParameterBool*                     far_skip_repeat_uploads;
+extern sk::ParameterBool*                     far_keep_workers_awake;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
@@ -842,6 +844,10 @@ bool SK_FAR_RepeatUploads_Installed (void); // repeat_uploads.cpp
 void SK_FAR_InstallRepeatUploads    (void); // repeat_uploads.cpp: 2021+ code
 void SK_FAR_RepeatUploads_BufferCreated (const void* buffer); // repeat_uploads.cpp: from SK_FAR_CreateBuffer
 void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
+void SK_FAR_InstallJobs             (void); // jobs.cpp: 2021+ code
+bool SK_FAR_Jobs_Found              (void); // jobs.cpp: Keep Worker Threads Awake can be offered
+int  SK_FAR_Jobs_CpuThreads         (void); // jobs.cpp: the CPU threads the game may run on
+int  SK_FAR_Jobs_MinThreads         (void); // jobs.cpp: the least Keep Worker Threads Awake runs with
 void SK_FAR_RepeatUploads_Shutdown  (void); // repeat_uploads.cpp
 void SK_FAR_InstallLODDistance (void);
 
@@ -950,6 +956,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
+  bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)
   bool state_timing          = true;  // 60 FPS Action Timing
   bool fix_rates             = true;  // Fix Frame-Counted Animations
   bool cap_menus             = false; // Failsafe: Cap Menus to 60 FPS
@@ -1090,6 +1097,7 @@ SK_FAR_GPUTime_Mark (ID3D11DeviceContext*    pDevCtx,
                      ID3D11DepthStencilView* pDSV );
 void SK_FAR_GPUTimeEndFrame (void);
 void SK_FAR_FrameProbe_EndFrame (void); // frame_probe.cpp: FAR.Debug frameprobe
+void SK_FAR_Jobs_EndFrame       (void); // jobs.cpp: Keep Worker Threads Awake, FAR.Debug jobprobe
 
 // culling.cpp
 void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);

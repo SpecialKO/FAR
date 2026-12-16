@@ -12711,6 +12711,8 @@ constexpr const char* debug_help =
   "gputime [<frames>] (the GPU's time for each draw and dispatch, logs\\far_gputime.csv) | "
   "frameprobe [<frames>] (where the CPU's time of each frame goes: uploads, game logic, update, jobs; logs\\far_frameprobe.txt/.csv) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
+  "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
+  "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
   "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
@@ -13000,6 +13002,22 @@ public:
         extern std::string SK_FAR_StartGPUTime (int frames);
         const std::string n = take ();
         result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()));
+      }
+
+      // jobprobe [<frames>]
+      else if (cmd == "jobprobe")
+      {
+        extern std::string SK_FAR_StartJobProbe (int frames);
+        const std::string n = take ();
+        result = SK_FAR_StartJobProbe (n.empty () ? 300 : atoi (n.c_str ()));
+      }
+
+      // jobspin [<us>|setting]
+      else if (cmd == "jobspin")
+      {
+        extern std::string SK_FAR_JobSpin (int us);
+        const std::string n = take ();
+        result = SK_FAR_JobSpin (n.empty () ? -1 : n == "setting" ? -2 : std::max (0, atoi (n.c_str ())));
       }
 
       // frameprobe [<frames>]
