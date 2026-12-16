@@ -675,6 +675,7 @@ extern bool                                   __FAR_Freelook;
 extern bool                                   __FAR_FastLoads;
 extern bool                                   __FAR_CapMenus;
 extern bool                                   __FAR_FastScreens;
+extern bool                                   __FAR_FastPauseMenu;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
@@ -696,6 +697,7 @@ extern sk::ParameterBool*                     far_uncap_fps;
 extern sk::ParameterBool*                     far_fastload;
 extern sk::ParameterBool*                     far_cap_menus;
 extern sk::ParameterBool*                     far_fast_screens;
+extern sk::ParameterBool*                     far_fast_pause_menu;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -970,6 +972,10 @@ SK_FAR_DrawWater (ID3D11DeviceContext *pDevCtx,
                   UINT StartIndexLocation,
                   INT BaseVertexLocation );
 uint32_t SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader>& pPS);
+
+// game.cpp: the paused world behind the pause menu
+bool SK_FAR_MenuWorld_Skip       (ID3D11DeviceContext* pDevCtx, int kind, UINT count); // kind: 0 Draw, 1 DrawIndexed, 2 Dispatch
+void SK_FAR_MenuWorld_Invalidate (void);
 bool SK_FAR_GetTex2DDesc (ID3D11Resource* pRes, D3D11_TEXTURE2D_DESC* pDesc);
 
 // hdr.cpp

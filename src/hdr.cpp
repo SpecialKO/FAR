@@ -289,6 +289,10 @@ SK_FAR_Dispatch (
   _In_ UINT                 ThreadGroupCountY,
   _In_ UINT                 ThreadGroupCountZ )
 {
+  // The paused world behind the pause menu, kept (game.cpp)
+  if (SK_FAR_MenuWorld_Skip (This, 2, ThreadGroupCountX * ThreadGroupCountY * ThreadGroupCountZ))
+    return;
+
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDispatch (This, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 

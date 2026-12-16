@@ -53,6 +53,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastLoads   = false;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (2021+ code)
+         bool   __FAR_FastPauseMenu = true; // The frozen world behind the pause menu is drawn once (2021+ code)
          bool   __FAR_StateTiming = true;  // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
@@ -105,6 +106,7 @@ sk::ParameterBool*    far_uncap_fps                 = nullptr;
 sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
+sk::ParameterBool*    far_fast_pause_menu           = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -1743,6 +1745,417 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
   return false;
 }
 
+//
+// The pause menu (2021+ code): with the world paused, the game still runs the frozen world's
+//   lighting and post-processing behind the menu every frame (ambient occlusion, the shadow
+//     mask, sun shafts, depth of field, bloom), though in every tab but the Map the menu covers
+//       it whole: at 3840x2160 that is most of the frame (110 FPS in the Quests tab, 300 in the
+//         Map, which shows a picture the game keeps).  Faster Pause Menu runs it once when the
+//           menu opens and keeps what the tone mapper reads; on later frames it skips it and puts
+//             the kept textures back before the tone mapper, which still draws every frame, with
+//               the game's brightness setting and FAR's HDR as they are then.  The menu's own
+//                 passes after it (the world seen as the menu opens and closes) run as before.
+//
+//  The world's chain is the frame's first draws and dispatches up to the tone mapper (PS 26363039),
+//    none of them a draw of more than 24 vertices or indices (the world's own draws are larger).
+//      A frame is skipped only while its calls are those of the kept frame, the same shaders in the
+//        same order, and the tone mapper reads textures like those kept (the scene's own alternates
+//          between two from frame to frame; the kept one is copied to the one bound): anything else
+//            (the world drawn again, a setting that changes the chain) runs the frame as it is and
+//              keeps the next one.
+//            Some menu frames only show the last picture again (every frame in the Map tab, some in
+//              others): with no call of the chain, they leave the kept textures as they are, unless
+//                the tone mapper draws later in the frame.  A change of FAR's settings also keeps the
+//                  chain anew.
+static constexpr uint32_t FAR_MENU_TONEMAP_PS_CRC   = 0x26363039;
+static constexpr UINT     FAR_MENU_TONEMAP_PS_SLOTS = 0x2f; // what it reads: t0-t3, t5 (the others may
+                                                            //   hold whatever an earlier pass left there)
+
+static struct far_menu_world_s {
+  struct call_s {
+    SK_ComPtr <ID3D11DeviceChild> shader; // the pixel shader of a draw, the compute shader of a dispatch
+    UINT                          count = 0;
+    int                           kind  = 0; // 0 Draw, 1 DrawIndexed, 2 Dispatch
+  };
+
+  ULONG64 frame = MAXULONG64;
+  int     mode  = 0;     // this frame: 0 run as it is, 1 keep the chain, 2 skip it, 3 not the chain:
+                         //   run as it is, and forget the kept textures if the tone mapper draws
+  UINT    index = 0;     // the chain's calls so far this frame
+  bool    kept  = false; // copy [] holds what the tone mapper read, for this pause
+
+  volatile LONG stale = 0; // a setting changed
+
+  std::vector <call_s> calls; // the kept chain; the last one is the tone mapper's draw
+
+  SK_ComPtr <ID3D11PixelShader> tonemap; // PS 26363039, once seen
+
+  static constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+
+  SK_ComPtr <ID3D11Resource> input [slots]; // the tone mapper's textures and buffers, by slot
+  SK_ComPtr <ID3D11Resource> copy  [slots]; // FAR's copies of those the GPU writes (none: left as they are)
+} far_menu_world;
+
+void
+SK_FAR_MenuWorld_Invalidate (void)
+{
+  InterlockedExchange (&far_menu_world.stale, 1);
+}
+
+// The textures and buffers bound to the pixel shader, in the tone mapper's slots
+static void
+SK_FAR_MenuWorld_GetInputs (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11Resource> (&out) [far_menu_world_s::slots])
+{
+  ID3D11ShaderResourceView* srv [far_menu_world_s::slots] = { };
+
+  pDevCtx->PSGetShaderResources (0, far_menu_world_s::slots, srv);
+
+  for (UINT i = 0; i < far_menu_world_s::slots; ++i)
+  {
+    out [i].Release ();
+
+    if (srv [i] != nullptr)
+    {
+      if ((FAR_MENU_TONEMAP_PS_SLOTS >> i) & 1)
+        srv [i]->GetResource (&out [i].p);
+
+      srv [i]->Release ();
+    }
+  }
+}
+
+// FAR's copy of one of the tone mapper's textures or buffers that the GPU writes, made if needed;
+//   nothing for one that only the CPU writes, or that never changes
+static bool
+SK_FAR_MenuWorld_MakeCopy (ID3D11Device* pDev, ID3D11Resource* pRes, SK_ComPtr <ID3D11Resource>& copy)
+{
+  D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  pRes->GetType (&dim);
+
+  if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+  {
+    SK_ComPtr <ID3D11Texture2D> pTex;
+
+    if (FAILED (pRes->QueryInterface (IID_PPV_ARGS (&pTex.p))))
+      return false;
+
+    D3D11_TEXTURE2D_DESC desc = { };
+    pTex->GetDesc (&desc);
+
+    if (desc.Usage != D3D11_USAGE_DEFAULT)
+    {
+      copy.Release ();
+      return true;
+    }
+
+    SK_ComPtr <ID3D11Texture2D> have;
+
+    if (copy.p != nullptr && SUCCEEDED (copy->QueryInterface (IID_PPV_ARGS (&have.p))))
+    {
+      D3D11_TEXTURE2D_DESC was = { };
+      have->GetDesc (&was);
+
+      if ( was.Width     == desc.Width     && was.Height             == desc.Height             &&
+           was.Format    == desc.Format    && was.MipLevels          == desc.MipLevels          &&
+           was.ArraySize == desc.ArraySize && was.SampleDesc.Count   == desc.SampleDesc.Count   &&
+                                              was.SampleDesc.Quality == desc.SampleDesc.Quality )
+        return true;
+    }
+
+    copy.Release ();
+
+    desc.BindFlags      = D3D11_BIND_SHADER_RESOURCE; // it is bound as one: its format allows it
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags      = 0;
+
+    SK_ComPtr <ID3D11Texture2D> pNew;
+
+    if (FAILED (pDev->CreateTexture2D (&desc, nullptr, &pNew.p)))
+      return false;
+
+    copy = pNew.p;
+    return true;
+  }
+
+  if (dim == D3D11_RESOURCE_DIMENSION_BUFFER)
+  {
+    SK_ComPtr <ID3D11Buffer> pBuf;
+
+    if (FAILED (pRes->QueryInterface (IID_PPV_ARGS (&pBuf.p))))
+      return false;
+
+    D3D11_BUFFER_DESC desc = { };
+    pBuf->GetDesc (&desc);
+
+    if (desc.Usage != D3D11_USAGE_DEFAULT)
+    {
+      copy.Release ();
+      return true;
+    }
+
+    SK_ComPtr <ID3D11Buffer> have;
+
+    if (copy.p != nullptr && SUCCEEDED (copy->QueryInterface (IID_PPV_ARGS (&have.p))))
+    {
+      D3D11_BUFFER_DESC was = { };
+      have->GetDesc (&was);
+
+      if ( was.ByteWidth == desc.ByteWidth && was.MiscFlags           == desc.MiscFlags &&
+                                              was.StructureByteStride == desc.StructureByteStride )
+        return true;
+    }
+
+    copy.Release ();
+
+    desc.BindFlags      = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags     &= (D3D11_RESOURCE_MISC_BUFFER_STRUCTURED | D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+
+    SK_ComPtr <ID3D11Buffer> pNew;
+
+    if (FAILED (pDev->CreateBuffer (&desc, nullptr, &pNew.p)))
+      return false;
+
+    copy = pNew.p;
+    return true;
+  }
+
+  return false; // Not seen with the tone mapper
+}
+
+// The same kind of texture or buffer, of the same size and format, that the GPU can write
+static bool
+SK_FAR_MenuWorld_SameShape (ID3D11Resource* pRes, ID3D11Resource* pCopy)
+{
+  D3D11_RESOURCE_DIMENSION dim  = D3D11_RESOURCE_DIMENSION_UNKNOWN,
+                           dim2 = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+  pRes->GetType  (&dim);
+  pCopy->GetType (&dim2);
+
+  if (dim != dim2)
+    return false;
+
+  if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+  {
+    SK_ComPtr <ID3D11Texture2D> a, b;
+
+    if ( FAILED (pRes->QueryInterface  (IID_PPV_ARGS (&a.p))) ||
+         FAILED (pCopy->QueryInterface (IID_PPV_ARGS (&b.p))) )
+      return false;
+
+    D3D11_TEXTURE2D_DESC da = { }, db = { };
+    a->GetDesc (&da);
+    b->GetDesc (&db);
+
+    return da.Usage     == D3D11_USAGE_DEFAULT &&
+           da.Width     == db.Width     && da.Height             == db.Height             &&
+           da.Format    == db.Format    && da.MipLevels          == db.MipLevels          &&
+           da.ArraySize == db.ArraySize && da.SampleDesc.Count   == db.SampleDesc.Count   &&
+                                           da.SampleDesc.Quality == db.SampleDesc.Quality;
+  }
+
+  if (dim == D3D11_RESOURCE_DIMENSION_BUFFER)
+  {
+    SK_ComPtr <ID3D11Buffer> a, b;
+
+    if ( FAILED (pRes->QueryInterface  (IID_PPV_ARGS (&a.p))) ||
+         FAILED (pCopy->QueryInterface (IID_PPV_ARGS (&b.p))) )
+      return false;
+
+    D3D11_BUFFER_DESC da = { }, db = { };
+    a->GetDesc (&da);
+    b->GetDesc (&db);
+
+    return da.Usage               == D3D11_USAGE_DEFAULT &&
+           da.ByteWidth           == db.ByteWidth        &&
+           da.StructureByteStride == db.StructureByteStride;
+  }
+
+  return false;
+}
+
+// Keeps what the tone mapper reads, as it is bound now
+static bool
+SK_FAR_MenuWorld_Keep (ID3D11DeviceContext* pDevCtx)
+{
+  auto& state = far_menu_world;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return false;
+
+  SK_FAR_MenuWorld_GetInputs (pDevCtx, state.input);
+
+  for (UINT i = 0; i < far_menu_world_s::slots; ++i)
+  {
+    if (state.input [i].p == nullptr)
+    {
+      state.copy [i].Release ();
+      continue;
+    }
+
+    if (! SK_FAR_MenuWorld_MakeCopy (pDev.p, state.input [i].p, state.copy [i]))
+    {
+      state.copy [i].Release ();
+      return false;
+    }
+
+    if (state.copy [i].p != nullptr)
+      pDevCtx->CopyResource (state.copy [i].p, state.input [i].p);
+  }
+
+  return true;
+}
+
+// Draw, DrawIndexed and Dispatch ask first: true skips the call
+bool
+SK_FAR_MenuWorld_Skip (ID3D11DeviceContext* pDevCtx, int kind, UINT count)
+{
+  auto& state = far_menu_world;
+
+  const ULONG64 frame = SK_GetFramesDrawn ();
+
+  if (frame != state.frame)
+  {
+    state.frame = frame;
+    state.index = 0;
+    state.mode  = 0;
+
+    const auto& g = SK_FAR_Game_Globals ();
+
+    const bool menu =
+      __FAR_FastPauseMenu && (! game_state.is2017 ()) &&
+      g.ready && g.pause_phase != nullptr && *g.pause_phase == 2;
+
+    if (InterlockedExchange (&state.stale, 0) != 0 || ! menu)
+      state.kept = false;
+
+    if (menu)
+    {
+      state.mode = state.kept ? 2 : 1;
+
+      if (state.mode == 1)
+        state.calls.clear ();
+    }
+  }
+
+  if (state.mode == 0)
+    return false;
+
+  SK_ComPtr <ID3D11DeviceChild> shader;
+
+  if (kind == 2)
+  {
+    SK_ComPtr <ID3D11ComputeShader> pCS;
+    pDevCtx->CSGetShader (&pCS.p, nullptr, nullptr);
+    shader = pCS.p;
+  }
+
+  else
+  {
+    SK_ComPtr <ID3D11PixelShader> pPS;
+    pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+    shader = pPS.p;
+  }
+
+  const bool tonemap =
+    kind == 0 && state.tonemap.p != nullptr && shader.p == state.tonemap.p;
+
+  // Keep the chain
+  if (state.mode == 1)
+  {
+    // The world itself is drawn, or this is no chain of full-screen passes
+    if ((kind != 2 && count > 24) || state.calls.size () >= 128)
+    {
+      state.mode = 0;
+      return false;
+    }
+
+    state.calls.push_back ({ shader, count, kind });
+
+    bool last = tonemap;
+
+    if (kind == 0 && state.tonemap.p == nullptr)
+    {
+      SK_ComPtr <ID3D11PixelShader> pPS;
+
+      if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) == FAR_MENU_TONEMAP_PS_CRC)
+      {
+        state.tonemap = pPS;
+        last          = true;
+      }
+    }
+
+    if (last)
+    {
+      state.mode = 0;
+      state.kept = SK_FAR_MenuWorld_Keep (pDevCtx);
+    }
+
+    return false;
+  }
+
+  // Not the chain: the world was drawn anew if the tone mapper draws
+  if (state.mode == 3)
+  {
+    if (tonemap)
+    {
+      state.mode = 0;
+      state.kept = false;
+    }
+
+    return false;
+  }
+
+  // Skip the chain, while it is the kept one
+  const auto& call = state.calls [state.index];
+
+  if (call.kind != kind || call.count != count || call.shader.p != shader.p)
+  {
+    // Its first call: a frame with no chain, or another one
+    state.mode = (state.index == 0 && ! tonemap) ? 3 : 0;
+
+    if (state.mode == 0)
+      state.kept = false;
+
+    return false;
+  }
+
+  if (++state.index < state.calls.size ())
+    return true;
+
+  // The tone mapper: what it read then, and it draws
+  state.mode = 0;
+
+  SK_ComPtr <ID3D11Resource> input [far_menu_world_s::slots];
+  SK_FAR_MenuWorld_GetInputs (pDevCtx, input);
+
+  for (UINT i = 0; i < far_menu_world_s::slots; ++i)
+  {
+    // Kept: one like it.  Not kept (only the CPU writes it, or it never changes): the same one
+    const bool fits =
+      state.copy [i].p != nullptr ? input [i].p != nullptr &&
+                                    SK_FAR_MenuWorld_SameShape (input [i].p, state.copy [i].p)
+                                  : input [i].p == state.input [i].p;
+
+    if (! fits)
+    {
+      state.kept = false;
+      return false;
+    }
+  }
+
+  for (UINT i = 0; i < far_menu_world_s::slots; ++i)
+  {
+    if (state.copy [i].p != nullptr)
+      pDevCtx->CopyResource (input [i].p, state.copy [i].p);
+  }
+
+  return false;
+}
+
 __declspec (noinline)
 void
 WINAPI
@@ -1752,6 +2165,10 @@ SK_FAR_DrawIndexed (
   _In_ UINT                 StartIndexLocation,
   _In_ INT                  BaseVertexLocation )
 {
+  // The paused world behind the pause menu, kept
+  if (SK_FAR_MenuWorld_Skip (This, 1, IndexCount))
+    return;
+
   bool cull = false;
 
   // The bloom composite may read FAR's upscaled bloom until this returns
@@ -1815,6 +2232,10 @@ SK_FAR_Draw (
   _In_ UINT                 VertexCount,
   _In_ UINT                 StartVertexLocation )
 {
+  // The paused world behind the pause menu, kept
+  if (SK_FAR_MenuWorld_Skip (This, 0, VertexCount))
+    return;
+
   bool cull = false;
 
   // The bloom composite may read FAR's upscaled bloom until this returns
@@ -2121,6 +2542,20 @@ SK_FAR_InitPlugin (void)
     if (! far_fast_screens->load (__FAR_FastScreens))
     {
       far_fast_screens->store (__FAR_FastScreens = true);
+    }
+
+    far_fast_pause_menu =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The frozen world behind the pause menu is drawn once") );
+
+    far_fast_pause_menu->register_to_ini ( far_prefs,
+                                             L"FAR.FrameRate",
+                                               L"FastPauseMenu" );
+
+    if (! far_fast_pause_menu->load (__FAR_FastPauseMenu))
+    {
+      far_fast_pause_menu->store (__FAR_FastPauseMenu = true);
     }
 
     far_foreign_saves =
@@ -2941,6 +3376,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
@@ -3420,6 +3856,25 @@ SK_FAR_PlugInCfg (void)
         }
       }
 
+      // The frozen world behind the pause menu (game.cpp)
+      if (! game_state.is2017 ())
+      {
+        if (ImGui::Checkbox ("Faster Pause Menu", &__FAR_FastPauseMenu))
+        {
+          changed = true;
+
+          far_fast_pause_menu->store (__FAR_FastPauseMenu);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Behind the pause menu the game redraws the paused world's lighting and "
+                              "post-processing every frame, though every tab but the Map covers it.  This "
+                              "draws it once when the menu opens and reuses it while the menu stays open "
+                              "(at 3840x2160 about 2.5x the framerate in the Quests tab)." );
+        }
+      }
+
       // Each change of the player's action state costs one whole frame (input.cpp)
       if (game_state.is2021 ())
       {
@@ -3572,7 +4027,12 @@ SK_FAR_PlugInCfg (void)
   }
 
   if (changed)
+  {
     far_prefs->write (far_prefs_file);
+
+    // The world behind the pause menu may look different now
+    SK_FAR_MenuWorld_Invalidate ();
+  }
 
   ImGui::PopID ();
 
