@@ -109,6 +109,7 @@ sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fast_pause_menu           = nullptr;
 sk::ParameterBool*    far_smaller_uploads           = nullptr;
+sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -403,11 +404,13 @@ SK_FAR_CreateBuffer (
     float half_extents [ 4];
   } static new_lights  [128] = { };
 
-  // Global Illumination (DrDaxxy)
+  // Global Illumination (DrDaxxy); left out while FAR's tiled pass picks the cubes, since Ultra
+  //   costs about what Off does there (the view below follows the buffer's size either way)
   if ( pDesc != nullptr && pDesc->StructureByteStride == sizeof (far_light_volume_s)       &&
                            pDesc->ByteWidth           == sizeof (far_light_volume_s) * 128 &&
                            (pDesc->BindFlags           & D3D11_BIND_SHADER_RESOURCE) ==
-                                                         D3D11_BIND_SHADER_RESOURCE )
+                                                         D3D11_BIND_SHADER_RESOURCE        &&
+                           ! SK_FAR_ReflectionCubes_Tiled () )
   {
     new_desc.ByteWidth =
       sizeof (far_light_volume_s) * std::max (1U, __FAR_GlobalIllumWorkGroupSize);
@@ -2447,6 +2450,7 @@ SK_FAR_InitPlugin (void)
     SK_FAR_Input_DrawCursor   (control_panel_open);
     SK_FAR_Culling_DrawMarker (control_panel_open);
     SK_FAR_DrawShadowCascadeOverlayImGui ();
+    SK_FAR_DrawReflectionCubeOverlayImGui ();
   });
 
   Register (SK_PLUGIN_CB_EULA, +[](void)
@@ -2579,6 +2583,20 @@ SK_FAR_InitPlugin (void)
     if (! far_smaller_uploads->load (__FAR_SmallerUploads))
     {
       far_smaller_uploads->store (__FAR_SmallerUploads = true);
+    }
+
+    far_fast_reflection_cubes =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"FAR's tiled pass picks the reflection cubes, for the game's result") );
+
+    far_fast_reflection_cubes->register_to_ini ( far_prefs,
+                                                   L"FAR.FrameRate",
+                                                     L"FastReflectionCubes" );
+
+    if (! far_fast_reflection_cubes->load (__FAR_FastReflectionCubes))
+    {
+      far_fast_reflection_cubes->store (__FAR_FastReflectionCubes = true);
     }
 
     far_foreign_saves =
@@ -3420,6 +3438,11 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowTight",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowTight));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowBiasScale", SK_CreateVar (SK_IVariable::Float, &__FAR_ShadowBiasScale));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascadeOverlay", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowCascadeOverlay));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReflectionCubeOverlay", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReflectionCubeOverlay));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReflectionCubeSolo",    SK_CreateVar (SK_IVariable::Int,     &__FAR_ReflectionCubeSolo));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReflectionCubeView",    SK_CreateVar (SK_IVariable::Int,     &__FAR_ReflectionCubeView));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReflectionCubeSlots",   SK_CreateVar (SK_IVariable::Int,     &__FAR_ReflectionCubeSlots));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastReflectionCubes",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastReflectionCubes));
     //SK_GetCommandProcessor ()->AddVariable ("FAR.BusyWait",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BusyWait));
 
     if (game_state.is2017 ())
@@ -3696,82 +3719,137 @@ SK_FAR_PlugInCfg (void)
                                "pixels share one march, except across edges); less with fewer steps.");
         }
 
-        int quality = 0;
+        // Left out while FAR's tiled pass picks the cubes: Ultra costs about what Off does there
+        if (SK_FAR_ReflectionCubes_Tiled ())
+        {
+          ImGui::TextDisabled ("Global Illumination Quality: Ultra (Faster Reflection Cubes)");
 
-        if (__FAR_GlobalIllumWorkGroupSize < 16)
-          quality = 0;
-        else if (__FAR_GlobalIllumWorkGroupSize < 32)
-          quality = 1;
-        else if (__FAR_GlobalIllumWorkGroupSize < 64)
-          quality = 2;
-        else if (__FAR_GlobalIllumWorkGroupSize < 128)
-          quality = 3;
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Faster Reflection Cubes tests per tile only the light volumes that can still be\n"
+                               "picked there, so the game's full quality costs about what Off did. A lower\n"
+                               "quality or a Minimum Light Extent would only drop reflection cubes (at Off, a\n"
+                               "reddish cast), so both are left out while it is on. Your settings are kept and\n"
+                               "apply again with it off.");
+        }
+
         else
-          quality = 4;
-
-        if ( ImGui::Combo ( "Global Illumination Quality", &quality, "Off (High Performance)\0"
-                                                                     "Low\0"
-                                                                     "Medium\0"
-                                                                     "High\0"
-                                                                     "Ultra (Game Default)\0\0", 5 ) )
         {
-          changed = true;
+          int quality = 0;
 
-          switch (quality)
+          if (__FAR_GlobalIllumWorkGroupSize < 16)
+            quality = 0;
+          else if (__FAR_GlobalIllumWorkGroupSize < 32)
+            quality = 1;
+          else if (__FAR_GlobalIllumWorkGroupSize < 64)
+            quality = 2;
+          else if (__FAR_GlobalIllumWorkGroupSize < 128)
+            quality = 3;
+          else
+            quality = 4;
+
+          if ( ImGui::Combo ( "Global Illumination Quality", &quality, "Off (High Performance)\0"
+                                                                       "Low\0"
+                                                                       "Medium\0"
+                                                                       "High\0"
+                                                                       "Ultra (Game Default)\0\0", 5 ) )
           {
-            case 0:
-              __FAR_GlobalIllumWorkGroupSize = 0;
-              break;
+            changed = true;
 
-            case 1:
-              __FAR_GlobalIllumWorkGroupSize = 16;
-              break;
+            switch (quality)
+            {
+              case 0:
+                __FAR_GlobalIllumWorkGroupSize = 0;
+                break;
 
-            case 2:
-              __FAR_GlobalIllumWorkGroupSize = 32;
-              break;
+              case 1:
+                __FAR_GlobalIllumWorkGroupSize = 16;
+                break;
 
-            case 3:
-              __FAR_GlobalIllumWorkGroupSize = 64;
-              break;
+              case 2:
+                __FAR_GlobalIllumWorkGroupSize = 32;
+                break;
 
-            default:
-            case 4:
-              __FAR_GlobalIllumWorkGroupSize = 128;
-              break;
+              case 3:
+                __FAR_GlobalIllumWorkGroupSize = 64;
+                break;
+
+              default:
+              case 4:
+                __FAR_GlobalIllumWorkGroupSize = 128;
+                break;
+            }
           }
-        }
 
-        far_gi_workgroups->store (__FAR_GlobalIllumWorkGroupSize);
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::BeginTooltip ();
-          ImGui::Text         ("Global Illumination Simulates Indirect Light Bouncing");
-          ImGui::Separator    ();
-          ImGui::BulletText   ("Lower quality for better performance, but less realistic lighting in shadows.");
-          ImGui::BulletText   ("Please direct thanks for this feature to DrDaxxy ;)");
-          ImGui::EndTooltip   ();
-        }
-
-        {
-          float extent = __FAR_MINIMUM_EXT * 100.0f;
-
-          if (ImGui::SliderFloat ("Minimum Light Extent", &extent, 0.0f, 100.0f, "%0.2f%%"))
-          {
-            __FAR_MINIMUM_EXT = std::min (1.0f, std::max (0.0f, extent / 100.0f));
-
-            far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
-          }
+          far_gi_workgroups->store (__FAR_GlobalIllumWorkGroupSize);
 
           if (ImGui::IsItemHovered ())
           {
             ImGui::BeginTooltip ();
-            ImGui::Text         ("Fine-tune Light Culling");
+            ImGui::Text         ("Global Illumination Simulates Indirect Light Bouncing");
             ImGui::Separator    ();
-            ImGui::BulletText   ("Higher values are faster, but will produce visible artifacts.");
-            ImGui::BulletText   ("Use Park Ruins: Attraction Sq. as a reference when adjusting this.");
+            ImGui::BulletText   ("Lower quality for better performance, but less realistic lighting in shadows.");
+            ImGui::BulletText   ("Please direct thanks for this feature to DrDaxxy ;)");
             ImGui::EndTooltip   ();
+          }
+
+          {
+            float extent = __FAR_MINIMUM_EXT * 100.0f;
+
+            if (ImGui::SliderFloat ("Minimum Light Extent", &extent, 0.0f, 100.0f, "%0.2f%%"))
+            {
+              __FAR_MINIMUM_EXT = std::min (1.0f, std::max (0.0f, extent / 100.0f));
+
+              far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
+            }
+
+            if (ImGui::IsItemHovered ())
+            {
+              ImGui::BeginTooltip ();
+              ImGui::Text         ("Fine-tune Light Culling");
+              ImGui::Separator    ();
+              ImGui::BulletText   ("Higher values are faster, but will produce visible artifacts.");
+              ImGui::BulletText   ("Use Park Ruins: Attraction Sq. as a reference when adjusting this.");
+              ImGui::EndTooltip   ();
+            }
+          }
+        }
+
+        // Debug: the reflection cubes each pixel reads (reflections.cpp); not saved
+        if (! game_state.is2017 ())
+        {
+          ImGui::Checkbox ("Show Reflection Cubes", &__FAR_ReflectionCubeOverlay);
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("Debug: colours the screen by the reflection cube each pixel reads, the cube the game\n"
+                               "picks for each pixel from the level's box-shaped volumes (what Global Illumination\n"
+                               "Quality trims): mixed where two blend, darker outside every volume, white lines\n"
+                               "where the cube changes. The legend lists the cubes and how much of the screen each\n"
+                               "lights. Not saved.");
+
+          if (__FAR_ReflectionCubeOverlay || __FAR_ReflectionCubeSolo >= 0)
+          {
+            ImGui::TreePush ("");
+
+            if (__FAR_ReflectionCubeOverlay)
+            {
+              ImGui::RadioButton ("Cube Each Pixel Reads",   &__FAR_ReflectionCubeView, 0);
+              ImGui::SameLine    ();
+              ImGui::RadioButton ("Volumes Each Tile Tests", &__FAR_ReflectionCubeView, 1);
+
+              if (ImGui::IsItemHovered ())
+                ImGui::SetTooltip ("Debug: colours each 32 x 18 pixel tile by the volumes FAR's tiled pass (Faster\n"
+                                   "Reflection Cubes) tests there; the game's pass tests every slot. White marks a pixel\n"
+                                   "where the game's pass and FAR's differ (FAR.ReflectionCubeView). Not saved.");
+            }
+
+            ImGui::SliderInt ( "Every Pixel Reads Cube", &__FAR_ReflectionCubeSolo, -1, 127,
+                                 __FAR_ReflectionCubeSolo < 0 ? "The game's choice" : "%d" );
+
+            if (ImGui::IsItemHovered ())
+              ImGui::SetTooltip ("Debug: every pixel reads this one cube instead of the ones the game picks for it,\n"
+                                 "to see what the choice changes on screen (FAR.ReflectionCubeSolo). Not saved.");
+
+            ImGui::TreePop ();
           }
         }
 
@@ -3906,6 +3984,26 @@ SK_FAR_PlugInCfg (void)
                               "post-processing every frame, though every tab but the Map covers it.  This "
                               "draws it once when the menu opens and reuses it while the menu stays open "
                               "(at 3840x2160 about 2.5x the framerate in the Quests tab)." );
+        }
+      }
+
+      // The reflection cube picker, tiled (reflections.cpp)
+      if (! game_state.is2017 ())
+      {
+        if (ImGui::Checkbox ("Faster Reflection Cubes", &__FAR_FastReflectionCubes))
+        {
+          changed = true;
+
+          far_fast_reflection_cubes->store (__FAR_FastReflectionCubes);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Every frame the game picks the reflection cubes for each pixel by testing every "
+                              "slot of the level's list (128) at every pixel.  This tests per tile of 32 x 18 "
+                              "pixels only the volumes that can still be picked there, for the same result.  "
+                              "Global Illumination Quality and Minimum Light Extent are left out while it is on: "
+                              "the full quality costs about what Off did, and they would only drop cubes." );
         }
       }
 

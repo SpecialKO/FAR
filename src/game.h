@@ -701,6 +701,7 @@ extern sk::ParameterBool*                     far_cap_menus;
 extern sk::ParameterBool*                     far_fast_screens;
 extern sk::ParameterBool*                     far_fast_pause_menu;
 extern sk::ParameterBool*                     far_smaller_uploads;
+extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -746,6 +747,11 @@ extern float                                  __FAR_ShadowBiasScale;      // Deb
 extern sk::ParameterBool*                     far_shadow_tight;
 extern bool                                   __FAR_ShadowTight;          // squares fitted to what is in view
 extern bool                                   __FAR_ShadowCascadeOverlay; // Debug: cascades in use as colours
+extern bool                                   __FAR_FastReflectionCubes;   // FAR's tiled pass picks the reflection cubes
+extern bool                                   __FAR_ReflectionCubeOverlay; // Debug: the reflection cube each pixel reads, as colours
+extern int                                    __FAR_ReflectionCubeSolo;    // Debug: every pixel reads this cube (-1: the game's choice)
+extern int                                    __FAR_ReflectionCubeView;    // Debug: 0 the cube each pixel reads, 1 the volumes each tile tests
+extern int                                    __FAR_ReflectionCubeSlots;   // Debug: the pass sees only this many slots (0: all)
 extern sk::ParameterInt*                      far_shadow_casters;
 extern int                                    __FAR_ShadowCasters;
 extern sk::ParameterInt*                      far_hdr_peak;
@@ -930,6 +936,15 @@ SK_FAR_UseSpotShaftShader  (ID3D11DeviceContext     *pDevCtx,
 // Debug overlay of the sun shadow cascades in use: drawn at the mask's draw, shown every frame
 void SK_FAR_DrawShadowCascadeOverlay      (ID3D11DeviceContext* pDevCtx, UINT VertexCount, UINT StartVertexLocation);
 void SK_FAR_DrawShadowCascadeOverlayImGui (void);
+
+// reflections.cpp: FAR's tiled pass in place of the game's reflection cube picker, and its debug views
+//   (true: the dispatch was handled)
+bool SK_FAR_ReflectionCubes_Dispatch       (ID3D11DeviceContext* pDevCtx, ID3D11ComputeShader* pCS,
+                                            UINT groups_x, UINT groups_y, UINT groups_z);
+void SK_FAR_DrawReflectionCubeOverlayImGui (void);
+
+// FAR's tiled pass picks the cubes (Global Illumination Quality and Minimum Light Extent left out)
+bool SK_FAR_ReflectionCubes_Tiled          (void);
 
 // effects.cpp
 

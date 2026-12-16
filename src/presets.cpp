@@ -93,8 +93,12 @@ SK_FAR_GetGraphicsPreset (void)
     const auto& p = far_graphics_presets [i];
 
     if ( __FAR_ShadowScale != p.shadow_scale || __FAR_ShaftSteps != p.shaft_steps ||
-         __FAR_FullResAO   != p.fullres_ao   || __FAR_GlobalIllumWorkGroupSize != 128 ||
-         __FAR_MINIMUM_EXT != 0.0f )
+         __FAR_FullResAO   != p.fullres_ao )
+      continue;
+
+    // Not compared while FAR's tiled pass leaves them out
+    if ( (! SK_FAR_ReflectionCubes_Tiled ()) && ( __FAR_GlobalIllumWorkGroupSize != 128 ||
+                                                  __FAR_MINIMUM_EXT              != 0.0f ) )
       continue;
 
     if (p.shaft_steady >= 0 && __FAR_ShaftSteady != (p.shaft_steady != 0))

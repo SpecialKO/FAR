@@ -365,6 +365,10 @@ SK_FAR_Dispatch (
     }
   }
 
+  // The reflection cube picker: FAR's tiled pass in its place, and the debug views (reflections.cpp)
+  if (SK_FAR_ReflectionCubes_Dispatch (This, pCS.p, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
+    return;
+
   _D3D11_Dispatch_Original (This, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 }
 
