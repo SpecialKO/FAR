@@ -764,6 +764,7 @@ extern sk::ParameterInt*                      far_shaft_steps;
 extern int                                    __FAR_ShaftSteps;
 extern sk::ParameterBool*                     far_shaft_steady;
 extern bool                                   __FAR_ShaftSteady;
+extern bool                                   __FAR_SpotShaftGuard;
 extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
 extern D3D11Dev_CreateShaderResourceView_pfn  _D3D11Dev_CreateShaderResourceView_Original;
 extern D3D11Dev_CreateTexture2D_pfn           _D3D11Dev_CreateTexture2D_Original;
@@ -911,6 +912,11 @@ struct SK_FAR_PixelShaderScope {
 
 void
 SK_FAR_UseShadowMaskShader (ID3D11DeviceContext     *pDevCtx,
+                            SK_FAR_PixelShaderScope& scope );
+
+// effects.cpp: the spot lights' shafts with FAR's copy of their shader, whose march always ends
+void
+SK_FAR_UseSpotShaftShader  (ID3D11DeviceContext     *pDevCtx,
                             SK_FAR_PixelShaderScope& scope );
 
 // Debug overlay of the sun shadow cascades in use: drawn at the mask's draw, shown every frame

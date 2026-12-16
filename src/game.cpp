@@ -301,6 +301,10 @@ int                   __FAR_ShaftSteps              = 4;
 //       fades from one cascade into the next (effects.cpp, SK_FAR_DrawSunShafts).
 bool                  __FAR_ShaftSteady             = true;
 
+// The spot lights' shafts drawn with FAR's copy of their shader, whose march always ends
+//   (effects.cpp, SK_FAR_UseSpotShaftShader); console only, for comparisons
+bool                  __FAR_SpotShaftGuard          = true;
+
 
 D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
 D3D11Dev_CreateShaderResourceView_pfn _D3D11Dev_CreateShaderResourceView_Original  = nullptr;
@@ -1792,6 +1796,12 @@ SK_FAR_DrawIndexed (
     if (__FAR_WaterFix && SK_FAR_DrawWater (This, IndexCount, StartIndexLocation, BaseVertexLocation))
       return;
 
+    // The spot lights' shafts draw with FAR's copy of their shader until this returns
+    SK_FAR_PixelShaderScope spot_shafts;
+
+    if (IndexCount <= 6)
+      SK_FAR_UseSpotShaftShader (This, spot_shafts);
+
     _D3D11_DrawIndexed_Original ( This, IndexCount,
                                     StartIndexLocation, BaseVertexLocation );
   }
@@ -1860,6 +1870,12 @@ SK_FAR_Draw (
     if (SK_FAR_DrawHDRToneMap (This, VertexCount, StartVertexLocation))
       return;
   }
+
+  // The spot lights' shafts draw with FAR's copy of their shader until this returns
+  SK_FAR_PixelShaderScope spot_shafts;
+
+  if ((! cull) && VertexCount <= 6)
+    SK_FAR_UseSpotShaftShader (This, spot_shafts);
 
   if (! cull)
     _D3D11_Draw_Original ( This, VertexCount,
@@ -2925,6 +2941,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSharpDistance", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowSharpDistance));

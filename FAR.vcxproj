@@ -114,6 +114,7 @@
     <ClInclude Include="src\sk_api.h" />
     <ClInclude Include="src\game.h" />
     <ClInclude Include="src\patching.h" />
+    <ClInclude Include="src\dxbc.h" />
     <None Include="src\phases.inl" />
     <None Include="src\water.inl" />
     <ClInclude Include="src\sk\SpecialK\stdafx.h" />

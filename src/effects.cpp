@@ -34,6 +34,7 @@
 #include <SpecialK/stdafx.h>
 
 #include "game.h"
+#include "dxbc.h"
 
 
 // The UI grid is a single 54-index draw (9 quads) of a BC1 texture through a
@@ -944,6 +945,147 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   }
 
   return true;
+}
+
+// The spot lights' shafts (PS 70db2da2, dxbc.h) march through each light's cone in a loop that
+//   need not end, and a GPU that stays in it is reset by Windows (the game's white screen is
+//     such a reset, cause unknown; this is one way to it). FAR draws them with a copy of the
+//       game's shader whose march always ends, made from the game's own bytecode as Special K
+//         kept it when the game created the shader; all else in it is the game's. FAR.SpotShaftGuard.
+//
+//  Special K's record of a shader it tracks (SK_D3D11_ShaderDesc, d3d11_core.h), up to its
+//    bytecode; the shader points to it with private data under this GUID
+static constexpr GUID SKID_D3D11KnownShaderDesc =
+  { 0xf9fb7abb, 0xd954, 0x49ba, { 0xb4, 0xf1, 0xb2, 0xd5, 0x02, 0x8b, 0xc7, 0xab } };
+
+struct far_sk_shader_desc_s {
+  int                 type;    // SK_D3D11_ShaderType (2: pixel)
+  uint32_t            crc32c;
+  IUnknown*           pShader;
+  std::string         name;
+  std::vector <BYTE>  bytecode;
+};
+
+struct far_spot_shafts_s {
+  SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
+  SK_ComPtr <ID3D11PixelShader> ps;
+  bool                          failed = false;
+} static far_spot_shafts;
+
+// The bytecode Special K kept of a shader, if its record is that shader's with a bytecode of
+//   that size (the record's layout is Special K's: one that differs, or cannot be read, gives
+//     nothing)
+static bool
+SK_FAR_ReadShaderBytecode ( uintptr_t desc, const void* pShader, uint32_t crc,
+                            uint8_t*  out,  size_t      size )
+{
+  __try
+  {
+    const auto* pDesc = reinterpret_cast <const far_sk_shader_desc_s *> (desc);
+
+    if ( pDesc->crc32c != crc || static_cast <const void *> (pDesc->pShader) != pShader ||
+         pDesc->bytecode.size () != size )
+      return false;
+
+    memcpy (out, pDesc->bytecode.data (), size);
+
+    return true;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+static ID3D11PixelShader*
+SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
+{
+  auto& state = far_spot_shafts;
+
+  if (state.ps.p != nullptr || state.failed)
+    return state.ps.p;
+
+  state.failed = true;
+
+  uintptr_t desc = 0;
+  UINT      size = sizeof (desc);
+
+  std::vector <uint8_t> code (FAR_SPOT_SHAFT_PS_SIZE);
+
+  if ( FAILED (pGamePS->GetPrivateData (SKID_D3D11KnownShaderDesc, &size, &desc)) ||
+       size != sizeof (desc) || desc == 0 ||
+       (! SK_FAR_ReadShaderBytecode (desc, pGamePS, FAR_SPOT_SHAFT_PS_CRC, code.data (), code.size ())) ||
+       SK_FAR_Crc32c (code.data (), code.size ()) != FAR_SPOT_SHAFT_PS_CRC )
+  {
+    SK_LOG0 ( ( L"Spot light shafts: no bytecode of the game's shader %08x from Special K; "
+                L"drawn as the game draws them", FAR_SPOT_SHAFT_PS_CRC ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (! SK_FAR_PatchSpotShaftShader (code))
+  {
+    SK_LOG0 ( ( L"Spot light shafts: the game's shader is not the one FAR corrects" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code.data (), code.size (), nullptr, &state.ps.p)))
+  {
+    SK_LOG0 ( ( L"Could not create the spot light shaft shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  SK_LOG0 ( ( L"Spot light shafts: drawn with FAR's copy of the game's shader, whose march "
+              L"always ends" ), L"FAR PlugIn" );
+
+  state.failed = false;
+
+  return state.ps.p;
+}
+
+// Called at every draw of up to 6 vertices or indices: binds FAR's copy of the spot lights'
+//   shaft shader for the draw if the game's is bound (scope puts the game's back after it)
+void
+SK_FAR_UseSpotShaftShader ( ID3D11DeviceContext     *pDevCtx,
+                            SK_FAR_PixelShaderScope& scope )
+{
+  auto& state = far_spot_shafts;
+
+  if (state.failed || (! __FAR_SpotShaftGuard))
+    return;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  // Look the shader up by its CRC until it has been seen, then compare pointers
+  if (state.game_ps.p == nullptr)
+  {
+    if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_SPOT_SHAFT_PS_CRC)
+      return;
+
+    state.game_ps = pPS;
+  }
+
+  else
+  {
+    pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+    if (pPS.p != state.game_ps.p)
+      return;
+  }
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pOurPS =
+    (pDev.p != nullptr) ? SK_FAR_GetSpotShaftShader (pDev.p, pPS.p) : nullptr;
+
+  if (pOurPS == nullptr)
+    return;
+
+  pDevCtx->PSSetShader (pOurPS, nullptr, 0);
+
+  scope.pDevCtx = pDevCtx;
+  scope.game_ps = pPS;
 }
 
 // Sun shadow casters cut out of their texture (leaves, grass, fences) are drawn into the shadow
