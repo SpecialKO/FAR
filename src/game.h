@@ -414,6 +414,7 @@ std::string SK_FAR_Culling_Command (const std::string& what, const std::string& 
 // Debug pause / frame step: called once per frame with the game's time scale; returns true
 //   when it changed it (0 while paused, 1 for each stepped frame)
 bool SK_FAR_DebugTools_TimeScale (float& scale);
+bool SK_FAR_DebugTools_TimeHeld  (void); // the debug pause holds game time this frame
 
 
 //

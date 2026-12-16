@@ -366,6 +366,7 @@ struct time_control_s
   std::atomic <bool>     scripts_run    { true };  // scripts tick this frame
   std::atomic <uint64_t> stepped        { 0 };     // frames let through since the pause began
   std::atomic <bool>     available      { false }; // the game's time scale is known
+  std::atomic <bool>     held           { false }; // game time held this frame (not a step)
   bool                   hooked         = false;   // script tick hook installed
 } timectl;
 
@@ -2881,6 +2882,7 @@ SK_FAR_DebugTools_TimeScale (float& scale)
   if (! timectl.paused.load ())
   {
     timectl.scripts_run = true;
+    timectl.held        = false;
     return false;
   }
 
@@ -2888,6 +2890,8 @@ SK_FAR_DebugTools_TimeScale (float& scale)
   {
     timectl.steps--;
     timectl.stepped++;
+
+    timectl.held        = false;
 
     // One 60 FPS frame of game time, whatever this frame took
     scale               = static_cast <float> (std::clamp (1.0 / (60.0 * dt), 0.1, 10.0));
@@ -2897,6 +2901,7 @@ SK_FAR_DebugTools_TimeScale (float& scale)
   else
   {
     scale               = 0.0f;
+    timectl.held        = true;
     timectl.scripts_run = ! timectl.freeze_scripts.load ();
   }
 
@@ -2912,8 +2917,17 @@ SK_FAR_DebugTools_EndPause (void)
 
   timectl.steps       = 0;
   timectl.scripts_run = true;
+  timectl.held        = false;
 
   return was;
+}
+
+// Game time is held by the debug pause this frame (not stepping): clocks of FAR's own that
+//   follow game time (the material clock, fps_fixes.cpp) hold too
+bool
+SK_FAR_DebugTools_TimeHeld (void)
+{
+  return timectl.held.load ();
 }
 
 // Once per frame, from the end of the frame

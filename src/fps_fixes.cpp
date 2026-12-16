@@ -2637,6 +2637,10 @@ FrameTime_Detour (uint8_t* timer, int measure, float fixed)
 //    frame, so it runs exactly as the original (stops when play time stops) but stays small.  It
 //      only ever counts up: objects keep the clock as a start time (obj+8A8: exe+74D8BA, 74E200,
 //        759386) and measure from it.  Jumps of the play time (loading a save) are not followed.
+//
+//  The play time keeps running under FAR's debug pause (it holds the time scale, which the play
+//    time does not follow), and so would the grass; while the pause holds game time the clock
+//      returned holds too, and runs on from there afterwards (it runs during a frame step).
 //////////////////////////////////////////////////////////////////////////////
 using MaterialClock_pfn = float (__fastcall *)(void);
 MaterialClock_pfn MaterialClock_Original = nullptr;
@@ -2648,6 +2652,8 @@ struct material_clock_s
   double          last    = 0.0;
   double          clock   = 0.0;
   bool            started = false;
+  float           out     = 0.0f;  // last returned
+  bool            has_out = false;
 } material_clock;
 
 float
@@ -2656,15 +2662,24 @@ MaterialClock_Detour (void)
 {
   auto& c = material_clock;
 
+  // FAR.Debug pause: held as game time is
+  const bool held = SK_FAR_DebugTools_TimeHeld () && c.has_out;
+
   if (rate == nullptr || (! rate->enabled) || (! rate_matclock.installed))
   {
     c.started = false;
-    return MaterialClock_Original ();
+
+    if (! held)
+      c.out = MaterialClock_Original ();
+
+    c.has_out = true;
+
+    return c.out;
   }
 
   const double now = static_cast <double> (*c.hours) * 216000.0 + static_cast <double> (*c.frames);
 
-  if (c.started)
+  if (c.started && ! held)
   {
     const double delta = now - c.last;
 
@@ -2675,8 +2690,10 @@ MaterialClock_Detour (void)
 
   c.last    = now;
   c.started = true;
+  c.out     = static_cast <float> (c.clock);
+  c.has_out = true;
 
-  return static_cast <float> (c.clock);
+  return c.out;
 }
 
 void
