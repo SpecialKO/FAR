@@ -1386,6 +1386,11 @@ void far_game_state_s::findAddresses2021 (void)
 
     pShadowFitDiag = pFitDiag != nullptr ? pFitDiag + 11 : nullptr;
 
+    // Then the size, which scales the cascade's square (xmm6):
+    //   call (length of the diagonal) | movaps xmm6,xmm0 | movss [rsp+20h],xmm13
+    pShadowSizeCall =
+      findUnique ({ 0xE8, X, X, X, X, 0x0F, 0x28, 0xF0, 0xF3, 0x44, 0x0F, 0x11, 0x6C, 0x24, 0x20 });
+
     // How far each sun shadow cascade reaches, from the distances at +14h and +18h:
     //   movss xmm1,[rcx+18h] | movaps xmm0,xmm1 | subss xmm0,xmm2 | mulss xmm0,xmm13 (0.5)
     //   addss xmm0,xmm2 | movss [3rd's far],xmm0 | movss [4th's far],xmm1
@@ -1452,8 +1457,8 @@ void far_game_state_s::findAddresses2021 (void)
 
   dll_log->Log ( L"[ FARState ]  Addresses searched for in %.1f ms (first frame)",
                    SK_FAR_MillisecondsSince (start) );
-  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX, Shadow Distance: %08zX, Shadow Distances Copied: %08zX, Shadow Casters: %08zX, Shadow Cascade Casters: %08zX, LOD Distance: %08zX",
-                   rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowFarSplit),
+  dll_log->Log ( L"[ FARState ]  Per-Frame Step Minimum: %08zX, Shadow Blur Divisor: %08zX, Shadow Cascade Size: %08zX (call %08zX), Shadow Distance: %08zX, Shadow Distances Copied: %08zX, Shadow Casters: %08zX, Shadow Cascade Casters: %08zX, LOD Distance: %08zX",
+                   rva (pFrameStepMin), rva (pShadowBlurDiv), rva (pShadowFitDiag), rva (pShadowSizeCall), rva (pShadowFarSplit),
                    rva (pShadowFarCopy), rva (pShadowNoCast), rva (pShadowCascadeCasters), rva (pLODDistance) );
   dll_log->Log ( L"[ FARState ]  Time Scale: %08zX, Menu: %08zX, Loading: %08zX, Not Loading: %08zX, Shortcuts: %08zX, Cursor: %08zX, World: %08zX, Camera: %08zX",
                      rva (pTimeScale),     rva (pMenu),    rva (pLoading), rva (pNotLoading), rva (pShortcuts),

@@ -362,26 +362,144 @@ SK_FAR_InstallShadowCasters (void)
 //
 //  The game sets the distances on one of four paths, then copies them for the frame with
 //    movups xmm1,[1st's far] | movups [rsi+174h],xmm1 (14 bytes). FAR jumps from there to code
-//      that first writes those of __FAR_ShadowFars that are set over the game's. It is installed
-//        like the others: a 2-byte jmp over both moves first (the frame keeps last frame's
-//          distances), then a frame later the 14-byte jump, its first two bytes last.
+//      that first keeps the game's (far_shadow_game), writes those of __FAR_ShadowFars that are
+//        set over them, then has each cascade end at least 1% past the one before. It is
+//          installed like the others: a 2-byte jmp over both moves first (the frame keeps last
+//            frame's distances), then a frame later the 14-byte jump, its first two bytes last.
+//
+//  Two cascades must never end at the same distance: for the one between, the game counts
+//    (far - near) / step-length sun shaft steps, 0, and the steps' length is then 0 / 0, a NaN.
+//      FAR's distances came from the game's 1st as it was in the table the frame before, FAR's
+//        own if it set one; from Finest 10 m to Game Default (Sharp 30 m) that kept a 2nd at
+//          sqrt (10 * 40) = 20 m for a frame, where the game's 1st also ends in the Forest
+//            Castle, and the sun shafts' march never ended (a GPU reset, 2026-12-15).
+
+// The game's distances this frame, before FAR's: written by the code above (the game's thread)
+static volatile float far_shadow_game [4] = { };
+
+// Each cascade ends at least this far past the one before (the code above)
+static const    float far_shadow_apart    = 1.01f;
+
+static bool SK_FAR_GetShadowView (float& near_m, float& far_m); // the mask's distances, counted
+       bool SK_FAR_ShadowCameraMoves (void);
+extern volatile bool far_shadow_camera_moves;                    // for the game's threads
+
+// The view's range for the cascades fitted to it (__FAR_ShadowAuto), in quarter octaves. It
+//   reaches further at once when the view does (its far end would otherwise fade into the last
+//     cascade, which is far coarser); any other change waits until the view has stayed at least
+//       half an octave off for half a second while the camera moves, or for two seconds while it
+//         is still, so that the cascades are not drawn at a new scale every frame. Kept while
+//           nothing is counted (all sky, or no sun shadows drawn).
+static bool
+SK_FAR_GetShadowFit (float& fit_near, float& fit_far)
+{
+  static float   held_near = 0.0f, held_far = 0.0f;
+  static int64_t near_off  = 0,    far_off  = 0;     // since when the view has been off
+
+  float near_m = 0.0f,
+        far_m  = 0.0f;
+
+  if (SK_FAR_GetShadowView (near_m, far_m))
+  {
+    // The 3rd fades into the last over the last quarter of its distance: a third further
+    const float want_far  = exp2f (ceilf  (log2f (far_m * 4.0f / 3.0f)    * 4.0f) / 4.0f);
+    const float want_near = exp2f (floorf (log2f (std::max (near_m, 1.0f)) * 4.0f) / 4.0f);
+
+    const int64_t now   = SK_QueryPerf ().QuadPart;
+    const int64_t delay = SK_FAR_ShadowCameraMoves () ? SK_PerfFreq / 2 : SK_PerfFreq * 2;
+
+    auto settle = [&](float& held, float want, int64_t& off, bool further_at_once)
+    {
+      if (held == 0.0f || (further_at_once && want > held * 1.01f))
+      {
+        held = want;
+        off  = 0;
+        return;
+      }
+
+      if (want < held * 1.41f && want > held / 1.41f)
+      {
+        off = 0;
+        return;
+      }
+
+      if (off == 0)
+        off = now;
+
+      else if (now - off >= delay)
+      {
+        held = want;
+        off  = 0;
+      }
+    };
+
+    settle (held_far,  want_far,  far_off,  true);
+    settle (held_near, want_near, near_off, false);
+  }
+
+  fit_near = held_near;
+  fit_far  = held_far;
+
+  return held_far > 0.0f && held_near > 0.0f;
+}
 
 // Every frame: the distances for that code, from the 1st and last as the game set them last
 //   frame (they change only with the area or the settings)
 void
 SK_FAR_SetShadowSharp (void)
 {
-  const volatile float* pFar = game_state.pShadowFars;
+  // The game's own, as that code kept them; before it runs, the table holds only the game's
+  const volatile float* pFar = (far_shadow_game [3] > 0.0f) ? far_shadow_game
+                                                            : game_state.pShadowFars;
 
   float fars [3] = { };
 
   const bool sharp = __FAR_ShadowSharpDistance > 0;
   const bool near_ = __FAR_ShadowNearDistance  > 0;
 
-  if ( pFar != nullptr && (sharp || near_) &&
+  // Fitted to the view, once it has been counted (until then as Sharp Sun Shadows Up To)
+  float      fit_near = 0.0f,
+             fit_far  = 0.0f;
+  const bool fit      = __FAR_ShadowAuto && SK_FAR_GetShadowFit (fit_near, fit_far);
+
+  if (__FAR_ShadowAuto)
+    far_shadow_camera_moves = SK_FAR_ShadowCameraMoves ();
+
+  if ( pFar != nullptr && (sharp || near_ || fit) &&
        SK_FAR_ShadowCascadesUsed () != FAR_ShadowCascades_Game )
   {
     const float last  = pFar [3];
+
+    // Each cascade covers the same ratio of distances, so that its texels cover about as many
+    //   pixels at its near end as the others' do: on screen they are then equally sharp.  Either
+    //     the 1st-3rd share the view from its nearest to where it ends (the last left out), or,
+    //       where the view reaches far enough that that ratio would be larger, all four share it
+    //         up to the last's end (the Sun Shadow Distance); the two meet where both give the
+    //           same.  The 1st reaches at least 4 m, for the characters' own shadows, and at most
+    //             Finest Sun Shadows Up To (the game's 1st without it); the 2nd and 3rd then share
+    //               the rest the same way.
+    if (fit && pFar [0] > 0.0f && last > 0.0f)
+    {
+      const float cap   = std::min (near_ ? static_cast <float> (__FAR_ShadowNearDistance)
+                                          : pFar [0], last / 8.0f);
+      const float reach = std::min (fit_far, last);
+      const float ratio = std::min (cbrtf (reach / fit_near), sqrtf (sqrtf (last / fit_near)));
+      const float first = std::clamp (fit_near * ratio, std::min (4.0f, cap), cap);
+      const float step  = std::min (sqrtf (reach / first), cbrtf (last / first));
+      const float third = std::clamp (first * step * step, 2.0f * first, 0.5f * last);
+
+      if (first > 0.0f && last > 4.0f * first)
+      {
+        fars [0] = first;
+        fars [1] = sqrtf (first * third);
+        fars [2] = third;
+      }
+
+      for ( int i = 0 ; i < 3 ; ++i )
+        __FAR_ShadowFars [i] = fars [i];
+
+      return;
+    }
 
     // FAR's 1st, with room for the others (its own is then in pFar [0])
     const float first = near_ ? std::min (static_cast <float> (__FAR_ShadowNearDistance), last / 8.0f)
@@ -420,6 +538,8 @@ SK_FAR_InstallShadowSharp (void)
   {
     const uint64_t pFar   = reinterpret_cast <uint64_t> (game_state.pShadowFars);
     const uint64_t pFARs  = reinterpret_cast <uint64_t> (&__FAR_ShadowFars [0]);
+    const uint64_t pGame  = reinterpret_cast <uint64_t> (&far_shadow_game [0]);
+    const uint64_t pApart = reinterpret_cast <uint64_t> (&far_shadow_apart);
     const uint64_t pBack  = reinterpret_cast <uint64_t> (pCode + code_len);
 
     pCopy =
@@ -442,12 +562,28 @@ SK_FAR_InstallShadowSharp (void)
     emit ({ 0x0F, 0x10, 0x00 });                   // movups xmm0,[rax]       (FAR's, 0: the game's)
     emit ({ 0x48, 0xB8 }); emit64 (pFar);          // mov    rax,1st's far
     emit ({ 0x0F, 0x10, 0x08 });                   // movups xmm1,[rax]       (the game's)
+    emit ({ 0x48, 0xB8 }); emit64 (pGame);         // mov    rax,&far_shadow_game
+    emit ({ 0x0F, 0x11, 0x08 });                   // movups [rax],xmm1       (kept for FAR's)
+    emit ({ 0x48, 0xB8 }); emit64 (pFar);          // mov    rax,1st's far
     emit ({ 0x0F, 0x57, 0xD2 });                   // xorps  xmm2,xmm2
     emit ({ 0x0F, 0xC2, 0xD0, 0x01 });             // cmpltps xmm2,xmm0       (FAR's set: all ones)
     emit ({ 0x0F, 0x54, 0xC2 });                   // andps  xmm0,xmm2
     emit ({ 0x0F, 0x55, 0xD1 });                   // andnps xmm2,xmm1
     emit ({ 0x0F, 0x56, 0xD0 });                   // orps   xmm2,xmm0        (FAR's, else the game's)
     emit ({ 0x0F, 0x11, 0x10 });                   // movups [rax],xmm2
+    emit ({ 0x48, 0xB8 }); emit64 (pApart);        // mov    rax,&far_shadow_apart
+    emit ({ 0xF3, 0x0F, 0x10, 0x10 });             // movss  xmm2,[rax]       (1.01)
+    emit ({ 0x48, 0xB8 }); emit64 (pFar);          // mov    rax,1st's far
+    emit ({ 0xF3, 0x0F, 0x10, 0x00 });             // movss  xmm0,[rax]
+    emit ({ 0xF3, 0x0F, 0x59, 0xC2 });             // mulss  xmm0,xmm2
+    emit ({ 0xF3, 0x0F, 0x5F, 0x40, 0x04 });       // maxss  xmm0,[rax+4]     (2nd: 1% past the 1st)
+    emit ({ 0xF3, 0x0F, 0x11, 0x40, 0x04 });       // movss  [rax+4],xmm0
+    emit ({ 0xF3, 0x0F, 0x59, 0xC2 });             // mulss  xmm0,xmm2
+    emit ({ 0xF3, 0x0F, 0x5F, 0x40, 0x08 });       // maxss  xmm0,[rax+8]     (3rd)
+    emit ({ 0xF3, 0x0F, 0x11, 0x40, 0x08 });       // movss  [rax+8],xmm0
+    emit ({ 0xF3, 0x0F, 0x59, 0xC2 });             // mulss  xmm0,xmm2
+    emit ({ 0xF3, 0x0F, 0x5F, 0x40, 0x0C });       // maxss  xmm0,[rax+0Ch]   (last)
+    emit ({ 0xF3, 0x0F, 0x11, 0x40, 0x0C });       // movss  [rax+0Ch],xmm0
     emit ({ 0x0F, 0x10, 0x08 });                   // movups xmm1,[rax]       (the game's two moves)
     emit ({ 0x0F, 0x11, 0x8E, 0x74, 0x01, 0x00, 0x00 }); // movups [rsi+174h],xmm1
     emit ({ 0xFF, 0x25, 0, 0, 0, 0 });             // jmp    [back]
@@ -499,6 +635,312 @@ SK_FAR_InstallShadowSharp (void)
 
     dll_log->Log ( L"[ FARState ]  Sun shadow distances copy at %08zX now jumps to %p",
                      reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+  }
+}
+
+// 2021+ code: the game sizes each sun shadow cascade by the diagonal of the view at the
+//   cascade's far distance, so the sizes follow the field of view. When the camera zooms
+//     (entering some rooms it widens from 35 to 50 degrees, and every cascade by half),
+//       every cascade is drawn at a new scale each frame and fine shadows (a tree's leaves)
+//         shimmer. FAR holds each cascade's size: it grows in steps, to a quarter larger than
+//           needed, and shrinks in steps of a fifth, so a zoom rescales the shadows a few times
+//             while the camera moves, not every frame. It goes back to the game's size (0.3%
+//               larger) once the size needed has stayed put for a quarter of a second, and only
+//                 while the camera moves too, so that the change is lost in the motion as the
+//                   zoom's own steps are (in a still picture the shadows would visibly jump).
+//                     A change by more than a tenth in one frame (a cut) is taken as it is.
+//
+//  The size is a call (the diagonal's length) followed by movaps xmm6,xmm0. FAR's jump
+//    replaces the 5-byte call alone, in one 8-byte locked write, so a thread that is about to
+//      call, in the game's function or back from it finds either code whole. The copy calls
+//        the game's function and leaves the size to use in xmm0 for the movaps.
+//
+//  Called from SK_FAR_EndFrameEx every frame: installs the jump once the setting is on, and
+//    settles the sizes back to the game's, all in the same frame.
+namespace
+{
+  struct far_shadow_hold_s
+  {
+    float held   [4]; // +00h: each cascade's size, 0: none yet
+    float needed [4]; // +10h: the game's, the last time it was drawn
+    DWORD enabled;    // +20h: __FAR_ShadowSteady
+    float slack;      // +24h: a size this much larger than the held one still uses it
+                      //         (the game's rounding as the camera moves)
+    float grow;       // +28h: a held size grows to this much more than needed
+    float cut;        // +2Ch: a change by more than this in one frame is taken as it is
+    float shrink;     // +30h: a held size shrinks once needed is less than this much of it
+    float over;       // +34h: to this much more than needed
+  };
+
+  far_shadow_hold_s* far_shadow_hold = nullptr;
+}
+
+// Whether the camera moves: it turns faster than 8 degrees or moves faster than half a metre a
+//   second, for a tenth of a second (worked out once a frame). Without the camera: always.
+bool
+SK_FAR_ShadowCameraMoves (void)
+{
+  static ULONG64 frame       = 0;
+  static bool    moves       = true;
+  static int64_t cam_at      = 0;
+  static int64_t cam_moving  = 0; // since when, 0: still
+  static float   cam_pos [3] = { };
+  static float   cam_dir [3] = { };
+
+  const ULONG64 now_frame = SK_GetFramesDrawn ();
+
+  if (now_frame == frame && cam_at != 0)
+    return moves;
+
+  frame = now_frame;
+  moves = true;
+
+  if (far_cam.pCamera == nullptr || far_cam.pLook == nullptr)
+    return moves;
+
+  const int64_t now = SK_QueryPerf ().QuadPart;
+
+  const float* pos  = *far_cam.pCamera;
+  const float* look = *far_cam.pLook;
+
+  float dir [3] = { look [0] - pos [0], look [1] - pos [1], look [2] - pos [2] };
+
+  const float len =
+    sqrtf (dir [0] * dir [0] + dir [1] * dir [1] + dir [2] * dir [2]);
+
+  if (len > 0.001f)
+  {
+    for ( float& d : dir )
+      d /= len;
+  }
+
+  const double dt =
+    static_cast <double> (now - cam_at) / static_cast <double> (SK_PerfFreq);
+
+  bool fast = false;
+
+  if (cam_at != 0 && dt > 0.0 && dt < 0.25)
+  {
+    const float dx = pos [0] - cam_pos [0],
+                dy = pos [1] - cam_pos [1],
+                dz = pos [2] - cam_pos [2];
+
+    const float cosine =
+      std::clamp (dir [0] * cam_dir [0] + dir [1] * cam_dir [1] + dir [2] * cam_dir [2], -1.0f, 1.0f);
+
+    const double move = sqrt (dx * dx + dy * dy + dz * dz);
+    const double turn = acos (cosine) * (180.0 / 3.14159265358979);
+
+    fast = (move / dt > 0.5) || (turn / dt > 8.0);
+  }
+
+  if (! fast)
+    cam_moving = 0;
+  else if (cam_moving == 0)
+    cam_moving = now;
+
+  memcpy (cam_pos, pos, sizeof (cam_pos));
+  memcpy (cam_dir, dir, sizeof (cam_dir));
+
+  cam_at = now;
+  moves  = cam_moving != 0 && now - cam_moving >= SK_PerfFreq / 10;
+
+  return moves;
+}
+
+void
+SK_FAR_HoldShadowSizes (void)
+{
+  BYTE* pCode = game_state.pShadowSizeCall;
+
+  if (game_state.shadow_hold_stage == 0)
+  {
+    if (! __FAR_ShadowSteady)
+      return;
+
+    // The 8 bytes written at once must not cross a cache line
+    if ((reinterpret_cast <uintptr_t> (pCode) & 63) > 56 || pCode [0] != 0xE8)
+    {
+      game_state.pShadowSizeCall = nullptr;
+      return;
+    }
+
+    int32_t rel = 0;
+    memcpy (&rel, pCode + 1, sizeof (rel));
+
+    const uint64_t pLength = reinterpret_cast <uint64_t> (pCode + 5 + rel);
+    const uint64_t pBack   = reinterpret_cast <uint64_t> (pCode + 5);
+
+    // The sizes in the first page (read and written), the code in the second
+    BYTE* pPages = SK_FAR_AllocNear (pCode, 8192);
+
+    if (pPages == nullptr)
+    {
+      game_state.pShadowSizeCall = nullptr;
+      return;
+    }
+
+    auto* hold = reinterpret_cast <far_shadow_hold_s *> (pPages);
+
+    hold->enabled = 1;
+    hold->slack   = 1.002f;
+    hold->grow    = 1.25f;
+    hold->cut     = 1.1f;
+    hold->shrink  = 0.99f / 1.25f;
+    hold->over    = 1.01f;
+
+    BYTE* const pCopy = pPages + 4096;
+    BYTE*       p     = pCopy;
+
+    auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+    auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
+    auto jcc8   = [&](BYTE op) -> BYTE*                   { *p++ = op; *p++ = 0; return p - 1; };
+    auto bind8  = [&](BYTE* rel8)                         { *rel8 = static_cast <BYTE> (p - (rel8 + 1)); };
+    // RIP-relative disp32 to the sizes; trailing = bytes of immediate after it
+    auto rip    = [&](const void* target, int trailing = 0)
+    {
+      const int32_t disp =
+        static_cast <int32_t> ( reinterpret_cast <intptr_t> (target) -
+                               (reinterpret_cast <intptr_t> (p) + 4 + trailing) );
+      memcpy (p, &disp, 4); p += 4;
+    };
+
+    // rax, xmm1 and xmm2 are free (the game's code expects a call to change them), r14 is
+    //   the cascade (0-3), and xmm0 ends as the size, in all four lanes as the game's
+    emit ({ 0x48, 0xB8 }); emit64 (pLength);                 // mov    rax,the game's length
+    emit ({ 0xFF, 0xD0 });                                   // call   rax                (xmm0 = needed)
+    emit ({ 0x83, 0x3D }); rip (&hold->enabled, 1);          // cmp    dword [enabled],0
+                           emit ({ 0x00 });
+    BYTE* toDone  = jcc8 (0x74);                             // je     done
+    emit ({ 0x41, 0x83, 0xFE, 0x03 });                       // cmp    r14d,3
+    BYTE* toDone2 = jcc8 (0x77);                             // ja     done
+    emit ({ 0x48, 0x8D, 0x05 }); rip (hold);                 // lea    rax,[held]
+    emit ({ 0xF3, 0x42, 0x0F, 0x10, 0x4C, 0xB0, 0x10 });     // movss  xmm1,[rax+r14*4+10h] (last needed)
+    emit ({ 0xF3, 0x42, 0x0F, 0x11, 0x44, 0xB0, 0x10 });     // movss  [rax+r14*4+10h],xmm0
+    emit ({ 0x0F, 0x28, 0xD0 });                             // movaps xmm2,xmm0
+    emit ({ 0xF3, 0x0F, 0x59, 0x15 }); rip (&hold->cut);     // mulss  xmm2,[cut]
+    emit ({ 0x0F, 0x2F, 0xCA });                             // comiss xmm1,xmm2
+    BYTE* toSet   = jcc8 (0x77);                             // ja     set    (shrank at once)
+    emit ({ 0xF3, 0x0F, 0x59, 0x0D }); rip (&hold->cut);     // mulss  xmm1,[cut]
+    emit ({ 0x0F, 0x2F, 0xC1 });                             // comiss xmm0,xmm1
+    BYTE* toSet2  = jcc8 (0x77);                             // ja     set    (grew at once, or the first)
+    emit ({ 0xF3, 0x42, 0x0F, 0x10, 0x0C, 0xB0 });           // movss  xmm1,[rax+r14*4]     (held)
+    emit ({ 0x0F, 0x28, 0xD1 });                             // movaps xmm2,xmm1
+    emit ({ 0xF3, 0x0F, 0x59, 0x15 }); rip (&hold->slack);   // mulss  xmm2,[slack]
+    emit ({ 0x0F, 0x2F, 0xC2 });                             // comiss xmm0,xmm2
+    BYTE* toShrink = jcc8 (0x76);                            // jbe    shrink (it fits, or NaN)
+    emit ({ 0xF3, 0x0F, 0x59, 0x05 }); rip (&hold->grow);    // mulss  xmm0,[grow]
+    BYTE* toSet3  = jcc8 (0xEB);                             // jmp    set
+    bind8 (toShrink);                                        // shrink:
+    emit ({ 0xF3, 0x0F, 0x59, 0x0D }); rip (&hold->shrink);  // mulss  xmm1,[shrink]
+    emit ({ 0x0F, 0x2F, 0xC8 });                             // comiss xmm1,xmm0
+    BYTE* toKeep  = jcc8 (0x76);                             // jbe    keep   (needed is close, or NaN)
+    emit ({ 0xF3, 0x0F, 0x59, 0x05 }); rip (&hold->over);    // mulss  xmm0,[over]
+    bind8 (toSet); bind8 (toSet2); bind8 (toSet3);           // set:
+    emit ({ 0xF3, 0x42, 0x0F, 0x11, 0x04, 0xB0 });           // movss  [rax+r14*4],xmm0
+    bind8 (toKeep);                                          // keep:
+    emit ({ 0xF3, 0x42, 0x0F, 0x10, 0x04, 0xB0 });           // movss  xmm0,[rax+r14*4]
+    emit ({ 0x0F, 0xC6, 0xC0, 0x00 });                       // shufps xmm0,xmm0,0
+    bind8 (toDone); bind8 (toDone2);                         // done:
+    emit ({ 0xFF, 0x25, 0, 0, 0, 0 }); emit64 (pBack);       // jmp    [movaps xmm6,xmm0]
+
+    DWORD dwOldProt = 0;
+
+    VirtualProtect (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+    FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+    if (! VirtualProtect (pCode, 8, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      game_state.pShadowSizeCall = nullptr;
+      return;
+    }
+
+    // jmp rel32 to the copy in place of the call, the 3 bytes after it (movaps) unchanged
+    LONG64 before = 0;
+    memcpy (&before, pCode, sizeof (before));
+
+    BYTE jump [8] = { };
+    memcpy (jump, &before, sizeof (jump));
+
+    const int32_t rel_copy =
+      static_cast <int32_t> (reinterpret_cast <intptr_t> (pCopy) -
+                             reinterpret_cast <intptr_t> (pCode + 5));
+
+    jump [0] = 0xE9;
+    memcpy (jump + 1, &rel_copy, sizeof (rel_copy));
+
+    LONG64 after = 0;
+    memcpy (&after, jump, sizeof (after));
+
+    InterlockedCompareExchange64 (reinterpret_cast <volatile LONG64 *> (pCode), after, before);
+    FlushInstructionCache (GetCurrentProcess (), pCode, 8);
+
+    VirtualProtect (pCode, 8, dwOldProt, &dwOldProt);
+
+    far_shadow_hold              = hold;
+    game_state.shadow_hold_stage = 2;
+
+    dll_log->Log ( L"[ FARState ]  Sun shadow cascade size at %08zX now jumps to %p (sizes at %p)",
+                     reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy, hold );
+  }
+
+  far_shadow_hold_s* hold = far_shadow_hold;
+
+  if (game_state.shadow_hold_stage != 2 || hold == nullptr)
+    return;
+
+  hold->enabled = __FAR_ShadowSteady ? 1 : 0;
+
+  const int64_t now = SK_QueryPerf ().QuadPart;
+
+  // Without the camera: as soon as the zoom stops
+  const bool camera_moves = SK_FAR_ShadowCameraMoves ();
+
+  // The size each cascade needed when it last moved, and when
+  static float   moved_to [4] = { };
+  static int64_t moved_at [4] = { };
+
+  bool still = true; // The sizes needed have stayed put for a quarter of a second
+
+  for ( int c = 0 ; c < 4 ; ++c )
+  {
+    if (! __FAR_ShadowSteady)
+    {
+      hold->held   [c] = 0.0f;
+      hold->needed [c] = 0.0f;
+      moved_to     [c] = 0.0f;
+      continue;
+    }
+
+    const float needed = hold->needed [c];
+
+    if (! (needed > 0.0f))
+      continue;
+
+    if (fabsf (needed - moved_to [c]) > moved_to [c] * 0.0005f)
+    {
+      moved_to [c] = needed;
+      moved_at [c] = now;
+    }
+
+    if (now - moved_at [c] < SK_PerfFreq / 4)
+      still = false;
+  }
+
+  if ((! __FAR_ShadowSteady) || (! still) || (! camera_moves))
+    return;
+
+  // Back to the game's sizes, all in the same frame, a hair larger, so that the last of a
+  //   zoom easing to a stop fits without growing them again
+  for ( int c = 0 ; c < 4 ; ++c )
+  {
+    const float needed = hold->needed [c];
+    const float held   = hold->held   [c];
+
+    if (needed > 0.0f && (held < needed * 0.999f || held > needed * 1.006f))
+    {
+      hold->held [c] = needed * 1.003f;
+    }
   }
 }
 
@@ -1335,6 +1777,9 @@ SK_FAR_DrawMSAAShadowMask ( ID3D11DeviceContext *pDevCtx,
 //    (SK_FAR_SetShadowCascadeCasters) and keeps the game's choice, fading into the next cascade
 //      over the last fifth of the way out to the edge of each square: sharper further out, mostly
 //        towards and away from the sun, but where shadows soften follows the sun's direction.
+//          Into the last, far softer, the 3rd fades from half-way out past the sharp distance
+//            (3/4 of its own), so that the edge of its square doesn't sweep over far shadows
+//              (a tree's leaves 60 m away) as the camera moves.
 static constexpr uint32_t FAR_SHADOW_MASK_PS_CRC = 0xa3bac940;
 
 // The game's shader, with FAR's choice of cascade; it runs once per sample, as the game's does.
@@ -1395,6 +1840,9 @@ static constexpr char far_shadow_mask_hlsl [] =
     "#ifndef RULE                                                                                     \n"
     "#define RULE    1                                                                                \n"
     "#endif                                                                                           \n"
+    "#ifndef BIAS_SCALE                                                                               \n"
+    "#define BIAS_SCALE 1.0                                                                           \n"
+    "#endif                                                                                           \n"
     "                                                                                                 \n"
     "float4 OneHot (uint c)                                                                           \n"
     "{                                                                                                \n"
@@ -1408,7 +1856,7 @@ static constexpr char far_shadow_mask_hlsl [] =
     "  const float4 view  = float4 (depth * ray.xy * ray.zw, -depth, 1.0);                            \n"
     "  const float4 world = float4 (dot (view, g_Scene [12]), dot (view, g_Scene [13]),               \n"
     "                               dot (view, g_Scene [14]), 1.0);                                   \n"
-    "  const float4 bias  = g_ShadowFarInv * g_DepthOffset * 0.1;                                     \n"
+    "  const float4 bias  = g_ShadowFarInv * g_DepthOffset * 0.1 * BIAS_SCALE;                        \n"
     "                                                                                                 \n"
     "  float3 q     [4];                                                                              \n"
     "  bool   inbox [4];                                                                              \n"
@@ -1443,14 +1891,18 @@ static constexpr char far_shadow_mask_hlsl [] =
     "#if RULE != 0                                                                                    \n"
     "  // Fade into the next cascade, which holds all of this one's casters: RULE 1 over the last     \n"
     "  //   quarter of this one's distance (its square holds all the view up to there), RULE 2 over   \n"
-    "  //     the last fifth of the way out to the edge of its square                                 \n"
+    "  //     the last fifth of the way out to the edge of its square, and the 3rd into the last (far \n"
+    "  //       softer) from half-way out, past the sharp distance (3/4 of the 3rd's)                 \n"
     "  if (c < 3 && inbox [c + 1])                                                                    \n"
     "  {                                                                                              \n"
-    "#if RULE == 1                                                                                    \n"
     "    const float far  = g_ShadowFarInv [c];                                                       \n"
-    "    const float fade = saturate ((depth - far * 0.75) / (far * 0.25));                           \n"
+    "    const float past = saturate ((depth - far * 0.75) / (far * 0.25));                           \n"
+    "#if RULE == 1                                                                                    \n"
+    "    const float fade = past;                                                                     \n"
     "#else                                                                                            \n"
-    "    const float fade = saturate ((max (abs (q [c].x), abs (q [c].y)) - 0.8) / 0.19);             \n"
+    "    const float edge = max (abs (q [c].x), abs (q [c].y));                                       \n"
+    "    const float fade = max (saturate ((edge - 0.8) / 0.19),                                      \n"
+    "                            c == 2 ? saturate ((edge - 0.5) / 0.49) * past : 0.0);               \n"
     "#endif                                                                                           \n"
     "                                                                                                 \n"
     "    if (fade > 0.0)                                                                              \n"
@@ -1498,6 +1950,20 @@ SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int rule, bool overlay = false)
 
   const int variant = (overlay ? 3 : 0) + rule;
 
+  // Debug (FAR.ShadowBiasScale): every variant again with the new depth bias
+  static float bias_scale = 1.0f;
+
+  if (__FAR_ShadowBiasScale != bias_scale && std::isfinite (__FAR_ShadowBiasScale))
+  {
+    bias_scale = __FAR_ShadowBiasScale;
+
+    for ( int i = 0 ; i < 6 ; ++i )
+    {
+      state.ps     [i] = nullptr;
+      state.failed [i] = false;
+    }
+  }
+
   if (state.ps [variant].p != nullptr || state.failed [variant])
     return state.ps [variant].p;
 
@@ -1505,9 +1971,13 @@ SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int rule, bool overlay = false)
 
   static constexpr const char* rules [] = { "0", "1", "2" };
 
+  char bias [32] = { };
+  snprintf (bias, sizeof (bias), "%.4f", bias_scale);
+
   const D3D_SHADER_MACRO defines [] = {
-    { "OVERLAY", overlay ? "1" : "0" },
-    { "RULE",    rules [rule]        }, { nullptr, nullptr }
+    { "OVERLAY",    overlay ? "1" : "0" },
+    { "RULE",       rules [rule]        },
+    { "BIAS_SCALE", bias                }, { nullptr, nullptr }
   };
 
   SK_ComPtr <ID3DBlob> code, errors;
@@ -1532,6 +2002,9 @@ SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int rule, bool overlay = false)
 
   return state.ps [variant].p;
 }
+
+// Debug: the mask's depth bias, times this (FAR's copy of the mask only)
+float __FAR_ShadowBiasScale = 1.0f;
 
 // Is the draw the game's sun shadow mask? Its shader is looked up by its CRC until it has been
 //   seen, then by pointer
@@ -1718,6 +2191,791 @@ SK_FAR_DrawShadowCascadeOverlay ( ID3D11DeviceContext *pDevCtx,
   }
 }
 
+
+// Sun shadow cascades fitted to the view (__FAR_ShadowAuto): at the mask's draw, a compute
+//   shader counts the screen's distances from the camera (every few pixels, the sky left out)
+//     in steps of a 16th of an octave, from 0.25 m to 1 km. A few frames later, once the GPU is
+//       done, FAR reads the counts back and keeps how near and how far most of the view is;
+//         SK_FAR_SetShadowSharp then ends the 3rd cascade where the view ends, and splits the
+//           1st and 2nd from there. Looking down a corridor all three cascades are short and
+//             sharp; looking out over the Forest Castle, its far rooms are still in the 3rd and
+//               not in the last, whose square is several hundred metres wide (light through
+//                 thin walls, 2026-12-16).
+static constexpr UINT FAR_SHADOW_VIEW_BINS     = 192;  // 16 per octave from 0.25 m
+static constexpr UINT FAR_SHADOW_VIEW_SLOTS    = 4;    // read back up to this many frames late
+static constexpr UINT FAR_SHADOW_VIEW_COUNTERS = 256;  // the bins, then the sky's and the limits
+
+static constexpr char far_shadow_view_hlsl [] =
+    "cbuffer FAR_Area          : register (b0) { uint4  g_Area; }       // width, height, step     \n"
+    "cbuffer CamParam_HPixel   : register (b1) { float4 g_CameraParam; }// the game's (its b13)     \n"
+    "cbuffer SceneBuffer       : register (b2) { float4 g_Scene [15]; } // the game's (its b0)      \n"
+    "cbuffer ShadowView_Buffer : register (b3)                          // the game's (its b10)     \n"
+    "{                                                                                                \n"
+    "  float4 g_ShadowFarInv;      // each cascade's distance                                          \n"
+    "  float4 g_DepthOffset;                                                                          \n"
+    "  float4 g_BokeOffset;                                                                           \n"
+    "  float4 g_ShadowView     [4];                                                                   \n"
+    "  float4 g_ShadowViewProj [16];                                                                  \n"
+    "};                                                                                               \n"
+    "                                                                                                 \n"
+    "Texture2D <float>   g_Z_Tex : register (t0);                       // the game's (its t6)       \n"
+    "RWByteAddressBuffer g_Count : register (u0);                                                     \n"
+    "                                                                                                 \n"
+    "#define BINS 192                                                                                 \n"
+    "#define BOX  (BINS + 8)  // per cascade 0-2: ~min x, max x, ~min y, max y (all cleared to 0)     \n"
+    "                                                                                                 \n"
+    "groupshared uint gs_bins [BINS];                                                                 \n"
+    "groupshared uint gs_sky;                                                                         \n"
+    "groupshared uint gs_lo, gs_hi;                                                                   \n"
+    "groupshared uint gs_box  [12];                                                                   \n"
+    "                                                                                                 \n"
+    "// Floats as uints in the same order (for atomics)                                               \n"
+    "uint Ordered (float f)                                                                           \n"
+    "{                                                                                                \n"
+    "  const uint u = asuint (f);                                                                     \n"
+    "  return (u & 0x80000000) ? ~u : (u | 0x80000000);                                               \n"
+    "}                                                                                                \n"
+    "                                                                                                 \n"
+    "[numthreads (16, 16, 1)]                                                                         \n"
+    "void main (uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)                              \n"
+    "{                                                                                                \n"
+    "  if (gi < BINS) gs_bins [gi] = 0;                                                               \n"
+    "  if (gi < 12)   gs_box  [gi] = 0;                                                               \n"
+    "  if (gi == 0) { gs_sky = 0; gs_lo = 0x7F800000; gs_hi = 0; }                                    \n"
+    "                                                                                                 \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                            \n"
+    "                                                                                                 \n"
+    "  const uint2 px = id.xy * g_Area.z + g_Area.z / 2;                                              \n"
+    "                                                                                                 \n"
+    "  if (all (px < g_Area.xy))                                                                      \n"
+    "  {                                                                                              \n"
+    "    const float raw = g_Z_Tex.Load (int3 (px, 0));                                               \n"
+    "                                                                                                 \n"
+    "    // The sky is as far as the camera sees (1.0)                                                \n"
+    "    if (raw >= 0.9999 || ! (raw >= 0.0))                                                         \n"
+    "      InterlockedAdd (gs_sky, 1);                                                                \n"
+    "    else                                                                                         \n"
+    "    {                                                                                            \n"
+    "      const float depth = raw * g_CameraParam.y + g_CameraParam.x;                               \n"
+    "      const uint  bin   = (uint) clamp ((log2 (max (depth, 0.001)) + 2.0) * 16.0, 0.0, BINS - 1.0); \n"
+    "                                                                                                 \n"
+    "      InterlockedAdd (gs_bins [bin], 1);                                                         \n"
+    "      InterlockedMin (gs_lo, asuint (raw));                                                      \n"
+    "      InterlockedMax (gs_hi, asuint (raw));                                                      \n"
+    "                                                                                                 \n"
+    "      // Where the point is, as the mask works it out (the game's VS: uv over the viewport)       \n"
+    "      const float2 ndc   = float2 ((px.x + 0.5) / g_Area.x * 2.0 - 1.0,                          \n"
+    "                                   1.0 - (px.y + 0.5) / g_Area.y * 2.0);                         \n"
+    "      const float4 view  = float4 (depth * ndc.x / g_Scene [4].x, depth * ndc.y / g_Scene [5].y, \n"
+    "                                   -depth, 1.0);                                                 \n"
+    "      const float3 world = float3 (dot (view, g_Scene [12]), dot (view, g_Scene [13]),           \n"
+    "                                   dot (view, g_Scene [14]));                                    \n"
+    "                                                                                                 \n"
+    "      // The 1st-3rd cascades each read the points up to their distance, and the next as they    \n"
+    "      //   fade into it, from 3/4 of the one before's; where it is across and up the sun's view    \n"
+    "      //     (the cascade's own axes, without the view's translation)                             \n"
+    "      [unroll] for (uint c = 0; c < 3; ++c)                                                      \n"
+    "      {                                                                                          \n"
+    "        const float from = 0.75 * float4 (0.0, g_ShadowFarInv.xyz) [c];                         \n"
+    "                                                                                                 \n"
+    "        if (depth > from && depth <= g_ShadowFarInv [c])                                         \n"
+    "        {                                                                                        \n"
+    "          const float x = dot (world, normalize (g_ShadowViewProj [c * 4 + 0].xyz));             \n"
+    "          const float y = dot (world, normalize (g_ShadowViewProj [c * 4 + 1].xyz));             \n"
+    "                                                                                                 \n"
+    "          InterlockedMax (gs_box [c * 4 + 0], ~Ordered (x));                                     \n"
+    "          InterlockedMax (gs_box [c * 4 + 1],  Ordered (x));                                     \n"
+    "          InterlockedMax (gs_box [c * 4 + 2], ~Ordered (y));                                     \n"
+    "          InterlockedMax (gs_box [c * 4 + 3],  Ordered (y));                                     \n"
+    "        }                                                                                        \n"
+    "      }                                                                                          \n"
+    "    }                                                                                            \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                            \n"
+    "                                                                                                 \n"
+    "  if (gi < BINS && gs_bins [gi] != 0)                                                            \n"
+    "    g_Count.InterlockedAdd (gi * 4, gs_bins [gi]);                                               \n"
+    "                                                                                                 \n"
+    "  if (gi < 12 && gs_box [gi] != 0)                                                               \n"
+    "  {                                                                                              \n"
+    "    uint ignored;                                                                                \n"
+    "    g_Count.InterlockedMax ((BOX + gi) * 4, gs_box [gi], ignored);                               \n"
+    "  }                                                                                              \n"
+    "                                                                                                 \n"
+    "  if (gi == 0)                                                                                   \n"
+    "  {                                                                                              \n"
+    "    uint ignored;                                                                                \n"
+    "    if (gs_sky != 0) g_Count.InterlockedAdd ((BINS + 0) * 4, gs_sky,  ignored);                  \n"
+    "    if (gs_hi  != 0) g_Count.InterlockedMax ((BINS + 1) * 4, ~gs_lo,  ignored); // cleared to 0  \n"
+    "    if (gs_hi  != 0) g_Count.InterlockedMax ((BINS + 2) * 4, gs_hi,   ignored);                  \n"
+    "                                                                                                 \n"
+    "    // The camera's depth range, for the log                                                     \n"
+    "    if (all (id.xy == 0))                                                                        \n"
+    "    {                                                                                            \n"
+    "      g_Count.Store ((BINS + 3) * 4, asuint (g_CameraParam.x));                                  \n"
+    "      g_Count.Store ((BINS + 4) * 4, asuint (g_CameraParam.y));                                  \n"
+    "    }                                                                                            \n"
+    "  }                                                                                              \n"
+    "}                                                                                                \n";
+
+struct far_shadow_view_s {
+  SK_ComPtr <ID3D11ComputeShader>       cs;
+  SK_ComPtr <ID3D11Buffer>              area;                             // g_Area
+  SK_ComPtr <ID3D11Buffer>              counts;                           // the GPU's counts
+  SK_ComPtr <ID3D11UnorderedAccessView> counts_uav;
+  SK_ComPtr <ID3D11Buffer>              readback [FAR_SHADOW_VIEW_SLOTS];
+  ULONG64                               copied   [FAR_SHADOW_VIEW_SLOTS] = { }; // frame, 0: free
+  ID3D11Device*                         dev       = nullptr;              // not held
+  UINT                                  area_now [3] = { };
+  ULONG64                               last_frame = 0;
+  bool                                  failed     = false;
+  bool                                  logged     = false;
+
+  // The last counts read back: how near and how far most of the view is (metres), and the
+  //   frame they were counted in (the render thread writes, the frame's end reads)
+  volatile float                        near_m   = 0.0f;
+  volatile float                        far_m    = 0.0f;
+  volatile ULONG64                      frame    = 0;
+} static far_shadow_view;
+
+// Where the visible part of each of the 1st-3rd cascades' slices is, as the GPU counted it:
+//   bounds across and up the sun's view, without its translation (written at the readback on
+//     the render thread, read where the game places the squares, on its own threads)
+struct far_shadow_box_s {
+  volatile LONG    seq          = 0;   // odd while written
+  float            box   [3][4] = { }; // min x, max x, min y, max y
+  bool             has   [3]    = { }; // any of the view in it
+  volatile ULONG64 frame        = 0;   // counted in
+} static far_shadow_box;
+
+static constexpr UINT FAR_SHADOW_VIEW_BOX = FAR_SHADOW_VIEW_BINS + 8;
+
+// The distance at the start of a bin, in metres
+static float
+SK_FAR_ShadowViewBinStart (UINT bin)
+{
+  return exp2f (static_cast <float> (bin) / 16.0f - 2.0f);
+}
+
+static bool
+SK_FAR_CreateShadowViewResources (ID3D11Device* pDev)
+{
+  auto& v = far_shadow_view;
+
+  v.cs         = nullptr;
+  v.area       = nullptr;
+  v.counts     = nullptr;
+  v.counts_uav = nullptr;
+
+  for ( UINT i = 0 ; i < FAR_SHADOW_VIEW_SLOTS ; ++i )
+  {
+    v.readback [i] = nullptr;
+    v.copied   [i] = 0;
+  }
+
+  v.dev = pDev;
+  memset (v.area_now, 0, sizeof (v.area_now));
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (far_shadow_view_hlsl, sizeof (far_shadow_view_hlsl) - 1, "FAR_ShadowView",
+                                nullptr, nullptr,
+                                "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Sun shadow cascades fitted to the view: could not compile the shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return false;
+  }
+
+  D3D11_BUFFER_DESC area_desc = { };
+  area_desc.ByteWidth = 16;
+  area_desc.Usage     = D3D11_USAGE_DEFAULT;
+  area_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+
+  D3D11_BUFFER_DESC count_desc = { };
+  count_desc.ByteWidth = FAR_SHADOW_VIEW_COUNTERS * 4;
+  count_desc.Usage     = D3D11_USAGE_DEFAULT;
+  count_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+  count_desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+
+  D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = { };
+  uav_desc.Format              = DXGI_FORMAT_R32_TYPELESS;
+  uav_desc.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+  uav_desc.Buffer.NumElements  = FAR_SHADOW_VIEW_COUNTERS;
+  uav_desc.Buffer.Flags        = D3D11_BUFFER_UAV_FLAG_RAW;
+
+  D3D11_BUFFER_DESC read_desc = { };
+  read_desc.ByteWidth      = FAR_SHADOW_VIEW_COUNTERS * 4;
+  read_desc.Usage          = D3D11_USAGE_STAGING;
+  read_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+  bool ok =
+    SUCCEEDED (pDev->CreateComputeShader       (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &v.cs.p)) &&
+    SUCCEEDED (pDev->CreateBuffer              (&area_desc,  nullptr,   &v.area.p))       &&
+    SUCCEEDED (pDev->CreateBuffer              (&count_desc, nullptr,   &v.counts.p))     &&
+    SUCCEEDED (pDev->CreateUnorderedAccessView (v.counts.p,  &uav_desc, &v.counts_uav.p));
+
+  for ( UINT i = 0 ; ok && i < FAR_SHADOW_VIEW_SLOTS ; ++i )
+    ok = SUCCEEDED (pDev->CreateBuffer (&read_desc, nullptr, &v.readback [i].p));
+
+  if (! ok)
+    SK_LOG0 ( ( L"Sun shadow cascades fitted to the view: could not create the shader's resources" ), L"FAR PlugIn" );
+
+  return ok;
+}
+
+// Counts read back: how near and how far most of the view is
+static void
+SK_FAR_ReadShadowView (const uint32_t* pCounts, ULONG64 frame)
+{
+  auto& v = far_shadow_view;
+
+  uint64_t total = 0;
+
+  for ( UINT i = 0 ; i < FAR_SHADOW_VIEW_BINS ; ++i )
+    total += pCounts [i];
+
+  float near_m = 0.0f,
+        far_m  = 0.0f;
+
+  // Not counted: all sky (or nothing drawn)
+  if (total >= 64)
+  {
+    // The nearest and the farthest 0.5 % left out: a blade of grass in front of the camera, a
+    //   speck of distant land through a gap
+    const uint64_t skip = total / 200;
+
+    uint64_t sum = 0;
+    UINT     lo  = 0;
+
+    for ( ; lo < FAR_SHADOW_VIEW_BINS - 1 ; ++lo )
+    {
+      sum += pCounts [lo];
+
+      if (sum > skip)
+        break;
+    }
+
+    sum     = 0;
+    UINT hi = FAR_SHADOW_VIEW_BINS - 1;
+
+    for ( ; hi > 0 ; --hi )
+    {
+      sum += pCounts [hi];
+
+      if (sum > skip)
+        break;
+    }
+
+    near_m = SK_FAR_ShadowViewBinStart (lo);
+    far_m  = SK_FAR_ShadowViewBinStart (hi + 1);
+  }
+
+  v.near_m = near_m;
+  v.far_m  = far_m;
+  v.frame  = frame;
+
+  // Back from the order the GPU compared them in
+  auto Unordered = [](uint32_t u) -> float
+  {
+    const uint32_t bits = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
+    float          f    = 0.0f;
+    memcpy (&f, &bits, sizeof (f));
+    return f;
+  };
+
+  auto& b = far_shadow_box;
+
+  InterlockedIncrement (&b.seq);
+
+  for ( int c = 0 ; c < 3 ; ++c )
+  {
+    const uint32_t* pBox = &pCounts [FAR_SHADOW_VIEW_BOX + c * 4];
+
+    b.has [c]     = pBox [1] != 0;
+    b.box [c][0]  = Unordered (~pBox [0]);
+    b.box [c][1]  = Unordered ( pBox [1]);
+    b.box [c][2]  = Unordered (~pBox [2]);
+    b.box [c][3]  = Unordered ( pBox [3]);
+  }
+
+  b.frame = frame;
+
+  InterlockedIncrement (&b.seq);
+
+  if (! v.logged)
+  {
+    v.logged = true;
+
+    float lo_raw = 0.0f, hi_raw = 0.0f, cam_x = 0.0f, cam_y = 0.0f;
+
+    const uint32_t lo_bits = ~pCounts [FAR_SHADOW_VIEW_BINS + 1]; // kept inverted
+
+    memcpy (&lo_raw, &lo_bits,                            4);
+    memcpy (&hi_raw, &pCounts [FAR_SHADOW_VIEW_BINS + 2], 4);
+    memcpy (&cam_x,  &pCounts [FAR_SHADOW_VIEW_BINS + 3], 4);
+    memcpy (&cam_y,  &pCounts [FAR_SHADOW_VIEW_BINS + 4], 4);
+
+    SK_LOGi0 ( L"Sun shadow cascades fitted to the view: %llu points counted, %u of sky; depth %.6f - %.6f "
+               L"(camera: %.4f + %.4f x depth); most of the view from %.2f to %.1f m",
+                 total, pCounts [FAR_SHADOW_VIEW_BINS], lo_raw, hi_raw, cam_x, cam_y, near_m, far_m );
+  }
+}
+
+// At every full-screen draw while the cascades are fitted to the view: if it is the game's sun
+//   shadow mask, count its distances (once a frame), and read back counts the GPU is done with
+void
+SK_FAR_MeasureShadowView (ID3D11DeviceContext* pDevCtx)
+{
+  auto& v = far_shadow_view;
+
+  if (v.failed || pDevCtx->GetType () != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    return;
+
+  const ULONG64 frame = SK_GetFramesDrawn ();
+
+  if (frame == v.last_frame)
+    return;
+
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  if (! SK_FAR_IsShadowMaskDraw (pDevCtx, pPS))
+    return;
+
+  v.last_frame = frame;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  if (pDev.p == nullptr)
+    return;
+
+  if (pDev.p != v.dev || v.cs.p == nullptr)
+  {
+    if (! SK_FAR_CreateShadowViewResources (pDev.p))
+    {
+      v.failed = true;
+      return;
+    }
+  }
+
+  // The counts the GPU is done with, the oldest first; the newest read wins
+  int free_slot = -1;
+
+  for ( int pass = 0 ; pass < (int)FAR_SHADOW_VIEW_SLOTS ; ++pass )
+  {
+    int     oldest   = -1;
+    ULONG64 oldest_f = 0;
+
+    for ( UINT i = 0 ; i < FAR_SHADOW_VIEW_SLOTS ; ++i )
+    {
+      if (v.copied [i] != 0 && (oldest == -1 || v.copied [i] < oldest_f))
+      {
+        oldest   = static_cast <int> (i);
+        oldest_f = v.copied [i];
+      }
+    }
+
+    if (oldest == -1)
+      break;
+
+    D3D11_MAPPED_SUBRESOURCE mapped = { };
+
+    const HRESULT hr =
+      pDevCtx->Map (v.readback [oldest].p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+      break;
+
+    if (SUCCEEDED (hr))
+    {
+      SK_FAR_ReadShadowView (static_cast <const uint32_t *> (mapped.pData), oldest_f);
+      pDevCtx->Unmap (v.readback [oldest].p, 0);
+    }
+
+    v.copied [oldest] = 0;
+  }
+
+  for ( UINT i = 0 ; i < FAR_SHADOW_VIEW_SLOTS ; ++i )
+  {
+    if (v.copied [i] == 0)
+    {
+      free_slot = static_cast <int> (i);
+      break;
+    }
+  }
+
+  // All still in use: the GPU is several frames behind; count again once one is read
+  if (free_slot == -1)
+    return;
+
+  SK_ComPtr <ID3D11ShaderResourceView> depth;
+  SK_ComPtr <ID3D11Buffer>             cam, scene, shadow;
+
+  pDevCtx->PSGetShaderResources   (6,  1, &depth.p);
+  pDevCtx->PSGetConstantBuffers   (13, 1, &cam.p);
+  pDevCtx->PSGetConstantBuffers   (0,  1, &scene.p);
+  pDevCtx->PSGetConstantBuffers   (10, 1, &shadow.p);
+
+  if (depth.p == nullptr || cam.p == nullptr || scene.p == nullptr || shadow.p == nullptr)
+    return;
+
+  SK_ComPtr <ID3D11Resource> pDepthRes;
+  depth->GetResource (&pDepthRes.p);
+
+  D3D11_TEXTURE2D_DESC depth_desc = { };
+
+  if (! SK_FAR_GetTex2DDesc (pDepthRes.p, &depth_desc))
+    return;
+
+  // The viewport's part of it
+  UINT           num_vp = 1;
+  D3D11_VIEWPORT vp     = { };
+  pDevCtx->RSGetViewports (&num_vp, &vp);
+
+  UINT width  = depth_desc.Width,
+       height = depth_desc.Height;
+
+  if (num_vp > 0 && vp.Width >= 1.0f && vp.Height >= 1.0f)
+  {
+    width  = std::min (width,  static_cast <UINT> (vp.Width));
+    height = std::min (height, static_cast <UINT> (vp.Height));
+  }
+
+  // About 960 points across, whatever the resolution
+  const UINT step = std::max (1u, (width + 480) / 960);
+
+  const UINT area [4] = { width, height, step, 0 };
+
+  if (memcmp (area, v.area_now, sizeof (v.area_now)) != 0)
+  {
+    pDevCtx->UpdateSubresource (v.area.p, 0, nullptr, area, 0, 0);
+    memcpy (v.area_now, area, sizeof (v.area_now));
+  }
+
+  // The compute stage's state, kept
+  SK_ComPtr <ID3D11ComputeShader>       old_cs;
+  SK_ComPtr <ID3D11Buffer>              old_cb  [4];
+  SK_ComPtr <ID3D11ShaderResourceView>  old_srv;
+  SK_ComPtr <ID3D11UnorderedAccessView> old_uav;
+
+  pDevCtx->CSGetShader               (&old_cs.p, nullptr, nullptr);
+  pDevCtx->CSGetConstantBuffers      (0, 4, &old_cb [0].p);
+  pDevCtx->CSGetShaderResources      (0, 1, &old_srv.p);
+  pDevCtx->CSGetUnorderedAccessViews (0, 1, &old_uav.p);
+
+  static constexpr UINT clear [4] = { 0, 0, 0, 0 };
+
+  pDevCtx->ClearUnorderedAccessViewUint (v.counts_uav.p, clear);
+
+  ID3D11Buffer* cbs [4] = { v.area.p, cam.p, scene.p, shadow.p };
+
+  pDevCtx->CSSetShader               (v.cs.p, nullptr, 0);
+  pDevCtx->CSSetConstantBuffers      (0, 4, cbs);
+  pDevCtx->CSSetShaderResources      (0, 1, &depth.p);
+  pDevCtx->CSSetUnorderedAccessViews (0, 1, &v.counts_uav.p, nullptr);
+
+  _D3D11_Dispatch_Original ( pDevCtx, ((width  + step - 1) / step + 15) / 16,
+                                      ((height + step - 1) / step + 15) / 16, 1 );
+
+  ID3D11Buffer* keep_cb [4] = { old_cb [0].p, old_cb [1].p, old_cb [2].p, old_cb [3].p };
+
+  pDevCtx->CSSetShader               (old_cs.p, nullptr, 0);
+  pDevCtx->CSSetConstantBuffers      (0, 4, keep_cb);
+  pDevCtx->CSSetShaderResources      (0, 1, &old_srv.p);
+  pDevCtx->CSSetUnorderedAccessViews (0, 1, &old_uav.p, nullptr);
+
+  pDevCtx->CopyResource (v.readback [free_slot].p, v.counts.p);
+  v.copied [free_slot] = frame;
+}
+
+// How near and how far most of the view was a few frames ago (metres), if counted lately
+static bool
+SK_FAR_GetShadowView (float& near_m, float& far_m)
+{
+  const auto& v = far_shadow_view;
+
+  const ULONG64 frame = v.frame;
+
+  near_m = v.near_m;
+  far_m  = v.far_m;
+
+  return frame != 0 && frame + 30 >= SK_GetFramesDrawn () && far_m > 0.0f;
+}
+
+// Each of the 1st-3rd sun shadow cascades' squares fitted to the part of its slice of the view
+//   that is in view (__FAR_ShadowAuto and __FAR_ShadowTight). The game makes each square as wide
+//     as the view's diagonal at the cascade's distance, so that it holds the slice whichever way
+//       the camera turns, centred on the slice as the sun sees it, then moves it to whole texels
+//         (exe+780F46-781086, 2021+ code). A corridor, or a room seen through a gap, fills a small
+//           part of that. Just before the texels, FAR moves the square onto what the GPU counted in
+//             view in the slice (SK_FAR_MeasureShadowView, a few frames late: with a tenth to a fifth
+//               more and a metre around it) and shrinks it, in quarter octaves of the game's width,
+//                 at most 3 octaves, never past the game's square. It grows back at once; it shrinks
+//                   once it could by two steps or more, for half a second while the camera moves (two
+//                     while it is still). The last cascade, which holds everything else (the air the
+//                       sun shafts are counted in, particles), stays as the game has it.
+bool          __FAR_ShadowTight         = true;
+volatile bool far_shadow_camera_moves   = true;  // the render thread's, each frame
+
+namespace
+{
+  struct far_shadow_square_s {
+    // The function the copy calls (cleared at shutdown, before a reload frees this copy of FAR)
+    float (*fit) (int cascade, float* pMin, const float* pView, float size) = nullptr;
+  };
+
+  far_shadow_square_s* far_shadow_square       = nullptr; // in the page next to the code
+  int                  far_shadow_square_stage = 0;       // 0: not yet, 1: failed, 2: installed
+
+  // Each cascade's square as last placed: FAR's width and the game's (for the overlay)
+  volatile float       far_shadow_square_width [4][2] = { };
+}
+
+// Called by the game's code for each cascade (on its threads): pMin is the square's lower corner
+//   ([rsp+70h], x, y, z), its upper corner 16 bytes below it ([rsp+60h]), pView the cascade's light
+//     view, size the square's width; returns the new width
+static float
+SK_FAR_FitShadowSquare (int cascade, float* pMin, const float* pView, float size)
+{
+  float* pMax = pMin - 4;
+
+  if (cascade < 0 || cascade > 3)
+    return size;
+
+  far_shadow_square_width [cascade][0] = size;
+  far_shadow_square_width [cascade][1] = size;
+
+  if ((! __FAR_ShadowAuto) || (! __FAR_ShadowTight) || cascade > 2 || (! (size > 0.0f)))
+    return size;
+
+  const int rule = SK_FAR_ShadowCascadesUsed ();
+
+  if (rule == FAR_ShadowCascades_Game)
+    return size;
+
+  // The counts, whole (the render thread may be writing them)
+  const auto& b   = far_shadow_box;
+  float       box [4] = { };
+  bool        has     = false;
+  ULONG64     frame   = 0;
+  bool        read    = false;
+
+  for ( int tries = 0 ; tries < 16 && (! read) ; ++tries )
+  {
+    const LONG seq = b.seq;
+
+    if (seq & 1)
+    {
+      YieldProcessor ();
+      continue;
+    }
+
+    MemoryBarrier ();
+
+    memcpy (box, b.box [cascade], sizeof (box));
+    has   = b.has [cascade];
+    frame = b.frame;
+
+    MemoryBarrier ();
+
+    read = (b.seq == seq);
+  }
+
+  if ((! read) || (! has) || frame == 0 || frame + 30 < SK_GetFramesDrawn ())
+    return size;
+
+  // The game's square, and what is in view in it
+  const float gx0 = pMin [0], gx1 = pMax [0],
+              gy0 = pMin [1], gy1 = pMax [1];
+
+  const float x0 = std::max (box [0] + pView [12], gx0), x1 = std::min (box [1] + pView [12], gx1),
+              y0 = std::max (box [2] + pView [13], gy0), y1 = std::min (box [3] + pView [13], gy1);
+
+  if ((! (x1 > x0)) || (! (y1 > y0)) || (! (gx1 - gx0 > 0.0f)) || (! (gy1 - gy0 > 0.0f)))
+    return size;
+
+  // Sharpest fades each cascade into the next over the outer fifth of its square
+  const float more = (rule == FAR_ShadowCascades_Sharpest) ? 1.2f : 1.1f;
+  const float need = std::max (x1 - x0, y1 - y0) * more + 1.0f;
+
+  const int steps =
+    (need >= size) ? 0 : std::min (12, static_cast <int> (floorf (log2f (size / need) * 4.0f)));
+
+  // The steps each cascade is held at, and since when it could have shrunk by two
+  static int     held  [3] = { };
+  static int64_t since [3] = { };
+
+  const int64_t now   = SK_QueryPerf ().QuadPart;
+  const int64_t delay = far_shadow_camera_moves ? SK_PerfFreq / 2 : SK_PerfFreq * 2;
+
+  if (steps < held [cascade])
+  {
+    held  [cascade] = steps;
+    since [cascade] = 0;
+  }
+
+  else if (steps >= held [cascade] + 2)
+  {
+    if (since [cascade] == 0)
+      since [cascade] = now;
+
+    else if (now - since [cascade] >= delay)
+    {
+      held  [cascade] = steps;
+      since [cascade] = 0;
+    }
+  }
+
+  else
+    since [cascade] = 0;
+
+  if (held [cascade] <= 0)
+    return size;
+
+  const float s    = size * exp2f (-0.25f * static_cast <float> (held [cascade]));
+  const float half = 0.5f * s;
+
+  // On what is in view, inside the game's square
+  const float cx = std::clamp (0.5f * (x0 + x1), gx0 + half, std::max (gx0 + half, gx1 - half)),
+              cy = std::clamp (0.5f * (y0 + y1), gy0 + half, std::max (gy0 + half, gy1 - half));
+
+  pMin [0] = cx - half; pMax [0] = cx + half;
+  pMin [1] = cy - half; pMax [1] = cy + half;
+
+  far_shadow_square_width [cascade][0] = s;
+
+  return s;
+}
+
+// The jump to FAR's square, at the game's  mulss xmm6,[1/1024]  (the square's width to its texel
+//   for the snap), 0xB8 bytes after the width's call: at that point [rsp+70h] and [rsp+60h] hold
+//     the square, xmm6 its width, r14 the cascade, rsi the game's shadow object (the cascade's light
+//       view at +2B0h + 64 * cascade), and nothing that the call may change is in use. Once, while
+//         the cascades are fitted to the view.
+void
+SK_FAR_InstallShadowSquareFit (void)
+{
+  if (far_shadow_square_stage != 0 || game_state.pShadowSizeCall == nullptr)
+    return;
+
+  far_shadow_square_stage = 1;
+
+  BYTE* pCode = game_state.pShadowSizeCall + 0xB8;
+
+  //   mulss  xmm6,[rip+disp32]    movss  [rsp+20h],xmm11       movaps xmm3,xmm11
+  static constexpr BYTE expect [] = {
+    0xF3, 0x0F, 0x59, 0x35, 0x00, 0x00, 0x00, 0x00, 0xF3, 0x44, 0x0F, 0x11, 0x5C, 0x24, 0x20, 0x41, 0x0F, 0x28, 0xDB
+  };
+
+  for ( size_t i = 0 ; i < sizeof (expect) ; ++i )
+  {
+    if ((i < 4 || i >= 8) && pCode [i] != expect [i])
+    {
+      dll_log->Log (L"[ FARState ]  Sun shadow squares: the game's code at %08zX is not as expected",
+                      reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr);
+      return;
+    }
+  }
+
+  int32_t disp = 0;
+  memcpy (&disp, pCode + 4, sizeof (disp));
+
+  const float* pTexel = reinterpret_cast <const float *> (pCode + 8 + disp);
+
+  // 1/1024 (and the 8 bytes written at once must not cross a cache line)
+  if (*pTexel != 1.0f / 1024.0f || (reinterpret_cast <uintptr_t> (pCode) & 63) > 56)
+  {
+    dll_log->Log (L"[ FARState ]  Sun shadow squares: the game's code at %08zX is not as expected",
+                    reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr);
+    return;
+  }
+
+  BYTE* pPages = SK_FAR_AllocNear (pCode, 8192);
+
+  if (pPages == nullptr)
+    return;
+
+  auto* square = reinterpret_cast <far_shadow_square_s *> (pPages);
+
+  square->fit = SK_FAR_FitShadowSquare;
+
+  BYTE* const pCopy = pPages + 4096;
+  BYTE*       p     = pCopy;
+
+  auto emit   = [&](std::initializer_list <BYTE> bytes) { for (BYTE b : bytes) *p++ = b; };
+  auto emit64 = [&](uint64_t v)                         { memcpy (p, &v, 8); p += 8; };
+  auto rip    = [&](const void* target)
+  {
+    const int32_t rel =
+      static_cast <int32_t> ( reinterpret_cast <intptr_t> (target) -
+                             (reinterpret_cast <intptr_t> (p) + 4) );
+    memcpy (p, &rel, 4); p += 4;
+  };
+
+  emit ({ 0x48, 0x8B, 0x05 }); rip (&square->fit);          // mov    rax,[fit]
+  emit ({ 0x48, 0x85, 0xC0 });                              // test   rax,rax
+  emit ({ 0x74, 0x00 }); BYTE* toSnap = p - 1;              // jz     snap
+  emit ({ 0x44, 0x89, 0xF1 });                              // mov    ecx,r14d             (cascade)
+  emit ({ 0x48, 0x8D, 0x54, 0x24, 0x70 });                  // lea    rdx,[rsp+70h]        (lower corner)
+  emit ({ 0x4D, 0x89, 0xF0 });                              // mov    r8,r14
+  emit ({ 0x49, 0xC1, 0xE0, 0x06 });                        // shl    r8,6
+  emit ({ 0x4E, 0x8D, 0x84, 0x06, 0xB0, 0x02, 0x00, 0x00 });// lea    r8,[rsi+r8+2B0h]     (light view)
+  emit ({ 0x0F, 0x28, 0xDE });                              // movaps xmm3,xmm6            (width)
+  emit ({ 0x48, 0x83, 0xEC, 0x20 });                        // sub    rsp,20h              (aligned: 0 mod 16)
+  emit ({ 0xFF, 0xD0 });                                    // call   rax
+  emit ({ 0x48, 0x83, 0xC4, 0x20 });                        // add    rsp,20h
+  emit ({ 0x0F, 0x28, 0xF0 });                              // movaps xmm6,xmm0
+  *toSnap = static_cast <BYTE> (p - (toSnap + 1));          // snap:
+  emit ({ 0x48, 0xB8 }); emit64 (reinterpret_cast <uint64_t> (pTexel)); // mov rax,&(1/1024)
+  emit ({ 0xF3, 0x0F, 0x59, 0x30 });                        // mulss  xmm6,[rax]
+  emit ({ 0xFF, 0x25, 0, 0, 0, 0 }); emit64 (reinterpret_cast <uint64_t> (pCode + 8)); // jmp back
+
+  DWORD dwOldProt = 0;
+
+  VirtualProtect        (pCopy, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+  FlushInstructionCache (GetCurrentProcess (), pCopy, 4096);
+
+  if (! VirtualProtect (pCode, 8, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    return;
+
+  // jmp rel32 to the copy, and 3 nops, in place of the mulss: 8 bytes at once
+  LONG64 before = 0;
+  memcpy (&before, pCode, sizeof (before));
+
+  BYTE jump [8] = { 0xE9, 0, 0, 0, 0, 0x0F, 0x1F, 0x00 };
+
+  const int32_t rel_copy =
+    static_cast <int32_t> (reinterpret_cast <intptr_t> (pCopy) -
+                           reinterpret_cast <intptr_t> (pCode + 5));
+
+  memcpy (jump + 1, &rel_copy, sizeof (rel_copy));
+
+  LONG64 after = 0;
+  memcpy (&after, jump, sizeof (after));
+
+  InterlockedCompareExchange64 (reinterpret_cast <volatile LONG64 *> (pCode), after, before);
+  FlushInstructionCache        (GetCurrentProcess (), pCode, 8);
+
+  VirtualProtect (pCode, 8, dwOldProt, &dwOldProt);
+
+  far_shadow_square       = square;
+  far_shadow_square_stage = 2;
+
+  dll_log->Log ( L"[ FARState ]  Sun shadow squares at %08zX now jump to %p",
+                   reinterpret_cast <uintptr_t> (pCode) - game_state.uiBaseAddr, pCopy );
+}
+
+// Before a reload: the game's code no longer calls into this copy of FAR (its bytes go back too)
+void
+SK_FAR_Shadows_Shutdown (void)
+{
+  if (far_shadow_square != nullptr)
+    InterlockedExchangePointer (reinterpret_cast <void* volatile *> (&far_shadow_square->fit), nullptr);
+}
+
 // Every frame (SK's plug-in window hook): the overlay over the screen, and what its colours are
 void
 SK_FAR_DrawShadowCascadeOverlayImGui (void)
@@ -1757,7 +3015,7 @@ SK_FAR_DrawShadowCascadeOverlayImGui (void)
   const float  line = ImGui::GetTextLineHeightWithSpacing ();
   const ImVec2 at (size.x * 0.02f, size.y * 0.70f);
 
-  char text [128] = { };
+  char text [256] = { };
 
   auto Text = [&](ImVec2 pos, ImU32 color, const char* str)
   {
@@ -1785,6 +3043,15 @@ SK_FAR_DrawShadowCascadeOverlayImGui (void)
                  state.overlay_rule != FAR_ShadowCascades_Distance && i < 3 ?
                    " (and beyond, as far as its square reaches)" : "" );
 
+    // Its square, as fitted to what is in view
+    if (far_shadow_square_stage == 2 && __FAR_ShadowAuto && __FAR_ShadowTight)
+    {
+      const size_t len = strlen (text);
+
+      snprintf ( text + len, sizeof (text) - len, "; square %.1f m wide (the game's %.1f m)",
+                   far_shadow_square_width [i][0], far_shadow_square_width [i][1] );
+    }
+
     Text (ImVec2 (pos.x + line + 2.0f, pos.y), IM_COL32_WHITE, text);
 
     from = state.overlay_far [i];
@@ -1792,6 +3059,18 @@ SK_FAR_DrawShadowCascadeOverlayImGui (void)
 
   Text ( ImVec2 (at.x, at.y + line * 5), IM_COL32 (210, 210, 210, 255),
            "Mixed colours: fading from one cascade into the next.  Darker: in shadow." );
+
+  float near_m = 0.0f,
+        far_m  = 0.0f;
+
+  if (__FAR_ShadowAuto && SK_FAR_GetShadowView (near_m, far_m))
+  {
+    snprintf ( text, sizeof (text), "Fitted to the view: most of it from %.1f to %.1f m from the camera%s",
+                 near_m, far_m, (__FAR_ShadowTight && far_shadow_square_stage == 2) ?
+                                  "; the 1st-3rd squares on what is in view" : "" );
+
+    Text (ImVec2 (at.x, at.y + line * 6), IM_COL32 (210, 210, 210, 255), text);
+  }
 }
 
 // Graphics > Shadows: the control panel (in the control panel's order; true when a setting changed)
@@ -1809,22 +3088,24 @@ SK_FAR_Shadows_DrawSettings (void)
     {
       ImGui::TreePush ("");
 
-      int shadow_res = (__FAR_ShadowScale >= 4) ? 2 : (__FAR_ShadowScale >= 2) ? 1 : 0;
+      int shadow_res = (__FAR_ShadowScale >= 8) ? 3 : (__FAR_ShadowScale >= 4) ? 2 :
+                       (__FAR_ShadowScale >= 2) ? 1 : 0;
 
       if ( ImGui::Combo ( "Sun Shadow Resolution", &shadow_res, "2048x2048 (Game Default)\0"
                                                                 "4096x4096\0"
-                                                                "8192x8192\0\0", 3 ) )
+                                                                "8192x8192\0"
+                                                                "16384x16384\0\0", 4 ) )
       {
         changed = true;
 
-        __FAR_ShadowScale = (shadow_res == 2) ? 4 : (shadow_res == 1) ? 2 : 1;
+        __FAR_ShadowScale = 1 << shadow_res;
 
         far_shadow_scale->store (__FAR_ShadowScale);
       }
 
       if (ImGui::IsItemHovered ())
         ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
-                           "(64 MiB at 4096, 256 MiB at 8192 per target, two targets).\n\n"
+                           "(64 MiB at 4096, 256 MiB at 8192, 1 GiB at 16384 per target, two targets).\n\n"
                            "Takes effect when the game is restarted.");
 
       if (__FAR_ShadowScale > 1 || __FAR_ShadowScaleUsed > 1)
@@ -1856,6 +3137,24 @@ SK_FAR_Shadows_DrawSettings (void)
                              "covers, so shadows at the sides of the screen end along a straight line.\n"
                              "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
                              "softer shadows; a higher Sun Shadow Resolution makes up for it).");
+      }
+
+      if (game_state.pShadowSizeCall != nullptr)
+      {
+        if (ImGui::Checkbox ("Steady Shadows While the Camera Zooms", &__FAR_ShadowSteady))
+        {
+          changed = true;
+
+          far_shadow_steady->store (__FAR_ShadowSteady);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("The game sizes each shadow cascade to the view, so when the camera zooms (in\n"
+                             "cutscenes, or entering some rooms) every cascade is drawn at a new scale each\n"
+                             "frame and fine shadows, a tree's leaves, shimmer. Holds each cascade's size while\n"
+                             "the camera zooms, changing it a few times in steps (a little softer meanwhile),\n"
+                             "and goes back to the game's the next time the camera moves after the zoom,\n"
+                             "where the change is lost in the motion.");
       }
 
       int cascades = SK_FAR_ShadowCascadesUsed ();
@@ -1918,22 +3217,32 @@ SK_FAR_Shadows_DrawSettings (void)
                              "at 4096x4096). The 2nd and 3rd cascades then reach at least 2 and 4 times as far.\n\n"
                              "Not with Sun Shadow Cascades at Game Default.");
 
-        int sharp = (__FAR_ShadowSharpDistance >= 60) ? 4 : (__FAR_ShadowSharpDistance >= 45) ? 3 :
+        int sharp = __FAR_ShadowAuto                    ? 5 :
+                    (__FAR_ShadowSharpDistance >= 60) ? 4 : (__FAR_ShadowSharpDistance >= 45) ? 3 :
                     (__FAR_ShadowSharpDistance >= 30) ? 2 : (__FAR_ShadowSharpDistance >= 20) ? 1 : 0;
 
         if ( ImGui::Combo ( "Sharp Sun Shadows Up To", &sharp, "Game Default\0"
                                                                "20 m\0"
                                                                "30 m\0"
                                                                "45 m\0"
-                                                               "60 m\0\0", 5 ) )
+                                                               "60 m\0"
+                                                               "As Far as the View Reaches\0\0", 6 ) )
         {
           static constexpr int distances [] = { 0, 20, 30, 45, 60 };
 
           changed = true;
 
-          __FAR_ShadowSharpDistance = distances [sharp];
+          // Fitted to the view: the distance is kept for the frames before the view is counted
+          __FAR_ShadowAuto = (sharp == 5);
 
-          far_shadow_sharp->store (__FAR_ShadowSharpDistance);
+          if (! __FAR_ShadowAuto)
+          {
+            __FAR_ShadowSharpDistance = distances [sharp];
+
+            far_shadow_sharp->store (__FAR_ShadowSharpDistance);
+          }
+
+          far_shadow_auto->store (__FAR_ShadowAuto);
         }
 
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
@@ -1943,7 +3252,35 @@ SK_FAR_Shadows_DrawSettings (void)
                              "Every cascade has a shadow map of the same size, so the closer the nearer ones\n"
                              "end, the sharper their shadows. The nearest (Finest Sun Shadows Up To) and the\n"
                              "last (Sun Shadow Distance) are set on their own.\n\n"
+                             "As Far as the View Reaches: measured on the GPU every frame, and the cascades\n"
+                             "share what is in view evenly, by ratio: in a corridor the nearer three cover it all\n"
+                             "and stay short; over open land all four share it, up to the Sun Shadow Distance.\n"
+                             "The 1st then reaches at most Finest Sun Shadows Up To. Changes in steps, at once\n"
+                             "when the view reaches further, otherwise once it has for a moment, mostly while\n"
+                             "the camera moves.\n\n"
                              "Not with Sun Shadow Cascades at Game Default.");
+
+        if (__FAR_ShadowAuto && game_state.pShadowSizeCall != nullptr)
+        {
+          ImGui::TreePush ("");
+
+          if (ImGui::Checkbox ("Fit Each Cascade's Square to What Is in View", &__FAR_ShadowTight))
+          {
+            changed = true;
+
+            far_shadow_tight->store (__FAR_ShadowTight);
+          }
+
+          if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip ("The game makes each cascade's shadow map cover a square as wide as the view at\n"
+                               "its distance, whichever way the camera looks; in a corridor, or looking at a wall,\n"
+                               "little of that is in view. Moves the 1st-3rd cascades' squares onto what is, and\n"
+                               "shrinks them to it (up to 8x sharper), in steps: at once when more comes into\n"
+                               "view, otherwise once it could shrink by two steps for a moment. What comes into\n"
+                               "view during a fast turn is read from the next cascade for a few frames.");
+
+          ImGui::TreePop ();
+        }
 
         ImGui::EndDisabled ();
       }

@@ -451,6 +451,9 @@ struct far_game_state_s
   BYTE*  pShadowFitDiag = nullptr; // 2021+ code only: displacement (700h) of the lea that picks
                                    //   the near corner each cascade's size is measured to
   bool   shadow_fit_fixed = false; // pShadowFitDiag is patched to 6C0h (the far corner)
+  BYTE*  pShadowSizeCall = nullptr;// 2021+ code only: call (length of that diagonal) | movaps xmm6,xmm0
+                                   //   that sizes each sun shadow cascade
+  int    shadow_hold_stage = 0;    // 0: game's code, 2: FAR's jump to a copy that holds the sizes
   BYTE*  pShadowFarSplit = nullptr;// 2021+ code only: movss xmm1,[rcx+18h] that loads how far
                                    //   the last sun shadow cascade reaches, then the two stores
                                    //     of the 3rd and 4th cascades' far distances
@@ -722,6 +725,8 @@ extern sk::ParameterBool*                     far_shadow_fit;
 extern sk::ParameterInt*                      far_shadow_cascades;
 extern int                                    __FAR_ShadowCascades;       // FAR_ShadowCascades_*
 extern bool                                   __FAR_ShadowFit;
+extern sk::ParameterBool*                     far_shadow_steady;
+extern bool                                   __FAR_ShadowSteady;
 extern sk::ParameterInt*                      far_shadow_dist;
 extern int                                    __FAR_ShadowDistance;
 extern float                                  __FAR_ShadowDistanceScale;
@@ -730,6 +735,11 @@ extern int                                    __FAR_ShadowSharpDistance;
 extern float                                  __FAR_ShadowFars [4];
 extern sk::ParameterInt*                      far_shadow_near;
 extern int                                    __FAR_ShadowNearDistance;
+extern sk::ParameterBool*                     far_shadow_auto;
+extern bool                                   __FAR_ShadowAuto;           // cascades fitted to the view
+extern float                                  __FAR_ShadowBiasScale;      // Debug: FAR's mask's depth bias
+extern sk::ParameterBool*                     far_shadow_tight;
+extern bool                                   __FAR_ShadowTight;          // squares fitted to what is in view
 extern bool                                   __FAR_ShadowCascadeOverlay; // Debug: cascades in use as colours
 extern sk::ParameterInt*                      far_shadow_casters;
 extern int                                    __FAR_ShadowCasters;
@@ -868,6 +878,7 @@ void SK_FAR_InstallShadowDistance (void);
 void SK_FAR_SetShadowSplits (void);
 void SK_FAR_SetShadowSharp (void);
 void SK_FAR_InstallShadowSharp (void);
+void SK_FAR_HoldShadowSizes (void);
 
 // Which sun shadow cascade each pixel reads (__FAR_ShadowCascades)
 enum {
@@ -877,6 +888,9 @@ enum {
 };
 
 int  SK_FAR_ShadowCascadesUsed      (void); // __FAR_ShadowCascades, if the game's code allows it
+void SK_FAR_MeasureShadowView       (ID3D11DeviceContext* pDevCtx); // at full-screen draws (__FAR_ShadowAuto)
+void SK_FAR_InstallShadowSquareFit  (void);
+void SK_FAR_Shadows_Shutdown        (void); // before a reload
 void SK_FAR_SetShadowCascadeCasters (void);
 
 // shadows.cpp

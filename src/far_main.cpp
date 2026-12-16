@@ -38,6 +38,7 @@ extern bool     SK_FAR_LateLoad;
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game_fixes.cpp)
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
+void            SK_FAR_Shadows_Shutdown (void); // The game's code stops calling FAR's (shadows.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
 extern iSK_INI* far_prefs;
@@ -82,6 +83,7 @@ namespace
     {
       SK_FAR_ReleaseTimeScale ();
       SK_FAR_Movies_Shutdown  ();
+      SK_FAR_Shadows_Shutdown ();
     }
 
     const size_t reverted =
