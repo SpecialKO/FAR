@@ -1081,6 +1081,7 @@ SK_FAR_GPUTime_Mark (ID3D11DeviceContext*    pDevCtx,
                      ID3D11RenderTargetView* pRTV,
                      ID3D11DepthStencilView* pDSV );
 void SK_FAR_GPUTimeEndFrame (void);
+void SK_FAR_FrameProbe_EndFrame (void); // frame_probe.cpp: FAR.Debug frameprobe
 
 // culling.cpp
 void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);

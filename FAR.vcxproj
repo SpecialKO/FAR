@@ -106,6 +106,7 @@
     <ClCompile Include="src\draw_log.cpp" />
     <ClCompile Include="src\uploads.cpp" />
     <ClCompile Include="src\reflections.cpp" />
+    <ClCompile Include="src\frame_probe.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />

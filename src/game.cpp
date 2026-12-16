@@ -663,6 +663,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_FAR_DrawLogEndFrame ();
   SK_FAR_GPUTimeEndFrame ();
+  SK_FAR_FrameProbe_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
 
