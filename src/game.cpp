@@ -289,10 +289,17 @@ sk::ParameterBool*    far_bloom_smooth              = nullptr;
 bool                  __FAR_BloomSmooth             = true;
 
 sk::ParameterInt*     far_shaft_steps               = nullptr;
+sk::ParameterBool*    far_shaft_steady              = nullptr;
 
 // The sun shafts are ray marched through the shadow cascades in only 4 to 12 steps
 //   each, which leaves them blocky; FAR can multiply the steps (1, 2, 4 or 8).
 int                   __FAR_ShaftSteps              = 4;
+
+// Each step of the sun shafts' ray march tests one texel of a coarse copy of the shadow atlas,
+//   all or nothing, and the shafts switch to a far coarser cascade at a set distance, so they
+//     flicker as the camera moves; FAR tests the atlas itself, blending neighbouring texels, and
+//       fades from one cascade into the next (effects.cpp, SK_FAR_DrawSunShafts).
+bool                  __FAR_ShaftSteady             = true;
 
 
 D3D11Dev_CreateBuffer_pfn             _D3D11Dev_CreateBuffer_Original              = nullptr;
@@ -1813,7 +1820,7 @@ SK_FAR_Draw (
        (! game_state.is2017 ()) && SK_FAR_DrawBloom (This, false, VertexCount, StartVertexLocation, 0, bloom_composite) )
     return;
 
-  if ((! cull) && __FAR_ShaftSteps > 1 && (! game_state.is2017 ()))
+  if ((! cull) && (__FAR_ShaftSteps > 1 || __FAR_ShaftSteady) && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawSunShafts (This, VertexCount, StartVertexLocation))
       return;
@@ -2795,6 +2802,22 @@ SK_FAR_InitPlugin (void)
     }
 
 
+    far_shaft_steady =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Steady Sun Shafts"));
+
+    far_shaft_steady->register_to_ini ( far_prefs,
+                                          L"FAR.Lighting",
+                                            L"SteadySunShafts" );
+
+    if (! static_cast <sk::iParameter *> (far_shaft_steady)->load ())
+    {
+      far_shaft_steady->store (true);
+    }
+
+    __FAR_ShaftSteady = far_shaft_steady->get_value ();
+
+
     far_ao_width =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Width of AO Post-Process"));
@@ -2901,6 +2924,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.GIWorkgroups", SK_CreateVar (SK_IVariable::Int,     &__FAR_GlobalIllumWorkGroupSize));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSharpDistance", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowSharpDistance));
@@ -3165,6 +3189,24 @@ SK_FAR_PlugInCfg (void)
             ImGui::SetTooltip ("The game ray marches its sun shafts in only 4 to 12 steps per shadow cascade,\n"
                                "which makes them blocky. More steps give smoother, more detailed shafts at\n"
                                "some GPU cost; the brightness stays the same.");
+
+          if (ImGui::Checkbox ("Steady Sun Shafts", &__FAR_ShaftSteady))
+          {
+            changed = true;
+
+            far_shaft_steady->store (__FAR_ShaftSteady);
+          }
+
+          if (ImGui::IsItemHovered ())
+            ImGui::SetTooltip ("The sun shafts test a coarse copy of the sun's shadows, all or nothing at each\n"
+                               "step (in the distance a texel every 2 m or so), and switch to a far coarser\n"
+                               "cascade at a set distance: their edges flicker, and that line sweeps along them\n"
+                               "as the camera moves. Tests the shadows themselves, blends neighbouring texels\n"
+                               "and fades from one cascade into the next (with Sharpest Sun Shadow Cascades,\n"
+                               "the finest one at each point, as the shadows do), so the shafts move smoothly\n"
+                               "and light through foliage is less blocked. Costs up to about 1.5 ms per frame\n"
+                               "at 3840x2160 with 8x Sun Shaft Quality, where the sky fills the view (each 2x2\n"
+                               "pixels share one march, except across edges); less with fewer steps.");
         }
 
         int quality = 0;

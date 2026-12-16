@@ -382,15 +382,55 @@ SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
 //        the atlas, and the shafts are tested against the wrong shadows (they appear in
 //          the wrong places, e.g. through walls instead of through the windows). FAR draws
 //            that copy with a shader that takes the closest depth of all texels under each.
+//
+//  Steady Sun Shafts: that copy has 512x512 texels per cascade whatever the atlas, so the last
+//    one (40 to 600 m) has a texel every 2 m or so, and each step of the ray march takes one
+//      texel, all or nothing: as the cascades follow the camera, a shaft's edges jump a texel at
+//        a time. And each step reads the cascade its distance from the camera falls in, so where
+//          the shafts cross from one cascade into the next (at 40 m into one 15x coarser), that
+//            line sweeps along them as the camera moves. FAR's ray march reads the atlas itself
+//              (bound for the game's copy, the draw before), takes the four texels around each
+//                step, lit or not, weighed by how close the step is to each, and fades each
+//                  cascade into the next over the last fifth of its distance (two fifths into the
+//                    last). With every caster drawn into every cascade (Sharpest), each step reads
+//                      the first cascade whose square holds it instead, fading out at the edge of
+//                        the square (from half-way into the last), as the game's shadows on
+//                          surfaces do.
+//
+//  What that costs: every pixel of the full-resolution pass marches its own ray, at Sun Shaft
+//    Quality 8x some 250 steps where it sees the sky, and testing the cascades by hand at each
+//      step made the steady march about 7x the game's per step (5.7 ms at 3840x2160 looking up
+//        in the City Ruins). So the march works out once per pixel where along its ray each
+//          cascade's square holds it, and a step tests only the cascades it is in, with the
+//            GPU's filtered depth comparison (one instruction for the four texels); and each 2x2
+//              quad of pixels shares one march, each pixel taking every 4th step, unless the
+//                quad straddles an edge. Same picture (the game blurs the shafts twice after
+//                  this), 1.5 ms there.
 static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
 static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
 
+// How the sun shafts test the shadows (the ray march's variants)
+enum {
+  FAR_ShaftTest_Game     = 0, // the game's: one texel of its copy at each step
+  FAR_ShaftTest_Distance = 1, // steady: the cascade the distance falls in, fading into the next
+  FAR_ShaftTest_Square   = 2  // steady: the first cascade whose square holds the step
+};
+
 struct far_sun_shafts_s {
-  SK_ComPtr <ID3D11PixelShader> ps     [4]; // 1x, 2x, 4x, 8x steps; only 2x - 8x are used
-  bool                          failed [4] = { };
+  SK_ComPtr <ID3D11PixelShader> ps     [4][3]; // 1x, 2x, 4x, 8x steps; FAR_ShaftTest_*
+  bool                          failed [4][3] = { };
+
+  SK_ComPtr <ID3D11SamplerState> cmp;       // Steady Sun Shafts: the shadow test's sampler
+  bool                           cmp_failed = false;
 
   SK_ComPtr <ID3D11PixelShader> min_ps;     // the shadow atlas copy
   bool                          min_failed = false;
+
+  // Steady Sun Shafts: the shadow atlas, as bound for the game's copy (kept for the frame)
+  SK_ComPtr <ID3D11ShaderResourceView> atlas_srv;
+  ULONG64                              atlas_frame = 0;
+  UINT                                 atlas_w     = 0; // as last logged
+  UINT                                 atlas_h     = 0;
 } static far_sun_shafts;
 
 // The CRC32C Special K gave the shader bound to the pixel shader stage, 0 if none
@@ -429,7 +469,8 @@ SK_FAR_GetShaftShadowMinShader (ID3D11Device* pDev)
     "  uint w, h;                                                                            \n"
     "  g_TexShadow.GetDimensions (w, h);                                                     \n"
     "                                                                                        \n"
-    "  const uint2 block = max (uint2 (w, h) / (uint2)g_TargetUvParam.zw, 1);                \n"
+    "  // At most 64x64 texels, whatever the target's size (by 0 a division gives 0xFFFFFFFF) \n"
+    "  const uint2 block = clamp (uint2 (w, h) / max ((uint2)g_TargetUvParam.zw, 1), 1, 64); \n"
     "  const int2  base  = (int2)floor (uv * g_TargetUvParam.zw) * block;                    \n"
     "                                                                                        \n"
     "  float closest = g_TexShadow.Load (int3 (base, 0)).x;                                  \n"
@@ -488,21 +529,60 @@ SK_FAR_DrawShaftShadowMin ( ID3D11DeviceContext *pDevCtx,
   _D3D11_DrawIndexed_Original  (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
   pDevCtx->PSSetShader         (pPS.p,  nullptr, 0);
 
+  // Steady Sun Shafts read the atlas itself, bound for this copy (the game's copy is still
+  //   drawn, in case anything else reads it)
+  if (__FAR_ShaftSteady)
+  {
+    auto& state = far_sun_shafts;
+
+    state.atlas_srv = nullptr;
+
+    pDevCtx->PSGetShaderResources (6, 1, &state.atlas_srv.p);
+
+    state.atlas_frame = SK_GetFramesDrawn ();
+
+    SK_ComPtr <ID3D11Resource>  pRes;
+    SK_ComPtr <ID3D11Texture2D> pTex;
+
+    if (state.atlas_srv.p != nullptr)
+      state.atlas_srv->GetResource (&pRes.p);
+
+    if (pRes.p != nullptr && SUCCEEDED (pRes->QueryInterface <ID3D11Texture2D> (&pTex.p)))
+    {
+      D3D11_TEXTURE2D_DESC desc = { };
+      pTex->GetDesc (&desc);
+
+      if (desc.Width != state.atlas_w || desc.Height != state.atlas_h)
+      {
+        state.atlas_w = desc.Width;
+        state.atlas_h = desc.Height;
+
+        D3D11_SHADER_RESOURCE_VIEW_DESC view = { };
+        state.atlas_srv->GetDesc (&view);
+
+        SK_LOG0 ( ( L"Sun shafts: reading the shadow atlas, %lux%lu (format %d)",
+                      desc.Width, desc.Height, static_cast <int> (view.Format) ), L"FAR PlugIn" );
+      }
+    }
+  }
+
   return true;
 }
 
 static ID3D11PixelShader*
-SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
+SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
 {
   const int idx = (steps >= 8) ? 3 : (steps >= 4) ? 2 : (steps >= 2) ? 1 : 0;
+  const int var = std::clamp (test, (int)FAR_ShaftTest_Game, (int)FAR_ShaftTest_Square);
 
   auto& state = far_sun_shafts;
 
-  if (state.ps [idx].p != nullptr || state.failed [idx])
-    return state.ps [idx].p;
+  if (state.ps [idx][var].p != nullptr || state.failed [idx][var])
+    return state.ps [idx][var].p;
 
-  state.failed [idx] = true;
+  state.failed [idx][var] = true;
 
+  // TEST 0 is the game's shader, 1 and 2 the steady ones (FAR_ShaftTest_*)
   static constexpr char hlsl [] =
     "cbuffer SceneBuffer            : register (b0)  { float4 Scene [16]; }                      \n"
     "cbuffer CB                     : register (b8)  { float4 Near_Far_Stepnum [4];              \n"
@@ -543,6 +623,22 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
     "           float2 (d * LightDirView_Range15.w, 0.0), 0).x;                                  \n"
     "}                                                                                           \n"
     "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "// FAR's comparison sampler (Steady Sun Shafts): 1 where the point is nearer the sun than the\n"
+    "//   texel, filtered as a bilinear sample is                                                \n"
+    "SamplerComparisonState g_Shadow_Cmp : register (s13);                                       \n"
+    "                                                                                            \n"
+    "// How much of a point is lit, at q (uv, depth) in cascade k: the four texels around it in  \n"
+    "//   its quarter of the atlas, each lit or not, weighed by how close the point is to each   \n"
+    "float lit (float3 q, uint k, float2 size)                                                   \n"
+    "{                                                                                           \n"
+    "  const float2 tile = float2 (k & 1, k >> 1) * 0.5;                                         \n"
+    "  const float2 uv   = clamp (q.xy * 0.5, 0.5 / size, 0.5 - 0.5 / size) + tile;              \n"
+    "                                                                                            \n"
+    "  return g_Shadow_Tex.SampleCmpLevelZero (g_Shadow_Cmp, uv, q.z);                           \n"
+    "}                                                                                           \n"
+    "#endif                                                                                      \n"
+    "                                                                                            \n"
     "float4 main (float4 pos : SV_Position, float2 uv_in : TEXCOORD0) : SV_Target                \n"
     "{                                                                                           \n"
     "  const float2 uv    = uv_in - (0.25 / g_TargetUvParam.zw) * Near_Far_Stepnum [0].w;        \n"
@@ -560,21 +656,138 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
     "    pow (abs (dot (dir, LightDirView_Range15.xyz) * ScatterParam_Range7.z                   \n"
     "                                                  + ScatterParam_Range7.y), 1.5);           \n"
     "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "  uint sw, sh;                                                                              \n"
+    "  g_Shadow_Tex.GetDimensions (sw, sh);                                                      \n"
+    "  const float2 size = float2 (sw, sh);                                                      \n"
+    "                                                                                            \n"
+    "  // The ray in each cascade's shadow map (uv, depth) at view distance d is o + d * v       \n"
+    "  float3 o [4], v [4];                                                                      \n"
+    "                                                                                            \n"
+    "  [unroll]                                                                                  \n"
+    "  for (uint k = 0; k < 4; ++k)                                                              \n"
+    "  {                                                                                         \n"
+    "    o [k] = shadow_pos (k, ray, 0.0).xyz;                                                   \n"
+    "    v [k] = shadow_pos (k, ray, 1.0).xyz - o [k];                                           \n"
+    "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  // Where along the ray each cascade's square holds it (0 < uv < 1 on both axes): from view\n"
+    "  //   distance in0 to in1. A step works out only the cascades it is in, not all four       \n"
+    "  float in0 [4], in1 [4];                                                                   \n"
+    "                                                                                            \n"
+    "  [unroll]                                                                                  \n"
+    "  for (uint j = 0; j < 4; ++j)                                                              \n"
+    "  {                                                                                         \n"
+    "    const float2 s  = (abs (v [j].xy) > 1e-20) ? v [j].xy : float2 (1e-20, 1e-20);          \n"
+    "    const float2 d0 = -o [j].xy / s;                                                        \n"
+    "    const float2 d1 = (1.0 - o [j].xy) / s;                                                 \n"
+    "                                                                                            \n"
+    "    in0 [j] = max (min (d0.x, d1.x), min (d0.y, d1.y));                                     \n"
+    "    in1 [j] = min (max (d0.x, d1.x), max (d0.y, d1.y));                                     \n"
+    "  }                                                                                         \n"
+    "#endif                                                                                      \n"
+    "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "  // Each 2x2 quad of pixels shares one march: each pixel takes every 4th step of it, all with\n"
+    "  //   the quad's dither, and the four sums are added up within the quad (ddx/ddy_fine) at the\n"
+    "  //     end. A quad whose depths differ by over a tenth straddles an edge: there each pixel\n"
+    "  //       marches all of its own steps, as before                                          \n"
+    "  const int2   pp   = (int2)pos.xy;                                                         \n"
+    "  const float2 sgn  = float2 ((pp.x & 1) ? -1.0 : 1.0, (pp.y & 1) ? -1.0 : 1.0);            \n"
+    "  const float  zx   = depth + sgn.x * ddx_fine (depth);                                     \n"
+    "  const float  zy   = depth + sgn.y * ddy_fine (depth);                                     \n"
+    "  const float  zxy  = zx    + sgn.y * ddy_fine (zx);                                        \n"
+    "  const bool   edge = max (max (depth, zx), max (zy, zxy)) >                                \n"
+    "                      min (min (depth, zx), min (zy, zxy)) * 1.1;                           \n"
+    "  const int2   qp   = pp >> 1;                                                              \n"
+    "  const uint   lane   = edge ? 0 : (uint)((pp.x & 1) | ((pp.y & 1) << 1));                  \n"
+    "  const uint   stride = edge ? 1 : 4;                                                       \n"
+    "  const float  djit   = edge ? jit : dither [((qp.y & 3) << 2) | (qp.x & 3)];               \n"
+    "#else                                                                                       \n"
+    "  const uint   lane   = 0;                                                                  \n"
+    "  const uint   stride = 1;                                                                  \n"
+    "  const float  djit   = jit;                                                                \n"
+    "#endif                                                                                      \n"
+    "                                                                                            \n"
     "  float3 light = 0.0;                                                                       \n"
     "                                                                                            \n"
     "  [loop]                                                                                    \n"
     "  for (uint c = 0; c < count; ++c)                                                          \n"
     "  {                                                                                         \n"
+    "    const float  limit = min (depth, Near_Far_Stepnum [c].y) - 0.1;                         \n"
+    "    float        sum   = 0.0;                                                               \n"
+    "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "    const float  len   = (Near_Far_Stepnum [c].y - Near_Far_Stepnum [c].x)                  \n"
+    "                       / (Near_Far_Stepnum [c].z * SHAFT_STEPS);                            \n"
+    "    const float  first = Near_Far_Stepnum [c].x + djit * len;                               \n"
+    "                                                                                            \n"
+    "    // Counted, not marched on d: a cascade that ends where it starts has no steps, and its \n"
+    "    //   length is 0 / 0, a NaN. d < limit compiles to an exit on d >= limit, never true   \n"
+    "    //     for a NaN, and the GPU stayed in the loop until Windows reset it. None then, and \n"
+    "    //       at most 4096, whatever the distances.                                          \n"
+    "    const uint   steps = (len > 0.0) ? (uint)min (ceil (max (limit - first, 0.0) / len),    \n"
+    "                                                  4096.0) : 0;                              \n"
+    "                                                                                            \n"
+    "    [loop]                                                                                  \n"
+    "    for (uint i = lane; i < steps; i += stride)                                             \n"
+    "    {                                                                                       \n"
+    "      const float d = first + i * len;                                                      \n"
+    "                                                                                            \n"
+    "      // Each cascade in turn takes w of what the ones before it left (rest); past every    \n"
+    "      //   cascade, the rest is lit, as the game counts it                                  \n"
+    "      float shade = 0.0;                                                                    \n"
+    "      float rest  = 1.0;                                                                    \n"
+    "                                                                                            \n"
+    "      [unroll]                                                                              \n"
+    "      for (uint k = 0; k < 4; ++k)                                                          \n"
+    "      {                                                                                     \n"
+    "        // Only the cascades whose square holds the step, while any of it is left           \n"
+    "        [branch]                                                                            \n"
+    "        if (k < count && rest > 0.0 && d > in0 [k] && d < in1 [k])                          \n"
+    "        {                                                                                   \n"
+    "          const float3 q    = o [k] + d * v [k];                                            \n"
+    "                                                                                            \n"
+    "          // Into the last cascade, far coarser (15x at 40 m), it fades over a longer way   \n"
+    "          const bool   last = (k + 2 == count);                                             \n"
+    "                                                                                            \n"
+    "          float w = 1.0;                                                                    \n"
+    "                                                                                            \n"
+    "          if (k + 1 < count)                                                                \n"
+    "          {                                                                                 \n"
+    "#if TEST == 2                                                                               \n"
+    "            // Out at the edge of its square, over 0.8 to 0.99 of its half-width as the game's\n"
+    "            //   mask (Sharpest), or from 0.5 into the last                                 \n"
+    "            const float2 a = abs (q.xy - 0.5) * 2.0;                                        \n"
+    "                                                                                            \n"
+    "            w = saturate ((0.99 - max (a.x, a.y)) / (last ? 0.49 : 0.19));                  \n"
+    "#else                                                                                       \n"
+    "            // Up to its distance, out over the last fifth of it, or two fifths into the last\n"
+    "            w = saturate ((Near_Far_Stepnum [k].y - d) /                                    \n"
+    "                          ((last ? 0.4 : 0.2) * Near_Far_Stepnum [k].y));                   \n"
+    "#endif                                                                                      \n"
+    "          }                                                                                 \n"
+    "                                                                                            \n"
+    "          if (w > 0.0)                                                                      \n"
+    "          {                                                                                 \n"
+    "            shade += rest * w * lit (q, k, size);                                           \n"
+    "            rest  -= rest * w;                                                              \n"
+    "          }                                                                                 \n"
+    "        }                                                                                   \n"
+    "      }                                                                                     \n"
+    "                                                                                            \n"
+    "      sum += particle (d) * (shade + rest);                                                 \n"
+    "    }                                                                                       \n"
+    "#else                                                                                       \n"
     "    const float4 a     = shadow_pos (c, ray, Near_Far_Stepnum [c].x);                       \n"
     "    const float4 b     = shadow_pos (c, ray, Near_Far_Stepnum [c].y);                       \n"
     "    const float4 step  = (b - a) / (Near_Far_Stepnum [c].z * SHAFT_STEPS);                  \n"
-    "    const float  limit = min (depth, Near_Far_Stepnum [c].y) - 0.1;                         \n"
     "    const float2 tile  = float2 (c & 1, c >> 1) * 0.5;                                      \n"
     "                                                                                            \n"
-    "    float4 p   = a + jit * step;                                                            \n"
-    "    float  sum = 0.0;                                                                       \n"
+    "    float4 p = a + jit * step;                                                              \n"
     "                                                                                            \n"
-    "    if (p.w < limit)                                                                        \n"
+    "    // (As the game's: a NaN fails p.w < limit. step.w > 0 too, for the loops below)       \n"
+    "    if (p.w < limit && step.w > 0.0)                                                        \n"
     "    {                                                                                       \n"
     "      // Shadowed steps add nothing; past the edge of the cascade, all are lit              \n"
     "      [loop]                                                                                \n"
@@ -589,15 +802,27 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
     "      for (float d = p.w; d < limit; d += step.w)                                           \n"
     "        sum += particle (d);                                                                \n"
     "    }                                                                                       \n"
+    "#endif                                                                                      \n"
     "                                                                                            \n"
     "    light += sum * phase * LightColor [c].xyz / SHAFT_STEPS;                                \n"
     "  }                                                                                         \n"
+    "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "  // The quad's four sums: the pixel's, its neighbour's across, then the other row's        \n"
+    "  const float3 across = light + sgn.x * ddx_fine (light);                                   \n"
+    "  const float3 row    = light + across;                                                     \n"
+    "  const float3 quad   = row   + (row + sgn.y * ddy_fine (row));                             \n"
+    "                                                                                            \n"
+    "  light = edge ? light : quad;                                                              \n"
+    "#endif                                                                                      \n"
     "                                                                                            \n"
     "  return float4 (light, 0.0);                                                               \n"
     "}                                                                                           \n";
 
   const char* const        scale [4] = { "1", "2", "4", "8" };
-  const D3D_SHADER_MACRO defines [2] = { { "SHAFT_STEPS", scale [idx] }, { nullptr, nullptr } };
+  const char* const        tests [3] = { "0", "1", "2" };
+  const D3D_SHADER_MACRO defines [3] = { { "SHAFT_STEPS", scale [idx] },
+                                         { "TEST",        tests [var] }, { nullptr, nullptr } };
 
   SK_ComPtr <ID3DBlob> code, errors;
 
@@ -610,15 +835,46 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps)
     return nullptr;
   }
 
-  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps [idx].p)))
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps [idx][var].p)))
   {
     SK_LOG0 ( ( L"Could not create the sun shaft shader" ), L"FAR PlugIn" );
     return nullptr;
   }
 
-  state.failed [idx] = false;
+  state.failed [idx][var] = false;
 
-  return state.ps [idx].p;
+  return state.ps [idx][var].p;
+}
+
+// Steady Sun Shafts' shadow test: the four texels around a point, each 1 where the point is
+//   nearer the sun than it, weighed as a bilinear sample is (in one instruction, where the
+//     ray march did it by hand)
+static ID3D11SamplerState*
+SK_FAR_GetShaftShadowSampler (ID3D11Device* pDev)
+{
+  auto& state = far_sun_shafts;
+
+  if (state.cmp.p != nullptr || state.cmp_failed)
+    return state.cmp.p;
+
+  D3D11_SAMPLER_DESC desc = { };
+
+  desc.Filter         = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+  desc.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+  desc.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+  desc.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+  desc.ComparisonFunc = D3D11_COMPARISON_LESS;
+  desc.MaxLOD         = D3D11_FLOAT32_MAX;
+
+  if (FAILED (pDev->CreateSamplerState (&desc, &state.cmp.p)))
+  {
+    state.cmp_failed = true;
+
+    SK_LOG0 ( ( L"Could not create the sun shafts' shadow sampler; the shafts are the game's" ),
+                L"FAR PlugIn" );
+  }
+
+  return state.cmp.p;
 }
 
 // Called at a full-screen draw; true if it was the sun shafts and drawn here
@@ -632,18 +888,60 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) != FAR_SUN_SHAFT_PS_CRC)
     return false;
 
+  auto& state = far_sun_shafts;
+
   SK_ComPtr <ID3D11Device> pDev;
   pDevCtx->GetDevice (&pDev.p);
 
+  // Steady Sun Shafts: the shadow atlas in place of the game's copy of it, if bound for that
+  //   copy this frame (not kept any longer), tested with FAR's comparison sampler; without
+  //     either, the game's shafts
+  SK_ComPtr <ID3D11ShaderResourceView> pAtlas;
+  ID3D11SamplerState*                  pCmp = nullptr;
+
+  if (__FAR_ShaftSteady && state.atlas_frame == SK_GetFramesDrawn () && pDev.p != nullptr)
+  {
+    pAtlas = state.atlas_srv;
+    pCmp   = SK_FAR_GetShaftShadowSampler (pDev.p);
+  }
+
+  state.atlas_srv = nullptr;
+
+  const bool steady = (pAtlas.p != nullptr && pCmp != nullptr);
+
+  // With every caster drawn into every cascade (Sharpest), each step reads the first cascade
+  //   whose square holds it, as the game's shadows on surfaces do
+  const int test =
+    (! steady)                               ? FAR_ShaftTest_Game     :
+    (game_state.shadow_casters_stage != 0)   ? FAR_ShaftTest_Square   :
+                                               FAR_ShaftTest_Distance;
+
   ID3D11PixelShader* pOurPS =
-    SK_FAR_GetSunShaftShader (pDev.p, __FAR_ShaftSteps);
+    (pDev.p != nullptr) ? SK_FAR_GetSunShaftShader (pDev.p, __FAR_ShaftSteps, test) : nullptr;
 
   if (pOurPS == nullptr)
     return false;
 
+  SK_ComPtr <ID3D11ShaderResourceView> pGameShadow;
+  SK_ComPtr <ID3D11SamplerState>       pGameSampler;
+
+  if (steady)
+  {
+    pDevCtx->PSGetShaderResources (11, 1, &pGameShadow.p);
+    pDevCtx->PSGetSamplers        (13, 1, &pGameSampler.p);
+    pDevCtx->PSSetShaderResources (11, 1, &pAtlas.p);
+    pDevCtx->PSSetSamplers        (13, 1, &pCmp);
+  }
+
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
   _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
   pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
+
+  if (steady)
+  {
+    pDevCtx->PSSetShaderResources (11, 1, &pGameShadow.p);
+    pDevCtx->PSSetSamplers        (13, 1, &pGameSampler.p);
+  }
 
   return true;
 }

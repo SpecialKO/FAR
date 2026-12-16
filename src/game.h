@@ -762,6 +762,8 @@ extern sk::ParameterBool*                     far_bloom_smooth;
 extern bool                                   __FAR_BloomSmooth;
 extern sk::ParameterInt*                      far_shaft_steps;
 extern int                                    __FAR_ShaftSteps;
+extern sk::ParameterBool*                     far_shaft_steady;
+extern bool                                   __FAR_ShaftSteady;
 extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
 extern D3D11Dev_CreateShaderResourceView_pfn  _D3D11Dev_CreateShaderResourceView_Original;
 extern D3D11Dev_CreateTexture2D_pfn           _D3D11Dev_CreateTexture2D_Original;
