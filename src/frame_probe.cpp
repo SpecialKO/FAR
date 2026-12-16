@@ -489,14 +489,15 @@ namespace
       WriteCode (p, code, len);
     }
 
-    // add r8, [rbx+28h] | call upload_thunk | nop (what was there goes back after)
+    // add r8, [rbx+28h] | nop | call upload_thunk (what was there goes back after); the call ends
+    //   where the game's does
     uint8_t*   p   = found.upload;
-    const auto r32 = static_cast <int32_t> (upload_thunk - (p + 9));
+    const auto r32 = static_cast <int32_t> (upload_thunk - (p + 10));
 
     memcpy (probe.saved_upload, p, sizeof (probe.saved_upload));
 
-    uint8_t code [10] = { 0x4C, 0x03, 0x43, 0x28, 0xE8, 0, 0, 0, 0, 0x90 };
-    memcpy (&code [5], &r32, 4);
+    uint8_t code [10] = { 0x4C, 0x03, 0x43, 0x28, 0x90, 0xE8, 0, 0, 0, 0 };
+    memcpy (&code [6], &r32, 4);
 
     WriteCode (p, code, sizeof (code));
   }

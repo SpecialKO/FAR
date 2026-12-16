@@ -707,9 +707,10 @@ SK_FAR_RepeatUploads_Shutdown (void)
 }
 
 // 2021+ code: the flush's call to the item's upload, mov rax, [rbx] | add r8, [rbx+28h] |
-//   call [rax+8], becomes add r8, [rbx+28h] | call (a jump to UploadCall) | nop.  The three
-//     patterns are found once in every 2021+ executable (Steam 2021 and 2026, its hotfix, the
-//       Microsoft Store's, the Compat ones)
+//   call [rax+8], becomes add r8, [rbx+28h] | nop | call (a jump to UploadCall): the call ends
+//     where the game's did, so a thread inside UploadCall when the game's bytes go back returns
+//       to the game's next instruction.  The three patterns are found once in every 2021+
+//         executable (Steam 2021 and 2026, its hotfix, the Microsoft Store's, the Compat ones)
 void
 SK_FAR_InstallRepeatUploads (void)
 {
@@ -763,17 +764,17 @@ SK_FAR_InstallRepeatUploads (void)
 
   FlushInstructionCache (GetCurrentProcess (), thunk, 14);
 
-  // add r8, [rbx+28h] | call thunk | nop
-  const int64_t rel = thunk - (site.addr + 9);
+  // add r8, [rbx+28h] | nop | call thunk
+  const int64_t rel = thunk - (site.addr + 10);
 
   if (rel < INT32_MIN || rel > INT32_MAX)
     return;
 
   const auto rel32 = static_cast <int32_t> (rel);
 
-  uint8_t code [10] = { 0x4C, 0x03, 0x43, 0x28, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x90 };
+  uint8_t code [10] = { 0x4C, 0x03, 0x43, 0x28, 0x90, 0xE8, 0x00, 0x00, 0x00, 0x00 };
 
-  memcpy (&code [5], &rel32, 4);
+  memcpy (&code [6], &rel32, 4);
 
   game.site = site.addr;
   memcpy (game.patch, code, sizeof (code));
