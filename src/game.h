@@ -676,6 +676,7 @@ extern bool                                   __FAR_FastLoads;
 extern bool                                   __FAR_CapMenus;
 extern bool                                   __FAR_FastScreens;
 extern bool                                   __FAR_FastPauseMenu;
+extern bool                                   __FAR_SmallerUploads;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
@@ -698,6 +699,7 @@ extern sk::ParameterBool*                     far_fastload;
 extern sk::ParameterBool*                     far_cap_menus;
 extern sk::ParameterBool*                     far_fast_screens;
 extern sk::ParameterBool*                     far_fast_pause_menu;
+extern sk::ParameterBool*                     far_smaller_uploads;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -825,6 +827,8 @@ bool SK_FAR_HDR_GameShaderSeen (void); // hdr.cpp
 bool SK_FAR_DrawLog_Active     (void); // draw_log.cpp
 bool SK_FAR_GPUTime_Active     (void); // draw_log.cpp
 bool SK_FAR_Culling_Installed  (void); // culling.cpp
+bool SK_FAR_BufferUploads_Installed (void); // uploads.cpp
+void SK_FAR_InstallBufferUploads    (void); // uploads.cpp: 2021+ code
 void SK_FAR_InstallLODDistance (void);
 
 // game.cpp

@@ -54,6 +54,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
          bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (2021+ code)
          bool   __FAR_FastPauseMenu = true; // The frozen world behind the pause menu is drawn once (2021+ code)
+         bool   __FAR_SmallerUploads = true; // Buffer uploads send their data, not the zeros after it (2021+ code)
          bool   __FAR_StateTiming = true;  // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
@@ -107,6 +108,7 @@ sk::ParameterBool*    far_fastload                  = nullptr;
 sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fast_pause_menu           = nullptr;
+sk::ParameterBool*    far_smaller_uploads           = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -2565,6 +2567,20 @@ SK_FAR_InitPlugin (void)
       far_fast_pause_menu->store (__FAR_FastPauseMenu = true);
     }
 
+    far_smaller_uploads =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Buffer uploads send their data, not the zeros after it") );
+
+    far_smaller_uploads->register_to_ini ( far_prefs,
+                                          L"FAR.FrameRate",
+                                            L"SmallerUploads" );
+
+    if (! far_smaller_uploads->load (__FAR_SmallerUploads))
+    {
+      far_smaller_uploads->store (__FAR_SmallerUploads = true);
+    }
+
     far_foreign_saves =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3172,6 +3188,9 @@ SK_FAR_InitPlugin (void)
     if (! game_state.is2017 ())
       SK_FAR_InstallManualCulling (SK_FAR_CodeScan { });
 
+    if (! game_state.is2017 ())
+      SK_FAR_InstallBufferUploads ();
+
 
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
@@ -3391,6 +3410,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
@@ -3886,6 +3906,25 @@ SK_FAR_PlugInCfg (void)
                               "post-processing every frame, though every tab but the Map covers it.  This "
                               "draws it once when the menu opens and reuses it while the menu stays open "
                               "(at 3840x2160 about 2.5x the framerate in the Quests tab)." );
+        }
+      }
+
+      // Buffer uploads that are mostly zeros (uploads.cpp)
+      if (SK_FAR_BufferUploads_Installed ())
+      {
+        if (ImGui::Checkbox ("Smaller Buffer Uploads", &__FAR_SmallerUploads))
+        {
+          changed = true;
+
+          far_smaller_uploads->store (__FAR_SmallerUploads);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Every frame the game sends some buffers to the graphics card whole, though "
+                              "nearly all of them is zeros (3.2 MB for 12 KB of data at the title screen).  "
+                              "This sends only the data and has the graphics card write the zeros itself, "
+                              "for the same result (about 0.25 ms less of the GPU's time per frame)." );
         }
       }
 
