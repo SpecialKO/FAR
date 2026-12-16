@@ -2717,7 +2717,7 @@ SK_FAR_GetShadowView (float& near_m, float& far_m)
 //                   once it could by two steps or more, for half a second while the camera moves (two
 //                     while it is still). The last cascade, which holds everything else (the air the
 //                       sun shafts are counted in, particles), stays as the game has it.
-bool          __FAR_ShadowTight         = true;
+bool          __FAR_ShadowTight         = far_graphics_defaults.shadow_tight;
 volatile bool far_shadow_camera_moves   = true;  // the render thread's, each frame
 
 namespace

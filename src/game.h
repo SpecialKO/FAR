@@ -904,6 +904,51 @@ enum {
   FAR_ShadowCascades_Sharpest = 2  // the game's, with every caster drawn into every cascade
 };
 
+// FAR's own value of each Graphics setting: what FAR.ini starts with, and what every Graphics
+//   preset sets first, before its own values (presets.cpp), so a fix turned off comes back on
+struct SK_FAR_GraphicsDefaults
+{
+  bool  fullres_ao      = true;  // Full-Resolution Ambient Occlusion
+  int   shadow_scale    = 1;     // Sun Shadow Resolution (x 2048)
+  bool  shadow_sharpen  = true;  // Sharper Shadows with Higher Resolution
+  bool  shadow_fit      = true;  // Fix Distant Shadows Cut Off at an Angle
+  bool  shadow_steady   = true;  // Steady Shadows While the Camera Zooms
+  int   shadow_cascades = FAR_ShadowCascades_Distance; // Sun Shadow Cascades
+  int   shadow_dist     = 250;   // Sun Shadow Distance, %
+  int   finest_dist     = 0;     // Finest Sun Shadows Up To, metres (0: the game's)
+  int   sharp_dist      = 30;    // Sharp Sun Shadows Up To, metres
+  bool  shadow_auto     = false; // Sharp Sun Shadows Up To: As Far as the View Reaches
+  bool  shadow_tight    = true;  // Fit Each Cascade's Square to What Is in View
+  int   shadow_casters  = 1;     // Extra Shadow Casters: map geometry
+  int   lod_dist        = 200;   // Detail Distance, %
+  bool  no_culling      = false; // Disable Manual Culling
+  bool  bloom_fix       = true;  // Fix Bloom Flicker
+  bool  bloom_smooth    = true;  // Smooth Bloom
+  int   shaft_steps     = 4;     // Sun Shaft Quality
+  bool  shaft_steady    = true;  // Steady Sun Shafts
+  UINT  gi_workgroups   = 128;   // Global Illumination Quality: Ultra
+  float gi_min_extent   = 0.0f;  // Minimum Light Extent
+};
+
+inline constexpr SK_FAR_GraphicsDefaults far_graphics_defaults = { };
+
+// FAR's own value of each Frame Rate setting: what FAR.ini starts with, and what both Frame Rate
+//   presets set before their own values (presets.cpp)
+struct SK_FAR_FrameRateDefaults
+{
+  bool uncap_fps             = true;  // Remove 60 FPS Cap
+  bool fast_loads            = true;  // Fast Load Mode
+  bool fast_screens          = true;  // Faster Loading Screens
+  bool fast_pause_menu       = true;  // Faster Pause Menu
+  bool fast_reflection_cubes = true;  // Faster Reflection Cubes
+  bool smaller_uploads       = true;  // Smaller Buffer Uploads
+  bool state_timing          = true;  // 60 FPS Action Timing
+  bool fix_rates             = true;  // Fix Frame-Counted Animations
+  bool cap_menus             = false; // Failsafe: Cap Menus to 60 FPS
+};
+
+inline constexpr SK_FAR_FrameRateDefaults far_framerate_defaults = { };
+
 int  SK_FAR_ShadowCascadesUsed      (void); // __FAR_ShadowCascades, if the game's code allows it
 void SK_FAR_MeasureShadowView       (ID3D11DeviceContext* pDevCtx); // at full-screen draws (__FAR_ShadowAuto)
 void SK_FAR_InstallShadowSquareFit  (void);

@@ -43,8 +43,10 @@ SK_FAR_ShowAdvancedSettings (void)
 }
 
 // The shadow, lighting and detail settings of each Graphics preset; Default is the game's own.
-//   Global illumination is at its highest in the game already: every preset keeps it there.
-//     Steady Sun Shafts is a fix, on unless turned off: Default leaves it as it is.
+//   Each preset first sets every Graphics setting to FAR's default (far_graphics_defaults), then
+//     these: the fixes no preset lists (Fix Bloom Flicker, Smooth Bloom, Steady Shadows While the
+//       Camera Zooms, Steady Sun Shafts) come back on, and global illumination back to the game's
+//         highest
 struct SK_FAR_GraphicsPreset
 {
   const char* name;
@@ -58,7 +60,6 @@ struct SK_FAR_GraphicsPreset
   bool        shadow_auto;    // Sharp Sun Shadows Up To: As Far as the View Reaches
   bool        shadow_tight;   // Fit Each Cascade's Square to What Is in View (with shadow_auto)
   int         shaft_steps;    // Sun Shaft Quality: 1, 2, 4, 8
-  int         shaft_steady;   // Steady Sun Shafts: 1 on, 0 off, -1 left as it is
   int         lod_dist;       // Detail Distance, %
   bool        shadow_sharpen; // Sharper Shadows with Higher Resolution
   bool        shadow_fit;     // Fix Distant Shadows Cut Off at an Angle
@@ -67,11 +68,11 @@ struct SK_FAR_GraphicsPreset
 };
 
 static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
-  //  name         scale dist casters cascades                     finest sharp auto   tight  shafts steady lod   sharpen fit    AO     culling
-  { "Default",     1,    100, 0,      FAR_ShadowCascades_Game,     0,     0,    false, false, 1,     -1,    100,  false,  false, false, false },
-  { "High",        2,    150, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  2,      1,    150,  true,   true,  true,  false },
-  { "Very High",   4,    200, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  4,      1,    200,  true,   true,  true,  false },
-  { "Ultra",       4,    300, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  8,      1,    300,  true,   true,  true,  false }
+  //  name         scale dist casters cascades                     finest sharp auto   tight  shafts lod   sharpen fit    AO     culling
+  { "Default",     1,    100, 0,      FAR_ShadowCascades_Game,     0,     0,    false, false, 1,     100,  false,  false, false, false },
+  { "High",        2,    150, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  2,     150,  true,   true,  true,  false },
+  { "Very High",   4,    200, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  4,     200,  true,   true,  true,  false },
+  { "Ultra",       4,    300, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  8,     300,  true,   true,  true,  false }
 };
 
 // A preset's Sun Shadow Cascades, By Distance where the game's code has no Sharpest
@@ -91,17 +92,23 @@ SK_FAR_GetGraphicsPreset (void)
   for ( int i = 0 ; i < static_cast <int> (std::size (far_graphics_presets)) ; ++i )
   {
     const auto& p = far_graphics_presets [i];
+    const auto& d = far_graphics_defaults;
 
     if ( __FAR_ShadowScale != p.shadow_scale || __FAR_ShaftSteps != p.shaft_steps ||
          __FAR_FullResAO   != p.fullres_ao )
       continue;
 
-    // Not compared while FAR's tiled pass leaves them out
-    if ( (! SK_FAR_ReflectionCubes_Tiled ()) && ( __FAR_GlobalIllumWorkGroupSize != 128 ||
-                                                  __FAR_MINIMUM_EXT              != 0.0f ) )
+    // Only FAR's defaults set these (every preset does, first)
+    if ( __FAR_BloomFix    != d.bloom_fix    || __FAR_BloomSmooth != d.bloom_smooth ||
+         __FAR_ShaftSteady != d.shaft_steady )
       continue;
 
-    if (p.shaft_steady >= 0 && __FAR_ShaftSteady != (p.shaft_steady != 0))
+    if (game_state.pShadowSizeCall != nullptr && __FAR_ShadowSteady != d.shadow_steady)
+      continue;
+
+    // Not compared while FAR's tiled pass leaves them out
+    if ( (! SK_FAR_ReflectionCubes_Tiled ()) && ( __FAR_GlobalIllumWorkGroupSize != d.gi_workgroups ||
+                                                  __FAR_MINIMUM_EXT              != d.gi_min_extent ) )
       continue;
 
     // No effect at the game's resolution
@@ -133,10 +140,44 @@ SK_FAR_GetGraphicsPreset (void)
   return -1;
 }
 
+// Every Graphics setting to FAR's default (what FAR.ini starts with)
+static void
+SK_FAR_SetGraphicsDefaults (void)
+{
+  const auto& d = far_graphics_defaults;
+
+  __FAR_FullResAO           = d.fullres_ao;      far_ao_fullres->store      (__FAR_FullResAO);
+  __FAR_ShadowScale         = d.shadow_scale;    far_shadow_scale->store    (__FAR_ShadowScale);
+  __FAR_ShadowSharpen       = d.shadow_sharpen;  far_shadow_sharpen->store  (__FAR_ShadowSharpen);
+  __FAR_ShadowFit           = d.shadow_fit;      far_shadow_fit->store      (__FAR_ShadowFit);
+  __FAR_ShadowSteady        = d.shadow_steady;   far_shadow_steady->store   (__FAR_ShadowSteady);
+  __FAR_ShadowCascades      = d.shadow_cascades; far_shadow_cascades->store (__FAR_ShadowCascades);
+  __FAR_ShadowDistance      = d.shadow_dist;     far_shadow_dist->store     (__FAR_ShadowDistance);
+  __FAR_ShadowNearDistance  = d.finest_dist;     far_shadow_near->store     (__FAR_ShadowNearDistance);
+  __FAR_ShadowSharpDistance = d.sharp_dist;      far_shadow_sharp->store    (__FAR_ShadowSharpDistance);
+  __FAR_ShadowAuto          = d.shadow_auto;     far_shadow_auto->store     (__FAR_ShadowAuto);
+  __FAR_ShadowTight         = d.shadow_tight;    far_shadow_tight->store    (__FAR_ShadowTight);
+  __FAR_ShadowCasters       = d.shadow_casters;  far_shadow_casters->store  (__FAR_ShadowCasters);
+  __FAR_LODDistance         = d.lod_dist;        far_lod_dist->store        (__FAR_LODDistance);
+  __FAR_DisableManualCulling = d.no_culling;     far_manual_culling->store  (__FAR_DisableManualCulling);
+  __FAR_BloomFix            = d.bloom_fix;       far_bloom_fix->store       (__FAR_BloomFix);
+  __FAR_BloomSmooth         = d.bloom_smooth;    far_bloom_smooth->store    (__FAR_BloomSmooth);
+  __FAR_ShaftSteps          = d.shaft_steps;     far_shaft_steps->store     (__FAR_ShaftSteps);
+  __FAR_ShaftSteady         = d.shaft_steady;    far_shaft_steady->store    (__FAR_ShaftSteady);
+
+  __FAR_GlobalIllumWorkGroupSize = d.gi_workgroups; far_gi_workgroups->store       (__FAR_GlobalIllumWorkGroupSize);
+  __FAR_MINIMUM_EXT              = d.gi_min_extent; far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
+}
+
+// FAR's defaults first, then the preset's own values
 static void
 SK_FAR_SetGraphicsPreset (int preset)
 {
   const auto& p = far_graphics_presets [preset];
+
+  const bool culling_was = __FAR_DisableManualCulling;
+
+  SK_FAR_SetGraphicsDefaults ();
 
   __FAR_ShadowScale    = p.shadow_scale;   far_shadow_scale->store   (__FAR_ShadowScale);
   __FAR_ShadowSharpen  = p.shadow_sharpen; far_shadow_sharpen->store (__FAR_ShadowSharpen);
@@ -147,7 +188,7 @@ SK_FAR_SetGraphicsPreset (int preset)
   __FAR_ShadowCascades = SK_FAR_GetPresetCascades (p);
   far_shadow_cascades->store (__FAR_ShadowCascades);
 
-  // With the game's cascades the distances do nothing: kept as they are
+  // With the game's cascades the distances do nothing: left at FAR's defaults
   if (__FAR_ShadowCascades != FAR_ShadowCascades_Game)
   {
     __FAR_ShadowNearDistance  = p.finest_dist; far_shadow_near->store  (__FAR_ShadowNearDistance);
@@ -161,30 +202,18 @@ SK_FAR_SetGraphicsPreset (int preset)
   }
 
   __FAR_ShaftSteps     = p.shaft_steps;    far_shaft_steps->store    (__FAR_ShaftSteps);
-
-  if (p.shaft_steady >= 0)
-  {
-    __FAR_ShaftSteady = (p.shaft_steady != 0); far_shaft_steady->store (__FAR_ShaftSteady);
-  }
-
   __FAR_FullResAO      = p.fullres_ao;     far_ao_fullres->store     (__FAR_FullResAO);
-
-  __FAR_GlobalIllumWorkGroupSize = 128;    far_gi_workgroups->store       (__FAR_GlobalIllumWorkGroupSize);
-  __FAR_MINIMUM_EXT              = 0.0f;   far_gi_min_light_extent->store (__FAR_MINIMUM_EXT);
-
-  __FAR_LODDistance = p.lod_dist;          far_lod_dist->store (__FAR_LODDistance);
+  __FAR_LODDistance    = p.lod_dist;       far_lod_dist->store       (__FAR_LODDistance);
 
   // Installed: change the copy's multiplier; otherwise the next frame installs it
   if (__FAR_LODDistanceScale != nullptr)
      *__FAR_LODDistanceScale = static_cast <float> (__FAR_LODDistance) / 100.0f;
 
-  if (__FAR_DisableManualCulling != p.no_culling)
-  {
-    __FAR_DisableManualCulling = p.no_culling;
-    far_manual_culling->store (__FAR_DisableManualCulling);
+  __FAR_DisableManualCulling = p.no_culling;
+  far_manual_culling->store (__FAR_DisableManualCulling);
 
+  if (__FAR_DisableManualCulling != culling_was)
     SK_FAR_RecheckCulling ();
-  }
 }
 
 // Which Frame Rate options this game version has (as the Frame Rate section shows them)
@@ -192,34 +221,75 @@ struct SK_FAR_FrameRateOptions
 {
   bool fast_screens = game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ();
   bool fast_loads   = (! game_state.is2017 ()) && (! fast_screens); // Fast Load Mode instead
+  bool fast_pause   = ! game_state.is2017 ();
+  bool fast_cubes   = ! game_state.is2017 ();
+  bool uploads      = SK_FAR_BufferUploads_Installed ();
   bool timing       = game_state.is2021 ();
   bool rates        = game_state.is2021 () && SK_FAR_FPSFixes_Available ();
+  bool cap_menus    = game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed (); // shown while unlocked
 };
 
-// 0: 60 FPS (every option off), 1: Unlocked (every option on), -1: Custom.  Both keep Faster
-//   Loading Screens on: it works at 60 FPS too.  Failsafe: Cap Menus to 60 FPS
-//   is left as it is: it keeps menus at 60 FPS while unlocked.
+// 0: 60 FPS, 1: Unlocked, -1: Custom.  Each preset sets every Frame Rate option to FAR's default
+//   (far_framerate_defaults) first, then the 60 FPS cap and the fixes that keep the game's timing
+//     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
+//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes and Smaller
+//         Buffer Uploads on, Failsafe: Cap Menus to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
   const SK_FAR_FrameRateOptions has;
+  const auto&                   d = far_framerate_defaults;
 
   const bool uncap = far_uncap_fps->get_value ();
 
+  // The options at FAR's defaults in both presets (Cap Menus only does something while unlocked)
+  const bool rest =
+    ((! has.fast_screens) || __FAR_FastScreens         == d.fast_screens)          &&
+    ((! has.fast_pause)   || __FAR_FastPauseMenu       == d.fast_pause_menu)       &&
+    ((! has.fast_cubes)   || __FAR_FastReflectionCubes == d.fast_reflection_cubes) &&
+    ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
+    ((! has.cap_menus)    || (! uncap) || __FAR_CapMenus == d.cap_menus);
+
   auto all = [&](bool on) {
-    return uncap == on && ((! has.fast_screens) || __FAR_FastScreens)
-                       && ((! has.fast_loads)   || __FAR_FastLoads   == on)
+    return uncap == on && ((! has.fast_loads)   || __FAR_FastLoads   == on)
                        && ((! has.timing)       || __FAR_StateTiming == on)
                        && ((! has.rates)        || __FAR_FixRates    == on);
   };
 
-  return all (false) ? 0 : all (true) ? 1 : -1;
+  return (! rest) ? -1 : all (false) ? 0 : all (true) ? 1 : -1;
 }
 
 static void
 SK_FAR_SetFrameRatePreset (bool unlocked)
 {
   const SK_FAR_FrameRateOptions has;
+  const auto&                   d = far_framerate_defaults;
+
+  // FAR's defaults for the options neither preset changes (each set once, with what its checkbox
+  //   does; the rest follow below)
+  if (has.fast_pause)
+  {
+    __FAR_FastPauseMenu = d.fast_pause_menu;
+    far_fast_pause_menu->store (__FAR_FastPauseMenu);
+  }
+
+  if (has.fast_cubes)
+  {
+    __FAR_FastReflectionCubes = d.fast_reflection_cubes;
+    far_fast_reflection_cubes->store (__FAR_FastReflectionCubes);
+  }
+
+  if (has.uploads)
+  {
+    __FAR_SmallerUploads = d.smaller_uploads;
+    far_smaller_uploads->store (__FAR_SmallerUploads);
+  }
+
+  if (has.cap_menus)
+  {
+    __FAR_CapMenus = d.cap_menus;
+    far_cap_menus->store (__FAR_CapMenus);
+  }
 
   SK_FAR_SetFramerateCap (unlocked);
   far_uncap_fps->store   (unlocked);
@@ -232,7 +302,7 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
 
   if (has.fast_screens)
   {
-    __FAR_FastScreens = true;
+    __FAR_FastScreens = d.fast_screens;
     far_fast_screens->store         (__FAR_FastScreens);
     SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
   }
@@ -307,6 +377,8 @@ SK_FAR_DrawPresets (void)
       SK_FAR_PresetRow ( "Graphics", names, static_cast <int> (std::size (names)), SK_FAR_GetGraphicsPreset (),
                            "The shadow, lighting and detail settings together.  Default is the game's own;\n"
                            "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
+                           "Each one first sets every graphics setting back to FAR's default, so fixes turned\n"
+                           "off (Fix Bloom Flicker, Smooth Bloom, Steady Sun Shafts...) come back on.\n\n"
                            "Sun Shadow Resolution takes effect when the game is restarted." );
 
     if (pick >= 0)
@@ -331,7 +403,9 @@ SK_FAR_DrawPresets (void)
                            "60 FPS: the game's frame rate limit and none of the frame-rate fixes, with faster loading screens.\n"
                            "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
                            "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
-                           "Faster Loading Screens is on in both." );
+                           "Both first set every frame rate option back to FAR's default: Faster Loading Screens,\n"
+                           "Faster Pause Menu, Faster Reflection Cubes and Smaller Buffer Uploads on, Failsafe:\n"
+                           "Cap Menus to 60 FPS off." );
 
     if (pick >= 0)
     {

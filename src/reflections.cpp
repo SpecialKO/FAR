@@ -60,7 +60,7 @@
 
 #include "game.h"
 
-bool __FAR_FastReflectionCubes   = true;  // FAR's tiled pass picks the cubes, in the game's place
+bool __FAR_FastReflectionCubes   = far_framerate_defaults.fast_reflection_cubes; // FAR's tiled pass picks the cubes, in the game's place
 bool __FAR_ReflectionCubeOverlay = false; // Debug: the reflection cube each pixel reads, as colours
 int  __FAR_ReflectionCubeSolo    = -1;    // Debug: every pixel reads this cube (-1: the game's choice)
 int  __FAR_ReflectionCubeView    = 0;     // Debug: 0 the cube each pixel reads, 1 the volumes each tile tests

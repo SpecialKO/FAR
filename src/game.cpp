@@ -48,15 +48,15 @@
 //   will be dismissed as the game crashes when it tries to
 //     draw the first frame.
 volatile LONG   __FAR_init        = FALSE;
-         float  __FAR_MINIMUM_EXT = 0.0F;
+         float  __FAR_MINIMUM_EXT = far_graphics_defaults.gi_min_extent;
          bool   __FAR_Freelook    = false;
          bool   __FAR_FastLoads   = false;
-         bool   __FAR_CapMenus    = false; // Cap menus to 60 FPS even when their key repeat is fixed
-         bool   __FAR_FastScreens = true;  // Loading screens play their animations faster (2021+ code)
-         bool   __FAR_FastPauseMenu = true; // The frozen world behind the pause menu is drawn once (2021+ code)
-         bool   __FAR_SmallerUploads = true; // Buffer uploads send their data, not the zeros after it (2021+ code)
-         bool   __FAR_StateTiming = true;  // Player state changes cost 1/60 s above 60 FPS
-         bool   __FAR_FixRates    = true;  // Frame-counted animations follow the frame time (2021+ code)
+         bool   __FAR_CapMenus    = far_framerate_defaults.cap_menus; // Cap menus to 60 FPS even when their key repeat is fixed
+         bool   __FAR_FastScreens = far_framerate_defaults.fast_screens; // Loading screens play their animations faster (2021+ code)
+         bool   __FAR_FastPauseMenu = far_framerate_defaults.fast_pause_menu; // The frozen world behind the pause menu is drawn once (2021+ code)
+         bool   __FAR_SmallerUploads = far_framerate_defaults.smaller_uploads; // Buffer uploads send their data, not the zeros after it (2021+ code)
+         bool   __FAR_StateTiming = far_framerate_defaults.state_timing; // Player state changes cost 1/60 s above 60 FPS
+         bool   __FAR_FixRates    = far_framerate_defaults.fix_rates; // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = false; // The title screen does not play the intro movie when idle
@@ -135,13 +135,13 @@ sk::ParameterBool*    far_ao_fullres                = nullptr;
 
 // Newer releases compute SAO at half resolution into R8_UNORM targets, which
 //   makes the AO shimmer on fine detail; FAR can redo it at full resolution.
-bool                  __FAR_FullResAO               = true;
+bool                  __FAR_FullResAO               = far_graphics_defaults.fullres_ao;
 
 sk::ParameterInt*     far_shadow_scale              = nullptr;
 
 // Newer releases render sun shadows into a 2048x2048 atlas of four 1024x1024 cascades;
 //   FAR can create it 2x or 4x larger (needs a restart, it is created at startup).
-int                   __FAR_ShadowScale             = 1;
+int                   __FAR_ShadowScale             = far_graphics_defaults.shadow_scale;
 
 // Private data of the enlarged shadow targets: their scale (UINT)
 const GUID SKID_FAR_ShadowScale =
@@ -160,7 +160,7 @@ sk::ParameterBool*    far_shadow_sharpen            = nullptr;
 
 // The game blurs its shadows by a radius in texels of a 2048x2048 atlas, so a larger
 //   atlas alone gives smoother but just as soft shadows; FAR can shrink the radius with it.
-bool                  __FAR_ShadowSharpen           = true;
+bool                  __FAR_ShadowSharpen           = far_graphics_defaults.shadow_sharpen;
 
 sk::ParameterBool*    far_shadow_fit                = nullptr;
 
@@ -168,14 +168,14 @@ sk::ParameterBool*    far_shadow_fit                = nullptr;
 //   of the view to the opposite near corner; the far plane's own diagonal is longer, so the
 //     sides of the view fall outside it, and shadows there end along its edge. FAR measures
 //       the far plane's diagonal instead.
-bool                  __FAR_ShadowFit               = true;
+bool                  __FAR_ShadowFit               = far_graphics_defaults.shadow_fit;
 
 sk::ParameterBool*    far_shadow_steady             = nullptr;
 
 // The game sizes each sun shadow cascade to the view at its distance, so as the camera zooms
 //   every cascade is drawn at a new scale each frame and fine shadows shimmer; FAR holds the
 //     sizes through a zoom (shadows.cpp, SK_FAR_HoldShadowSizes).
-bool                  __FAR_ShadowSteady            = true;
+bool                  __FAR_ShadowSteady            = far_graphics_defaults.shadow_steady;
 
 sk::ParameterInt*     far_shadow_cascades           = nullptr;
 
@@ -183,14 +183,14 @@ sk::ParameterInt*     far_shadow_cascades           = nullptr;
 //   into it only cover the view up to its distance, so shadows beyond that end along the edges
 //     of the square. FAR either picks the cascades by distance too (its copy of the mask shader),
 //       or draws every caster into every cascade and keeps the game's choice (FAR_ShadowCascades_*).
-int                   __FAR_ShadowCascades          = FAR_ShadowCascades_Distance;
+int                   __FAR_ShadowCascades          = far_graphics_defaults.shadow_cascades;
 
 sk::ParameterInt*     far_shadow_dist               = nullptr;
 
 // The last sun shadow cascade ends a set distance ahead of the camera (160 m in most of the
 //   city), so the shadows of distant buildings come and go as the camera turns; FAR can
 //     make it reach further (percent), without changing the nearer cascades.
-int                   __FAR_ShadowDistance          = 250;
+int                   __FAR_ShadowDistance          = far_graphics_defaults.shadow_dist;
 
 far_shadow_splits_s __FAR_ShadowSplits;
 
@@ -200,21 +200,21 @@ sk::ParameterInt*     far_shadow_sharp              = nullptr;
 //   the cascades with its own casters (FAR_ShadowCascades_Game), the 3rd ends a third further,
 //     fading into the last over that third, and the 2nd ends halfway (by ratio) from the 1st to
 //       the 3rd.
-int                   __FAR_ShadowSharpDistance     = 30;
+int                   __FAR_ShadowSharpDistance     = far_graphics_defaults.sharp_dist;
 
 sk::ParameterInt*     far_shadow_near               = nullptr;
 
 // How far the 1st sun shadow cascade, the sharpest, reaches (metres; 0: the game's, 5-15 m).
 //   Its shadow map is the same size whatever its distance, so the further it reaches, the
 //     softer its shadows, the characters' own among them. Not with FAR_ShadowCascades_Game.
-int                   __FAR_ShadowNearDistance      = 0;
+int                   __FAR_ShadowNearDistance      = far_graphics_defaults.finest_dist;
 
 sk::ParameterBool*    far_shadow_auto               = nullptr;
 
 // The 2nd and 3rd sun shadow cascades (and the 1st, up to Finest Sun Shadows Up To) fitted to how
 //   far the view reaches, measured on the GPU every frame (shadows.cpp, SK_FAR_MeasureShadowView),
 //     in place of Sharp Sun Shadows Up To. Not with FAR_ShadowCascades_Game.
-bool                  __FAR_ShadowAuto              = false;
+bool                  __FAR_ShadowAuto              = far_graphics_defaults.shadow_auto;
 
 // With it, the 1st-3rd cascades' squares fitted to what is in view (shadows.cpp,
 //   SK_FAR_FitShadowSquare)
@@ -233,7 +233,7 @@ sk::ParameterInt*     far_shadow_casters            = nullptr;
 //       distant buildings appear and disappear as those cells swap.
 //       0: the game's choice, 1: map geometry (MapInstance models) casts anyway, 2: everything does.
 //         Read by FAR's copy of the game's check.
-int                   __FAR_ShadowCasters           = 1;
+int                   __FAR_ShadowCasters           = far_graphics_defaults.shadow_casters;
 
 sk::ParameterInt*     far_hdr_peak                  = nullptr;
 
@@ -256,7 +256,7 @@ sk::ParameterInt*     far_lod_dist                  = nullptr;
 //   sphere radius / distance to the camera), so turning the camera, which moves it around the
 //     player, swaps nearby buildings between their detailed and simple models. FAR multiplies
 //       that size by this percent, so the detailed models are kept that much further away.
-int                   __FAR_LODDistance             = 200;
+int                   __FAR_LODDistance             = far_graphics_defaults.lod_dist;
 
 // Read by FAR's copy of the game's code; on a page of its own that FAR can write
 volatile float* __FAR_LODDistanceScale       = nullptr;
@@ -266,7 +266,7 @@ sk::ParameterBool*    far_manual_culling            = nullptr;
 // 2021+ code: the game hides map models by hand-made lists while the camera is in trigger
 //   volumes (manual culling), which shows as pop-in. Off: only simple (low/LOD/far) models
 //     stay hidden, plus the models of LodMod.ini's [SoftFilteredModels] and [HardFilteredModels].
-bool                  __FAR_DisableManualCulling    = false;
+bool                  __FAR_DisableManualCulling    = far_graphics_defaults.no_culling;
 
 sk::ParameterBool*    far_msaa_shadows              = nullptr;
 
@@ -284,27 +284,27 @@ sk::ParameterBool*    far_bloom_fix                 = nullptr;
 
 // One level of the bloom pyramid is still the 2017 release's 100x56, which makes the bloom
 //   of small lights flicker at high resolutions; FAR draws that level at its proper size.
-bool                  __FAR_BloomFix                = true;
+bool                  __FAR_BloomFix                = far_graphics_defaults.bloom_fix;
 
 sk::ParameterBool*    far_bloom_smooth              = nullptr;
 
 // The bloom is an eighth of the resolution, stretched onto the screen with bilinear filtering,
 //   which leaves square glows with creases around lights at high resolutions; FAR upscales it
 //     with a smooth filter.
-bool                  __FAR_BloomSmooth             = true;
+bool                  __FAR_BloomSmooth             = far_graphics_defaults.bloom_smooth;
 
 sk::ParameterInt*     far_shaft_steps               = nullptr;
 sk::ParameterBool*    far_shaft_steady              = nullptr;
 
 // The sun shafts are ray marched through the shadow cascades in only 4 to 12 steps
 //   each, which leaves them blocky; FAR can multiply the steps (1, 2, 4 or 8).
-int                   __FAR_ShaftSteps              = 4;
+int                   __FAR_ShaftSteps              = far_graphics_defaults.shaft_steps;
 
 // Each step of the sun shafts' ray march tests one texel of a coarse copy of the shadow atlas,
 //   all or nothing, and the shafts switch to a far coarser cascade at a set distance, so they
 //     flicker as the camera moves; FAR tests the atlas itself, blending neighbouring texels, and
 //       fades from one cascade into the next (effects.cpp, SK_FAR_DrawSunShafts).
-bool                  __FAR_ShaftSteady             = true;
+bool                  __FAR_ShaftSteady             = far_graphics_defaults.shaft_steady;
 
 // The spot lights' shafts drawn with FAR's copy of their shader, whose march always ends
 //   (effects.cpp, SK_FAR_UseSpotShaftShader); console only, for comparisons
@@ -358,7 +358,7 @@ far_game_state_s::initFor2017 (bool march_release)
 }
 
 // (Presumable) Size of compute shader workgroup
-UINT   __FAR_GlobalIllumWorkGroupSize =   128;
+UINT   __FAR_GlobalIllumWorkGroupSize = far_graphics_defaults.gi_workgroups;
 bool   __FAR_GlobalIllumCompatMode    =  true;
 
 struct {
@@ -2506,7 +2506,7 @@ SK_FAR_InitPlugin (void)
     // Disable by default, needs more testing :)
     if (! static_cast <sk::iParameter *> (far_uncap_fps)->load ())
     {
-      far_uncap_fps->store (true);
+      far_uncap_fps->store (far_framerate_defaults.uncap_fps);
 
       config.render.framerate.target_fps = 60.0;
                             __target_fps = 60.0;
@@ -2526,7 +2526,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_fastload->load (__FAR_FastLoads))
     {
-      far_fastload->store (__FAR_FastLoads = true);
+      far_fastload->store (__FAR_FastLoads = far_framerate_defaults.fast_loads);
     }
 
     far_cap_menus =
@@ -2540,7 +2540,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_cap_menus->load (__FAR_CapMenus))
     {
-      far_cap_menus->store (__FAR_CapMenus = false);
+      far_cap_menus->store (__FAR_CapMenus = far_framerate_defaults.cap_menus);
     }
 
     far_fast_screens =
@@ -2554,7 +2554,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_fast_screens->load (__FAR_FastScreens))
     {
-      far_fast_screens->store (__FAR_FastScreens = true);
+      far_fast_screens->store (__FAR_FastScreens = far_framerate_defaults.fast_screens);
     }
 
     far_fast_pause_menu =
@@ -2568,7 +2568,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_fast_pause_menu->load (__FAR_FastPauseMenu))
     {
-      far_fast_pause_menu->store (__FAR_FastPauseMenu = true);
+      far_fast_pause_menu->store (__FAR_FastPauseMenu = far_framerate_defaults.fast_pause_menu);
     }
 
     far_smaller_uploads =
@@ -2582,7 +2582,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_smaller_uploads->load (__FAR_SmallerUploads))
     {
-      far_smaller_uploads->store (__FAR_SmallerUploads = true);
+      far_smaller_uploads->store (__FAR_SmallerUploads = far_framerate_defaults.smaller_uploads);
     }
 
     far_fast_reflection_cubes =
@@ -2596,7 +2596,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_fast_reflection_cubes->load (__FAR_FastReflectionCubes))
     {
-      far_fast_reflection_cubes->store (__FAR_FastReflectionCubes = true);
+      far_fast_reflection_cubes->store (__FAR_FastReflectionCubes = far_framerate_defaults.fast_reflection_cubes);
     }
 
     far_foreign_saves =
@@ -2721,7 +2721,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_state_timing->load (__FAR_StateTiming))
     {
-      far_state_timing->store (__FAR_StateTiming = true);
+      far_state_timing->store (__FAR_StateTiming = far_framerate_defaults.state_timing);
     }
 
     SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
@@ -2737,7 +2737,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_fix_rates->load (__FAR_FixRates))
     {
-      far_fix_rates->store (__FAR_FixRates = true);
+      far_fix_rates->store (__FAR_FixRates = far_framerate_defaults.fix_rates);
     }
 
     SK_FAR_FPSFixes_Enable (__FAR_FixRates);
@@ -2919,7 +2919,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_ao_fullres)->load ())
     {
-      far_ao_fullres->store (true);
+      far_ao_fullres->store (far_graphics_defaults.fullres_ao);
     }
 
     __FAR_FullResAO = far_ao_fullres->get_value ();
@@ -2935,7 +2935,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_scale)->load ())
     {
-      far_shadow_scale->store (1);
+      far_shadow_scale->store (far_graphics_defaults.shadow_scale);
     }
 
     __FAR_ShadowScale = far_shadow_scale->get_value ();
@@ -2951,7 +2951,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_sharpen)->load ())
     {
-      far_shadow_sharpen->store (true);
+      far_shadow_sharpen->store (far_graphics_defaults.shadow_sharpen);
     }
 
     __FAR_ShadowSharpen = far_shadow_sharpen->get_value ();
@@ -2967,7 +2967,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_fit)->load ())
     {
-      far_shadow_fit->store (true);
+      far_shadow_fit->store (far_graphics_defaults.shadow_fit);
     }
 
     __FAR_ShadowFit = far_shadow_fit->get_value ();
@@ -2983,7 +2983,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_steady)->load ())
     {
-      far_shadow_steady->store (true);
+      far_shadow_steady->store (far_graphics_defaults.shadow_steady);
     }
 
     __FAR_ShadowSteady = far_shadow_steady->get_value ();
@@ -3010,14 +3010,14 @@ SK_FAR_InitPlugin (void)
         static_cast <sk::iParameter *> (old_fix)->load () && (! old_fix->get_value ());
 
       far_shadow_cascades->store (was_off ? FAR_ShadowCascades_Game
-                                          : FAR_ShadowCascades_Distance);
+                                          : far_graphics_defaults.shadow_cascades);
     }
 
     __FAR_ShadowCascades = far_shadow_cascades->get_value ();
 
     if (__FAR_ShadowCascades < FAR_ShadowCascades_Game || __FAR_ShadowCascades > FAR_ShadowCascades_Sharpest)
     {
-      __FAR_ShadowCascades = FAR_ShadowCascades_Distance;
+      __FAR_ShadowCascades = far_graphics_defaults.shadow_cascades;
       far_shadow_cascades->store (__FAR_ShadowCascades);
     }
 
@@ -3032,7 +3032,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_dist)->load ())
     {
-      far_shadow_dist->store (250);
+      far_shadow_dist->store (far_graphics_defaults.shadow_dist);
     }
 
     __FAR_ShadowDistance = far_shadow_dist->get_value ();
@@ -3054,7 +3054,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_sharp)->load ())
     {
-      far_shadow_sharp->store (30);
+      far_shadow_sharp->store (far_graphics_defaults.sharp_dist);
     }
 
     __FAR_ShadowSharpDistance = far_shadow_sharp->get_value ();
@@ -3076,7 +3076,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_near)->load ())
     {
-      far_shadow_near->store (0);
+      far_shadow_near->store (far_graphics_defaults.finest_dist);
     }
 
     __FAR_ShadowNearDistance = far_shadow_near->get_value ();
@@ -3098,7 +3098,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_auto)->load ())
     {
-      far_shadow_auto->store (false);
+      far_shadow_auto->store (far_graphics_defaults.shadow_auto);
     }
 
     __FAR_ShadowAuto = far_shadow_auto->get_value ();
@@ -3114,7 +3114,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_tight)->load ())
     {
-      far_shadow_tight->store (true);
+      far_shadow_tight->store (far_graphics_defaults.shadow_tight);
     }
 
     __FAR_ShadowTight = far_shadow_tight->get_value ();
@@ -3130,7 +3130,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shadow_casters)->load ())
     {
-      far_shadow_casters->store (1);
+      far_shadow_casters->store (far_graphics_defaults.shadow_casters);
     }
 
     __FAR_ShadowCasters = far_shadow_casters->get_value ();
@@ -3178,7 +3178,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_lod_dist)->load ())
     {
-      far_lod_dist->store (200);
+      far_lod_dist->store (far_graphics_defaults.lod_dist);
     }
 
     __FAR_LODDistance = far_lod_dist->get_value ();
@@ -3200,7 +3200,7 @@ SK_FAR_InitPlugin (void)
 
     if (! far_manual_culling->load (__FAR_DisableManualCulling))
     {
-      far_manual_culling->store (__FAR_DisableManualCulling = false);
+      far_manual_culling->store (__FAR_DisableManualCulling = far_graphics_defaults.no_culling);
     }
 
     if (! game_state.is2017 ())
@@ -3252,7 +3252,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_bloom_fix)->load ())
     {
-      far_bloom_fix->store (true);
+      far_bloom_fix->store (far_graphics_defaults.bloom_fix);
     }
 
     __FAR_BloomFix = far_bloom_fix->get_value ();
@@ -3268,7 +3268,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_bloom_smooth)->load ())
     {
-      far_bloom_smooth->store (true);
+      far_bloom_smooth->store (far_graphics_defaults.bloom_smooth);
     }
 
     __FAR_BloomSmooth = far_bloom_smooth->get_value ();
@@ -3284,7 +3284,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shaft_steps)->load ())
     {
-      far_shaft_steps->store (4);
+      far_shaft_steps->store (far_graphics_defaults.shaft_steps);
     }
 
     __FAR_ShaftSteps = far_shaft_steps->get_value ();
@@ -3307,7 +3307,7 @@ SK_FAR_InitPlugin (void)
 
     if (! static_cast <sk::iParameter *> (far_shaft_steady)->load ())
     {
-      far_shaft_steady->store (true);
+      far_shaft_steady->store (far_graphics_defaults.shaft_steady);
     }
 
     __FAR_ShaftSteady = far_shaft_steady->get_value ();
