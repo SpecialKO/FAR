@@ -107,6 +107,7 @@
     <ClCompile Include="src\uploads.cpp" />
     <ClCompile Include="src\reflections.cpp" />
     <ClCompile Include="src\frame_probe.cpp" />
+    <ClCompile Include="src\repeat_uploads.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />

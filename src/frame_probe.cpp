@@ -42,7 +42,9 @@
 //         FAR never frees, so a thread still inside one when FAR reloads returns through it as
 //           before.  The flush's call for each upload goes to FAR's function, which counts the
 //             uploads, their sizes, the versions the game keeps of each buffer, and the ones that
-//               send the same bytes as the buffer's last upload.
+//               send the same bytes as the buffer's last upload.  With Skip Repeated Uploads
+//                 (repeat_uploads.cpp) the call is FAR's already: the probe calls FAR's function and
+//                   counts the uploads it skipped too.
 //
 //   The calls are found by their bytes (each must be found once), and checked against each other:
 //     the two resumes call one function, job A holds the game logic's resume, the flush's function
@@ -62,6 +64,11 @@
 #include "patching.h"
 
 #include <intrin.h>
+
+// repeat_uploads.cpp: Skip Repeated Uploads holds the flush's upload call when it is installed
+uint8_t*  SK_FAR_RepeatUploads_Site       (void);
+bool      SK_FAR_RepeatUploads_SiteIntact (void);
+uintptr_t SK_FAR_RepeatUploads_Upload     (uint8_t* item, void* device, const uint8_t* data, uint64_t size, bool* skipped);
 
 namespace
 {
@@ -140,6 +147,7 @@ namespace
     uint8_t*    addr   [s_count] = { };
     uint8_t*    target [s_count] = { };
     uint8_t*    upload           = nullptr;
+    bool        upload_far       = false;   // Skip Repeated Uploads' call (FAR's function)
   } found;
 
   // Code first (stubs, and the jump to UploadItem), then each stub's data; never freed
@@ -160,7 +168,10 @@ namespace
     uint64_t bytes     = 0;
     uint32_t repeated  = 0;
     uint64_t rep_bytes = 0;
-    uint64_t in_calls  = 0; // time stamp ticks inside the game's upload
+    uint32_t skipped   = 0; // by Skip Repeated Uploads
+    uint64_t in_calls  = 0; // time stamp ticks inside the game's upload (or FAR's, which may skip it)
+    uint64_t rep_calls = 0; //   of it in the repeated uploads' calls
+    uint64_t skip_calls = 0; //   of it in the calls FAR skipped
     uint64_t probe     = 0; // ticks of the probe's own counting
   };
 
@@ -182,6 +193,7 @@ namespace
     LONGLONG qpc0         = 0;
 
     uint8_t  saved [s_count][7] = { };
+    uint8_t  saved_upload [10]  = { };
 
     std::vector <upload_group_s>             groups;
     std::unordered_map <const void*, item_s> items;
@@ -223,8 +235,11 @@ namespace
 
     const upload_pfn fn = (*reinterpret_cast <upload_pfn **> (item)) [1];
 
+    bool skipped = false;
+
     const uint64_t  t0 = __rdtsc ();
-    const uintptr_t r  = fn (item, dev, data, size);
+    const uintptr_t r  = found.upload_far ? SK_FAR_RepeatUploads_Upload (item, dev, data, size, &skipped)
+                                          : fn                          (item, dev, data, size);
     const uint64_t  t1 = __rdtsc ();
 
     if (probe.state != 2)
@@ -240,6 +255,10 @@ namespace
     group.count    += 1;
     group.bytes    += size;
     group.in_calls += t1 - t0;
+    group.skipped  += skipped ? 1 : 0;
+
+    if (skipped)
+      group.skip_calls += t1 - t0;
 
     const uint64_t h    = (data != nullptr && size != 0 && size <= 64 * 1024 * 1024) ? Hash (data, size) : 0;
     auto&          seen = probe.items [item];
@@ -248,6 +267,7 @@ namespace
     {
       group.repeated  += 1;
       group.rep_bytes += size;
+      group.rep_calls += t1 - t0;
     }
 
     seen.hash  = h;
@@ -357,15 +377,25 @@ namespace
       found.target [i] = TargetOf (p, SiteBytes (i));
     }
 
-    patch_site_s upload { "frame probe: upload", upload_pattern, upload_offset };
-
-    if (! FindSite (upload))
+    // Skip Repeated Uploads has the call (its bytes are no longer the game's)
+    if (uint8_t* far_site = SK_FAR_RepeatUploads_Site (); far_site != nullptr)
     {
-      found.failed = "the flush's upload call was not found";
-      return false;
+      found.upload     = far_site;
+      found.upload_far = true;
     }
 
-    found.upload = upload.addr;
+    else
+    {
+      patch_site_s upload { "frame probe: upload", upload_pattern, upload_offset };
+
+      if (! FindSite (upload))
+      {
+        found.failed = "the flush's upload call was not found";
+        return false;
+      }
+
+      found.upload = upload.addr;
+    }
 
     // The calls agree with each other
     const uint8_t* resume = found.target [s_logic];
@@ -391,7 +421,8 @@ namespace
       if (TargetOf (found.addr [i], SiteBytes (i)) != found.target [i])
         return false;
 
-    return memcmp (found.upload, upload_original, sizeof (upload_original)) == 0;
+    return found.upload_far ? SK_FAR_RepeatUploads_SiteIntact ()
+                            : memcmp (found.upload, upload_original, sizeof (upload_original)) == 0;
   }
 
   bool
@@ -458,9 +489,11 @@ namespace
       WriteCode (p, code, len);
     }
 
-    // add r8, [rbx+28h] | call upload_thunk | nop
+    // add r8, [rbx+28h] | call upload_thunk | nop (what was there goes back after)
     uint8_t*   p   = found.upload;
     const auto r32 = static_cast <int32_t> (upload_thunk - (p + 9));
+
+    memcpy (probe.saved_upload, p, sizeof (probe.saved_upload));
 
     uint8_t code [10] = { 0x4C, 0x03, 0x43, 0x28, 0xE8, 0, 0, 0, 0, 0x90 };
     memcpy (&code [5], &r32, 4);
@@ -474,7 +507,7 @@ namespace
     for ( int i = 0 ; i < s_count ; ++i )
       WriteCode (found.addr [i], probe.saved [i], SiteBytes (i));
 
-    WriteCode (found.upload, upload_original, sizeof (upload_original));
+    WriteCode (found.upload, probe.saved_upload, sizeof (probe.saved_upload));
   }
 
   struct frame_row_s
@@ -482,9 +515,10 @@ namespace
     uint64_t t0           = 0;
     double   period       = 0, flush       = 0, jobs      = 0,
              job_a        = 0, job_b       = 0, logic     = 0, update    = 0,
-             update_own   = 0, endjobs     = 0, in_uploads = 0, probe_time = 0;
+             update_own   = 0, endjobs     = 0, in_uploads = 0, probe_time = 0,
+             in_repeated  = 0, in_skipped  = 0;
     uint32_t job_a_tid    = 0, job_b_tid   = 0;
-    uint32_t uploads      = 0, repeated    = 0;
+    uint32_t uploads      = 0, repeated    = 0, skipped = 0;
     uint64_t upload_bytes = 0, rep_bytes   = 0;
 
     double logic_own (void) const { return logic - update;                    } // the game logic's own systems
@@ -617,7 +651,10 @@ namespace
       rows [k].upload_bytes += g.bytes;
       rows [k].repeated     += g.repeated;
       rows [k].rep_bytes    += g.rep_bytes;
+      rows [k].skipped      += g.skipped;
       rows [k].in_uploads   += to_us (g.in_calls);
+      rows [k].in_repeated  += to_us (g.rep_calls);
+      rows [k].in_skipped   += to_us (g.skip_calls);
       rows [k].probe_time   += to_us (g.probe);
     }
 
@@ -628,7 +665,7 @@ namespace
 
     if (FILE* csv = _wfsopen ((dir + L"far_frameprobe.csv").c_str (), L"w", _SH_DENYWR))
     {
-      fputs ( "frame,period_us,flush_us,uploads,upload_kb,repeated,repeated_kb,in_upload_calls_us,probe_us,"
+      fputs ( "frame,period_us,flush_us,uploads,upload_kb,repeated,repeated_kb,skipped,in_upload_calls_us,probe_us,"
               "jobs_us,job_a_us,job_a_thread,logic_us,update_us,update_own_us,logic_own_us,job_a_own_us,"
               "job_b_us,job_b_thread,endjobs_us,rest_us\n", csv );
 
@@ -636,8 +673,8 @@ namespace
       {
         const auto& r = used [i];
 
-        fprintf ( csv, "%zu,%.1f,%.1f,%u,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f\n",
-                    i, r.period, r.flush, r.uploads, r.upload_bytes / 1024.0, r.repeated, r.rep_bytes / 1024.0,
+        fprintf ( csv, "%zu,%.1f,%.1f,%u,%.1f,%u,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f\n",
+                    i, r.period, r.flush, r.uploads, r.upload_bytes / 1024.0, r.repeated, r.rep_bytes / 1024.0, r.skipped,
                     r.in_uploads, r.probe_time, r.jobs, r.job_a,
                     r.job_a_tid == 0 ? "" : r.job_a_tid == render_tid ? "render" : "worker",
                     r.logic, r.update, r.update_own, r.logic_own (), r.job_a_own (), r.job_b,
@@ -654,6 +691,8 @@ namespace
       { "frame period",                  column ([](const frame_row_s& r) { return r.period;              }) },
       { "upload flush",                  column ([](const frame_row_s& r) { return r.flush;               }) },
       { "  in the uploads' calls",       column ([](const frame_row_s& r) { return r.in_uploads;          }) },
+      { "    the repeated ones'",        column ([](const frame_row_s& r) { return r.in_repeated;         }) },
+      { "    the skipped ones'",         column ([](const frame_row_s& r) { return r.in_skipped;          }) },
       { "  the probe's counting",        column ([](const frame_row_s& r) { return r.probe_time;          }) },
       { "jobs A + B (wait)",             column ([](const frame_row_s& r) { return r.jobs;                }) },
       { "  job A",                       column ([](const frame_row_s& r) { return r.job_a;               }) },
@@ -668,7 +707,8 @@ namespace
       { "uploads per frame",             column ([](const frame_row_s& r) { return (double)r.uploads;     }) },
       { "upload KB per frame",           column ([](const frame_row_s& r) { return r.upload_bytes / 1024.0; }) },
       { "repeated per frame",            column ([](const frame_row_s& r) { return (double)r.repeated;    }) },
-      { "repeated KB per frame",         column ([](const frame_row_s& r) { return r.rep_bytes / 1024.0;  }) }
+      { "repeated KB per frame",         column ([](const frame_row_s& r) { return r.rep_bytes / 1024.0;  }) },
+      { "skipped per frame",             column ([](const frame_row_s& r) { return (double)r.skipped;     }) }
     };
 
     std::string text =

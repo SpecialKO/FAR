@@ -678,6 +678,7 @@ extern bool                                   __FAR_CapMenus;
 extern bool                                   __FAR_FastScreens;
 extern bool                                   __FAR_FastPauseMenu;
 extern bool                                   __FAR_SmallerUploads;
+extern bool                                   __FAR_SkipRepeatUploads;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
@@ -701,6 +702,7 @@ extern sk::ParameterBool*                     far_cap_menus;
 extern sk::ParameterBool*                     far_fast_screens;
 extern sk::ParameterBool*                     far_fast_pause_menu;
 extern sk::ParameterBool*                     far_smaller_uploads;
+extern sk::ParameterBool*                     far_skip_repeat_uploads;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
@@ -836,6 +838,11 @@ bool SK_FAR_GPUTime_Active     (void); // draw_log.cpp
 bool SK_FAR_Culling_Installed  (void); // culling.cpp
 bool SK_FAR_BufferUploads_Installed (void); // uploads.cpp
 void SK_FAR_InstallBufferUploads    (void); // uploads.cpp: 2021+ code
+bool SK_FAR_RepeatUploads_Installed (void); // repeat_uploads.cpp
+void SK_FAR_InstallRepeatUploads    (void); // repeat_uploads.cpp: 2021+ code
+void SK_FAR_RepeatUploads_BufferCreated (const void* buffer); // repeat_uploads.cpp: from SK_FAR_CreateBuffer
+void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
+void SK_FAR_RepeatUploads_Shutdown  (void); // repeat_uploads.cpp
 void SK_FAR_InstallLODDistance (void);
 
 // game.cpp
@@ -942,6 +949,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_pause_menu       = true;  // Faster Pause Menu
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
+  bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
   bool state_timing          = true;  // 60 FPS Action Timing
   bool fix_rates             = true;  // Fix Frame-Counted Animations
   bool cap_menus             = false; // Failsafe: Cap Menus to 60 FPS

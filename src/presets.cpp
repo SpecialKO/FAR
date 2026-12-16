@@ -224,6 +224,7 @@ struct SK_FAR_FrameRateOptions
   bool fast_pause   = ! game_state.is2017 ();
   bool fast_cubes   = ! game_state.is2017 ();
   bool uploads      = SK_FAR_BufferUploads_Installed ();
+  bool repeats      = SK_FAR_RepeatUploads_Installed ();
   bool timing       = game_state.is2021 ();
   bool rates        = game_state.is2021 () && SK_FAR_FPSFixes_Available ();
   bool cap_menus    = game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed (); // shown while unlocked
@@ -232,8 +233,8 @@ struct SK_FAR_FrameRateOptions
 // 0: 60 FPS, 1: Unlocked, -1: Custom.  Each preset sets every Frame Rate option to FAR's default
 //   (far_framerate_defaults) first, then the 60 FPS cap and the fixes that keep the game's timing
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
-//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes and Smaller
-//         Buffer Uploads on, Failsafe: Cap Menus to 60 FPS off
+//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes, Smaller
+//         Buffer Uploads and Skip Repeated Uploads on, Failsafe: Cap Menus to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -248,6 +249,7 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.fast_pause)   || __FAR_FastPauseMenu       == d.fast_pause_menu)       &&
     ((! has.fast_cubes)   || __FAR_FastReflectionCubes == d.fast_reflection_cubes) &&
     ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
+    ((! has.repeats)      || __FAR_SkipRepeatUploads   == d.skip_repeat_uploads)   &&
     ((! has.cap_menus)    || (! uncap) || __FAR_CapMenus == d.cap_menus);
 
   auto all = [&](bool on) {
@@ -283,6 +285,12 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_SmallerUploads = d.smaller_uploads;
     far_smaller_uploads->store (__FAR_SmallerUploads);
+  }
+
+  if (has.repeats)
+  {
+    __FAR_SkipRepeatUploads = d.skip_repeat_uploads;
+    far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads);
   }
 
   if (has.cap_menus)
@@ -404,8 +412,8 @@ SK_FAR_DrawPresets (void)
                            "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
                            "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
                            "Both first set every frame rate option back to FAR's default: Faster Loading Screens,\n"
-                           "Faster Pause Menu, Faster Reflection Cubes and Smaller Buffer Uploads on, Failsafe:\n"
-                           "Cap Menus to 60 FPS off." );
+                           "Faster Pause Menu, Faster Reflection Cubes, Smaller Buffer Uploads and Skip Repeated\n"
+                           "Uploads on, Failsafe: Cap Menus to 60 FPS off." );
 
     if (pick >= 0)
     {

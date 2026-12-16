@@ -55,6 +55,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_FastScreens = far_framerate_defaults.fast_screens; // Loading screens play their animations faster (2021+ code)
          bool   __FAR_FastPauseMenu = far_framerate_defaults.fast_pause_menu; // The frozen world behind the pause menu is drawn once (2021+ code)
          bool   __FAR_SmallerUploads = far_framerate_defaults.smaller_uploads; // Buffer uploads send their data, not the zeros after it (2021+ code)
+         bool   __FAR_SkipRepeatUploads = far_framerate_defaults.skip_repeat_uploads; // Uploads of the bytes a buffer already has are skipped (2021+ code)
          bool   __FAR_StateTiming = far_framerate_defaults.state_timing; // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = far_framerate_defaults.fix_rates; // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
@@ -109,6 +110,7 @@ sk::ParameterBool*    far_cap_menus                 = nullptr;
 sk::ParameterBool*    far_fast_screens              = nullptr;
 sk::ParameterBool*    far_fast_pause_menu           = nullptr;
 sk::ParameterBool*    far_smaller_uploads           = nullptr;
+sk::ParameterBool*    far_skip_repeat_uploads       = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
@@ -480,8 +482,14 @@ SK_FAR_CreateBuffer (
     pDesc = &new_desc;
   }
 
-  return
+  const HRESULT hr =
     _D3D11Dev_CreateBuffer_Original (This, pDesc, pInitialData, ppBuffer);
+
+  // A new buffer can sit where one FAR keeps the last upload of was (repeat_uploads.cpp)
+  if (SUCCEEDED (hr) && ppBuffer != nullptr)
+    SK_FAR_RepeatUploads_BufferCreated (*ppBuffer);
+
+  return hr;
 }
 
 HRESULT
@@ -664,6 +672,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_DrawLogEndFrame ();
   SK_FAR_GPUTimeEndFrame ();
   SK_FAR_FrameProbe_EndFrame ();
+  SK_FAR_RepeatUploads_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
 
@@ -2586,6 +2595,20 @@ SK_FAR_InitPlugin (void)
       far_smaller_uploads->store (__FAR_SmallerUploads = far_framerate_defaults.smaller_uploads);
     }
 
+    far_skip_repeat_uploads =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Uploads of the bytes a buffer already has are skipped") );
+
+    far_skip_repeat_uploads->register_to_ini ( far_prefs,
+                                                 L"FAR.FrameRate",
+                                                   L"SkipRepeatUploads" );
+
+    if (! far_skip_repeat_uploads->load (__FAR_SkipRepeatUploads))
+    {
+      far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads = far_framerate_defaults.skip_repeat_uploads);
+    }
+
     far_fast_reflection_cubes =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3210,6 +3233,9 @@ SK_FAR_InitPlugin (void)
     if (! game_state.is2017 ())
       SK_FAR_InstallBufferUploads ();
 
+    if (! game_state.is2017 ())
+      SK_FAR_InstallRepeatUploads ();
+
 
     far_msaa_shadows =
       dynamic_cast <sk::ParameterBool *>
@@ -3430,6 +3456,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
@@ -4024,6 +4051,26 @@ SK_FAR_PlugInCfg (void)
                               "nearly all of them is zeros (3.2 MB for 12 KB of data at the title screen).  "
                               "This sends only the data and has the graphics card write the zeros itself, "
                               "for the same result (about 0.25 ms less of the GPU's time per frame)." );
+        }
+      }
+
+      // Buffer uploads of the bytes the buffer already has (repeat_uploads.cpp)
+      if (SK_FAR_RepeatUploads_Installed ())
+      {
+        if (ImGui::Checkbox ("Skip Repeated Uploads", &__FAR_SkipRepeatUploads))
+        {
+          changed = true;
+
+          far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Every frame the game sends each small buffer it marked as changed to the "
+                              "graphics card again, though about half of them hold the same bytes as last "
+                              "time.  This keeps a copy of what each buffer last got and skips the uploads "
+                              "that would send it the same bytes, for the same result (about 0.4 ms less "
+                              "of the render thread's time per frame in a quiet scene)." );
         }
       }
 
