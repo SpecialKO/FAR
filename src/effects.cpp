@@ -27,8 +27,8 @@
 //     minimum, sharper leaf shadows, water refraction without speckles, and a smooth
 //       grid over menus and loading screens. Each draws with FAR's own copy of the game's
 //         shader, in place of the game's draw. Also bloom without flickering lights, which
-//           draws the game's shaders into a target of FAR's own, and smooth bloom, which
-//             upscales it with a cubic filter of FAR's own.
+//           draws the game's shaders into a target of FAR's own, smooth bloom, which upscales
+//             it with a cubic filter of FAR's own, and the skin blur drawn only around the skin.
 //
 
 #include <SpecialK/stdafx.h>
@@ -546,6 +546,578 @@ SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
   pDevCtx->RSSetViewports       (num_viewports, viewports);
   pDevCtx->PSSetShaderResources (0, 1, &pSRV0.p);
   pDevCtx->OMSetRenderTargets   (1, &pRTV.p, pDSV.p);
+
+  return true;
+}
+
+
+// Skin subsurface scattering (2021 release): the lit skin of the characters (ps_fp_skinsssss)
+//   is drawn into a cleared full-size buffer S (R11G11B10). Two rounds follow, each a
+//     horizontal blur into A (filtershadersssssblurh), a vertical blur of A into B
+//       (filtershadersssssblurv) and B blended over S (filtershadercopytex, by the blend
+//         factor); the second round blurs B, not S. The main pass reads S where it draws skin.
+//   Each blur pass draws the whole screen, and discards a pixel when its middle tap and both
+//     outer taps are zero, so ~0.2 ms at 3840x2160 go to a few skin pixels.
+//   A pass's taps reach 30 * width / depth' pixels (PSParamBuffer1, the depth of the pixel it
+//     draws, plus up to 0.8): the reach of a round is bounded by the near plane's depth. So a
+//       pixel can only differ from zero within the rectangle around S's skin pixels grown by
+//         the reach of the rounds so far.
+//   Faster Skin Blur: a compute pass finds that rectangle in S, and a stencil of FAR's own
+//     limits the six passes to it, grown by round 1's reach for round 1 and by both rounds'
+//       for round 2. Inside it they draw as the game's (the same shaders, quads and taps);
+//         outside, the game's passes find zero and discard, or blend zero over zero. Not quite:
+//           the game never clears A and B, so its discarded pixels keep what earlier frames
+//             left there, and the passes keep blurring that over the whole screen. FAR leaves
+//               those pixels as they were outside the rectangle: what blurs into skin from more
+//                 than the reach away can differ, slightly.
+//
+
+bool __FAR_FastSkinBlur = far_framerate_defaults.fast_skin_blur; // Faster Skin Blur (FAR.FastSkinBlur)
+int  __FAR_SkinBlurLog  = 0;    // FAR.SkinBlurLog: log the rectangle of the next n frames
+
+static constexpr uint32_t FAR_SKIN_BLUR_H_PS_CRC = 0x6d1aaf1b; // filtershadersssssblurh
+static constexpr uint32_t FAR_SKIN_BLUR_V_PS_CRC = 0x7ee3b374; // filtershadersssssblurv
+static constexpr uint32_t FAR_COPY_TEX_PS_CRC    = 0xf14ae298; // filtershadercopytex (also other copies)
+
+struct far_skin_blur_s {
+  SK_ComPtr <ID3D11ComputeShader>       scan_cs;   // the rectangle, and round 1's reach
+  SK_ComPtr <ID3D11VertexShader>        mark_vs;   // the rectangle grown by the reach, for the stencil
+  SK_ComPtr <ID3D11Buffer>              box;       // x0, y0, ~x1, ~y1 of the skin pixels; reach x, y
+  SK_ComPtr <ID3D11UnorderedAccessView> box_uav;
+  SK_ComPtr <ID3D11ShaderResourceView>  box_srv;
+  SK_ComPtr <ID3D11Buffer>              box_copy;  // FAR.SkinBlurLog
+  bool                                  box_copied = false;
+  SK_ComPtr <ID3D11Buffer>              mark_cb [3]; // width, height, round (0: 1, 1: 2, 2: all)
+  SK_ComPtr <ID3D11DepthStencilState>   mark_dss;
+  SK_ComPtr <ID3D11DepthStencilState>   test_dss;
+  SK_ComPtr <ID3D11Texture2D>           stencil_tex;
+  SK_ComPtr <ID3D11DepthStencilView>    stencil_dsv;
+  UINT                                  width  = 0;
+  UINT                                  height = 0;
+  bool                                  failed = false;
+
+  // The chain in this frame
+  ULONG64                    frame  = 0;
+  UINT                       rounds = 0;  // horizontal passes drawn with the stencil
+  SK_ComPtr <ID3D11Resource> skin;        // S: round 1 reads it, the copies blend into it
+  SK_ComPtr <ID3D11Resource> h_out;       // A: the vertical pass reads it
+  SK_ComPtr <ID3D11Resource> v_out;       // B: the copy and the next round read it
+} static far_skin_blur;
+
+static bool
+SK_FAR_SkinBlur_Init (ID3D11Device* pDev)
+{
+  auto& state = far_skin_blur;
+
+  if (state.scan_cs.p != nullptr || state.failed)
+    return state.scan_cs.p != nullptr;
+
+  state.failed = true;
+
+  static constexpr char hlsl [] =
+    "// The game's constants of the blur pass, bound to the slots of its pixel shader           \n"
+    "cbuffer SceneBuffer    : register (b0)  { float4 g_Scene [8]; };  // [7]: g_Proj's last column \n"
+    "cbuffer PSParamBuffer1 : register (b1)  { float4 g_CamParam; float4 g_Param1; };          \n"
+    "cbuffer HPixel_Buffer  : register (b12) { float4 g_TargetUvParam; };                      \n"
+    "cbuffer CamParam       : register (b13) { float4 g_CameraParam; };                        \n"
+    "cbuffer FAR_SkinMark   : register (b2)  { float4 g_Mark; };    // width, height, round    \n"
+    "                                                                                          \n"
+    "// The pass's longest step in pixels of a size x size target, plus 2 (bilinear taps and   \n"
+    "//   rounding); 1e6 if it has no bound. Its step: g_Param1.x * g_CamParam.x / d' pixels    \n"
+    "//   (of g_TargetUvParam.zw), d' = z' + g_Param1.y * min (|ddx z'|, g_Param1.z) and        \n"
+    "//   z' = dot (float4 (x, y, -z, 1), g_Scene [7]), z = g_CameraParam.x + g_CameraParam.y * \n"
+    "//   [0, 1]                                                                               \n"
+    "float2 Reach (float2 size)                                                                \n"
+    "{                                                                                         \n"
+    "  const float4 p    = g_Scene [7];                                                        \n"
+    "  const float  z0   = g_CameraParam.x;                                                    \n"
+    "  const float  z1   = g_CameraParam.x + g_CameraParam.y;                                  \n"
+    "  const float  dmin = min (p.w - p.z * z0, p.w - p.z * z1) + min (0.0, g_Param1.y * g_Param1.z); \n"
+    "  const float2 step = abs (g_Param1.x * g_CamParam.x) / dmin * size / g_TargetUvParam.zw; \n"
+    "                                                                                          \n"
+    "  // NaN fails each test                                                                  \n"
+    "  const bool bounded = p.x == 0.0 && p.y == 0.0 && dmin > 1e-3 &&                         \n"
+    "                       all (g_TargetUvParam.zw > 0.0) && all (step < 1e5);                \n"
+    "                                                                                          \n"
+    "  return bounded ? ceil (step) + 2.0 : 1e6;                                               \n"
+    "}                                                                                         \n"
+    "                                                                                          \n"
+    "Texture2D <float4> g_Skin  : register (t0); // S                                          \n"
+    "RWBuffer  <uint>   g_Box   : register (u0); // x0, y0, ~x1, ~y1 of its skin pixels, reach  \n"
+    "Buffer    <uint>   g_BoxIn : register (t1);                                               \n"
+    "                                                                                          \n"
+    "groupshared uint s_box [4];                                                               \n"
+    "                                                                                          \n"
+    "// 64x32 pixels per group, 4x2 per thread                                                 \n"
+    "[numthreads (16, 16, 1)]                                                                  \n"
+    "void scan (uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, uint i : SV_GroupIndex)      \n"
+    "{                                                                                         \n"
+    "  if (i < 4)                                                                              \n"
+    "    s_box [i] = 0xFFFFFFFF;                                                               \n"
+    "                                                                                          \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                     \n"
+    "                                                                                          \n"
+    "  const uint2 base = g.xy * uint2 (64, 32) + t.xy * uint2 (4, 2);                         \n"
+    "        uint4 box  = 0xFFFFFFFF;                                                          \n"
+    "                                                                                          \n"
+    "  [unroll] for (uint y = 0; y < 2; ++y)                                                   \n"
+    "  [unroll] for (uint x = 0; x < 4; ++x)                                                   \n"
+    "  {                                                                                       \n"
+    "    const uint2 at = base + uint2 (x, y); // reads zero outside                           \n"
+    "                                                                                          \n"
+    "    if (any (g_Skin.Load (int3 (at, 0)).rgb != 0.0))                                      \n"
+    "      box = min (box, uint4 (at, ~at));                                                   \n"
+    "  }                                                                                       \n"
+    "                                                                                          \n"
+    "  if (box.x != 0xFFFFFFFF)                                                                \n"
+    "  {                                                                                       \n"
+    "    InterlockedMin (s_box [0], box.x); InterlockedMin (s_box [1], box.y);                 \n"
+    "    InterlockedMin (s_box [2], box.z); InterlockedMin (s_box [3], box.w);                 \n"
+    "  }                                                                                       \n"
+    "                                                                                          \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                     \n"
+    "                                                                                          \n"
+    "  if (i == 0 && s_box [0] != 0xFFFFFFFF)                                                  \n"
+    "  {                                                                                       \n"
+    "    InterlockedMin (g_Box [0], s_box [0]); InterlockedMin (g_Box [1], s_box [1]);         \n"
+    "    InterlockedMin (g_Box [2], s_box [2]); InterlockedMin (g_Box [3], s_box [3]);         \n"
+    "  }                                                                                       \n"
+    "                                                                                          \n"
+    "  if (i == 0 && g.x == 0 && g.y == 0)                                                     \n"
+    "  {                                                                                       \n"
+    "    uint w, h;                                                                            \n"
+    "    g_Skin.GetDimensions (w, h);                                                          \n"
+    "                                                                                          \n"
+    "    const float2 r = Reach (float2 (w, h));                                               \n"
+    "                                                                                          \n"
+    "    g_Box [4] = asuint (r.x);                                                             \n"
+    "    g_Box [5] = asuint (r.y);                                                             \n"
+    "  }                                                                                       \n"
+    "}                                                                                         \n"
+    "                                                                                          \n"
+    "// The rectangle grown by the reach of the rounds so far (4-vertex strip)                 \n"
+    "float4 mark (uint id : SV_VertexID) : SV_Position                                         \n"
+    "{                                                                                         \n"
+    "  const float2 size  = g_Mark.xy;                                                         \n"
+    "        float2 reach = asfloat (uint2 (g_BoxIn [4], g_BoxIn [5]));                        \n"
+    "                                                                                          \n"
+    "  if (g_Mark.z != 0.0)                                                                    \n"
+    "    reach += Reach (size);                                                                \n"
+    "                                                                                          \n"
+    "  const uint4 box = uint4 (g_BoxIn [0], g_BoxIn [1], ~g_BoxIn [2], ~g_BoxIn [3]);         \n"
+    "                                                                                          \n"
+    "  float2 lo = 0.0, hi = 0.0; // nothing                                                   \n"
+    "                                                                                          \n"
+    "  if (g_Mark.z >= 2.0)                                                                    \n"
+    "    hi = size;                                                                            \n"
+    "                                                                                          \n"
+    "  else if (box.x <= box.z)                                                                \n"
+    "  {                                                                                       \n"
+    "    lo = max (float2 (box.xy) - reach,       0.0);                                        \n"
+    "    hi = min (float2 (box.zw) + 1.0 + reach, size);                                       \n"
+    "  }                                                                                       \n"
+    "                                                                                          \n"
+    "  const float2 px = lerp (lo, hi, float2 (id & 1, id >> 1));                              \n"
+    "                                                                                          \n"
+    "  return float4 (px / size * float2 (2.0, -2.0) + float2 (-1.0, 1.0), 0.0, 1.0);          \n"
+    "}                                                                                         \n";
+
+  SK_ComPtr <ID3DBlob> cs_code, vs_code, errors;
+
+  if ( FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SkinBlur", nullptr, nullptr,
+                                 "scan", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_code.p, &errors.p)) ||
+       FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SkinBlur", nullptr, nullptr,
+                                 "mark", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs_code.p, &errors.p)) )
+  {
+    SK_LOG0 ( ( L"Could not compile the skin blur shaders: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return false;
+  }
+
+  D3D11_BUFFER_DESC box_desc = { 8 * sizeof (UINT), D3D11_USAGE_DEFAULT,
+                                 D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, 0, 0 };
+  D3D11_BUFFER_DESC copy_desc = { 8 * sizeof (UINT), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+
+  D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = { };
+  uav_desc.Format              = DXGI_FORMAT_R32_UINT;
+  uav_desc.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+  uav_desc.Buffer.NumElements  = 8;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
+  srv_desc.Format              = DXGI_FORMAT_R32_UINT;
+  srv_desc.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+  srv_desc.Buffer.NumElements  = 8;
+
+  // Marks the rectangle with 1; the passes draw where it is 1
+  D3D11_DEPTH_STENCIL_DESC mark_desc = { };
+  mark_desc.DepthEnable                  = FALSE;
+  mark_desc.DepthWriteMask               = D3D11_DEPTH_WRITE_MASK_ZERO;
+  mark_desc.DepthFunc                    = D3D11_COMPARISON_ALWAYS;
+  mark_desc.StencilEnable                = TRUE;
+  mark_desc.StencilReadMask              = 0xFF;
+  mark_desc.StencilWriteMask             = 0xFF;
+  mark_desc.FrontFace.StencilFunc        = D3D11_COMPARISON_ALWAYS;
+  mark_desc.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_REPLACE;
+  mark_desc.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+  mark_desc.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+  mark_desc.BackFace                     = mark_desc.FrontFace;
+
+  D3D11_DEPTH_STENCIL_DESC test_desc = mark_desc;
+  test_desc.StencilWriteMask             = 0;
+  test_desc.FrontFace.StencilFunc        = D3D11_COMPARISON_EQUAL;
+  test_desc.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_KEEP;
+  test_desc.BackFace                     = test_desc.FrontFace;
+
+  if ( FAILED (pDev->CreateComputeShader       (cs_code->GetBufferPointer (), cs_code->GetBufferSize (), nullptr, &state.scan_cs.p)) ||
+       FAILED (pDev->CreateVertexShader        (vs_code->GetBufferPointer (), vs_code->GetBufferSize (), nullptr, &state.mark_vs.p)) ||
+       FAILED (pDev->CreateBuffer              (&box_desc,  nullptr, &state.box.p))                  ||
+       FAILED (pDev->CreateBuffer              (&copy_desc, nullptr, &state.box_copy.p))             ||
+       FAILED (pDev->CreateUnorderedAccessView (state.box.p, &uav_desc, &state.box_uav.p))          ||
+       FAILED (pDev->CreateShaderResourceView  (state.box.p, &srv_desc, &state.box_srv.p))          ||
+       FAILED (pDev->CreateDepthStencilState   (&mark_desc, &state.mark_dss.p))                     ||
+       FAILED (pDev->CreateDepthStencilState   (&test_desc, &state.test_dss.p)) )
+  {
+    state.scan_cs.Release  (); state.mark_vs.Release  ();
+    state.box.Release      (); state.box_copy.Release ();
+    state.box_uav.Release  (); state.box_srv.Release  ();
+    state.mark_dss.Release (); state.test_dss.Release ();
+
+    SK_LOG0 ( ( L"Could not create the skin blur shaders" ), L"FAR PlugIn" );
+    return false;
+  }
+
+  state.failed = false;
+
+  return true;
+}
+
+// FAR's stencil (and the constants with its size) for a target of the given size
+static bool
+SK_FAR_SkinBlur_Size (ID3D11Device* pDev, UINT width, UINT height)
+{
+  auto& state = far_skin_blur;
+
+  if (state.stencil_dsv.p != nullptr && state.width == width && state.height == height)
+    return true;
+
+  state.stencil_dsv.Release ();
+  state.stencil_tex.Release ();
+
+  for ( auto& cb : state.mark_cb )
+    cb.Release ();
+
+  state.width  = 0;
+  state.height = 0;
+
+  D3D11_TEXTURE2D_DESC ds_desc = { };
+  ds_desc.Width              = width;
+  ds_desc.Height             = height;
+  ds_desc.MipLevels          = 1;
+  ds_desc.ArraySize          = 1;
+  ds_desc.Format             = DXGI_FORMAT_D24_UNORM_S8_UINT;
+  ds_desc.SampleDesc.Count   = 1;
+  ds_desc.Usage              = D3D11_USAGE_DEFAULT;
+  ds_desc.BindFlags          = D3D11_BIND_DEPTH_STENCIL;
+
+  if ( FAILED (pDev->CreateTexture2D        (&ds_desc, nullptr,            &state.stencil_tex.p)) ||
+       FAILED (pDev->CreateDepthStencilView (state.stencil_tex.p, nullptr, &state.stencil_dsv.p)) )
+  {
+    state.stencil_dsv.Release ();
+    state.stencil_tex.Release ();
+
+    return false;
+  }
+
+  for ( UINT i = 0; i < 3; ++i )
+  {
+    const float mark [4] = { static_cast <float> (width), static_cast <float> (height),
+                             static_cast <float> (i),     0.0f };
+
+    D3D11_BUFFER_DESC      cb_desc = { sizeof (mark), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+    D3D11_SUBRESOURCE_DATA cb_data = { mark, 0, 0 };
+
+    if (FAILED (pDev->CreateBuffer (&cb_desc, &cb_data, &state.mark_cb [i].p)))
+    {
+      state.stencil_dsv.Release ();
+      state.stencil_tex.Release ();
+
+      return false;
+    }
+  }
+
+  state.width  = width;
+  state.height = height;
+
+  SK_LOG0 ( ( L"Faster skin blur: %lux%lu", width, height ), L"FAR PlugIn" );
+
+  return true;
+}
+
+// The game's constants of the pass, also bound to the same slots of another stage
+static constexpr UINT far_skin_blur_cb_slots [] = { 0, 1, 12, 13 };
+
+// Finds the rectangle around S's skin pixels and round 1's reach (round 1's horizontal pass)
+static void
+SK_FAR_SkinBlur_Scan (ID3D11DeviceContext* pDevCtx, ID3D11ShaderResourceView* pSkinSRV)
+{
+  auto& state = far_skin_blur;
+
+  // FAR.SkinBlurLog: the rectangle of a frame before
+  if (state.box_copied)
+  {
+    D3D11_MAPPED_SUBRESOURCE mapped = { };
+
+    if (SUCCEEDED (pDevCtx->Map (state.box_copy.p, 0, D3D11_MAP_READ, 0, &mapped)))
+    {
+      const UINT* box = static_cast <const UINT *> (mapped.pData);
+
+      SK_LOG0 ( ( L"Skin blur: skin %d,%d - %d,%d, round 1's reach %.1f x %.1f pixels",
+                    static_cast <int> (box [0]), static_cast <int> (box [1]),
+                    static_cast <int> (~box [2]), static_cast <int> (~box [3]),
+                    *reinterpret_cast <const float *> (&box [4]),
+                    *reinterpret_cast <const float *> (&box [5]) ), L"FAR PlugIn" );
+
+      pDevCtx->Unmap (state.box_copy.p, 0);
+    }
+
+    state.box_copied = false;
+  }
+
+  SK_ComPtr <ID3D11ComputeShader>       pCS;
+  SK_ComPtr <ID3D11ShaderResourceView>  pCSSRV;
+  SK_ComPtr <ID3D11UnorderedAccessView> pCSUAV;
+  SK_ComPtr <ID3D11Buffer>              pCSCB [4], pPSCB [4];
+
+  pDevCtx->CSGetShader               (&pCS.p, nullptr, nullptr);
+  pDevCtx->CSGetShaderResources      (0, 1, &pCSSRV.p);
+  pDevCtx->CSGetUnorderedAccessViews (0, 1, &pCSUAV.p);
+
+  for ( UINT i = 0; i < 4; ++i )
+  {
+    pDevCtx->CSGetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pCSCB [i].p);
+    pDevCtx->PSGetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pPSCB [i].p);
+    pDevCtx->CSSetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pPSCB [i].p);
+  }
+
+  static constexpr UINT none [4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+  pDevCtx->ClearUnorderedAccessViewUint (state.box_uav.p, none);
+
+  pDevCtx->CSSetShader               (state.scan_cs.p, nullptr, 0);
+  pDevCtx->CSSetShaderResources      (0, 1, &pSkinSRV);
+  pDevCtx->CSSetUnorderedAccessViews (0, 1, &state.box_uav.p, nullptr);
+
+  _D3D11_Dispatch_Original (pDevCtx, (state.width + 63) / 64, (state.height + 31) / 32, 1);
+
+  pDevCtx->CSSetUnorderedAccessViews (0, 1, &pCSUAV.p, nullptr);
+  pDevCtx->CSSetShaderResources      (0, 1, &pCSSRV.p);
+  pDevCtx->CSSetShader               (pCS.p, nullptr, 0);
+
+  for ( UINT i = 0; i < 4; ++i )
+    pDevCtx->CSSetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pCSCB [i].p);
+
+  if (__FAR_SkinBlurLog > 0)
+  {
+    --__FAR_SkinBlurLog;
+
+    pDevCtx->CopyResource (state.box_copy.p, state.box.p);
+    state.box_copied = true;
+  }
+}
+
+// Sets FAR's stencil to 1 in the rectangle grown by the reach of the rounds so far
+//   (round: 0 = 1, 1 = 2, 2 = everywhere), with the constants of the pass bound now
+static void
+SK_FAR_SkinBlur_Mark (ID3D11DeviceContext* pDevCtx, UINT round)
+{
+  auto& state = far_skin_blur;
+
+  SK_ComPtr <ID3D11VertexShader>        pVS;
+  SK_ComPtr <ID3D11PixelShader>         pPS;
+  SK_ComPtr <ID3D11ShaderResourceView>  pVSSRV;
+  SK_ComPtr <ID3D11Buffer>              pVSCB [5], pPSCB [4];
+  SK_ComPtr <ID3D11InputLayout>         pLayout;
+  SK_ComPtr <ID3D11RasterizerState>     pRasterState;
+  D3D11_PRIMITIVE_TOPOLOGY              topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+
+  D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  UINT           num_viewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+
+  pDevCtx->VSGetShader            (&pVS.p, nullptr, nullptr);
+  pDevCtx->PSGetShader            (&pPS.p, nullptr, nullptr);
+  pDevCtx->VSGetShaderResources   (1, 1, &pVSSRV.p);
+  pDevCtx->VSGetConstantBuffers   (2, 1, &pVSCB [4].p);
+  pDevCtx->IAGetInputLayout       (&pLayout.p);
+  pDevCtx->IAGetPrimitiveTopology (&topology);
+  pDevCtx->RSGetState             (&pRasterState.p);
+  pDevCtx->RSGetViewports         (&num_viewports, viewports);
+
+  for ( UINT i = 0; i < 4; ++i )
+  {
+    pDevCtx->VSGetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pVSCB [i].p);
+    pDevCtx->PSGetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pPSCB [i].p);
+    pDevCtx->VSSetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pPSCB [i].p);
+  }
+
+  const D3D11_VIEWPORT full_vp = { 0.0f, 0.0f, static_cast <float> (state.width),
+                                               static_cast <float> (state.height), 0.0f, 1.0f };
+
+  pDevCtx->VSSetShader            (state.mark_vs.p, nullptr, 0);
+  pDevCtx->VSSetShaderResources   (1, 1, &state.box_srv.p);
+  pDevCtx->VSSetConstantBuffers   (2, 1, &state.mark_cb [round].p);
+  pDevCtx->PSSetShader            (nullptr, nullptr, 0);
+  pDevCtx->IASetInputLayout       (nullptr);
+  pDevCtx->IASetPrimitiveTopology (D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+  pDevCtx->RSSetState             (nullptr);
+  pDevCtx->RSSetViewports         (1, &full_vp);
+  pDevCtx->OMSetRenderTargets     (0, nullptr, state.stencil_dsv.p);
+  pDevCtx->OMSetDepthStencilState (state.mark_dss.p, 1);
+
+  _D3D11_Draw_Original (pDevCtx, 4, 0);
+
+  // The caller sets the targets and depth-stencil state next
+  pDevCtx->RSSetViewports         (num_viewports, viewports);
+  pDevCtx->RSSetState             (pRasterState.p);
+  pDevCtx->IASetPrimitiveTopology (topology);
+  pDevCtx->IASetInputLayout       (pLayout.p);
+  pDevCtx->PSSetShader            (pPS.p, nullptr, 0);
+  pDevCtx->VSSetConstantBuffers   (2, 1, &pVSCB [4].p);
+  pDevCtx->VSSetShaderResources   (1, 1, &pVSSRV.p);
+  pDevCtx->VSSetShader            (pVS.p, nullptr, 0);
+
+  for ( UINT i = 0; i < 4; ++i )
+    pDevCtx->VSSetConstantBuffers (far_skin_blur_cb_slots [i], 1, &pVSCB [i].p);
+}
+
+// Called at full-screen draws (4 vertices or indices); true if it drew this one
+bool
+SK_FAR_DrawSkinBlur ( ID3D11DeviceContext *pDevCtx, bool indexed,
+                      UINT                 Count,
+                      UINT                 StartLocation,
+                      INT                  BaseVertexLocation )
+{
+  SK_ComPtr <ID3D11PixelShader> pGamePS;
+
+  const uint32_t crc =
+    SK_FAR_GetBoundPSCrc (pDevCtx, pGamePS);
+
+  enum { H, V, Copy } pass;
+
+  switch (crc)
+  {
+    case FAR_SKIN_BLUR_H_PS_CRC: pass = H;    break;
+    case FAR_SKIN_BLUR_V_PS_CRC: pass = V;    break;
+    case FAR_COPY_TEX_PS_CRC:    pass = Copy; break;
+    default: return false;
+  }
+
+  auto&         state = far_skin_blur;
+  const ULONG64 frame = SK_GetFramesDrawn ();
+
+  if (state.frame != frame)
+  {
+    state.frame  = frame;
+    state.rounds = 0;
+    state.skin.Release  ();
+    state.h_out.Release ();
+    state.v_out.Release ();
+  }
+
+  // Not a chain that FAR marked
+  if (pass != H && state.rounds == 0)
+    return false;
+
+  ID3D11RenderTargetView* pRTVs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = { };
+  SK_ComPtr <ID3D11DepthStencilView>   pDSV;
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV0;
+
+  pDevCtx->OMGetRenderTargets   (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pRTVs, &pDSV.p);
+  pDevCtx->PSGetShaderResources (0, 1, &pSRV0.p);
+
+  SK_ComPtr <ID3D11RenderTargetView> pRTV [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+
+  for ( UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i )
+    pRTV [i].Attach (pRTVs [i]);
+
+  SK_ComPtr <ID3D11Resource> pOut, pIn;
+
+  if (pRTV [0].p != nullptr) pRTV [0]->GetResource (&pOut.p);
+  if (pSRV0.p    != nullptr) pSRV0->GetResource    (&pIn.p);
+
+  D3D11_TEXTURE2D_DESC out_desc = { },
+                       in_desc  = { };
+
+  // One target of the size of FAR's stencil, no depth buffer of the game's
+  const bool fits =
+    pDSV.p == nullptr && pRTV [1].p == nullptr &&
+    SK_FAR_GetTex2DDesc (pOut.p, &out_desc) && SK_FAR_GetTex2DDesc (pIn.p, &in_desc) &&
+    out_desc.SampleDesc.Count == 1 && in_desc.Width == out_desc.Width && in_desc.Height == out_desc.Height;
+
+  if (pass == V || pass == Copy)
+  {
+    // The chain FAR marked: the vertical pass reads A, the copy blends B into S
+    if ( (! fits) || out_desc.Width != far_skin_blur.width || out_desc.Height != far_skin_blur.height ||
+         pIn.p != (pass == V ? state.h_out.p : state.v_out.p) || (pass == Copy && pOut.p != state.skin.p) )
+    {
+      if (pass == V)
+        state.rounds = 0; // not drawn with the stencil: the rounds after neither
+
+      return false;
+    }
+
+    if (pass == V)
+      state.v_out = pOut;
+  }
+
+  else
+  {
+    if (! __FAR_FastSkinBlur)
+      return false;
+
+    SK_ComPtr <ID3D11Device> pDev;
+    pDevCtx->GetDevice (&pDev.p);
+
+    // A new chain reads its own S; the next round reads B
+    const bool next_round = state.rounds > 0 && pIn.p == state.v_out.p;
+
+    if ( (! fits) || pDev.p == nullptr || (! SK_FAR_SkinBlur_Init (pDev.p)) ||
+         ((! next_round) && (! SK_FAR_SkinBlur_Size (pDev.p, out_desc.Width, out_desc.Height))) ||
+         out_desc.Width != state.width || out_desc.Height != state.height )
+    {
+      state.rounds = 0;
+      return false;
+    }
+
+    if (! next_round)
+    {
+      state.rounds = 0;
+      state.skin   = pIn;
+
+      SK_FAR_SkinBlur_Scan (pDevCtx, pSRV0.p);
+      pDevCtx->ClearDepthStencilView (state.stencil_dsv.p, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    }
+
+    SK_FAR_SkinBlur_Mark (pDevCtx, std::min (state.rounds, 2U));
+
+    ++state.rounds;
+    state.h_out = pOut;
+  }
+
+  // The game's pass, where the stencil is 1
+  SK_ComPtr <ID3D11DepthStencilState> pDepthState;
+  UINT                                stencil_ref = 0;
+  pDevCtx->OMGetDepthStencilState (&pDepthState.p, &stencil_ref);
+
+  pDevCtx->OMSetRenderTargets     (1, &pRTV [0].p, state.stencil_dsv.p);
+  pDevCtx->OMSetDepthStencilState (state.test_dss.p, 1);
+
+  if (indexed)
+    _D3D11_DrawIndexed_Original (pDevCtx, Count, StartLocation, BaseVertexLocation);
+  else
+    _D3D11_Draw_Original        (pDevCtx, Count, StartLocation);
+
+  pDevCtx->OMSetDepthStencilState (pDepthState.p, stencil_ref);
+  pDevCtx->OMSetRenderTargets     (1, &pRTV [0].p, nullptr);
 
   return true;
 }

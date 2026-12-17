@@ -114,6 +114,7 @@ sk::ParameterBool*    far_smaller_uploads           = nullptr;
 sk::ParameterBool*    far_skip_repeat_uploads       = nullptr;
 sk::ParameterBool*    far_keep_workers_awake        = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
+sk::ParameterBool*    far_fast_skin_blur            = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -2230,6 +2231,11 @@ SK_FAR_DrawIndexed (
 
     if ((! cull) && SK_FAR_Movies_DrawFrame (This, IndexCount, StartIndexLocation, BaseVertexLocation, _D3D11_DrawIndexed_Original))
       return;
+
+    // The skin blur's copy back (filtershadercopytex), around the skin
+    if ((! cull) && __FAR_FastSkinBlur && (! game_state.is2017 ()) &&
+        SK_FAR_DrawSkinBlur (This, true, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
   }
 
   else if (IndexCount == 54 && __FAR_SmoothUIGrid)
@@ -2302,6 +2308,13 @@ SK_FAR_Draw (
   if ((! cull) && VertexCount == 4 && __FAR_FullResAO && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawFullResSAO (This, VertexCount, StartVertexLocation))
+      return;
+  }
+
+  // The skin blur's passes, around the skin
+  if ((! cull) && VertexCount == 4 && StartVertexLocation == 0 && __FAR_FastSkinBlur && (! game_state.is2017 ()))
+  {
+    if (SK_FAR_DrawSkinBlur (This, false, VertexCount, StartVertexLocation, 0))
       return;
   }
 
@@ -2658,6 +2671,20 @@ SK_FAR_InitPlugin (void)
     if (! far_fast_reflection_cubes->load (__FAR_FastReflectionCubes))
     {
       far_fast_reflection_cubes->store (__FAR_FastReflectionCubes = far_framerate_defaults.fast_reflection_cubes);
+    }
+
+    far_fast_skin_blur =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The skin blur draws only around the skin") );
+
+    far_fast_skin_blur->register_to_ini ( far_prefs,
+                                            L"FAR.FrameRate",
+                                              L"FastSkinBlur" );
+
+    if (! far_fast_skin_blur->load (__FAR_FastSkinBlur))
+    {
+      far_fast_skin_blur->store (__FAR_FastSkinBlur = far_framerate_defaults.fast_skin_blur);
     }
 
     far_foreign_saves =
@@ -3497,6 +3524,8 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FullResAO",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_FullResAO));
     SK_GetCommandProcessor ()->AddVariable ("FAR.AODepthMips",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_AODepthMips));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastSkinBlur",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSkinBlur));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SkinBlurLog",   SK_CreateVar (SK_IVariable::Int,     &__FAR_SkinBlurLog));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
@@ -4076,6 +4105,26 @@ SK_FAR_PlugInCfg (void)
                               "pixels only the volumes that can still be picked there, for the same result.  "
                               "Global Illumination Quality and Minimum Light Extent are left out while it is on: "
                               "the full quality costs about what Off did, and they would only drop cubes." );
+        }
+      }
+
+      // The skin blur, around the skin (effects.cpp)
+      if (! game_state.is2017 ())
+      {
+        if (ImGui::Checkbox ("Faster Skin Blur", &__FAR_FastSkinBlur))
+        {
+          changed = true;
+
+          far_fast_skin_blur->store (__FAR_FastSkinBlur);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Every frame the game blurs the characters' skin (subsurface scattering) in six "
+                              "passes over the whole screen, for the few pixels of skin.  This draws them only "
+                              "in the rectangle around the skin that the blur can reach (at 3840x2160 about "
+                              "0.15 ms less GPU time).  The skin looks the same, but for faint traces of earlier "
+                              "frames that the game leaves in its blur buffers and blurs on." );
         }
       }
 

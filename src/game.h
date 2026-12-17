@@ -706,6 +706,7 @@ extern sk::ParameterBool*                     far_smaller_uploads;
 extern sk::ParameterBool*                     far_skip_repeat_uploads;
 extern sk::ParameterBool*                     far_keep_workers_awake;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
+extern sk::ParameterBool*                     far_fast_skin_blur;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -724,6 +725,8 @@ extern bool                                   __FAR_SmoothUIGrid;
 extern sk::ParameterBool*                     far_ao_fullres;
 extern bool                                   __FAR_FullResAO;
 extern bool                                   __FAR_AODepthMips;            // the full-size SAO pass reads depth with mips
+extern bool                                   __FAR_FastSkinBlur;           // the skin blur draws only around the skin
+extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
 extern int                                    __FAR_ShadowScale;
 extern const GUID                             SKID_FAR_ShadowScale;
@@ -955,6 +958,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_screens          = true;  // Faster Loading Screens
   bool fast_pause_menu       = true;  // Faster Pause Menu
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
+  bool fast_skin_blur        = true;  // Faster Skin Blur
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
   bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)
@@ -1029,6 +1033,12 @@ bool
 SK_FAR_DrawFullResSAO (ID3D11DeviceContext *pDevCtx,
                        UINT VertexCount,
                        UINT StartVertexLocation );
+bool
+SK_FAR_DrawSkinBlur (ID3D11DeviceContext *pDevCtx,
+                     bool indexed,
+                     UINT Count,
+                     UINT StartLocation,
+                     INT BaseVertexLocation );
 bool
 SK_FAR_DrawLeafShadow (ID3D11DeviceContext *pDevCtx,
                        UINT IndexCount,

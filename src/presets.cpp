@@ -223,6 +223,7 @@ struct SK_FAR_FrameRateOptions
   bool fast_loads   = (! game_state.is2017 ()) && (! fast_screens); // Fast Load Mode instead
   bool fast_pause   = ! game_state.is2017 ();
   bool fast_cubes   = ! game_state.is2017 ();
+  bool fast_skin    = ! game_state.is2017 ();
   bool uploads      = SK_FAR_BufferUploads_Installed ();
   bool repeats      = SK_FAR_RepeatUploads_Installed ();
   bool workers      = SK_FAR_Jobs_Found ();
@@ -234,9 +235,9 @@ struct SK_FAR_FrameRateOptions
 // 0: 60 FPS, 1: Unlocked, -1: Custom.  Each preset sets every Frame Rate option to FAR's default
 //   (far_framerate_defaults) first, then the 60 FPS cap and the fixes that keep the game's timing
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
-//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes, Smaller
-//         Buffer Uploads and Skip Repeated Uploads on, Keep Worker Threads Awake and Failsafe: Cap
-//           Menus to 60 FPS off
+//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes, Faster Skin
+//         Blur, Smaller Buffer Uploads and Skip Repeated Uploads on, Keep Worker Threads Awake and
+//           Failsafe: Cap Menus to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -250,6 +251,7 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.fast_screens) || __FAR_FastScreens         == d.fast_screens)          &&
     ((! has.fast_pause)   || __FAR_FastPauseMenu       == d.fast_pause_menu)       &&
     ((! has.fast_cubes)   || __FAR_FastReflectionCubes == d.fast_reflection_cubes) &&
+    ((! has.fast_skin)    || __FAR_FastSkinBlur        == d.fast_skin_blur)        &&
     ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
     ((! has.repeats)      || __FAR_SkipRepeatUploads   == d.skip_repeat_uploads)   &&
     ((! has.workers)      || __FAR_KeepWorkersAwake    == d.keep_workers_awake)    &&
@@ -282,6 +284,12 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_FastReflectionCubes = d.fast_reflection_cubes;
     far_fast_reflection_cubes->store (__FAR_FastReflectionCubes);
+  }
+
+  if (has.fast_skin)
+  {
+    __FAR_FastSkinBlur = d.fast_skin_blur;
+    far_fast_skin_blur->store (__FAR_FastSkinBlur);
   }
 
   if (has.uploads)
@@ -421,8 +429,9 @@ SK_FAR_DrawPresets (void)
                            "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
                            "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
                            "Both first set every frame rate option back to FAR's default: Faster Loading Screens,\n"
-                           "Faster Pause Menu, Faster Reflection Cubes, Smaller Buffer Uploads and Skip Repeated\n"
-                           "Uploads on, Keep Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off." );
+                           "Faster Pause Menu, Faster Reflection Cubes, Faster Skin Blur, Smaller Buffer Uploads\n"
+                           "and Skip Repeated Uploads on, Keep Worker Threads Awake and Failsafe: Cap Menus to\n"
+                           "60 FPS off." );
 
     if (pick >= 0)
     {
