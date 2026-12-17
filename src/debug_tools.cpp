@@ -12985,15 +12985,27 @@ public:
       }
 
       // drawlog [<frames, default 2> [<PS constant buffer slot to dump> [<floats, default 64>]]]
+      //   | drawlog <frames> ps <pixel shader CRC> (waits for its first draw) | drawlog stop
       else if (cmd == "drawlog")
       {
-        extern std::string SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats);
+        extern std::string SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats, uint32_t wait_ps);
+        extern std::string SK_FAR_StopDrawLog  (void);
         const std::string n      = take ();
         const std::string slot   = take ();
         const std::string floats = take ();
-        result = SK_FAR_StartDrawLog ( n.empty      () ?  2 : atoi (n.c_str      ()),
-                                       slot.empty   () ? -1 : atoi (slot.c_str   ()),
-                                       floats.empty () ? 64 : atoi (floats.c_str ()) );
+
+        if (n == "stop")
+          result = SK_FAR_StopDrawLog ();
+
+        // drawlog <frames> ps <crc>: from the first draw with that pixel shader
+        else if (slot == "ps")
+          result = SK_FAR_StartDrawLog ( n.empty () ? 2 : atoi (n.c_str ()), -1, 64,
+                                         static_cast <uint32_t> (strtoul (floats.c_str (), nullptr, 16)) );
+
+        else
+          result = SK_FAR_StartDrawLog ( n.empty      () ?  2 : atoi (n.c_str      ()),
+                                         slot.empty   () ? -1 : atoi (slot.c_str   ()),
+                                         floats.empty () ? 64 : atoi (floats.c_str ()), 0 );
       }
 
       // gputime [<frames>]

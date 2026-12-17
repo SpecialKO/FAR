@@ -49,7 +49,16 @@
 //
 //  A dispatch has kind Dispatch, the thread groups in count, start and base, the compute shader
 //    in ps (and its cb12 in ps_cb12), its textures in srv0 and srvs, and its first UAV in rtv0.
+//
+//  rtvs is how many render targets the draw writes (the game's HDR passes after the tone map write
+//    two: the SDR image and the HDR one), rtv1_fmt the second one's format.
+//
+//  FAR.Debug drawlog <frames> ps <crc> waits for a draw with that pixel shader (hexadecimal, as in
+//    the ps column), and logs from it on: for draws that come seldom or briefly (a screen fade).
+//      FAR.Debug drawlog stop ends a log, or the wait.
 static volatile LONG far_drawlog_frames = 0;
+static uint32_t      far_drawlog_wait   = 0; // a pixel shader to wait for before logging; 0: none
+static LONG          far_drawlog_after  = 0; // the frames to log once it draws
 static FILE*         far_drawlog        = nullptr;
 static LONG          far_drawlog_frame  = 0;
 static UINT          far_drawlog_n      = 0;
@@ -72,10 +81,26 @@ SK_FAR_ShaderCrc (T* pShader)
 }
 
 std::string
-SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats)
+SK_FAR_StopDrawLog (void)
+{
+  if (far_drawlog == nullptr)
+    return "No draw log is running";
+
+  InterlockedExchange (&far_drawlog_frames, 0);
+  far_drawlog_wait = 0;
+
+  fclose (far_drawlog);
+  far_drawlog = nullptr;
+
+  return "Draw log stopped";
+}
+
+std::string
+SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats, uint32_t wait_ps)
 {
   if (far_drawlog != nullptr)
-    return "A draw log is already running";
+    return far_drawlog_wait != 0 ? std::format ("A draw log is waiting for pixel shader {:08x}", far_drawlog_wait)
+                                 : "A draw log is already running";
 
   const std::wstring path = std::wstring (SK_GetConfigPath ()) + LR"(logs\far_drawlog.csv)";
 
@@ -86,22 +111,34 @@ SK_FAR_StartDrawLog (int frames, int cb_slot, int cb_floats)
 
   fputs ( "frame,n,kind,count,start,base,topology,vs,ps,srv0,srv0_fmt,srv0_w,srv0_h,"
           "rtv0,rtv0_fmt,rtv0_w,rtv0_h,vp_x,vp_y,vp_w,vp_h,blend,src,dst,op,src_a,dst_a,write_mask,"
-          "srv0_res,rtv0_res,srvs,vs_cb12,ps_cb12,dsv,ib,vb0,ps_cbx\n", far_drawlog );
+          "srv0_res,rtv0_res,srvs,vs_cb12,ps_cb12,dsv,ib,vb0,ps_cbx,rtvs,rtv1_fmt\n", far_drawlog );
 
   far_drawlog_slot   = (cb_slot >= 0 && cb_slot < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT) ? cb_slot : UINT_MAX;
   far_drawlog_floats = static_cast <UINT> (std::clamp (cb_floats, 1, 1024));
 
   far_drawlog_frame = 0;
   far_drawlog_n     = 0;
-  InterlockedExchange (&far_drawlog_frames, std::max (1, std::min (frames, 30)));
 
-  return std::format ("Logging the draws of the next {} frames to logs\\far_drawlog.csv", std::max (1, std::min (frames, 30)));
+  const int n = std::max (1, std::min (frames, 30));
+
+  if (wait_ps != 0)
+  {
+    far_drawlog_after = n;
+    far_drawlog_wait  = wait_ps;
+
+    return std::format ( "Waiting for a draw with pixel shader {:08x}, then logging {} frames to "
+                         "logs\\far_drawlog.csv (FAR.Debug drawlog stop ends it)", wait_ps, n );
+  }
+
+  InterlockedExchange (&far_drawlog_frames, n);
+
+  return std::format ("Logging the draws of the next {} frames to logs\\far_drawlog.csv", n);
 }
 
 void
 SK_FAR_DrawLogEndFrame (void)
 {
-  if (far_drawlog == nullptr)
+  if (far_drawlog == nullptr || far_drawlog_wait != 0)
     return;
 
   ++far_drawlog_frame;
@@ -212,7 +249,23 @@ SK_FAR_DrawLog_SRVs (ID3D11ShaderResourceView* const* pSRVs)
 void
 SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT start, INT base)
 {
-  if (far_drawlog == nullptr || ReadAcquire (&far_drawlog_frames) <= 0)
+  if (far_drawlog == nullptr)
+    return;
+
+  // Waiting for a pixel shader: the log starts at its first draw
+  if (far_drawlog_wait != 0)
+  {
+    SK_ComPtr <ID3D11PixelShader> pWaitPS;
+    pDevCtx->PSGetShader (&pWaitPS.p, nullptr, nullptr);
+
+    if (SK_FAR_ShaderCrc (pWaitPS.p) != far_drawlog_wait)
+      return;
+
+    far_drawlog_wait = 0;
+    InterlockedExchange (&far_drawlog_frames, far_drawlog_after);
+  }
+
+  if (ReadAcquire (&far_drawlog_frames) <= 0)
     return;
 
   SK_ComPtr <ID3D11VertexShader>       pVS;
@@ -232,6 +285,16 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   pDevCtx->PSGetShader            (&pPS.p, nullptr, nullptr);
   pDevCtx->PSGetShaderResources   (0, 8, &pSRVs [0].p);
   pDevCtx->OMGetRenderTargets     (1, &pRTV.p, &pDSV.p);
+
+  // How many render targets it writes, and the second one's format
+  SK_ComPtr <ID3D11RenderTargetView> pRTVs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+  pDevCtx->OMGetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, &pRTVs [0].p, nullptr);
+
+  UINT rtvs = 0;
+  for ( const auto& rtv : pRTVs ) rtvs += (rtv.p != nullptr) ? 1 : 0;
+
+  D3D11_RENDER_TARGET_VIEW_DESC rtv1_desc = { };
+  if (pRTVs [1].p != nullptr) pRTVs [1]->GetDesc (&rtv1_desc);
   pDevCtx->IAGetIndexBuffer       (&pIB.p, &ib_fmt, &ib_off);
   pDevCtx->IAGetVertexBuffers     (0, 1, &pVB.p, &vb_stride, &vb_off);
   pDevCtx->OMGetBlendState        (&pBlend.p, factor, &mask);
@@ -290,7 +353,7 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
     }
   }
 
-  fprintf ( far_drawlog, "%ld,%u,%s,%u,%u,%d,%d,%08x,%08x,%p,%d,%u,%u,%p,%d,%u,%u,%.0f,%.0f,%.0f,%.0f,%d,%d,%d,%d,%d,%d,%x,%p,%p,%s,%s,%s,%s,%p:%u,%p:%u,%s\n",
+  fprintf ( far_drawlog, "%ld,%u,%s,%u,%u,%d,%d,%08x,%08x,%p,%d,%u,%u,%p,%d,%u,%u,%.0f,%.0f,%.0f,%.0f,%d,%d,%d,%d,%d,%d,%x,%p,%p,%s,%s,%s,%s,%p:%u,%p:%u,%s,%u,%d\n",
               far_drawlog_frame, far_drawlog_n++, kind, count, start, base, (int)topology,
                 SK_FAR_ShaderCrc (pVS.p), SK_FAR_ShaderCrc (pPS.p),
                   srvs [0], (int)srv_desc.Format, srv_w, srv_h,
@@ -299,13 +362,14 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
                         (int)rt0.BlendEnable, (int)rt0.SrcBlend, (int)rt0.DestBlend, (int)rt0.BlendOp,
                           (int)rt0.SrcBlendAlpha, (int)rt0.DestBlendAlpha, (unsigned)rt0.RenderTargetWriteMask,
                             srv_res, rtv_res, SK_FAR_DrawLog_SRVs (srvs).c_str (), vs_cb12.c_str (), ps_cb12.c_str (),
-                              dsv.c_str (), pIB.p, ib_off, pVB.p, vb_off, ps_cbx.c_str () );
+                              dsv.c_str (), pIB.p, ib_off, pVB.p, vb_off, ps_cbx.c_str (),
+                                rtvs, (int)rtv1_desc.Format );
 }
 
 void
 SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx, UINT x, UINT y, UINT z)
 {
-  if (far_drawlog == nullptr || ReadAcquire (&far_drawlog_frames) <= 0)
+  if (far_drawlog == nullptr || far_drawlog_wait != 0 || ReadAcquire (&far_drawlog_frames) <= 0)
     return;
 
   SK_ComPtr <ID3D11ComputeShader>       pCS;
@@ -332,7 +396,7 @@ SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx, UINT x, UINT y, UINT z)
 
   const std::string cs_cb12 = SK_FAR_DrawLog_ReadCB (pDevCtx, pCB.p);
 
-  fprintf ( far_drawlog, "%ld,%u,Dispatch,%u,%u,%u,0,00000000,%08x,%p,%d,%u,%u,%p,%d,%u,%u,0,0,0,0,0,0,0,0,0,0,0,%p,%p,%s,,%s,,,,\n",
+  fprintf ( far_drawlog, "%ld,%u,Dispatch,%u,%u,%u,0,00000000,%08x,%p,%d,%u,%u,%p,%d,%u,%u,0,0,0,0,0,0,0,0,0,0,0,%p,%p,%s,,%s,,,,,,\n",
               far_drawlog_frame, far_drawlog_n++, x, y, z,
                 SK_FAR_ShaderCrc (pCS.p),
                   srvs [0], (int)srv_desc.Format, srv_w, srv_h,
