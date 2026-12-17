@@ -1115,6 +1115,7 @@ void SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindDisplayListBuilder (const SK_FAR_CodeScan& scan);
 void SK_FAR_KeepGameHDR (const SK_FAR_CodeScan& scan);
+void SK_FAR_FindGameHDRSwitch (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindOptionsMenu (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan);

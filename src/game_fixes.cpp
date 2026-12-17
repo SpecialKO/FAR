@@ -1604,6 +1604,620 @@ SK_FAR_RefreshDisplayList (void)
   SK_FAR_MatchSavedResolution (pDisplayMgr);
 }
 
+// HDR switched as the game runs.
+//
+//  The game asks about HDR each time it resizes its swap chain and follows the answer there:
+//    the swap chain's format and colour space, and the renderer's HDR flag that its draws pick
+//      their SDR or HDR programs by. Some of its HDR setup runs only as it starts, though, for
+//        the mode it started in:
+//
+//   - the pixel shaders for HDR output are loaded only when it started in HDR (the 2D ones,
+//       hwshaderpf_hdr ... hwshaderpg_hdr, and FilterShaderCopyTex(SRGB)withHDR), and either
+//         the SDR or the HDR tone map and lookup table (filtershadertonemap(_hdr),
+//           tonemaplut_sdr/_hdr)
+//   - the two copy programs for HDR output are built only then (empty in SDR), and the tone map
+//       and lookup table programs only with the shaders of that mode: in HDR, the SDR tone map
+//         wrote no HDR image, and the HDR output showed the same old frame
+//   - the two compute shaders of the HDR10 output (hdrlastconvert(skippq2084).cso) too
+//   - four 2D programs (hwshaderpft, -yuv, -yuva, -yuvb) and the 2D material's eight output
+//       shaders (hwshaderpf ... hwshaderpfv) get the SDR shader or its _hdr variant
+//
+//  So the game, started in SDR, went black once a resize found its display in HDR: it drew
+//    with HDR programs that did not exist. When the HDR flag changes (after a resize), FAR loads
+//      what the new mode lacks with the game's own loader and points those programs at the new
+//        mode's shaders, as the game's startup would have. A display whose HDR is turned on or
+//          off in Windows (WM_DISPLAYCHANGE) gets the game a resize, which asks again.
+//
+//  Not switched: the colour fill program (hwfillcolor, hwfillcolor01 in HDR) and the 2D effects'
+//    screen fill (EffectShaderFillScreen_HDR); they keep the mode the game started in.
+//
+//   copy programs: (after the last SDR program) mov r8,rbx | call | test | je |
+//                    call [HDR flag getter] | test | je | xor r9d,r9d | mov [rsp+20h],r12d |
+//                      lea r8,[shader files] | lea rdx,[name] | lea rcx,[shaders] | call [load] | ... (twice) |
+//                        lea rdx,[pixel name] | lea rcx,[shaders] | call [find pixel] | lea rdx,[vertex name] |
+//                          mov rbx,rax | lea rcx,[shaders] | call [find vertex] | mov rdx,rax |
+//                            lea rcx,[program] | mov r8,rbx | call [make program] | ... (twice)
+//   HDR10 output:  mov r8,rbx | call | call [HDR flag getter] | test | je | lea rdx,[name] |
+//                    lea rcx,[files] | call [size] | lea rdx,[name] | mov rbx,rax | lea rcx,[files] |
+//                      call [data] | mov rdx,rax | lea rcx,[slot] | mov r8,rbx | call [make compute] | ... (twice)
+//   tone map:      mov ecx,r15d | lea rax,[SDR name] | cmovne ecx,r12d | lea r14,[HDR name] | ... |
+//                    call [HDR flag getter] | ... | lea rcx,[SDR table] | lea rsi,[HDR table] | cmove rsi,rcx
+//                  then its programs: mov rdx,r14 | lea rcx,[shaders] | call [find pixel] |
+//                    lea rdx,[vertex name] | mov rbx,rax | lea rcx,[shaders] | call [find vertex] |
+//                      mov rdx,rax | lea rcx,[program] | mov r8,rbx | call [make program] | test | je |
+//                        mov rdx,rsi | ... (the table's)
+//   2D programs:   lea rdi,[names+8] | mov ebx,r14d | lea r15,[programs] | nop | mov rdx,[rdi-8] | ...
+//   2D material:   lea r14,[names+8] | nop | mov rdx,[r14-8] | ... | call [HDR flag getter] | test | je |
+//                    mov rdx,[r14+8]   (names: vertex, pixel, pixel for HDR)
+//                  mov rbx,rdi | mov [material],rbx | test rbx,rbx | je | mov rdx,rsi | call | test | je
+//   HDR flag getter: mov rax,[renderer] | mov eax,[rax+flag] | ret
+using far_shader_load_pfn  = int         (*)(void* shaders, const char* name, void* files, int vertex, int pixel);
+using far_shader_find_pfn  = void**      (*)(void* shaders, const char* name);
+using far_program_make_pfn = int         (*)(void* program, void** vertex, void** pixel);
+using far_file_size_pfn    = uint32_t    (*)(void* files, const char* name);
+using far_file_data_pfn    = const void* (*)(void* files, const char* name);
+using far_compute_make_pfn = int         (*)(void* slot, const void* data, uint64_t size);
+
+static constexpr int FAR_HDR_SPRITE_PROGRAMS  = 4; // {vertex, pixel} names, programs of 20h
+static constexpr int FAR_HDR_MATERIAL_SHADERS = 8; // {vertex, pixel, HDR pixel} names, entries of 38h
+
+struct far_hdr_live_s {
+  bool                 ready     = false;
+  uint8_t**            renderer  = nullptr;
+  int32_t              flag_ofs  = 0;       // the renderer's HDR flag
+  uint8_t*             shaders   = nullptr; // the game's shader list
+  uint8_t*             files     = nullptr; // and its shader archive
+  far_shader_load_pfn  load      = nullptr;
+  far_shader_find_pfn  find_ps   = nullptr;
+  far_shader_find_pfn  find_vs   = nullptr;
+  far_program_make_pfn make      = nullptr;
+  far_file_size_pfn    file_size = nullptr;
+  far_file_data_pfn    file_data = nullptr;
+  far_compute_make_pfn make_cs   = nullptr;
+
+  const char*          copy_ps      [2] = { };
+  const char*          copy_vs      [2] = { };
+  uint8_t*             copy_program [2] = { };
+  const char*          output_cs    [2] = { };
+  uint8_t*             output_slot  [2] = { };
+  const char*          tonemap      [2] = { }; // SDR, HDR
+  const char*          lut          [2] = { };
+  const char*          tonemap_vs       = nullptr;
+  const char*          lut_vs           = nullptr;
+  uint8_t*             tonemap_program  = nullptr;
+  uint8_t*             lut_program      = nullptr;
+  const char* const*   sprite_names     = nullptr;
+  uint8_t*             sprite_programs  = nullptr;
+  const char* const*   material_names   = nullptr;
+  uint8_t**            material         = nullptr;
+
+  int                  built            = -1; // the mode FAR last saw the game in
+} static far_hdr_live;
+
+static uint8_t*
+SK_FAR_RipTarget (uint8_t* pInsn, int disp)
+{
+  return pInsn + disp + 4 + *reinterpret_cast <const int32_t *> (pInsn + disp);
+}
+
+void
+SK_FAR_FindGameHDRSwitch (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pCopy =
+    scan.find ( { 0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8,   -1,   -1,   -1,   -1,             // call
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x45, 0x33, 0xC9,                         // xor  r9d,r9d
+                  0x44, 0x89, 0x64, 0x24, 0x20,             // mov  [rsp+20h],r12d
+                  0x4C, 0x8D, 0x05,   -1,   -1,   -1,   -1, // lea  r8,[shader files]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [load]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x45, 0x33, 0xC9,                         // xor  r9d,r9d
+                  0x44, 0x89, 0x64, 0x24, 0x20,             // mov  [rsp+20h],r12d
+                  0x4C, 0x8D, 0x05,   -1,   -1,   -1,   -1, // lea  r8,[shader files]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [load]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[pixel name]       (113)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[vertex name]      (132)
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[program]          (157)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8,   -1,   -1,   -1,   -1,             // call [make program]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[pixel name]       (180)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[vertex name]      (199)
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[program]          (224)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8                                      // call [make program]
+                }, 1, true );
+
+  uint8_t* pOutput =
+    scan.find ( { 0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8,   -1,   -1,   -1,   -1,             // call
+                  0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]             (21)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[files]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [size]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[files]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [data]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[slot]             (65)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8,   -1,   -1,   -1,   -1,             // call [make compute shader]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]             (88)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[files]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [size]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[name]
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[files]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [data]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[slot]             (132)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8                                      // call [make compute shader]
+                }, 1, true );
+
+  uint8_t* pTonemap =
+    scan.find ( { 0x44, 0x89, 0x64, 0x24, 0x20,             // mov  [rsp+20h],r12d
+                  0x41, 0x8B, 0xCF,                         // mov  ecx,r15d
+                  0x48, 0x8D, 0x05,   -1,   -1,   -1,   -1, // lea  rax,[SDR name]
+                  0x41, 0x0F, 0x45, 0xCC,                   // cmovne ecx,r12d
+                  0x4C, 0x8D, 0x35,   -1,   -1,   -1,   -1, // lea  r14,[HDR name]
+                  0x85, 0xC9,                               // test ecx,ecx
+                  0x4C, 0x8D, 0x05,   -1,   -1,   -1,   -1, // lea  r8,[files]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0x4C, 0x0F, 0x44, 0xF0,                   // cmove r14,rax
+                  0x45, 0x33, 0xC9,                         // xor  r9d,r9d
+                  0x49, 0x8B, 0xD6,                         // mov  rdx,r14
+                  0xE8,   -1,   -1,   -1,   -1,             // call [load]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x44, 0x89, 0x64, 0x24, 0x20,             // mov  [rsp+20h],r12d
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[SDR table name]   (77)
+                  0x48, 0x8D, 0x35,   -1,   -1,   -1,   -1, // lea  rsi,[HDR table name]   (84)
+                  0x48, 0x0F, 0x44, 0xF1                    // cmove rsi,rcx
+                }, 1, true );
+
+  uint8_t* pTonemapPrograms =
+    scan.find ( { 0x49, 0x8B, 0xD6,                         // mov  rdx,r14 (the tone map)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[vertex name]      (15)
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[program]          (40)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8,   -1,   -1,   -1,   -1,             // call [make program]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x48, 0x8B, 0xD6,                         // mov  rdx,rsi (the lookup table)
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[vertex name]      (78)
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[program]          (103)
+                  0x4C, 0x8B, 0xC3,                         // mov  r8,rbx
+                  0xE8                                      // call [make program]
+                }, 1, true );
+
+  uint8_t* pSprites =
+    scan.find ( { 0x48, 0x8D, 0x3D,   -1,   -1,   -1,   -1, // lea  rdi,[names+8]
+                  0x41, 0x8B, 0xDE,                         // mov  ebx,r14d
+                  0x4C, 0x8D, 0x3D,   -1,   -1,   -1,   -1, // lea  r15,[programs]
+                  0x90,                                     // nop
+                  0x48, 0x8B, 0x57, 0xF8,                   // mov  rdx,[rdi-8]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xF0,                         // mov  rsi,rax
+                  0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x48, 0x8B, 0x17,                         // mov  rdx,[rdi]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x74, 0x1C,                               // je
+                  0x4C, 0x8B, 0xCA,                         // mov  r9,rdx
+                  0x4C, 0x8D, 0x05,   -1,   -1,   -1,   -1, // lea  r8,["%s_hdr"]
+                  0xBA, 0x40, 0x00, 0x00, 0x00              // mov  edx,40h
+                }, 1, true );
+
+  uint8_t* pMaterialNames =
+    scan.find ( { 0x4C, 0x8D, 0x35,   -1,   -1,   -1,   -1, // lea  r14,[names+8]
+                  0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,       // nop
+                  0x49, 0x8B, 0x56, 0xF8,                   // mov  rdx,[r14-8]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find vertex]
+                  0x48, 0x8B, 0xE8,                         // mov  rbp,rax
+                  0x49, 0x8B, 0x16,                         // mov  rdx,[r14]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]
+                  0x48, 0x8B, 0xF8,                         // mov  rdi,rax
+                  0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x85, 0xC0,                               // test eax,eax
+                  0x74, 0x15,                               // je
+                  0x49, 0x8B, 0x56, 0x08                    // mov  rdx,[r14+8]
+                }, 1, true );
+
+  uint8_t* pMaterial =
+    scan.find ( { 0x48, 0x8B, 0xDF,                         // mov  rbx,rdi
+                  0x48, 0x89, 0x1D,   -1,   -1,   -1,   -1, // mov  [material],rbx
+                  0x48, 0x85, 0xDB,                         // test rbx,rbx
+                  0x74,   -1,                               // je
+                  0x48, 0x8B, 0xD6,                         // mov  rdx,rsi
+                  0xE8,   -1,   -1,   -1,   -1,             // call
+                  0x85, 0xC0,                               // test eax,eax
+                  0x74                                      // je
+                }, 1, true );
+
+  if ( pCopy    == nullptr || pOutput        == nullptr || pTonemap  == nullptr || pTonemapPrograms == nullptr ||
+       pSprites == nullptr || pMaterialNames == nullptr || pMaterial == nullptr )
+  {
+    dll_log->Log ( L"[FAR Window]  The game's HDR setup not found (%p %p %p %p %p %p %p; none in the "
+                   L"Compat executables); the game keeps the HDR it started with",
+                     pCopy, pOutput, pTonemap, pTonemapPrograms, pSprites, pMaterialNames, pMaterial );
+    return;
+  }
+
+  // Each block asks the same getter: mov rax,[renderer] | mov eax,[rax+flag] | ret
+  uint8_t* pGetter = SK_FAR_RipTarget (pCopy, 17);
+
+  if ( pGetter != SK_FAR_RipTarget (pOutput,        9) ||
+       pGetter != SK_FAR_RipTarget (pTonemap,      66) ||
+       pGetter != SK_FAR_RipTarget (pSprites,      38) ||
+       pGetter != SK_FAR_RipTarget (pMaterialNames, 51) ||
+       SK_FAR_RipTarget (pCopy, 54) != SK_FAR_RipTarget (pTonemapPrograms, 6) ||
+       pGetter [0] != 0x48 || pGetter [1] != 0x8B || pGetter [2] != 0x05 ||
+       pGetter [7] != 0x8B || pGetter [8] != 0x40 || pGetter [10] != 0xC3 )
+  {
+    dll_log->Log ( L"[FAR Window]  The game's HDR setup asks something else than expected (%p); "
+                   L"the game keeps the HDR it started with", pGetter );
+    return;
+  }
+
+  auto& h = far_hdr_live;
+
+  h.renderer        = reinterpret_cast <uint8_t **> (SK_FAR_RipTarget (pGetter, 3));
+  h.flag_ofs        = pGetter [9];
+  h.files           = SK_FAR_RipTarget (pCopy,  40);
+  h.shaders         = SK_FAR_RipTarget (pCopy,  54);
+  h.load            = reinterpret_cast <far_shader_load_pfn>  (SK_FAR_RipTarget (pCopy,  59));
+  h.find_ps         = reinterpret_cast <far_shader_find_pfn>  (SK_FAR_RipTarget (pCopy, 128));
+  h.find_vs         = reinterpret_cast <far_shader_find_pfn>  (SK_FAR_RipTarget (pCopy, 150));
+  h.make            = reinterpret_cast <far_program_make_pfn> (SK_FAR_RipTarget (pCopy, 168));
+  h.copy_ps      [0] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pCopy, 116));
+  h.copy_vs      [0] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pCopy, 135));
+  h.copy_program [0] =                                  SK_FAR_RipTarget (pCopy, 160);
+  h.copy_ps      [1] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pCopy, 183));
+  h.copy_vs      [1] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pCopy, 202));
+  h.copy_program [1] =                                  SK_FAR_RipTarget (pCopy, 227);
+
+  h.file_size       = reinterpret_cast <far_file_size_pfn>    (SK_FAR_RipTarget (pOutput,  36));
+  h.file_data       = reinterpret_cast <far_file_data_pfn>    (SK_FAR_RipTarget (pOutput,  58));
+  h.make_cs         = reinterpret_cast <far_compute_make_pfn> (SK_FAR_RipTarget (pOutput,  76));
+  h.output_cs   [0] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pOutput,  24));
+  h.output_slot [0] =                                  SK_FAR_RipTarget (pOutput,  68);
+  h.output_cs   [1] = reinterpret_cast <const char *> (SK_FAR_RipTarget (pOutput,  91));
+  h.output_slot [1] =                                  SK_FAR_RipTarget (pOutput, 135);
+
+  h.tonemap [0]     = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemap, 11));
+  h.tonemap [1]     = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemap, 22));
+  h.lut     [0]     = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemap, 80));
+  h.lut     [1]     = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemap, 87));
+  h.tonemap_vs      = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemapPrograms,  18));
+  h.tonemap_program =                                  SK_FAR_RipTarget (pTonemapPrograms,  43);
+  h.lut_vs          = reinterpret_cast <const char *> (SK_FAR_RipTarget (pTonemapPrograms,  81));
+  h.lut_program     =                                  SK_FAR_RipTarget (pTonemapPrograms, 106);
+
+  // Both loops point at their name tables' second column
+  h.sprite_names    = reinterpret_cast <const char * const *> (SK_FAR_RipTarget (pSprites,       3) - 8);
+  h.sprite_programs =                                          SK_FAR_RipTarget (pSprites,      13);
+  h.material_names  = reinterpret_cast <const char * const *> (SK_FAR_RipTarget (pMaterialNames, 3) - 8);
+  h.material        = reinterpret_cast <uint8_t **>            (SK_FAR_RipTarget (pMaterial,      6));
+
+  h.ready = true;
+
+  dll_log->Log ( L"[FAR Window]  The game switches HDR as it runs (setup @ %p, %p; shaders @ %p, "
+                 L"HDR flag at +%Xh of the renderer @ %p)",
+                   pCopy, pOutput, h.shaders, h.flag_ofs, h.renderer );
+}
+
+// The game's shader of that name, loaded (its pixel shader only, as the startup loads these)
+static void**
+SK_FAR_GameShader (const char* name, bool pixel, int* loaded = nullptr)
+{
+  auto& h = far_hdr_live;
+
+  void** shader =
+    pixel ? h.find_ps (h.shaders, name)
+          : h.find_vs (h.shaders, name);
+
+  if ((shader == nullptr || *shader == nullptr) && pixel && loaded != nullptr)
+  {
+    if (h.load (h.shaders, name, h.files, 0, 1) != 0)
+    {
+      shader = h.find_ps (h.shaders, name);
+      ++(*loaded);
+    }
+
+    else
+      dll_log->Log (L"[FAR Window]  The game's shader %hs did not load", name);
+  }
+
+  return (shader != nullptr && *shader != nullptr) ? shader : nullptr;
+}
+
+// The game's HDR setup, for the mode it now runs in: runs on the render thread, between frames
+static void
+SK_FAR_BuildGameHDR (bool hdr)
+{
+  auto& h = far_hdr_live;
+
+  int loaded   = 0,
+      programs = 0,
+      skipped  = 0;
+
+  // The tone map and lookup table of this mode, and their programs
+  const struct { const char* vs; const char* ps; uint8_t* program; } tonemaps [] = {
+    { h.tonemap_vs, h.tonemap [hdr], h.tonemap_program },
+    { h.lut_vs,     h.lut     [hdr], h.lut_program     }
+  };
+
+  for ( const auto& tonemap : tonemaps )
+  {
+    void** vs = SK_FAR_GameShader (tonemap.vs, false);
+    void** ps = SK_FAR_GameShader (tonemap.ps, true, &loaded);
+
+    if ( vs != nullptr && ps != nullptr &&
+         *reinterpret_cast <void **> (tonemap.program) == *vs && h.make (tonemap.program, vs, ps) != 0 )
+      ++programs;
+    else
+      ++skipped;
+  }
+
+  if (hdr)
+  {
+    for ( int i = 0; i < FAR_HDR_MATERIAL_SHADERS; ++i )
+      SK_FAR_GameShader (h.material_names [i * 3 + 2], true, &loaded);
+
+    // The copy programs and the HDR10 output, made once
+    for ( int i = 0; i < 2; ++i )
+    {
+      if (*reinterpret_cast <void **> (h.copy_program [i]) == nullptr)
+      {
+        void** vs = SK_FAR_GameShader (h.copy_vs [i], false);
+        void** ps = SK_FAR_GameShader (h.copy_ps [i], true, &loaded);
+
+        if (vs != nullptr && ps != nullptr && h.make (h.copy_program [i], vs, ps) != 0)
+          ++programs;
+        else
+          ++skipped;
+      }
+
+      if (*reinterpret_cast <void **> (h.output_slot [i]) == nullptr)
+      {
+        const uint32_t size = h.file_size (h.files, h.output_cs [i]);
+        const void*    data = h.file_data (h.files, h.output_cs [i]);
+
+        if (size != 0 && data != nullptr && h.make_cs (h.output_slot [i], data, size) != 0)
+          ++loaded;
+        else
+        {
+          ++skipped;
+          dll_log->Log (L"[FAR Window]  The game's compute shader %hs did not load", h.output_cs [i]);
+        }
+      }
+    }
+  }
+
+  // 2D programs: the vertex shader stays, the pixel shader is this mode's
+  for ( int i = 0; i < FAR_HDR_SPRITE_PROGRAMS; ++i )
+  {
+    char name [64] = { };
+
+    snprintf (name, sizeof (name), hdr ? "%s_hdr" : "%s", h.sprite_names [i * 2 + 1]);
+
+    uint8_t* program = h.sprite_programs + i * 0x20;
+    void**   vs      = SK_FAR_GameShader (h.sprite_names [i * 2], false);
+    void**   ps      = SK_FAR_GameShader (name, true, &loaded);
+
+    if ( vs != nullptr && ps != nullptr &&
+         *reinterpret_cast <void **> (program) == *vs && h.make (program, vs, ps) != 0 )
+      ++programs;
+    else
+      ++skipped;
+  }
+
+  // The 2D material's output shaders (its own pixel shaders stay SDR, as the game makes them)
+  if (uint8_t* material = *h.material; material != nullptr)
+  {
+    for ( int i = 0; i < FAR_HDR_MATERIAL_SHADERS; ++i )
+    {
+      uint8_t* entry = material + 0x30 + i * 0x38;
+      void**   vs    = SK_FAR_GameShader (h.material_names [i * 3], false);
+      void**   ps    = SK_FAR_GameShader (h.material_names [i * 3 + (hdr ? 2 : 1)], true, &loaded);
+
+      // {vertex shader, owned}, {pixel shader, owned}, {output pixel shader, owned}
+      if ( vs != nullptr && ps != nullptr && *reinterpret_cast <void **> (entry) == *vs &&
+           entry [0x28] == 0 )
+      {
+        *reinterpret_cast <void **> (entry + 0x20) = *ps;
+        ++programs;
+      }
+      else
+        ++skipped;
+    }
+  }
+
+  dll_log->Log ( L"[FAR Window]  The game now runs in %ws: %d shaders loaded, %d programs set for it, "
+                 L"%d not", hdr ? L"HDR" : L"SDR", loaded, programs, skipped );
+}
+
+// A display's description as it is now, by its name (\\.\DISPLAY1): from a new factory, as an
+//   old one keeps the descriptions it was made with, HDR included
+static bool
+SK_FAR_DisplayDescNow (const wchar_t* wszDevice, DXGI_OUTPUT_DESC1* pDesc)
+{
+  SK_ComPtr <IDXGIFactory1> pFactory;
+
+  if ( SK_FAR_GetCreateDXGIFactory1 () == nullptr ||
+       FAILED (SK_FAR_GetCreateDXGIFactory1 () (IID_PPV_ARGS (&pFactory.p))) )
+    return false;
+
+  SK_ComPtr <IDXGIAdapter1> pAdapter;
+
+  for ( UINT a = 0; SUCCEEDED (pFactory->EnumAdapters1 (a, &pAdapter.p)); ++a, pAdapter.Release () )
+  {
+    SK_ComPtr <IDXGIOutput> pOutput;
+
+    for ( UINT o = 0; SUCCEEDED (pAdapter->EnumOutputs (o, &pOutput.p)); ++o, pOutput.Release () )
+    {
+      SK_ComQIPtr <IDXGIOutput6> pOutput6 (pOutput);
+      DXGI_OUTPUT_DESC1          desc = { };
+
+      if ( pOutput6 != nullptr && SUCCEEDED (pOutput6->GetDesc1 (&desc)) &&
+           _wcsicmp (desc.DeviceName, wszDevice) == 0 )
+      {
+        *pDesc = desc;
+
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+// Whether the display the game's window is on shows HDR now
+static int
+SK_FAR_GameDisplayHDR (void)
+{
+  MONITORINFOEXW mi = { };
+                 mi.cbSize = sizeof (mi);
+
+  DXGI_OUTPUT_DESC1 desc = { };
+
+  if ( ! GetMonitorInfoW (MonitorFromWindow (game_window.hWnd, MONITOR_DEFAULTTONEAREST), &mi) ||
+       ! SK_FAR_DisplayDescNow (mi.szDevice, &desc) )
+    return -1;
+
+  return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? 1 : 0;
+}
+
+// Called every frame
+void
+SK_FAR_FollowGameHDR (void)
+{
+  static ULONGLONG handled = 0; // the display change being compared after
+  static ULONGLONG next    = 0; // when to compare next
+  static int       checks  = 4; // how many times it was
+
+  auto& h = far_hdr_live;
+
+  if (! h.ready)
+    return;
+
+  uint8_t* pRenderer = *h.renderer;
+
+  if (pRenderer == nullptr)
+    return;
+
+  const int hdr =
+    *reinterpret_cast <const int32_t *> (pRenderer + h.flag_ofs) != 0 ? 1 : 0;
+
+  // The game's startup set it up for the mode it runs in; FAR loaded again sets it up as an
+  //   earlier copy may have left it (that copy's switch, or one it did not have)
+  if (h.built == -1)
+  {
+    extern bool SK_FAR_Reloaded;
+
+    h.built = hdr;
+
+    if (SK_FAR_Reloaded)
+      SK_FAR_BuildGameHDR (hdr != 0);
+  }
+
+  else if (hdr != h.built)
+  {
+    h.built = hdr;
+
+    SK_FAR_BuildGameHDR (hdr != 0);
+  }
+
+  // HDR turned on or off in Windows (WM_DISPLAYCHANGE): the game asks again as it resizes. DXGI
+  //   can still report the old state just after the message, so the display is compared a few
+  //     times after each change: 0.5, 1.5, 3.5 and 7.5 s after it
+  const ULONGLONG now     = GetTickCount64 ();
+  const ULONGLONG changed = far_display_changed.load ();
+
+  if (changed != handled)
+  {
+    handled = changed;
+    checks  = 0;
+    next    = changed + 500;
+  }
+
+  if (checks >= 4 || now < next || far_display_mgr_ofs == 0)
+    return;
+
+  next = now + 1000ULL * (1ULL << checks);
+  ++checks;
+
+  const int display_hdr = SK_FAR_GameDisplayHDR ();
+
+  dll_log->Log ( L"[FAR Window]  Displays changed: the game's display shows %ws, the game %ws (check %d)",
+                   display_hdr == 1 ? L"HDR" : display_hdr == 0 ? L"SDR" : L"(not found)",
+                   hdr ? L"HDR" : L"SDR", checks );
+
+  if (display_hdr == -1 || display_hdr == hdr)
+    return;
+
+  uint8_t* pDisplayMgr =
+    *reinterpret_cast <uint8_t * const *> (pRenderer + far_display_mgr_ofs);
+
+  if (pDisplayMgr == nullptr)
+    return;
+
+  checks = 4;
+
+  // +20h: a resize is due (the game resizes to its requested size, +8h)
+  dll_log->Log ( L"[FAR Window]  The game's display now shows %ws; the game resizes to switch",
+                   display_hdr ? L"HDR" : L"SDR" );
+
+  *reinterpret_cast <int32_t *> (pDisplayMgr + 0x20) = 1;
+}
+
 // HDR as the game started.
 //
 //  The game asks whether its display shows HDR (IDXGIOutput6::GetDesc1: its colour space is
@@ -1617,7 +2231,9 @@ SK_FAR_RefreshDisplayList (void)
 //
 //  Once the game's swap chain exists, FAR answers with the colour space the game kept from its
 //    last answer whenever the display's HDR differs from it, so the game keeps the output it
-//      started with until it restarts. Not in the Compat executables, which ask about no HDR.
+//      started with until it restarts, unless FAR found the game's HDR setup (above): then the
+//        game gets the display's answer and switches. Not in the Compat executables, which ask
+//          about no HDR.
 //
 //   the question: mov r8,[rcx] | lea rdx,[rbp+desc] | call [r8+0D8h] (GetDesc1) |
 //                   mov ecx,[rbp+colour space] | mov [rdi+kept colour space],ecx | cmp ecx,0Ch |
@@ -1634,6 +2250,17 @@ SK_FAR_GameOutputDesc1 (IDXGIOutput6* pOutput, DXGI_OUTPUT_DESC1* pDesc, const u
 {
   const HRESULT hr = pOutput->GetDesc1 (pDesc);
 
+  // The game's output is from the factory it made at its start, which describes the display as
+  //   it was then: HDR turned on or off later would not reach it. With the switch, the game gets
+  //     the display as it is now
+  if (SUCCEEDED (hr) && far_hdr_live.ready)
+  {
+    DXGI_OUTPUT_DESC1 now = { };
+
+    if (SK_FAR_DisplayDescNow (pDesc->DeviceName, &now))
+      *pDesc = now;
+  }
+
   if (SUCCEEDED (hr) && *far_swapchain_made != 0 && pSettings != nullptr)
   {
     const auto kept_cs = static_cast <DXGI_COLOR_SPACE_TYPE> (
@@ -1646,10 +2273,17 @@ SK_FAR_GameOutputDesc1 (IDXGIOutput6* pOutput, DXGI_OUTPUT_DESC1* pDesc, const u
     // Asked once for each resize
     if (hdr_now != kept_on)
     {
-      dll_log->Log ( L"[FAR Window]  %ws's HDR is %ws; the game keeps %ws until it restarts",
-                       pDesc->DeviceName, hdr_now ? L"on" : L"off", kept_on ? L"HDR" : L"SDR" );
+      if (far_hdr_live.ready)
+        dll_log->Log ( L"[FAR Window]  %ws's HDR is %ws; the game switches to %ws",
+                         pDesc->DeviceName, hdr_now ? L"on" : L"off", hdr_now ? L"HDR" : L"SDR" );
 
-      pDesc->ColorSpace = kept_cs;
+      else
+      {
+        dll_log->Log ( L"[FAR Window]  %ws's HDR is %ws; the game keeps %ws until it restarts",
+                         pDesc->DeviceName, hdr_now ? L"on" : L"off", kept_on ? L"HDR" : L"SDR" );
+
+        pDesc->ColorSpace = kept_cs;
+      }
     }
   }
 
@@ -1669,6 +2303,19 @@ SK_FAR_KeepGameHDR (const SK_FAR_CodeScan& scan)
                   0x75, 0x09,                               // jne
                   0xC7, 0x47,   -1, 0x01, 0x00, 0x00, 0x00  // mov  dword [rdi+kept HDR],1
                 }, 1, true );
+
+  // FAR loaded again (Special K reloads it): the call is the earlier copy's, and becomes this one's
+  if (pAsk == nullptr)
+    pAsk =
+      scan.find ( { 0x4C, 0x8B, 0x01,                         // mov  r8,[rcx]
+                    0x48, 0x8D, 0x55,   -1,                   // lea  rdx,[rbp+desc]
+                    0x66, 0x90, 0xE8,   -1,   -1,   -1,   -1, // xchg ax,ax | call FAR's thunk
+                    0x8B, 0x4D,   -1,                         // mov  ecx,[rbp+colour space]
+                    0x89, 0x4F,   -1,                         // mov  [rdi+kept colour space],ecx
+                    0x83, 0xF9, 0x0C,                         // cmp  ecx,0Ch (HDR10)
+                    0x75, 0x09,                               // jne
+                    0xC7, 0x47,   -1, 0x01, 0x00, 0x00, 0x00  // mov  dword [rdi+kept HDR],1
+                  }, 1, true );
 
   uint8_t* pMade =
     scan.find ( { 0x80, 0x3D,   -1,   -1,   -1,   -1, 0x00, // cmp  byte [made],0

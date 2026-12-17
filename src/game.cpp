@@ -685,6 +685,9 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   extern void SK_FAR_RefreshDisplayList (void);
               SK_FAR_RefreshDisplayList ();
 
+  extern void SK_FAR_FollowGameHDR (void);
+              SK_FAR_FollowGameHDR ();
+
   extern void SK_FAR_FollowWindowMonitor (void);
               SK_FAR_FollowWindowMonitor ();
 
@@ -2392,6 +2395,7 @@ SK_FAR_InitPlugin (void)
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
               SK_FAR_FindDisplayListBuilder     (SK_FAR_CodeScan { });
               SK_FAR_KeepGameHDR                (SK_FAR_CodeScan { });
+              SK_FAR_FindGameHDRSwitch          (SK_FAR_CodeScan { });
               SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
               SK_FAR_FindOptionsMenu            (SK_FAR_CodeScan { });
               SK_FAR_SpaceDisplayName           (SK_FAR_CodeScan { });
