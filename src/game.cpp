@@ -116,6 +116,8 @@ sk::ParameterBool*    far_keep_workers_awake        = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_fast_skin_blur            = nullptr;
 sk::ParameterBool*    far_reuse_buffers             = nullptr;
+sk::ParameterBool*    far_spread_area_loading       = nullptr;
+sk::ParameterBool*    far_fast_area_sort            = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -682,6 +684,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_FrameProbe_EndFrame ();
   SK_FAR_RepeatUploads_EndFrame ();
   SK_FAR_BufferReuse_EndFrame ();
+  SK_FAR_AreaLoading_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
@@ -2707,6 +2710,34 @@ SK_FAR_InitPlugin (void)
       far_reuse_buffers->store (__FAR_ReuseBuffers = far_framerate_defaults.reuse_buffers);
     }
 
+    far_spread_area_loading =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Above 60 FPS the area layouts get the same time a second as at 60 FPS") );
+
+    far_spread_area_loading->register_to_ini ( far_prefs,
+                                                 L"FAR.FrameRate",
+                                                   L"SpreadOutAreaLoading" );
+
+    if (! far_spread_area_loading->load (__FAR_SpreadAreaLoading))
+    {
+      far_spread_area_loading->store (__FAR_SpreadAreaLoading = far_framerate_defaults.spread_area_loading);
+    }
+
+    far_fast_area_sort =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"FAR's copy of the game's insert into its sorted list of the areas' objects") );
+
+    far_fast_area_sort->register_to_ini ( far_prefs,
+                                            L"FAR.FrameRate",
+                                              L"FasterAreaSorting" );
+
+    if (! far_fast_area_sort->load (__FAR_FastAreaSort))
+    {
+      far_fast_area_sort->store (__FAR_FastAreaSort = far_framerate_defaults.fast_area_sort);
+    }
+
     far_foreign_saves =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3548,6 +3579,8 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkinBlurLog",   SK_CreateVar (SK_IVariable::Int,     &__FAR_SkinBlurLog));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ReuseBuffers",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReuseBuffers));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BufferReuseMB", SK_CreateVar (SK_IVariable::Int,     &__FAR_BufferReuseMB));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
@@ -4167,6 +4200,46 @@ SK_FAR_PlugInCfg (void)
                               "high frame rates).  FAR keeps the large geometry buffers the game creates and "
                               "gives it the kept one when it creates the same bytes again.  Keeps up to 512 MB "
                               "of video memory that the game no longer uses (FAR.BufferReuseMB)." );
+        }
+      }
+
+      // The area layouts' time a frame (area_loading.cpp)
+      if (SK_FAR_AreaLoading_Found ())
+      {
+        if (ImGui::Checkbox ("Spread Out Area Loading", &__FAR_SpreadAreaLoading))
+        {
+          changed = true;
+
+          far_spread_area_loading->store (__FAR_SpreadAreaLoading);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Crossing into a new part of the world, the game builds its layout a slice at a "
+                              "time: up to 5 ms of each frame, 30 %% of a frame at 60 FPS but 60 %% at 120 FPS (a "
+                              "stutter at each crossing).  Above 60 FPS this shrinks the slices with the frame "
+                              "time (2.5 ms at 120 FPS), so each second still gets as much loading as at 60 FPS: "
+                              "areas are ready as soon, over more frames.  Loading screens keep the game's slices." );
+        }
+      }
+
+      // The areas' objects' sorted list (area_loading.cpp)
+      if (SK_FAR_AreaSort_Found ())
+      {
+        if (ImGui::Checkbox ("Faster Area Sorting", &__FAR_FastAreaSort))
+        {
+          changed = true;
+
+          far_fast_area_sort->store (__FAR_FastAreaSort);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Crossing into a new part of the world, the game adds each object of its layout to "
+                              "one sorted list of all of them, and at every object it passes it counts the "
+                              "ancestors of both again (in the Amusement Park 2.5 ms in one frame: a stutter at "
+                              "high frame rates).  FAR's copy puts each object in the same place, counting each "
+                              "one once, about 13 times as fast." );
         }
       }
 

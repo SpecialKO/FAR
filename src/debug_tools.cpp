@@ -12737,6 +12737,7 @@ constexpr const char* debug_help =
   "gputime [<frames>] (the GPU's time for each draw and dispatch, logs\\far_gputime.csv) | "
   "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
   "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
+  "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
@@ -13082,6 +13083,23 @@ public:
       {
         extern std::string SK_FAR_BufferReuse_Status (bool reset);
         result = SK_FAR_BufferReuse_Status (take () == "reset");
+      }
+
+      // arealoading [reset|check [<n>]]: Spread Out Area Loading's times, Faster Area Sorting's counts
+      else if (cmd == "arealoading")
+      {
+        const std::string what = take ();
+
+        if (what == "reset")
+          SK_FAR_AreaLoading_Reset ();
+
+        else if (what == "check")
+        {
+          const std::string n = take ();
+          SK_FAR_AreaLoading_Check (n.empty () ? 5000 : atoi (n.c_str ()));
+        }
+
+        result = SK_FAR_AreaLoading_Status ();
       }
 
       // uploadcheck [<frames>]

@@ -708,6 +708,8 @@ extern sk::ParameterBool*                     far_keep_workers_awake;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_fast_skin_blur;
 extern sk::ParameterBool*                     far_reuse_buffers;
+extern sk::ParameterBool*                     far_spread_area_loading;
+extern sk::ParameterBool*                     far_fast_area_sort;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -729,6 +731,8 @@ extern bool                                   __FAR_AODepthMips;            // t
 extern bool                                   __FAR_FastSkinBlur;           // the skin blur draws only around the skin
 extern bool                                   __FAR_ReuseBuffers;           // the game gets a kept buffer for the same bytes
 extern int                                    __FAR_BufferReuseMB;          // budget for the buffers only FAR holds
+extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
+extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
 extern int                                    __FAR_ShadowScale;
@@ -857,6 +861,15 @@ HRESULT SK_FAR_BufferReuse_Create     (ID3D11Device* This, const D3D11_BUFFER_DE
                                        const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer);
 bool    SK_FAR_BufferReuse_LastWasHit (void); // the frame probe
 void    SK_FAR_BufferReuse_EndFrame   (void);
+
+// area_loading.cpp: Spread Out Area Loading, Faster Area Sorting (2026 code)
+bool        SK_FAR_AreaLoading_Found    (void);
+bool        SK_FAR_AreaSort_Found       (void); // Faster Area Sorting
+void        SK_FAR_AreaLoading_EndFrame (void);
+std::string SK_FAR_AreaLoading_Status   (void); // the frame probe, FAR.Debug arealoading
+void        SK_FAR_AreaLoading_Reset    (void); // FAR.Debug arealoading reset
+void        SK_FAR_AreaLoading_Check    (int n); // FAR.Debug arealoading check [<n>]
+
 void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
 void SK_FAR_InstallJobs             (void); // jobs.cpp: 2021+ code
 bool SK_FAR_Jobs_Found              (void); // jobs.cpp: Keep Worker Threads Awake can be offered
@@ -970,6 +983,8 @@ struct SK_FAR_FrameRateDefaults
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
   bool fast_skin_blur        = true;  // Faster Skin Blur
   bool reuse_buffers         = true;  // Reuse Identical Buffers
+  bool spread_area_loading   = true;  // Spread Out Area Loading
+  bool fast_area_sort        = true;  // Faster Area Sorting
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
   bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)

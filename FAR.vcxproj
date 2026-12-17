@@ -110,6 +110,7 @@
     <ClCompile Include="src\jobs.cpp" />
     <ClCompile Include="src\repeat_uploads.cpp" />
     <ClCompile Include="src\buffer_reuse.cpp" />
+    <ClCompile Include="src\area_loading.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />

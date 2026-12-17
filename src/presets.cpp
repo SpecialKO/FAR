@@ -225,6 +225,8 @@ struct SK_FAR_FrameRateOptions
   bool fast_cubes   = ! game_state.is2017 ();
   bool fast_skin    = ! game_state.is2017 ();
   bool reuse        = ! game_state.is2017 ();
+  bool spread       = SK_FAR_AreaLoading_Found ();
+  bool area_sort    = SK_FAR_AreaSort_Found ();
   bool uploads      = SK_FAR_BufferUploads_Installed ();
   bool repeats      = SK_FAR_RepeatUploads_Installed ();
   bool workers      = SK_FAR_Jobs_Found ();
@@ -236,9 +238,10 @@ struct SK_FAR_FrameRateOptions
 // 0: 60 FPS, 1: Unlocked, -1: Custom.  Each preset sets every Frame Rate option to FAR's default
 //   (far_framerate_defaults) first, then the 60 FPS cap and the fixes that keep the game's timing
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
-//       Screens (it works at 60 FPS too), Faster Pause Menu, Faster Reflection Cubes, Faster Skin
-//         Blur, Reuse Identical Buffers, Smaller Buffer Uploads and Skip Repeated Uploads on, Keep
-//           Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off
+//       Screens (it works at 60 FPS too), Faster Area Sorting, Faster Pause Menu, Faster Reflection
+//         Cubes, Faster Skin Blur, Reuse Identical Buffers, Smaller Buffer Uploads, Skip Repeated
+//           Uploads and Spread Out Area Loading on, Keep Worker Threads Awake and Failsafe: Cap Menus
+//             to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -254,6 +257,8 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.fast_cubes)   || __FAR_FastReflectionCubes == d.fast_reflection_cubes) &&
     ((! has.fast_skin)    || __FAR_FastSkinBlur        == d.fast_skin_blur)        &&
     ((! has.reuse)        || __FAR_ReuseBuffers        == d.reuse_buffers)         &&
+    ((! has.spread)       || __FAR_SpreadAreaLoading   == d.spread_area_loading)   &&
+    ((! has.area_sort)    || __FAR_FastAreaSort        == d.fast_area_sort)        &&
     ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
     ((! has.repeats)      || __FAR_SkipRepeatUploads   == d.skip_repeat_uploads)   &&
     ((! has.workers)      || __FAR_KeepWorkersAwake    == d.keep_workers_awake)    &&
@@ -298,6 +303,18 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_ReuseBuffers = d.reuse_buffers;
     far_reuse_buffers->store (__FAR_ReuseBuffers);
+  }
+
+  if (has.spread)
+  {
+    __FAR_SpreadAreaLoading = d.spread_area_loading;
+    far_spread_area_loading->store (__FAR_SpreadAreaLoading);
+  }
+
+  if (has.area_sort)
+  {
+    __FAR_FastAreaSort = d.fast_area_sort;
+    far_fast_area_sort->store (__FAR_FastAreaSort);
   }
 
   if (has.uploads)
@@ -437,9 +454,9 @@ SK_FAR_DrawPresets (void)
                            "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
                            "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
                            "Both first set every frame rate option back to FAR's default: Faster Loading Screens,\n"
-                           "Faster Pause Menu, Faster Reflection Cubes, Faster Skin Blur, Reuse Identical Buffers,\n"
-                           "Smaller Buffer Uploads and Skip Repeated Uploads on, Keep Worker Threads Awake and\n"
-                           "Failsafe: Cap Menus to 60 FPS off." );
+                           "Faster Area Sorting, Faster Pause Menu, Faster Reflection Cubes, Faster Skin Blur,\n"
+                           "Reuse Identical Buffers, Smaller Buffer Uploads, Skip Repeated Uploads and Spread Out\n"
+                           "Area Loading on, Keep Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off." );
 
     if (pick >= 0)
     {
