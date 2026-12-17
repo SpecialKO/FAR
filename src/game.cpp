@@ -118,6 +118,7 @@ sk::ParameterBool*    far_fast_skin_blur            = nullptr;
 sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
+sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -685,6 +686,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_RepeatUploads_EndFrame ();
   SK_FAR_BufferReuse_EndFrame ();
   SK_FAR_AreaLoading_EndFrame ();
+  SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
@@ -2738,6 +2740,20 @@ SK_FAR_InitPlugin (void)
       far_fast_area_sort->store (__FAR_FastAreaSort = far_framerate_defaults.fast_area_sort);
     }
 
+    far_steam_in_background =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"FAR's thread asks Steam, the game's render thread gets FAR's answers") );
+
+    far_steam_in_background->register_to_ini ( far_prefs,
+                                                 L"FAR.FrameRate",
+                                                   L"AskSteamInTheBackground" );
+
+    if (! far_steam_in_background->load (__FAR_SteamInBackground))
+    {
+      far_steam_in_background->store (__FAR_SteamInBackground = far_framerate_defaults.steam_in_background);
+    }
+
     far_foreign_saves =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3581,6 +3597,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BufferReuseMB", SK_CreateVar (SK_IVariable::Int,     &__FAR_BufferReuseMB));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
@@ -4240,6 +4257,26 @@ SK_FAR_PlugInCfg (void)
                               "ancestors of both again (in the Amusement Park 2.5 ms in one frame: a stutter at "
                               "high frame rates).  FAR's copy puts each object in the same place, counting each "
                               "one once, about 13 times as fast." );
+        }
+      }
+
+      // The game's questions to Steam each frame (steam_calls.cpp)
+      if (SK_FAR_SteamCalls_Found ())
+      {
+        if (ImGui::Checkbox ("Ask Steam in the Background", &__FAR_SteamInBackground))
+        {
+          changed = true;
+
+          far_steam_in_background->store (__FAR_SteamInBackground);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Each frame the game asks the Steam client for the time on Steam's servers (and "
+                              "whether you are logged on) and waits for the answer.  Every few seconds the Steam "
+                              "client keeps it waiting 3 to 11 ms: a stutter.  FAR asks Steam once, on a thread "
+                              "of its own, counts the seconds itself and asks again once an hour; the game gets "
+                              "FAR's answers right away." );
         }
       }
 

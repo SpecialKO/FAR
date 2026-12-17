@@ -710,6 +710,7 @@ extern sk::ParameterBool*                     far_fast_skin_blur;
 extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
+extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -733,6 +734,7 @@ extern bool                                   __FAR_ReuseBuffers;           // t
 extern int                                    __FAR_BufferReuseMB;          // budget for the buffers only FAR holds
 extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
+extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
 extern int                                    __FAR_ShadowScale;
@@ -870,6 +872,11 @@ std::string SK_FAR_AreaLoading_Status   (void); // the frame probe, FAR.Debug ar
 void        SK_FAR_AreaLoading_Reset    (void); // FAR.Debug arealoading reset
 void        SK_FAR_AreaLoading_Check    (int n); // FAR.Debug arealoading check [<n>]
 
+// steam_calls.cpp: Ask Steam in the Background (2026 Steam code)
+bool        SK_FAR_SteamCalls_Found     (void);
+void        SK_FAR_SteamCalls_EndFrame  (void);
+std::string SK_FAR_SteamCalls_Status    (const std::string& what); // FAR.Debug steam [reset|ask]
+
 void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
 void SK_FAR_InstallJobs             (void); // jobs.cpp: 2021+ code
 bool SK_FAR_Jobs_Found              (void); // jobs.cpp: Keep Worker Threads Awake can be offered
@@ -985,6 +992,7 @@ struct SK_FAR_FrameRateDefaults
   bool reuse_buffers         = true;  // Reuse Identical Buffers
   bool spread_area_loading   = true;  // Spread Out Area Loading
   bool fast_area_sort        = true;  // Faster Area Sorting
+  bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
   bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)

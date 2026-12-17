@@ -119,58 +119,6 @@ namespace
     return 1000.0 / static_cast <double> (freq.QuadPart);
   }();
 
-  // A 4-byte offset in the game's code, in one atomic store (the aligned 8 or 16 bytes around it)
-  bool
-  StoreDisp (uint8_t* at, int32_t disp)
-  {
-    const uintptr_t a = reinterpret_cast <uintptr_t> (at);
-
-    DWORD old = 0;
-
-    if (! VirtualProtect (reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16, PAGE_EXECUTE_READWRITE, &old))
-      return false;
-
-    bool done = false;
-
-    if ((a & 7) <= 4)
-    {
-      volatile LONG64* q = reinterpret_cast <volatile LONG64 *> (a & ~uintptr_t { 7 });
-
-      for (;;)
-      {
-        LONG64 was = *q, now = was;
-        memcpy (reinterpret_cast <uint8_t *> (&now) + (a & 7), &disp, 4);
-
-        if (InterlockedCompareExchange64 (q, now, was) == was)
-          break;
-      }
-
-      done = true;
-    }
-
-    else if ((a & 15) <= 12)
-    {
-      volatile LONG64* q = reinterpret_cast <volatile LONG64 *> (a & ~uintptr_t { 15 });
-
-      for (;;)
-      {
-        LONG64 was [2] = { q [0], q [1] };
-        LONG64 now [2] = { was [0], was [1] };
-        memcpy (reinterpret_cast <uint8_t *> (now) + (a & 15), &disp, 4);
-
-        if (_InterlockedCompareExchange128 (q, now [1], now [0], was) != 0)
-          break;
-      }
-
-      done = true;
-    }
-
-    VirtualProtect (reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16, old, &old);
-    FlushInstructionCache (GetCurrentProcess (), reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16);
-
-    return done;
-  }
-
   uint8_t* SliceAt (void) { return site.at + slice_disp; }
   uint8_t* FloorAt (void) { return site.at + floor_disp; }
 

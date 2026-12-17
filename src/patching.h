@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <intrin.h>
+
 namespace
 {
 
@@ -262,6 +264,60 @@ WriteJump (uint8_t* site, const void* target, size_t len = 5)
     code [i] = 0x90;
 
   WriteCode (site, code, len);
+}
+
+// A 4-byte offset in the game's code (a rip-relative operand), in one atomic store: the aligned 8
+//   or 16 bytes around it, so no thread ever runs an instruction with half of it.  False if the
+//     4 bytes straddle a 16-byte boundary
+bool
+StoreDisp (uint8_t* at, int32_t disp)
+{
+  const uintptr_t a = reinterpret_cast <uintptr_t> (at);
+
+  DWORD old = 0;
+
+  if (! VirtualProtect (reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16, PAGE_EXECUTE_READWRITE, &old))
+    return false;
+
+  bool done = false;
+
+  if ((a & 7) <= 4)
+  {
+    volatile LONG64* q = reinterpret_cast <volatile LONG64 *> (a & ~uintptr_t { 7 });
+
+    for (;;)
+    {
+      LONG64 was = *q, now = was;
+      memcpy (reinterpret_cast <uint8_t *> (&now) + (a & 7), &disp, 4);
+
+      if (InterlockedCompareExchange64 (q, now, was) == was)
+        break;
+    }
+
+    done = true;
+  }
+
+  else if ((a & 15) <= 12)
+  {
+    volatile LONG64* q = reinterpret_cast <volatile LONG64 *> (a & ~uintptr_t { 15 });
+
+    for (;;)
+    {
+      LONG64 was [2] = { q [0], q [1] };
+      LONG64 now [2] = { was [0], was [1] };
+      memcpy (reinterpret_cast <uint8_t *> (now) + (a & 15), &disp, 4);
+
+      if (_InterlockedCompareExchange128 (q, now [1], now [0], was) != 0)
+        break;
+    }
+
+    done = true;
+  }
+
+  VirtualProtect (reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16, old, &old);
+  FlushInstructionCache (GetCurrentProcess (), reinterpret_cast <void *> (a & ~uintptr_t { 15 }), 16);
+
+  return done;
 }
 
 // Allocates RWX memory within +/- 2 GiB of 'near_addr' (for rel32 jumps)
