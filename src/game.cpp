@@ -1781,7 +1781,8 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
 //               the game's brightness setting and FAR's HDR as they are then.  The menu's own
 //                 passes after it (the world seen as the menu opens and closes) run as before.
 //
-//  The world's chain is the frame's first draws and dispatches up to the tone mapper (PS 26363039),
+//  The world's chain is the frame's first draws and dispatches up to the tone mapper (PS 26363039 in
+//    HDR, 7fd47208 in SDR: the same inputs, and HDR's also writes the HDR image),
 //    none of them a draw of more than 24 vertices or indices (the world's own draws are larger).
 //      A frame is skipped only while its calls are those of the kept frame, the same shaders in the
 //        same order, and the tone mapper reads textures like those kept (the scene's own alternates
@@ -1792,8 +1793,9 @@ SK_FAR_PreDraw (ID3D11DeviceContext* pDevCtx)
 //              others): with no call of the chain, they leave the kept textures as they are, unless
 //                the tone mapper draws later in the frame.  A change of FAR's settings also keeps the
 //                  chain anew.
-static constexpr uint32_t FAR_MENU_TONEMAP_PS_CRC   = 0x26363039;
-static constexpr UINT     FAR_MENU_TONEMAP_PS_SLOTS = 0x2f; // what it reads: t0-t3, t5 (the others may
+static constexpr uint32_t FAR_MENU_TONEMAP_PS_CRC [] = { 0x26363039,   // HDR
+                                                         0x7fd47208 }; // SDR
+static constexpr UINT     FAR_MENU_TONEMAP_PS_SLOTS = 0x2f; // what they read: t0-t3, t5 (the others may
                                                             //   hold whatever an earlier pass left there)
 
 static struct far_menu_world_s {
@@ -1813,7 +1815,8 @@ static struct far_menu_world_s {
 
   std::vector <call_s> calls; // the kept chain; the last one is the tone mapper's draw
 
-  SK_ComPtr <ID3D11PixelShader> tonemap; // PS 26363039, once seen
+  SK_ComPtr <ID3D11PixelShader> tonemap [2]; // as FAR_MENU_TONEMAP_PS_CRC, once seen (HDR switches as
+                                             //   the game runs, game_fixes.cpp)
 
   static constexpr UINT slots = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
 
@@ -2086,7 +2089,8 @@ SK_FAR_MenuWorld_Skip (ID3D11DeviceContext* pDevCtx, int kind, UINT count)
   }
 
   const bool tonemap =
-    kind == 0 && state.tonemap.p != nullptr && shader.p == state.tonemap.p;
+    kind == 0 && shader.p != nullptr && ( shader.p == state.tonemap [0].p ||
+                                          shader.p == state.tonemap [1].p );
 
   // Keep the chain
   if (state.mode == 1)
@@ -2102,14 +2106,21 @@ SK_FAR_MenuWorld_Skip (ID3D11DeviceContext* pDevCtx, int kind, UINT count)
 
     bool last = tonemap;
 
-    if (kind == 0 && state.tonemap.p == nullptr)
+    if ( kind == 0 && (! tonemap) && ( state.tonemap [0].p == nullptr ||
+                                       state.tonemap [1].p == nullptr ) )
     {
       SK_ComPtr <ID3D11PixelShader> pPS;
 
-      if (SK_FAR_GetBoundPSCrc (pDevCtx, pPS) == FAR_MENU_TONEMAP_PS_CRC)
+      const uint32_t crc =
+        SK_FAR_GetBoundPSCrc (pDevCtx, pPS);
+
+      for ( int i = 0; i < 2; ++i )
       {
-        state.tonemap = pPS;
-        last          = true;
+        if (crc == FAR_MENU_TONEMAP_PS_CRC [i] && state.tonemap [i].p == nullptr)
+        {
+          state.tonemap [i] = pPS;
+          last              = true;
+        }
       }
     }
 
