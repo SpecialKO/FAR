@@ -37,15 +37,19 @@
 //   and one for HDR output. Both are colour graded through lookup tables that clamp to 0-1; for
 //     bright pixels the HDR one only adds 20% of the scene's raw brightness on top. Its HDR10
 //       output (compute shader c539f3f2) then puts 1.0 at 200 nits, and squeezes 1-50 into
-//         200 nits to the in-game peak, so highlights hardly rise above 200-300 nits.
+//         200 nits to the in-game peak, so highlights hardly rise above 200-300 nits. With the
+//           game's sharpening on, the output is 0c87de8f instead: the same, but linear (1.0 =
+//             10000 nits, no PQ), for the sharpening (25f3360d, AMD's CAS) to encode after it.
 //
-//  FAR replaces both while the game outputs HDR. Its tone mapper is the game's, but where the
+//  FAR replaces them while the game outputs HDR. Its tone mapper is the game's, but where the
 //    curve's input is above 1.0 it scales the graded colour by how much brighter a curve that
 //      keeps rising toward the peak is (the same below, with no kink at 1.0). Its output maps
-//        linearly, 1.0 = 200 nits as in the game, up to the peak (__FAR_HDRPeak).
-static constexpr uint32_t FAR_HDR_TONEMAP_PS_CRC = 0x26363039;
-static constexpr uint32_t FAR_HDR_ENCODE_CS_CRC  = 0xc539f3f2;
-static constexpr float    FAR_HDR_PAPER_WHITE    = 200.0f; // The game's
+//        linearly, 1.0 = 200 nits as in the game, up to the peak (__FAR_HDRPeak): as HDR10, or
+//          linear for the sharpening as the game's.
+static constexpr uint32_t FAR_HDR_TONEMAP_PS_CRC   = 0x26363039;
+static constexpr uint32_t FAR_HDR_ENCODE_CS_CRC [] = { 0xc539f3f2,   // HDR10
+                                                       0x0c87de8f }; // Linear, sharpened after
+static constexpr float    FAR_HDR_PAPER_WHITE      = 200.0f; // The game's
 
 // The peak brightness to use, in nits; 0 for the game's own output
 int
@@ -71,11 +75,11 @@ D3D11_Dispatch_pfn _D3D11_Dispatch_Original = nullptr;
 
 struct far_hdr_s {
   SK_ComPtr <ID3D11PixelShader>   game_ps, ps;  // The game's, once seen
-  SK_ComPtr <ID3D11ComputeShader> game_cs, cs;
-  int                             ps_peak  = -1;   // What ours were built for
-  int                             cs_peak  = -1;
-  bool                            ps_failed = false;
-  bool                            cs_failed = false;
+  SK_ComPtr <ID3D11ComputeShader> game_cs [2], cs [2]; // Outputs as FAR_HDR_ENCODE_CS_CRC
+  int                             ps_peak      = -1;   // What ours were built for
+  int                             cs_peak  [2] = { -1, -1 };
+  bool                            ps_failed     = false;
+  bool                            cs_failed [2] = { };
   volatile ULONG64                encode_frame = 0; // When the game last wrote HDR10
 } static far_hdr;
 
@@ -155,7 +159,11 @@ static const char far_hdr_encode_hlsl [] = R"(
 cbuffer cb : register (b0) { float4 maxTVoutputNits; } // x: the game's peak / 10000, y, z: size, w: crop
 
 Texture2D   <float4>       g_Rec709 : register (t1);
-RWTexture2D <unorm float4> g_ST2084 : register (u0);
+#if ENCODE_PQ
+RWTexture2D <unorm float4> g_Output : register (u0); // HDR10
+#else
+RWTexture2D <float4>       g_Output : register (u0); // Linear, 1.0 = 10000 nits
+#endif
 
 float3 PQ (float3 y)
 {
@@ -172,7 +180,12 @@ void main (uint3 id : SV_DispatchThreadID)
                             dot (float3 (0.069097, 0.919540, 0.011361), c),
                             dot (float3 (0.016392, 0.088013, 0.895595), c) );
 
-  float3 o = PQ (min (max (r, 0.0) * PAPER_WHITE, PEAK_NITS) / 10000.0);
+  float3 o = min (max (r, 0.0) * PAPER_WHITE, PEAK_NITS) / 10000.0;
+
+  // Else the game's sharpening encodes it after (and caps it only at 10000 nits)
+#if ENCODE_PQ
+  o = PQ (o);
+#endif
 
   // As the game: black bars outside a 16:9 (or 5:4) picture, when asked to
   const float w = maxTVoutputNits.y, h = maxTVoutputNits.z, b = maxTVoutputNits.w - 1.0;
@@ -193,19 +206,21 @@ void main (uint3 id : SV_DispatchThreadID)
     }
   }
 
-  g_ST2084 [id.xy] = float4 (o, 1.0);
+  g_Output [id.xy] = float4 (o, 1.0);
 }
 )";
 
 static SK_ComPtr <ID3DBlob>
-SK_FAR_CompileHDRShader (const char* hlsl, size_t len, const char* name, const char* target, int peak)
+SK_FAR_CompileHDRShader ( const char* hlsl, size_t len, const char* name, const char* target, int peak,
+                          bool        pq = true )
 {
   char peak_nits [16] = { }, paper_white [16] = { };
   snprintf (peak_nits,   sizeof (peak_nits),   "%d.0", peak);
   snprintf (paper_white, sizeof (paper_white), "%.1f", FAR_HDR_PAPER_WHITE);
 
-  const D3D_SHADER_MACRO defines [3] = { { "PEAK_NITS",   peak_nits   },
-                                         { "PAPER_WHITE", paper_white }, { nullptr, nullptr } };
+  const D3D_SHADER_MACRO defines [4] = { { "PEAK_NITS",   peak_nits   },
+                                         { "PAPER_WHITE", paper_white },
+                                         { "ENCODE_PQ",   pq ? "1" : "0" }, { nullptr, nullptr } };
 
   SK_ComPtr <ID3DBlob> code, errors;
 
@@ -306,59 +321,74 @@ SK_FAR_Dispatch (
   if (! game_state.is2017 ())
     This->CSGetShader (&pCS.p, nullptr, nullptr);
 
-  bool encode = false;
+  // Which of the game's HDR outputs this is, if one (FAR_HDR_ENCODE_CS_CRC); each is looked
+  //   for until seen, as the game's sharpening option picks one or the other as it runs
+  int encode = -1;
 
   if (pCS.p != nullptr)
   {
-    if (state.game_cs.p != nullptr)
-      encode = (pCS.p == state.game_cs.p);
+    for ( int i = 0; i < 2; ++i )
+    {
+      if (pCS.p == state.game_cs [i].p)
+        encode = i;
+    }
 
-    else
+    if ( encode == -1 && ( state.game_cs [0].p == nullptr ||
+                           state.game_cs [1].p == nullptr ) )
     {
       uint32_t crc  = 0;
       UINT     size = sizeof (crc);
 
       if ( SUCCEEDED (pCS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) &&
-           size == sizeof (crc) && crc == FAR_HDR_ENCODE_CS_CRC )
+           size == sizeof (crc) )
       {
-        state.game_cs = pCS;
-        encode        = true;
+        for ( int i = 0; i < 2; ++i )
+        {
+          if (crc == FAR_HDR_ENCODE_CS_CRC [i] && state.game_cs [i].p == nullptr)
+          {
+            state.game_cs [i] = pCS;
+            encode            = i;
+          }
+        }
       }
     }
   }
 
   const int peak = SK_FAR_GetHDRPeak ();
 
-  if (encode)
+  if (encode != -1)
   {
     state.encode_frame = SK_GetFramesDrawn ();
 
-    if (peak != 0 && ! state.cs_failed)
+    auto& cs = state.cs [encode];
+
+    if (peak != 0 && ! state.cs_failed [encode])
     {
-      if (state.cs.p == nullptr || state.cs_peak != peak)
+      if (cs.p == nullptr || state.cs_peak [encode] != peak)
       {
-        state.cs.Release ();
-        state.cs_peak = peak;
+        cs.Release ();
+        state.cs_peak [encode] = peak;
 
         SK_ComPtr <ID3D11Device> pDev;
         This->GetDevice (&pDev.p);
 
         auto code =
           SK_FAR_CompileHDRShader (far_hdr_encode_hlsl, sizeof (far_hdr_encode_hlsl) - 1,
-                                     "FAR_HDREncode", "cs_5_0", peak);
+                                     encode == 0 ? "FAR_HDREncode" : "FAR_HDRLinear", "cs_5_0", peak,
+                                     encode == 0 );
 
         if ( code.p == nullptr ||
-             FAILED (pDev->CreateComputeShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.cs.p)) )
+             FAILED (pDev->CreateComputeShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &cs.p)) )
         {
-          state.cs_failed = true;
+          state.cs_failed [encode] = true;
         }
       }
 
-      if (state.cs.p != nullptr)
+      if (cs.p != nullptr)
       {
-        This->CSSetShader          (state.cs.p, nullptr, 0);
+        This->CSSetShader          (cs.p,  nullptr, 0);
         _D3D11_Dispatch_Original   (This, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
-        This->CSSetShader          (pCS.p,      nullptr, 0);
+        This->CSSetShader          (pCS.p, nullptr, 0);
 
         return;
       }
@@ -373,11 +403,12 @@ SK_FAR_Dispatch (
 }
 
 
-// The game's HDR output was seen (its encode shader ran)
+// The game's HDR output was seen (one of its output shaders ran)
 bool
 SK_FAR_HDR_GameShaderSeen (void)
 {
-  return far_hdr.game_cs.p != nullptr;
+  return far_hdr.game_cs [0].p != nullptr ||
+         far_hdr.game_cs [1].p != nullptr;
 }
 
 // HDR: the control panel (in the control panel's order; true when a setting changed)
