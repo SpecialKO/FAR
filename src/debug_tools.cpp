@@ -12736,6 +12736,7 @@ constexpr const char* debug_help =
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "gputime [<frames>] (the GPU's time for each draw and dispatch, logs\\far_gputime.csv) | "
   "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
+  "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
@@ -13074,6 +13075,13 @@ public:
           std::swap (n, hash);
 
         result = SK_FAR_StartFrameProbe (n.empty () ? 300 : atoi (n.c_str ()), hash == "hash");
+      }
+
+      // buffers [reset]: Reuse Identical Buffers' counts
+      else if (cmd == "buffers")
+      {
+        extern std::string SK_FAR_BufferReuse_Status (bool reset);
+        result = SK_FAR_BufferReuse_Status (take () == "reset");
       }
 
       // uploadcheck [<frames>]

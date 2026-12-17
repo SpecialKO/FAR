@@ -43,6 +43,7 @@ void            SK_FAR_GPUTime_Shutdown (void); // GPU timings put the context's
 void            SK_FAR_FrameProbe_Shutdown (void); // the frame probe's calls go back to the game (frame_probe.cpp)
 void            SK_FAR_Jobs_Shutdown (void); // the game's job functions go back to the game's (jobs.cpp)
 void            SK_FAR_RepeatUploads_Shutdown (void); // the upload check lets go of its buffers (repeat_uploads.cpp)
+void            SK_FAR_BufferReuse_Shutdown (void); // Reuse Identical Buffers lets go of its buffers (buffer_reuse.cpp)
 void            SK_FAR_DisplayList_Shutdown (void); // display changes no longer watched (game_fixes.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
@@ -86,6 +87,7 @@ namespace
     SK_FAR_FrameProbe_Shutdown ();
     SK_FAR_Jobs_Shutdown ();
     SK_FAR_RepeatUploads_Shutdown ();
+    SK_FAR_BufferReuse_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy

@@ -707,6 +707,7 @@ extern sk::ParameterBool*                     far_skip_repeat_uploads;
 extern sk::ParameterBool*                     far_keep_workers_awake;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_fast_skin_blur;
+extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
@@ -726,6 +727,8 @@ extern sk::ParameterBool*                     far_ao_fullres;
 extern bool                                   __FAR_FullResAO;
 extern bool                                   __FAR_AODepthMips;            // the full-size SAO pass reads depth with mips
 extern bool                                   __FAR_FastSkinBlur;           // the skin blur draws only around the skin
+extern bool                                   __FAR_ReuseBuffers;           // the game gets a kept buffer for the same bytes
+extern int                                    __FAR_BufferReuseMB;          // budget for the buffers only FAR holds
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
 extern int                                    __FAR_ShadowScale;
@@ -847,6 +850,13 @@ void SK_FAR_InstallBufferUploads    (void); // uploads.cpp: 2021+ code
 bool SK_FAR_RepeatUploads_Installed (void); // repeat_uploads.cpp
 void SK_FAR_InstallRepeatUploads    (void); // repeat_uploads.cpp: 2021+ code
 void SK_FAR_RepeatUploads_BufferCreated (const void* buffer); // repeat_uploads.cpp: from SK_FAR_CreateBuffer
+
+// buffer_reuse.cpp: Reuse Identical Buffers, from SK_FAR_CreateBuffer
+bool    SK_FAR_BufferReuse_Eligible   (const D3D11_BUFFER_DESC* pDesc, const D3D11_SUBRESOURCE_DATA* pInitialData);
+HRESULT SK_FAR_BufferReuse_Create     (ID3D11Device* This, const D3D11_BUFFER_DESC* pDesc,
+                                       const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer);
+bool    SK_FAR_BufferReuse_LastWasHit (void); // the frame probe
+void    SK_FAR_BufferReuse_EndFrame   (void);
 void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
 void SK_FAR_InstallJobs             (void); // jobs.cpp: 2021+ code
 bool SK_FAR_Jobs_Found              (void); // jobs.cpp: Keep Worker Threads Awake can be offered
@@ -959,6 +969,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_pause_menu       = true;  // Faster Pause Menu
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
   bool fast_skin_blur        = true;  // Faster Skin Blur
+  bool reuse_buffers         = true;  // Reuse Identical Buffers
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
   bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)
@@ -1133,6 +1144,7 @@ struct far_probe_call_s
   uint32_t    init   = 0; // created with data
   const char* name   = nullptr; // the entity's
   uint64_t    hash   = 0; // of the data, for the larger creations (0: not hashed)
+  uint32_t    reused = 0; // Reuse Identical Buffers gave a kept buffer
 };
 
 bool SK_FAR_FrameProbe_Recording (void);

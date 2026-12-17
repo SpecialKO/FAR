@@ -115,6 +115,7 @@ sk::ParameterBool*    far_skip_repeat_uploads       = nullptr;
 sk::ParameterBool*    far_keep_workers_awake        = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_fast_skin_blur            = nullptr;
+sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
@@ -394,6 +395,10 @@ SK_FAR_CreateBuffer (
   _In_opt_ const D3D11_SUBRESOURCE_DATA  *pInitialData,
   _Out_opt_      ID3D11Buffer           **ppBuffer )
 {
+  // Large immutable vertex and index buffers: the same bytes again get the kept buffer (buffer_reuse.cpp)
+  if (ppBuffer != nullptr && SK_FAR_BufferReuse_Eligible (pDesc, pInitialData))
+    return SK_FAR_BufferReuse_Create (This, pDesc, pInitialData, ppBuffer);
+
   D3D11_SUBRESOURCE_DATA new_data =
     ( (pInitialData != nullptr)  ?  (*pInitialData)  :
                                       D3D11_SUBRESOURCE_DATA { } );
@@ -676,6 +681,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_GPUTimeEndFrame ();
   SK_FAR_FrameProbe_EndFrame ();
   SK_FAR_RepeatUploads_EndFrame ();
+  SK_FAR_BufferReuse_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
@@ -2687,6 +2693,20 @@ SK_FAR_InitPlugin (void)
       far_fast_skin_blur->store (__FAR_FastSkinBlur = far_framerate_defaults.fast_skin_blur);
     }
 
+    far_reuse_buffers =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The game gets a kept buffer when it creates the same bytes again") );
+
+    far_reuse_buffers->register_to_ini ( far_prefs,
+                                           L"FAR.FrameRate",
+                                             L"ReuseIdenticalBuffers" );
+
+    if (! far_reuse_buffers->load (__FAR_ReuseBuffers))
+    {
+      far_reuse_buffers->store (__FAR_ReuseBuffers = far_framerate_defaults.reuse_buffers);
+    }
+
     far_foreign_saves =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3526,6 +3546,8 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.AODepthMips",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_AODepthMips));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastSkinBlur",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSkinBlur));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkinBlurLog",   SK_CreateVar (SK_IVariable::Int,     &__FAR_SkinBlurLog));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReuseBuffers",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReuseBuffers));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.BufferReuseMB", SK_CreateVar (SK_IVariable::Int,     &__FAR_BufferReuseMB));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
@@ -4125,6 +4147,26 @@ SK_FAR_PlugInCfg (void)
                               "in the rectangle around the skin that the blur can reach (at 3840x2160 about "
                               "0.15 ms less GPU time).  The skin looks the same, but for faint traces of earlier "
                               "frames that the game leaves in its blur buffers and blurs on." );
+        }
+      }
+
+      // Geometry the game builds again (buffer_reuse.cpp)
+      if (! game_state.is2017 ())
+      {
+        if (ImGui::Checkbox ("Reuse Identical Buffers", &__FAR_ReuseBuffers))
+        {
+          changed = true;
+
+          far_reuse_buffers->store (__FAR_ReuseBuffers);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "Crossing the edges of the cells the world streams in, the game builds the same "
+                              "geometry again (in the Amusement Park 27 MB, 5-7 ms in one frame: a stutter at "
+                              "high frame rates).  FAR keeps the large geometry buffers the game creates and "
+                              "gives it the kept one when it creates the same bytes again.  Keeps up to 512 MB "
+                              "of video memory that the game no longer uses (FAR.BufferReuseMB)." );
         }
       }
 

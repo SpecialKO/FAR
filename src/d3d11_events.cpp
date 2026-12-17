@@ -245,6 +245,8 @@ namespace far_d3d11
           call.bind  = a->pDesc->BindFlags;
           call.init  = a->pInitialData != nullptr;
 
+          call.reused = SK_FAR_BufferReuse_LastWasHit ();
+
           // After the timing: the probe's own cost
           if (SK_FAR_FrameProbe_Hashing () && call.init && a->pInitialData->pSysMem != nullptr && call.bytes >= hash_min_bytes)
             call.hash = ContentHash (static_cast <const uint8_t *> (a->pInitialData->pSysMem), call.bytes, 0);

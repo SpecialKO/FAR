@@ -214,6 +214,7 @@ namespace
     uint32_t tid, kind, usage, bind, width, height, format, init;
     char     name [32];
     uint64_t hash;
+    uint32_t reused;
   };
 
   constexpr size_t       call_cap = 131072; // 12 MB, taken the first time and kept
@@ -778,7 +779,7 @@ namespace
     // Each timed call of the recorded frames
     if (FILE* csv = _wfsopen ((dir + L"far_frameprobe_calls.csv").c_str (), L"w", _SH_DENYWR))
     {
-      fputs ("frame,at_us,kind,us,thread,thread_id,kb,usage,bind,width,height,format,init,name,hash\n", csv);
+      fputs ("frame,at_us,kind,us,thread,thread_id,kb,usage,bind,width,height,format,init,name,hash,reused\n", csv);
 
       for ( size_t i = 0 ; i < n_calls ; ++i )
       {
@@ -788,10 +789,10 @@ namespace
         if (k < 1 || k + 1 >= static_cast <ptrdiff_t> (rows.size ()) || c.kind >= far_call_kinds)
           continue;
 
-        fprintf ( csv, "%td,%.1f,%s,%.1f,%s,%u,%.1f,%u,0x%x,%u,%u,%u,%u,%s,%s\n",
+        fprintf ( csv, "%td,%.1f,%s,%.1f,%s,%u,%.1f,%u,0x%x,%u,%u,%u,%u,%s,%s,%u\n",
                     k - 1, to_us (c.t0 - rows [k].t0), kind_names [c.kind], to_us (c.t1 - c.t0),
                     thread_of (c.tid), c.tid, c.bytes / 1024.0, c.usage, c.bind, c.width, c.height,
-                    c.format, c.init, c.name, c.hash != 0 ? std::format ("{:016x}", c.hash).c_str () : "" );
+                    c.format, c.init, c.name, c.hash != 0 ? std::format ("{:016x}", c.hash).c_str () : "", c.reused );
       }
 
       fclose (csv);
@@ -914,6 +915,23 @@ namespace
           text += std::format ( "{:>8} {:>10.2f} {:>9.1f} {:>9.1f}  {}\n", v [i].second.n, v [i].second.us / 1000.0,
                                   v [i].second.us / v [i].second.n, v [i].second.max, v [i].first );
       };
+
+      {
+        sum_s reused;
+
+        for ( size_t i = 0 ; i < n_calls ; ++i )
+        {
+          const auto& c = calls [i];
+
+          if (c.kind == far_call_buffer && c.reused != 0 && frame_of (c.t0) >= 0)
+          {
+            reused.n += 1; reused.us += to_us (c.t1 - c.t0); reused.bytes += c.bytes; reused.max = std::max (reused.max, to_us (c.t1 - c.t0));
+          }
+        }
+
+        text += std::format ( "\nbuffers given a kept one (Reuse Identical Buffers): {} ({:.1f} MB), {:.2f} ms (max {:.1f} us)\n",
+                                reused.n, reused.bytes / 1048576.0, reused.us / 1000.0, reused.max );
+      }
 
       top ("Spawns by name and thread", spawns,    25);
       top ("Creations",                 creations, 25);
@@ -1098,5 +1116,6 @@ SK_FAR_FrameProbe_Call (const far_probe_call_s& call)
 
   strncpy_s (c.name, call.name != nullptr ? call.name : "", _TRUNCATE);
 
-  c.hash = call.hash;
+  c.hash   = call.hash;
+  c.reused = call.reused;
 }
