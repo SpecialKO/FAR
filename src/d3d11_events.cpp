@@ -28,6 +28,8 @@
 
 #include "game.h"
 
+#include <intrin.h>
+
 
 //
 // D3D11: Special K's before events stand in for the detours FAR used to put on
@@ -84,26 +86,214 @@ namespace far_d3d11
                                   ID3D11Resource* pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format)
   { original_scope _; This->ResolveSubresource (pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format); }
 
+  // Bits per texel of the formats the game uses (block-compressed ones per texel too)
+  uint32_t
+  BitsPerTexel (DXGI_FORMAT fmt)
+  {
+    switch (fmt)
+    {
+      case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+      case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+        return 4;
+      case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+      case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+      case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+      case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+      case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+      case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT:
+      case DXGI_FORMAT_A8_UNORM:
+        return 8;
+      case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R16_TYPELESS:
+      case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_D16_UNORM:
+        return 16;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+      case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+        return 64;
+      case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        return 128;
+      default:
+        return 32;
+    }
+  }
+
+  bool
+  IsBlockCompressed (DXGI_FORMAT fmt)
+  {
+    return (fmt >= DXGI_FORMAT_BC1_TYPELESS  && fmt <= DXGI_FORMAT_BC5_SNORM) ||
+           (fmt >= DXGI_FORMAT_BC6H_TYPELESS && fmt <= DXGI_FORMAT_BC7_UNORM_SRGB);
+  }
+
+  uint32_t
+  MipCount (const D3D11_TEXTURE2D_DESC& d)
+  {
+    return d.MipLevels != 0 ? d.MipLevels : 1 + static_cast <uint32_t> (std::log2 (std::max (1U, std::max (d.Width, d.Height))));
+  }
+
+  // The frame probe's hash of the data the game creates with: four lanes, 32 bytes a step
+  uint64_t
+  ContentHash (const uint8_t* p, size_t n, uint64_t seed)
+  {
+    constexpr uint64_t m = 0xFF51AFD7ED558CCDULL;
+
+    uint64_t a = seed ^ 0x9E3779B97F4A7C15ULL, b = seed + 0x632BE59BD9B4E019ULL,
+             c = seed ^ 0xC4CEB9FE1A85EC53ULL, d = seed - 0x9E3779B97F4A7C15ULL;
+    size_t   i = 0;
+
+    for ( ; i + 32 <= n ; i += 32 )
+    {
+      uint64_t v [4];
+      memcpy (v, p + i, 32);
+
+      a = (a ^ v [0]) * m; a ^= a >> 29;
+      b = (b ^ v [1]) * m; b ^= b >> 29;
+      c = (c ^ v [2]) * m; c ^= c >> 29;
+      d = (d ^ v [3]) * m; d ^= d >> 29;
+    }
+
+    for ( ; i < n ; ++i )
+      a = (a ^ p [i]) * 0x100000001B3ULL;
+
+    uint64_t h = a ^ (b * 3) ^ (c * 5) ^ (d * 7) ^ n;
+
+    h ^= h >> 33; h *= m; h ^= h >> 33;
+
+    return h;
+  }
+
+  // A texture's data, each subresource's rows (a row of 4x4 blocks for the compressed formats)
+  uint64_t
+  TextureHash (const D3D11_TEXTURE2D_DESC& d, const D3D11_SUBRESOURCE_DATA* init)
+  {
+    const bool     bc   = IsBlockCompressed (d.Format);
+    const uint32_t bits = BitsPerTexel (d.Format);
+    const uint32_t mips = MipCount (d);
+
+    uint64_t h = 0;
+
+    for ( uint32_t s = 0 ; s < std::max (1U, d.ArraySize) ; ++s )
+    {
+      for ( uint32_t m = 0 ; m < mips ; ++m )
+      {
+        const auto& sub = init [s * mips + m];
+
+        if (sub.pSysMem == nullptr)
+          return 0;
+
+        const uint32_t w    = std::max (1U, d.Width  >> m),
+                       hgt  = std::max (1U, d.Height >> m);
+        const uint32_t rows = bc ? (hgt + 3) / 4 : hgt;
+        const size_t   row  = bc ? static_cast <size_t> ((w + 3) / 4) * bits * 2
+                                 : static_cast <size_t> (w) * bits / 8;
+
+        for ( uint32_t r = 0 ; r < rows ; ++r )
+          h = ContentHash (static_cast <const uint8_t *> (sub.pSysMem) + static_cast <size_t> (r) * sub.SysMemPitch, row, h);
+      }
+    }
+
+    return h;
+  }
+
+  constexpr uint64_t hash_min_bytes = 256 * 1024; // the probe hashes creations at least this large
+
+  // A texture's bytes with its mips (whole 4x4 blocks for the compressed formats)
+  uint64_t
+  TextureBytes (const D3D11_TEXTURE2D_DESC& d)
+  {
+    const bool     bc   = IsBlockCompressed (d.Format);
+    const uint32_t bits = BitsPerTexel (d.Format);
+    const uint32_t mips = MipCount (d);
+
+    uint64_t bytes = 0;
+
+    for ( uint32_t m = 0 ; m < mips ; ++m )
+    {
+      uint64_t w = std::max (1U, d.Width  >> m),
+               h = std::max (1U, d.Height >> m);
+
+      if (bc) { w = (w + 3) & ~3ULL; h = (h + 3) & ~3ULL; }
+
+      bytes += w * h * bits / 8;
+    }
+
+    return bytes * std::max (1U, d.ArraySize);
+  }
+
   void SK_PLUGIN_CALL OnEvent (SK_D3D11_Event ev, SK_D3D11_EventHeader* hdr, void*)
   {
     if (hdr->phase != SK_D3D11_PHASE_BEFORE || in_original != 0)
       return;
+
+    // The frame probe times the game's creations (frame_probe.cpp)
+    const bool     timed = SK_FAR_FrameProbe_Recording ();
+    const uint64_t t0    = timed ? __rdtsc () : 0;
 
     switch (ev)
     {
       case SK_D3D11_EVENT_CREATE_BUFFER: {
         auto* a = reinterpret_cast <SK_D3D11_CreateBufferArgs *> (hdr);
         hdr->hr = SK_FAR_CreateBuffer (a->pDevice, a->pDesc, a->pInitialData, a->ppBuffer);
+
+        if (timed && a->pDesc != nullptr)
+        {
+          far_probe_call_s call;
+
+          call.t0    = t0;
+          call.t1    = __rdtsc ();
+          call.kind  = far_call_buffer;
+          call.bytes = a->pDesc->ByteWidth;
+          call.usage = a->pDesc->Usage;
+          call.bind  = a->pDesc->BindFlags;
+          call.init  = a->pInitialData != nullptr;
+
+          // After the timing: the probe's own cost
+          if (SK_FAR_FrameProbe_Hashing () && call.init && a->pInitialData->pSysMem != nullptr && call.bytes >= hash_min_bytes)
+            call.hash = ContentHash (static_cast <const uint8_t *> (a->pInitialData->pSysMem), call.bytes, 0);
+
+          SK_FAR_FrameProbe_Call (call);
+        }
       } break;
 
       case SK_D3D11_EVENT_CREATE_TEXTURE2D: {
         auto* a = reinterpret_cast <SK_D3D11_CreateTexture2DArgs *> (hdr);
         hdr->hr = SK_FAR_CreateTexture2D (a->pDevice, a->pDesc, a->pInitialData, a->ppTexture2D);
+
+        if (timed && a->pDesc != nullptr)
+        {
+          far_probe_call_s call;
+
+          call.t0     = t0;
+          call.t1     = __rdtsc ();
+          call.kind   = far_call_texture;
+          call.bytes  = TextureBytes (*a->pDesc);
+          call.usage  = a->pDesc->Usage;
+          call.bind   = a->pDesc->BindFlags;
+          call.width  = a->pDesc->Width;
+          call.height = a->pDesc->Height;
+          call.format = a->pDesc->Format;
+          call.init   = a->pInitialData != nullptr;
+
+          if (SK_FAR_FrameProbe_Hashing () && call.init && call.bytes >= hash_min_bytes)
+            call.hash = TextureHash (*a->pDesc, a->pInitialData);
+
+          SK_FAR_FrameProbe_Call (call);
+        }
       } break;
 
       case SK_D3D11_EVENT_CREATE_SHADER_RESOURCE_VIEW: {
         auto* a = reinterpret_cast <SK_D3D11_CreateShaderResourceViewArgs *> (hdr);
         hdr->hr = SK_FAR_CreateShaderResourceView (a->pDevice, a->pResource, a->pDesc, a->ppSRView);
+
+        if (timed)
+        {
+          far_probe_call_s call;
+
+          call.t0     = t0;
+          call.t1     = __rdtsc ();
+          call.kind   = far_call_view;
+          call.format = a->pDesc != nullptr ? a->pDesc->Format : 0;
+
+          SK_FAR_FrameProbe_Call (call);
+        }
       } break;
 
       // GPU timings (draw_log.cpp): FAR's hooks time the start of each draw, and here its end

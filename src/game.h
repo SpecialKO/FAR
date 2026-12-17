@@ -1108,6 +1108,36 @@ SK_FAR_GPUTime_Mark (ID3D11DeviceContext*    pDevCtx,
                      ID3D11DepthStencilView* pDSV );
 void SK_FAR_GPUTimeEndFrame (void);
 void SK_FAR_FrameProbe_EndFrame (void); // frame_probe.cpp: FAR.Debug frameprobe
+
+// frame_probe.cpp: calls FAR's hooks time while the frame probe records (any thread)
+enum far_probe_call_e : uint32_t
+{
+  far_call_buffer,  // ID3D11Device::CreateBuffer         (d3d11_events.cpp)
+  far_call_texture, // ID3D11Device::CreateTexture2D      (d3d11_events.cpp)
+  far_call_view,    // ID3D11Device::CreateShaderResourceView
+  far_call_spawn,   // the game's entity registration     (debug_tools.cpp)
+  far_call_kinds
+};
+
+struct far_probe_call_s
+{
+  uint64_t    t0     = 0; // time stamp counter
+  uint64_t    t1     = 0;
+  uint64_t    bytes  = 0;
+  uint32_t    kind   = 0;
+  uint32_t    usage  = 0; // D3D11_USAGE
+  uint32_t    bind   = 0; // D3D11_BIND_FLAG
+  uint32_t    width  = 0;
+  uint32_t    height = 0;
+  uint32_t    format = 0; // DXGI_FORMAT
+  uint32_t    init   = 0; // created with data
+  const char* name   = nullptr; // the entity's
+  uint64_t    hash   = 0; // of the data, for the larger creations (0: not hashed)
+};
+
+bool SK_FAR_FrameProbe_Recording (void);
+bool SK_FAR_FrameProbe_Hashing   (void); // FAR.Debug frameprobe <n> hash
+void SK_FAR_FrameProbe_Call      (const far_probe_call_s& call);
 void SK_FAR_Jobs_EndFrame       (void); // jobs.cpp: Keep Worker Threads Awake, FAR.Debug jobprobe
 
 // culling.cpp

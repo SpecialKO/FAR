@@ -52,6 +52,11 @@
 //         Compat ones too).  logs\far_frameprobe.csv (a row per frame) and logs\far_frameprobe.txt
 //           (the summary).
 //
+//   While it records, FAR's hooks also time the game's buffer, texture and view creations
+//     (d3d11_events.cpp) and its entity registrations, the outermost of each thread (debug_tools.cpp),
+//       on any thread: per frame and by thread (the game logic, the update, the render thread, others)
+//         in the CSV, each call in logs\far_frameprobe_calls.csv, and the costliest in the summary.
+//
 
 #include <SpecialK/stdafx.h>
 
@@ -72,7 +77,7 @@ uintptr_t SK_FAR_RepeatUploads_Upload     (uint8_t* item, void* device, const ui
 
 namespace
 {
-  constexpr uint32_t ring = 8192; // entries per stub (a power of two)
+  constexpr uint32_t ring = 32768; // entries per stub (a power of two): 8000 frames at 4 a frame
 
   struct entry_s
   {
@@ -201,6 +206,21 @@ namespace
     uint64_t ver_hist  [5]    = { }; // versions kept: <=1, 2, 3, 4, more
     uint64_t uploads_seen     = 0;
   } probe;
+
+  // The calls FAR's hooks time while recording (any thread: a slot each, taken with one add)
+  struct call_entry_s
+  {
+    uint64_t t0, t1, bytes;
+    uint32_t tid, kind, usage, bind, width, height, format, init;
+    char     name [32];
+    uint64_t hash;
+  };
+
+  constexpr size_t       call_cap = 131072; // 12 MB, taken the first time and kept
+  call_entry_s*          calls    = nullptr;
+  std::atomic <uint64_t> calls_count { 0 };
+  std::atomic <bool>     recording   { false };
+  bool                   hashing     = false; // FAR.Debug frameprobe <n> hash
 
   uint64_t
   Hash (const uint8_t* p, uint64_t n)
@@ -522,6 +542,13 @@ namespace
     uint32_t uploads      = 0, repeated    = 0, skipped = 0;
     uint64_t upload_bytes = 0, rep_bytes   = 0;
 
+    // The calls FAR's hooks timed (far_probe_call_e), and by thread
+    uint32_t calls_n     [far_call_kinds] = { };
+    double   calls_us    [far_call_kinds] = { };
+    uint64_t calls_bytes [far_call_kinds] = { };
+    double   create_logic = 0, create_update = 0, create_render = 0, create_other = 0; // buffers, textures, views
+    double   spawn_logic  = 0, spawn_update  = 0, spawn_other   = 0;
+
     double logic_own (void) const { return logic - update;                    } // the game logic's own systems
     double job_a_own (void) const { return job_a - logic;                     } // job A's own calls
     double rest      (void) const { return period - flush - jobs - endjobs;   } // Present, and the frame's other work
@@ -659,6 +686,59 @@ namespace
       rows [k].probe_time   += to_us (g.probe);
     }
 
+    // The calls FAR's hooks timed: by frame, kind and thread
+    auto main_tid = [&](int site) -> uint32_t
+    {
+      std::unordered_map <uint32_t, size_t> n;
+
+      for ( const auto& e : Entries (site) )
+        ++n [e.tid];
+
+      uint32_t tid  = 0;
+      size_t   most = 0;
+
+      for ( const auto& [t, c] : n )
+        if (c > most) { most = c; tid = t; }
+
+      return tid;
+    };
+
+    const uint32_t logic_tid  = main_tid (s_update); // the game logic resumes the update
+    const uint32_t update_tid = main_tid (s_yield);  // the update yields
+
+    auto thread_of = [&](uint32_t tid) -> const char*
+    {
+      return tid == logic_tid  ? "logic"  : tid == update_tid ? "update" :
+             tid == render_tid ? "render" : "other";
+    };
+
+    const char* kind_names [far_call_kinds] = { "buffer", "texture", "view", "spawn" };
+
+    const size_t n_calls =
+      calls != nullptr ? static_cast <size_t> (std::min <uint64_t> (calls_count.load (), call_cap)) : 0;
+
+    for ( size_t i = 0 ; i < n_calls ; ++i )
+    {
+      const auto&     c = calls [i];
+      const ptrdiff_t k = frame_of (c.t0);
+
+      if (k < 0 || c.kind >= far_call_kinds)
+        continue;
+
+      const double t = to_us (c.t1 - c.t0);
+      auto&        r = rows [k];
+
+      r.calls_n     [c.kind] += 1;
+      r.calls_us    [c.kind] += t;
+      r.calls_bytes [c.kind] += c.bytes;
+
+      if (c.kind == far_call_spawn)
+        *(c.tid == logic_tid  ? &r.spawn_logic  : c.tid == update_tid ? &r.spawn_update  : &r.spawn_other)  += t;
+      else
+        *(c.tid == logic_tid  ? &r.create_logic : c.tid == update_tid ? &r.create_update :
+          c.tid == render_tid ? &r.create_render : &r.create_other) += t;
+    }
+
     // The first and last frames can be partial
     std::vector <frame_row_s> used (rows.begin () + 1, rows.end () - 1);
 
@@ -668,19 +748,50 @@ namespace
     {
       fputs ( "frame,period_us,flush_us,uploads,upload_kb,repeated,repeated_kb,skipped,in_upload_calls_us,probe_us,"
               "jobs_us,job_a_us,job_a_thread,logic_us,update_us,update_own_us,logic_own_us,job_a_own_us,"
-              "job_b_us,job_b_thread,endjobs_us,rest_us\n", csv );
+              "job_b_us,job_b_thread,endjobs_us,rest_us,"
+              "spawns,spawn_us,spawn_logic_us,spawn_update_us,buffers,buffer_us,buffer_kb,textures,texture_us,texture_kb,"
+              "views,view_us,create_logic_us,create_update_us,create_render_us,create_other_us\n", csv );
 
       for ( size_t i = 0 ; i < used.size () ; ++i )
       {
         const auto& r = used [i];
 
-        fprintf ( csv, "%zu,%.1f,%.1f,%u,%.1f,%u,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f\n",
+        fprintf ( csv, "%zu,%.1f,%.1f,%u,%.1f,%u,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%s,%.1f,%.1f,",
                     i, r.period, r.flush, r.uploads, r.upload_bytes / 1024.0, r.repeated, r.rep_bytes / 1024.0, r.skipped,
                     r.in_uploads, r.probe_time, r.jobs, r.job_a,
                     r.job_a_tid == 0 ? "" : r.job_a_tid == render_tid ? "render" : "worker",
                     r.logic, r.update, r.update_own, r.logic_own (), r.job_a_own (), r.job_b,
                     r.job_b_tid == 0 ? "" : r.job_b_tid == render_tid ? "render" : "worker",
                     r.endjobs, r.rest () );
+
+        fprintf ( csv, "%u,%.1f,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+                    r.calls_n [far_call_spawn],   r.calls_us [far_call_spawn],   r.spawn_logic, r.spawn_update,
+                    r.calls_n [far_call_buffer],  r.calls_us [far_call_buffer],  r.calls_bytes [far_call_buffer]  / 1024.0,
+                    r.calls_n [far_call_texture], r.calls_us [far_call_texture], r.calls_bytes [far_call_texture] / 1024.0,
+                    r.calls_n [far_call_view],    r.calls_us [far_call_view],
+                    r.create_logic, r.create_update, r.create_render, r.create_other );
+      }
+
+      fclose (csv);
+    }
+
+    // Each timed call of the recorded frames
+    if (FILE* csv = _wfsopen ((dir + L"far_frameprobe_calls.csv").c_str (), L"w", _SH_DENYWR))
+    {
+      fputs ("frame,at_us,kind,us,thread,thread_id,kb,usage,bind,width,height,format,init,name,hash\n", csv);
+
+      for ( size_t i = 0 ; i < n_calls ; ++i )
+      {
+        const auto&     c = calls [i];
+        const ptrdiff_t k = frame_of (c.t0);
+
+        if (k < 1 || k + 1 >= static_cast <ptrdiff_t> (rows.size ()) || c.kind >= far_call_kinds)
+          continue;
+
+        fprintf ( csv, "%td,%.1f,%s,%.1f,%s,%u,%.1f,%u,0x%x,%u,%u,%u,%u,%s,%s\n",
+                    k - 1, to_us (c.t0 - rows [k].t0), kind_names [c.kind], to_us (c.t1 - c.t0),
+                    thread_of (c.tid), c.tid, c.bytes / 1024.0, c.usage, c.bind, c.width, c.height,
+                    c.format, c.init, c.name, c.hash != 0 ? std::format ("{:016x}", c.hash).c_str () : "" );
       }
 
       fclose (csv);
@@ -709,7 +820,11 @@ namespace
       { "upload KB per frame",           column ([](const frame_row_s& r) { return r.upload_bytes / 1024.0; }) },
       { "repeated per frame",            column ([](const frame_row_s& r) { return (double)r.repeated;    }) },
       { "repeated KB per frame",         column ([](const frame_row_s& r) { return r.rep_bytes / 1024.0;  }) },
-      { "skipped per frame",             column ([](const frame_row_s& r) { return (double)r.skipped;     }) }
+      { "skipped per frame",             column ([](const frame_row_s& r) { return (double)r.skipped;     }) },
+      { "spawns (outermost)",            column ([](const frame_row_s& r) { return r.calls_us [far_call_spawn]; }) },
+      { "creations (buffers, tex, views)", column ([](const frame_row_s& r) { return r.calls_us [far_call_buffer] +
+                                                                                     r.calls_us [far_call_texture] +
+                                                                                     r.calls_us [far_call_view]; }) }
     };
 
     std::string text =
@@ -740,6 +855,105 @@ namespace
                           100.0 * probe.ver_hist  [2] / n, 100.0 * probe.ver_hist  [3] / n,
                           100.0 * probe.ver_hist  [4] / n );
 
+    // The timed calls: by kind, the costliest spawns by name, the costliest creations by description
+    if (n_calls > 0)
+    {
+      struct sum_s { uint64_t n = 0; double us = 0, max = 0; uint64_t bytes = 0; };
+
+      sum_s                         kinds [far_call_kinds];
+      std::map <std::string, sum_s> spawns, creations;
+
+      for ( size_t i = 0 ; i < n_calls ; ++i )
+      {
+        const auto& c = calls [i];
+
+        if (c.kind >= far_call_kinds || frame_of (c.t0) < 0)
+          continue;
+
+        const double t = to_us (c.t1 - c.t0);
+
+        auto add_to = [&](sum_s& s) { s.n += 1; s.us += t; s.max = std::max (s.max, t); s.bytes += c.bytes; };
+
+        add_to (kinds [c.kind]);
+
+        if (c.kind == far_call_spawn)
+          add_to (spawns [std::format ("{} ({})", c.name, thread_of (c.tid))]);
+
+        else if (c.kind == far_call_buffer)
+          add_to (creations [std::format ("buffer usage {} bind 0x{:x}{} ({})", c.usage, c.bind,
+                                             c.init ? " with data" : "", thread_of (c.tid))]);
+
+        else if (c.kind == far_call_texture)
+          add_to (creations [std::format ("texture {}x{} format {} usage {} bind 0x{:x}{} ({})", c.width, c.height,
+                                             c.format, c.usage, c.bind, c.init ? " with data" : "", thread_of (c.tid))]);
+
+        else
+          add_to (creations [std::format ("view format {} ({})", c.format, thread_of (c.tid))]);
+      }
+
+      text += std::format ( "\nTimed calls ({} of {} kept), game logic thread {}, update thread {}\n"
+                            "{:<10} {:>8} {:>10} {:>9} {:>9} {:>10}\n",
+                            n_calls, calls_count.load (), logic_tid, update_tid,
+                            "kind", "count", "total ms", "mean us", "max us", "MB" );
+
+      for ( int k = 0 ; k < far_call_kinds ; ++k )
+        text += std::format ( "{:<10} {:>8} {:>10.2f} {:>9.1f} {:>9.1f} {:>10.2f}\n", kind_names [k], kinds [k].n,
+                                kinds [k].us / 1000.0, kinds [k].n ? kinds [k].us / kinds [k].n : 0.0, kinds [k].max,
+                                kinds [k].bytes / 1048576.0 );
+
+      auto top = [&](const char* title, const std::map <std::string, sum_s>& m, size_t count)
+      {
+        std::vector <std::pair <std::string, sum_s>> v (m.begin (), m.end ());
+
+        std::sort (v.begin (), v.end (), [](const auto& a, const auto& b) { return a.second.us > b.second.us; });
+
+        text += std::format ("\n{} (the {} costliest)\n{:>8} {:>10} {:>9} {:>9}  what\n", title, count,
+                               "count", "total ms", "mean us", "max us");
+
+        for ( size_t i = 0 ; i < std::min (count, v.size ()) ; ++i )
+          text += std::format ( "{:>8} {:>10.2f} {:>9.1f} {:>9.1f}  {}\n", v [i].second.n, v [i].second.us / 1000.0,
+                                  v [i].second.us / v [i].second.n, v [i].second.max, v [i].first );
+      };
+
+      top ("Spawns by name and thread", spawns,    25);
+      top ("Creations",                 creations, 25);
+
+      // The hashed creations (256 KB or more, with data): how many repeat data created before
+      struct seen_s { uint64_t n = 0; };
+
+      std::unordered_map <uint64_t, seen_s> seen;
+      sum_s                                 hashed [far_call_kinds], repeats [far_call_kinds];
+
+      for ( size_t i = 0 ; i < n_calls ; ++i )
+      {
+        const auto& c = calls [i];
+
+        if (c.hash == 0 || c.kind >= far_call_kinds || frame_of (c.t0) < 0)
+          continue;
+
+        const double t = to_us (c.t1 - c.t0);
+
+        hashed [c.kind].n += 1; hashed [c.kind].us += t; hashed [c.kind].bytes += c.bytes;
+
+        // The kind and size are part of what must match
+        const uint64_t key = c.hash ^ (static_cast <uint64_t> (c.kind) << 56) ^ (c.bytes * 0x9E3779B97F4A7C15ULL);
+
+        if (seen [key].n++ > 0)
+        {
+          repeats [c.kind].n += 1; repeats [c.kind].us += t; repeats [c.kind].bytes += c.bytes;
+        }
+      }
+
+      text += std::format ("\nHashed creations (256 KB or more, with data): the same data created again\n"
+                           "{:<10} {:>8} {:>10} {:>10} {:>9} {:>11} {:>10}\n",
+                           "kind", "hashed", "MB", "ms", "repeats", "repeat MB", "repeat ms");
+
+      for ( int k : { far_call_buffer, far_call_texture } )
+        text += std::format ( "{:<10} {:>8} {:>10.1f} {:>10.2f} {:>9} {:>11.1f} {:>10.2f}\n", kind_names [k],
+                                hashed [k].n, hashed [k].bytes / 1048576.0, hashed [k].us / 1000.0,
+                                repeats [k].n, repeats [k].bytes / 1048576.0, repeats [k].us / 1000.0 );
+    }
+
     if (FILE* txt = _wfsopen ((dir + L"far_frameprobe.txt").c_str (), L"w", _SH_DENYWR))
     {
       fputs  (text.c_str (), txt);
@@ -752,7 +966,7 @@ namespace
 
 // FAR.Debug frameprobe [<frames>]
 std::string
-SK_FAR_StartFrameProbe (int frames)
+SK_FAR_StartFrameProbe (int frames, bool hash)
 {
   if (game_state.is2017 ())
     return "frame probe: 2021+ code only";
@@ -769,11 +983,15 @@ SK_FAR_StartFrameProbe (int frames)
   if (! MakeStubs ())
     return "frame probe: no memory near the game's code";
 
-  probe.asked = std::clamp (frames, 10, 2000);
-  probe.state = 1;
+  if (calls == nullptr)
+    calls = new (std::nothrow) call_entry_s [call_cap];
 
-  return std::format ( "frame probe: the next {} frames, to logs\\far_frameprobe.csv and logs\\far_frameprobe.txt",
-                         probe.asked );
+  probe.asked = std::clamp (frames, 10, 8000);
+  probe.state = 1;
+  hashing     = hash;
+
+  return std::format ( "frame probe: the next {} frames{}, to logs\\far_frameprobe.csv and logs\\far_frameprobe.txt",
+                         probe.asked, hashing ? " (hashing large creations)" : "" );
 }
 
 // At the end of each frame, on the render thread (SK_FAR_EndFrameEx)
@@ -799,11 +1017,16 @@ SK_FAR_FrameProbe_EndFrame (void)
       probe.state       = 2;
 
       Install ();
+
+      calls_count = 0;
+      recording   = true;
     } break;
 
     case 2:
       if (--probe.frames_left <= 0)
       {
+        recording = false;
+
         Uninstall ();
 
         probe.drain = 3;
@@ -825,8 +1048,55 @@ SK_FAR_FrameProbe_EndFrame (void)
 void
 SK_FAR_FrameProbe_Shutdown (void)
 {
+  recording = false;
+
   if (probe.state == 2)
     Uninstall ();
 
   probe.state = 0;
+}
+
+// FAR's hooks: is the probe recording (any thread)
+bool
+SK_FAR_FrameProbe_Recording (void)
+{
+  return recording.load (std::memory_order_relaxed);
+}
+
+// FAR's hooks: does it hash the data of large creations
+bool
+SK_FAR_FrameProbe_Hashing (void)
+{
+  return hashing && recording.load (std::memory_order_relaxed);
+}
+
+// FAR's hooks: one timed call (any thread)
+void
+SK_FAR_FrameProbe_Call (const far_probe_call_s& call)
+{
+  if (calls == nullptr || ! recording.load (std::memory_order_relaxed))
+    return;
+
+  const uint64_t i = calls_count.fetch_add (1, std::memory_order_relaxed);
+
+  if (i >= call_cap)
+    return;
+
+  auto& c = calls [i];
+
+  c.t0     = call.t0;
+  c.t1     = call.t1;
+  c.bytes  = call.bytes;
+  c.tid    = GetCurrentThreadId ();
+  c.kind   = call.kind;
+  c.usage  = call.usage;
+  c.bind   = call.bind;
+  c.width  = call.width;
+  c.height = call.height;
+  c.format = call.format;
+  c.init   = call.init;
+
+  strncpy_s (c.name, call.name != nullptr ? call.name : "", _TRUNCATE);
+
+  c.hash = call.hash;
 }

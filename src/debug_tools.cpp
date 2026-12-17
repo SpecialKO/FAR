@@ -1718,8 +1718,34 @@ uintptr_t
 __fastcall
 ActorRegister_Detour (uintptr_t info, uintptr_t params)
 {
+  // The frame probe times the outermost registrations (frame_probe.cpp)
+  static thread_local int depth = 0;
+
+  const bool     timed = depth == 0 && SK_FAR_FrameProbe_Recording ();
+  const uint64_t t0    = timed ? __rdtsc () : 0;
+
+  ++depth;
+
   const uintptr_t ret =
     ActorRegister_Original (info, params);
+
+  --depth;
+
+  if (timed)
+  {
+    far_probe_call_s call;
+    char             name [32];
+
+    call.t1   = __rdtsc ();
+    call.t0   = t0;
+    call.kind = far_call_spawn;
+
+    ReadString (info + 0x08, name, sizeof (name));
+
+    call.name = name;
+
+    SK_FAR_FrameProbe_Call (call);
+  }
 
   if (! tracker.enabled)
     return ret;
@@ -12709,7 +12735,7 @@ constexpr const char* debug_help =
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "gputime [<frames>] (the GPU's time for each draw and dispatch, logs\\far_gputime.csv) | "
-  "frameprobe [<frames>] (where the CPU's time of each frame goes: uploads, game logic, update, jobs; logs\\far_frameprobe.txt/.csv) | "
+  "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
@@ -13040,9 +13066,14 @@ public:
       // frameprobe [<frames>]
       else if (cmd == "frameprobe")
       {
-        extern std::string SK_FAR_StartFrameProbe (int frames);
-        const std::string n = take ();
-        result = SK_FAR_StartFrameProbe (n.empty () ? 300 : atoi (n.c_str ()));
+        extern std::string SK_FAR_StartFrameProbe (int frames, bool hash);
+        std::string n    = take ();
+        std::string hash = take ();
+
+        if (n == "hash")
+          std::swap (n, hash);
+
+        result = SK_FAR_StartFrameProbe (n.empty () ? 300 : atoi (n.c_str ()), hash == "hash");
       }
 
       // uploadcheck [<frames>]
