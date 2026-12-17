@@ -1650,6 +1650,18 @@ SK_FAR_RefreshDisplayList (void)
 //   2D material:   lea r14,[names+8] | nop | mov rdx,[r14-8] | ... | call [HDR flag getter] | test | je |
 //                    mov rdx,[r14+8]   (names: vertex, pixel, pixel for HDR)
 //                  mov rbx,rdi | mov [material],rbx | test rbx,rbx | je | mov rdx,rsi | call | test | je
+//   solid fill:    call [HDR flag getter] | lea rcx,[shaders] | test | lea rdx,[HDR name] | jne |
+//                    lea rdx,[SDR name] | call [find pixel]      (the screen fades' colour fill)
+//                  its pixel shader's slot: lea rcx,[slot] | call | mov rax,[rbx+18h] | test | je |
+//                    mov [slot],rax
+//   effects:       call [HDR flag getter] | test | ... | lea rdx,[SDR table] | ... | lea rcx,[HDR table] |
+//                    cmove rcx,rdx   (the effects' shader table: entries of 30h, the name first; the
+//                    two differ in the full-screen fill only, EffectShaderFillScreen / _HDR)
+//                  their shader list: mov [list],rax | test | je | mov r9,[rdi+18h] | mov r8d,[rdi+38h] |
+//                    mov rdx,[rdi+30h] | call   (list: +0 vertex shaders, +8 pixel shaders (of 10h),
+//                    +20h the table, +28h its entries)
+//                  an entry's pixel shader: mov r8,[rdi] | lea rdx,[size] | lea rcx,[data] | call [find] |
+//                    ... | mov rcx,r13 | mov rdx,[data] | call [make pixel]
 //   HDR flag getter: mov rax,[renderer] | mov eax,[rax+flag] | ret
 using far_shader_load_pfn  = int         (*)(void* shaders, const char* name, void* files, int vertex, int pixel);
 using far_shader_find_pfn  = void**      (*)(void* shaders, const char* name);
@@ -1657,9 +1669,19 @@ using far_program_make_pfn = int         (*)(void* program, void** vertex, void*
 using far_file_size_pfn    = uint32_t    (*)(void* files, const char* name);
 using far_file_data_pfn    = const void* (*)(void* files, const char* name);
 using far_compute_make_pfn = int         (*)(void* slot, const void* data, uint64_t size);
+using far_effect_find_pfn  = int         (*)(const void** data, uint64_t* size, const char* name);
+using far_pixel_make_pfn   = int         (*)(void* slot, const void* data, uint64_t size);
 
 static constexpr int FAR_HDR_SPRITE_PROGRAMS  = 4; // {vertex, pixel} names, programs of 20h
 static constexpr int FAR_HDR_MATERIAL_SHADERS = 8; // {vertex, pixel, HDR pixel} names, entries of 38h
+static constexpr int FAR_HDR_EFFECT_SHADERS   = 4; // the effects' pixel shaders that differ by mode
+
+// A game shader's slot: the shader, and whether the slot releases it
+struct far_game_shader_slot {
+  void*   shader = nullptr;
+  uint8_t owned  = 0;
+  uint8_t pad [7] = { };
+};
 
 struct far_hdr_live_s {
   bool                 ready     = false;
@@ -1690,6 +1712,21 @@ struct far_hdr_live_s {
   uint8_t*             sprite_programs  = nullptr;
   const char* const*   material_names   = nullptr;
   uint8_t**            material         = nullptr;
+
+  // The two fills each mode picks once (both optional: without them the switch still works)
+  const char*          fill_ps      [2] = { };     // SDR, HDR
+  far_game_shader_slot* fill_slot       = nullptr;
+  uint8_t**            effects          = nullptr; // the effects' shader list
+  const uint8_t*       effect_table [2] = { };     // SDR, HDR
+  far_effect_find_pfn  effect_find      = nullptr;
+  far_pixel_make_pfn   effect_make      = nullptr;
+
+  // The effects' pixel shaders FAR made for each mode, as the list's own (kept for the whole run, as
+  //   the list's are: a pixel shader the list no longer holds may still be in use)
+  struct {
+    uint32_t             index = UINT32_MAX;
+    far_game_shader_slot made [2];                 // SDR, HDR
+  }                    effect_ps [FAR_HDR_EFFECT_SHADERS];
 
   int                  built            = -1; // the mode FAR last saw the game in
 } static far_hdr_live;
@@ -1881,6 +1918,67 @@ SK_FAR_FindGameHDRSwitch (const SK_FAR_CodeScan& scan)
                   0x74                                      // je
                 }, 1, true );
 
+  uint8_t* pFill =
+    scan.find ( { 0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[shaders]          (8)
+                  0x85, 0xC0,                               // test eax,eax
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[HDR name]         (17)
+                  0x75, 0x07,                               // jne
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[SDR name]         (26)
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find pixel]           (31)
+                  0x48, 0x8B, 0xD8,                         // mov  rbx,rax
+                  0x48, 0x85, 0xF6,                         // test rsi,rsi
+                  0x74,   -1,                               // je
+                  0x48, 0x85, 0xC0,                         // test rax,rax
+                  0x74                                      // je
+                }, 1, true );
+
+  uint8_t* pFillSlot =
+    scan.find ( { 0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[slot]             (3)
+                  0xE8,   -1,   -1,   -1,   -1,             // call
+                  0x48, 0x8B, 0x43, 0x18,                   // mov  rax,[rbx+18h]
+                  0x48, 0x85, 0xC0,                         // test rax,rax
+                  0x74, 0x10,                               // je
+                  0x48, 0x89, 0x05,   -1,   -1,   -1,   -1, // mov  [slot],rax             (24)
+                  0xC6, 0x05,   -1,   -1,   -1,   -1, 0x00  // mov  byte [slot+8],0
+                }, 1, true );
+
+  uint8_t* pEffectTables =
+    scan.find ( { 0xE8,   -1,   -1,   -1,   -1,             // call [HDR flag getter]
+                  0x85, 0xC0,                               // test eax,eax
+                  0xC7, 0x45, 0x07,   -1, 0x00, 0x00, 0x00, // mov  [rbp+7],entries
+                  0x48, 0x8D, 0x15,   -1,   -1,   -1,   -1, // lea  rdx,[SDR table]        (17)
+                  0x48, 0xC7, 0x45, 0x0F, -1,   -1,   -1,   -1,
+                  0xB8,   -1,   -1,   -1,   -1,             // mov  eax,...
+                  0x48, 0xC7, 0x45, 0x17, -1,   -1,   -1,   -1,
+                  0x66, 0x89, 0x45, 0x2B,                   // mov  [rbp+2Bh],ax
+                  0x48, 0x8D, 0x0D,   -1,   -1,   -1,   -1, // lea  rcx,[HDR table]        (49)
+                  0x48, 0x0F, 0x44, 0xCA                    // cmove rcx,rdx
+                }, 1, true );
+
+  uint8_t* pEffects =
+    scan.find ( { 0x48, 0x89, 0x05,   -1,   -1,   -1,   -1, // mov  [list],rax             (3)
+                  0x48, 0x85, 0xC0,                         // test rax,rax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x4C, 0x8B, 0x4F, 0x18,                   // mov  r9,[rdi+18h]
+                  0x44, 0x8B, 0x47, 0x38,                   // mov  r8d,[rdi+38h] (entries)
+                  0x48, 0x8B, 0x57, 0x30,                   // mov  rdx,[rdi+30h] (table)
+                  0xE8                                      // call
+                }, 1, true );
+
+  uint8_t* pEffectPixel =
+    scan.find ( { 0x4C, 0x8B, 0x07,                         // mov  r8,[rdi] (the entry's name)
+                  0x48, 0x8D, 0x94, 0x24, 0x90, 0x00, 0x00, 0x00, // lea rdx,[rsp+90h] (size)
+                  0x48, 0x8D, 0x8C, 0x24, 0xA0, 0x00, 0x00, 0x00, // lea rcx,[rsp+0A0h] (data)
+                  0xE8,   -1,   -1,   -1,   -1,             // call [find]                 (20)
+                  0x85, 0xC0,                               // test eax,eax
+                  0x0F, 0x84,   -1,   -1,   -1,   -1,       // je
+                  0x4C, 0x8B, 0x84, 0x24, 0x90, 0x00, 0x00, 0x00, // mov r8,[rsp+90h]
+                  0x49, 0x8B, 0xCD,                         // mov  rcx,r13 (its pixel shader)
+                  0x48, 0x8B, 0x94, 0x24, 0xA0, 0x00, 0x00, 0x00, // mov rdx,[rsp+0A0h]
+                  0xE8                                      // call [make pixel]           (52)
+                }, 1, true );
+
   if ( pCopy    == nullptr || pOutput        == nullptr || pTonemap  == nullptr || pTonemapPrograms == nullptr ||
        pSprites == nullptr || pMaterialNames == nullptr || pMaterial == nullptr )
   {
@@ -1945,6 +2043,37 @@ SK_FAR_FindGameHDRSwitch (const SK_FAR_CodeScan& scan)
   h.sprite_programs =                                          SK_FAR_RipTarget (pSprites,      13);
   h.material_names  = reinterpret_cast <const char * const *> (SK_FAR_RipTarget (pMaterialNames, 3) - 8);
   h.material        = reinterpret_cast <uint8_t **>            (SK_FAR_RipTarget (pMaterial,      6));
+
+  // The solid fill: the same getter, shader list and pixel shader lookup as the rest
+  if ( pFill != nullptr && pFillSlot != nullptr &&
+       SK_FAR_RipTarget (pFill,     1) == pGetter    &&
+       SK_FAR_RipTarget (pFill,     8) == h.shaders  &&
+       SK_FAR_RipTarget (pFill,    31) == reinterpret_cast <uint8_t *> (h.find_ps) &&
+       SK_FAR_RipTarget (pFillSlot, 3) == SK_FAR_RipTarget (pFillSlot, 24) )
+  {
+    h.fill_ps [0] = reinterpret_cast <const char *>          (SK_FAR_RipTarget (pFill,    26));
+    h.fill_ps [1] = reinterpret_cast <const char *>          (SK_FAR_RipTarget (pFill,    17));
+    h.fill_slot   = reinterpret_cast <far_game_shader_slot *> (SK_FAR_RipTarget (pFillSlot, 3));
+  }
+
+  else
+    dll_log->Log ( L"[FAR Window]  The game's solid fill not found (%p %p); it keeps the HDR the game "
+                   L"started with", pFill, pFillSlot );
+
+  // The effects: the same getter
+  if ( pEffectTables != nullptr && pEffects != nullptr && pEffectPixel != nullptr &&
+       SK_FAR_RipTarget (pEffectTables, 1) == pGetter )
+  {
+    h.effect_table [0] = SK_FAR_RipTarget (pEffectTables, 17);
+    h.effect_table [1] = SK_FAR_RipTarget (pEffectTables, 49);
+    h.effects          = reinterpret_cast <uint8_t **>          (SK_FAR_RipTarget (pEffects,      3));
+    h.effect_find      = reinterpret_cast <far_effect_find_pfn> (SK_FAR_RipTarget (pEffectPixel, 20));
+    h.effect_make      = reinterpret_cast <far_pixel_make_pfn>  (SK_FAR_RipTarget (pEffectPixel, 52));
+  }
+
+  else
+    dll_log->Log ( L"[FAR Window]  The game's effect shaders not found (%p %p %p); their full-screen fill "
+                   L"keeps the HDR the game started with", pEffectTables, pEffects, pEffectPixel );
 
   h.ready = true;
 
@@ -2078,6 +2207,86 @@ SK_FAR_BuildGameHDR (bool hdr)
       else
         ++skipped;
     }
+  }
+
+  // The solid fill (the screen fades): its slot holds the game's pixel shader, not owned
+  if (h.fill_slot != nullptr)
+  {
+    void** ps    = SK_FAR_GameShader (h.fill_ps [  hdr], true, &loaded);
+    void** other = SK_FAR_GameShader (h.fill_ps [! hdr], true);
+    void*  now   = h.fill_slot->shader;
+
+    if ( ps != nullptr && h.fill_slot->owned == 0 &&
+         ( now == *ps || (other != nullptr && now == *other) ) )
+    {
+      h.fill_slot->shader = *ps;
+      ++programs;
+    }
+    else
+      ++skipped;
+  }
+
+  // The effects' pixel shaders whose names differ by mode (the full-screen fill): FAR makes each
+  //   mode's once and puts it in the list (the list's own stays made, unused)
+  if (uint8_t* list = h.effects != nullptr ? *h.effects : nullptr; list != nullptr)
+  {
+    const auto* table   = *reinterpret_cast <const uint8_t * const *> (list + 0x20);
+    const auto  entries = *reinterpret_cast <const uint32_t        *> (list + 0x28);
+    auto*       pixel   = *reinterpret_cast <far_game_shader_slot  **> (list + 0x08);
+
+    // The list was made from one of the two tables
+    const bool known =
+      table == h.effect_table [0] || table == h.effect_table [1];
+
+    int differ = 0;
+
+    for ( uint32_t i = 0; known && pixel != nullptr && i < entries && i < 0xFF; ++i )
+    {
+      const char* name [2] = {
+        *reinterpret_cast <const char * const *> (h.effect_table [0] + i * 0x30),
+        *reinterpret_cast <const char * const *> (h.effect_table [1] + i * 0x30)
+      };
+
+      if (name [0] == nullptr || name [1] == nullptr || strcmp (name [0], name [1]) == 0)
+        continue;
+
+      if (differ == FAR_HDR_EFFECT_SHADERS)
+      {
+        ++skipped;
+        continue;
+      }
+
+      auto& e = h.effect_ps [differ++];
+
+      if (e.index != i)
+      {
+        e       = { };
+        e.index = i;
+      }
+
+      if (e.made [hdr].shader == nullptr)
+      {
+        const void* data = nullptr;
+        uint64_t    size = 0;
+
+        if ( h.effect_find (&data, &size, name [hdr]) != 0 &&
+             h.effect_make (&e.made [hdr], data, size) != 0 )
+          ++loaded;
+        else
+          dll_log->Log (L"[FAR Window]  The game's effect shader %hs did not load", name [hdr]);
+      }
+
+      if (e.made [hdr].shader != nullptr)
+      {
+        pixel [i].shader = e.made [hdr].shader;
+        ++programs;
+      }
+      else
+        ++skipped;
+    }
+
+    if (! known)
+      ++skipped;
   }
 
   dll_log->Log ( L"[FAR Window]  The game now runs in %ws: %d shaders loaded, %d programs set for it, "
