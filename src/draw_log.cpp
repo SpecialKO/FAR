@@ -153,9 +153,12 @@ SK_FAR_DrawLogEndFrame (void)
 
 // The texture behind a view, with its size; nullptr if the view is not of a 2D texture
 static ID3D11Resource*
-SK_FAR_DrawLog_ViewTex (ID3D11View* view, UINT& w, UINT& h)
+SK_FAR_DrawLog_ViewTex (ID3D11View* view, UINT& w, UINT& h, UINT* mips = nullptr)
 {
   w = h = 0;
+
+  if (mips != nullptr)
+     *mips = 0;
 
   if (view == nullptr)
     return nullptr;
@@ -173,6 +176,9 @@ SK_FAR_DrawLog_ViewTex (ID3D11View* view, UINT& w, UINT& h)
 
   w = desc.Width;
   h = desc.Height;
+
+  if (mips != nullptr)
+     *mips = desc.MipLevels;
 
   return res.p; // only compared and printed; the view keeps it alive
 }
@@ -226,7 +232,7 @@ SK_FAR_DrawLog_ReadCB (ID3D11DeviceContext* pDevCtx, ID3D11Buffer* pCB, UINT flo
   return out;
 }
 
-// Slots 0 to 7 as slot:texture@WxH, separated by semicolons
+// Slots 0 to 7 as slot:texture@WxH, separated by semicolons; /mN: a 2D texture with N mip levels
 static std::string
 SK_FAR_DrawLog_SRVs (ID3D11ShaderResourceView* const* pSRVs)
 {
@@ -237,10 +243,13 @@ SK_FAR_DrawLog_SRVs (ID3D11ShaderResourceView* const* pSRVs)
     if (pSRVs [i] == nullptr)
       continue;
 
-    UINT w, h;
-    ID3D11Resource* res = SK_FAR_DrawLog_ViewTex (pSRVs [i], w, h);
+    UINT w, h, mips;
+    ID3D11Resource* res = SK_FAR_DrawLog_ViewTex (pSRVs [i], w, h, &mips);
 
     out += std::format ("{}{}:{:p}@{}x{}", out.empty () ? "" : ";", i, (void *)res, w, h);
+
+    if (mips > 1)
+      out += std::format ("/m{}", mips);
   }
 
   return out;
