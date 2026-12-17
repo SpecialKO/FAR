@@ -682,6 +682,9 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   extern void SK_FAR_Culling_Tick (void);
               SK_FAR_Culling_Tick ();
 
+  extern void SK_FAR_RefreshDisplayList (void);
+              SK_FAR_RefreshDisplayList ();
+
   extern void SK_FAR_FollowWindowMonitor (void);
               SK_FAR_FollowWindowMonitor ();
 
@@ -2387,6 +2390,8 @@ SK_FAR_InitPlugin (void)
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
+              SK_FAR_FindDisplayListBuilder     (SK_FAR_CodeScan { });
+              SK_FAR_KeepGameHDR                (SK_FAR_CodeScan { });
               SK_FAR_PlaceWindowBeforeSwapChain (SK_FAR_CodeScan { });
               SK_FAR_FindOptionsMenu            (SK_FAR_CodeScan { });
               SK_FAR_SpaceDisplayName           (SK_FAR_CodeScan { });

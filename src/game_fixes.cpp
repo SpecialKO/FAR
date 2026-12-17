@@ -26,13 +26,16 @@
 //   Finding the 2021+ code's addresses by pattern, and fixes made to it: save games written
 //     by other users, the startup logos and the title screen's idle movie, loading the last
 //       save at startup, windowed mode over Remote Desktop, the leaderboard's range, the
-//         monitor in the options menu and the window's placement, the startup window, and
-//           the default keyboard layout.
+//         monitor in the options menu and the window's placement, the display list after the
+//           displays change, HDR as the game started, the startup window, and the default
+//             keyboard layout.
 //
 
 #include <SpecialK/stdafx.h>
 
 #include "game.h"
+
+#include <dxgi1_6.h>
 
 
 
@@ -903,6 +906,47 @@ SK_FAR_OptionsMenuFollow (int old_adapter, int old_output, int adapter, int outp
   __except (EXCEPTION_EXECUTE_HANDLER) { far_options_menu = nullptr; }
 }
 
+// The entry of a monitor in the game's list (its name first), and its card and place there.
+//   By the entry's desktop rectangle (+A4h), as the window placement does: the DXGI output kept
+//     at +80h is not always this entry's (with two monitors it was the other one's, and each
+//       move selected the other display)
+static const uint8_t*
+SK_FAR_DisplayListEntry (const uint8_t* pDisplayMgr, HMONITOR hMonitor, int& adapter, int& output)
+{
+  const uint8_t* pCards =
+    *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
+  const int      cards  =
+    *reinterpret_cast <const int *>       (pDisplayMgr + 0x130);
+
+  if (hMonitor == nullptr || pCards == nullptr || cards <= 0 || cards > 0xFF)
+    return nullptr;
+
+  for ( int card = 0 ; card < cards ; ++card )
+  {
+    const uint8_t* pOutputs = *reinterpret_cast <uint8_t * const *> (pCards + card * 0x118 + 0x108);
+    const int      outputs  = *reinterpret_cast <const int *>       (pCards + card * 0x118 + 0x110);
+
+    if (pOutputs == nullptr || outputs <= 0 || outputs > 0xFF)
+      continue;
+
+    for ( int out = 0 ; out < outputs ; ++out )
+    {
+      const RECT rcOut = *reinterpret_cast <const RECT *> (pOutputs + out * 0xB8 + 0xA4);
+
+      if ( rcOut.right > rcOut.left && rcOut.bottom > rcOut.top &&
+           MonitorFromRect (&rcOut, MONITOR_DEFAULTTONULL) == hMonitor )
+      {
+        adapter = card;
+        output  = out;
+
+        return pOutputs + out * 0xB8;
+      }
+    }
+  }
+
+  return nullptr;
+}
+
 // Called every frame.  Two cheap checks, and writes only when one of them finds a change:
 //
 //  * The window's monitor changed: that monitor becomes the game's current and selected
@@ -958,6 +1002,298 @@ SK_FAR_FollowWindowMonitor (void)
   if (std::exchange (hLastMonitor, hMonitor) == nullptr)
     return;
 
+  int adapter = 0,
+      output  = 0;
+
+  const uint8_t* pOutput =
+    SK_FAR_DisplayListEntry (pDisplayMgr, hMonitor, adapter, output);
+
+  if (pOutput == nullptr)
+    return;
+
+  const int index = (adapter << 8) | output;
+
+  if (current  [0] != adapter || current  [1] != output ||
+      selected [0] != adapter || selected [1] != output || *far_sysdata_display != index)
+  {
+    dll_log->Log ( L"[FAR Window]  Window moved to %ws: display %d:%d -> %d:%d "
+                   L"(SystemData was %d:%d)",
+                     reinterpret_cast <const wchar_t *> (pOutput),
+                       selected [0], selected [1], adapter, output,
+                         *far_sysdata_display >> 8, *far_sysdata_display & 0xFF );
+
+    SK_FAR_OptionsMenuFollow (selected [0], selected [1], adapter, output);
+
+    current  [0] = adapter; current  [1] = output;
+    selected [0] = adapter; selected [1] = output;
+
+    *far_sysdata_display = index;
+  }
+
+  far_display_applied = index;
+}
+
+// Display list built again after the displays change.
+//
+//  The game lists the graphics cards, their monitors and each monitor's display modes once, at
+//    startup, into the display manager's list (+128h, above) from a DXGI factory it creates then
+//      (+50h). Nothing builds the list again: a game started over Remote Desktop kept the
+//        session's one monitor and its one mode (2560x1440) after its user was back at the PC,
+//          and the options menu offered no other monitor or resolution until a restart. The same
+//            for a monitor connected, disconnected or given another mode while the game runs.
+//
+//  Windows sends WM_DISPLAYCHANGE to every top-level window when the desktop changes (a monitor
+//    connected, disconnected or given another mode, a Remote Desktop session ended). FAR watches
+//      the messages sent to the game's window (a hook on its thread, which sees them before any
+//        window procedure). Half a second after the last of them (a change sends several while
+//          the desktop settles), and once after FAR loads (a copy loaded later saw none of the
+//            earlier messages), it compares the monitors DXGI lists now (desktop rectangle and
+//              number of modes, in the game's order) with the game's list, and when they differ
+//                runs the game's own list builder again:
+//
+//    * on the render thread at the end of a frame, never while the options menu is open (it keeps
+//        its own copy of the display choice while open; the list is built once it closes)
+//    * only on messages Windows sends: those Special K posts to the window itself (after an HDR
+//        change, for one) do not reach a hook of this kind, and change no monitor
+//    * with a new factory at +50h while it runs, then the game's own again: the game's device
+//        and swap chain came from that one
+//    * the old list is left in memory, so nothing that still points into it can read freed memory
+//        (a few kilobytes for each change)
+//    * the display in use (current +118h, selected +120h, SystemData's position) becomes the
+//        monitor the window is on, as when the window is moved to another monitor
+//    * the resolution the options menu shows becomes the size the game runs at (see below)
+//    * not when DXGI lists no monitor at all: the game keeps the virtual one (display.cpp)
+//
+//   list builder (display manager, allocator):
+//     mov rax,rsp | push rsi,rdi,r12,r14,r15 | sub rsp,190h | ... | mov rcx,[rcx+50h] |
+//       mov rax,[rcx] | lea r8,[rsp+30h] | xor edx,edx | call [rax+38h] | cmp eax,887A0002h
+//   the allocator it is given (the display manager keeps it), where the mode pick is called:
+//     mov rax,[rdi+allocator] | lea r9,[rdi+118h]
+//
+//  Monitors with no R8G8B8A8 mode, and cards with no monitor, are left out of the game's list, so
+//    the comparison leaves them out too.
+using SK_FAR_BuildDisplayList_pfn = int (__fastcall *)(uint8_t* pDisplayMgr, void* pAllocator);
+static SK_FAR_BuildDisplayList_pfn SK_FAR_BuildDisplayList = nullptr;
+static int32_t                     far_display_alloc_ofs   = 0;
+
+// The resolution the options menu shows, after the list is built again.
+//
+//  The menu shows the resolution saved in SystemData.dat (width, height), looked up in the
+//    display's sizes (1600x900 when it is not there, else the last size), not the size the game
+//      runs at. The two differ when the saved size was not there as the game started: a game
+//        started over Remote Desktop with 3840x2160 saved ran at 2560x1440, the session's only
+//          size, and once the list had the 4K display again the menu showed 3840x2160. Choosing
+//            3840x2160 there changed nothing (the menu applies only a size that differs from the
+//              saved one), and the display manager's requested size (+8h, +0Ch), which a resize
+//                takes and the next request is compared with, was still 3840x2160 as well.
+//
+//  After the list is built again, when the display in use has the size the game runs at, the
+//    saved size and the requested size become that size: the menu shows it, and choosing
+//      another one applies it. Not while a resize is due (+20h).
+//
+//   saved size (options menu, a resolution chosen):
+//     movsxd rcx,[rdi+item] | mov edx,[r14+rcx*8+sizes] | cmp [width],edx | jne |
+//       mov eax,[r14+rcx*8+sizes+4] | cmp [height],eax | je
+//   requested size (display manager +8h, +0Ch), a resize due (+20h):
+//     mov r8d,[rcx] | cmp [rdx+8],r8d | ... | mov [rdx+0Ch],eax | ... | mov [rdx+20h],r8d
+//   the size the game runs at (display manager +110h, +114h), as the device is made:
+//     sub edi,[rbp-80h] | sub ebx,[rbp-7Ch] | ... | mov [rsi+110h],edi | mov [rsi+114h],ebx
+//   the display in use's modes (+98h, +A0h of them, width, height, refresh: 0Ch each), as the
+//     menu takes them: ... | mov rax,[rcx+98h] | mov [rdx],rax | mov eax,[rcx+0A0h] | ...
+static int*  far_saved_width   = nullptr;
+static int*  far_saved_height  = nullptr;
+static bool  far_display_sizes = false; // the display manager's size fields above were found
+
+using SK_FAR_CreateDXGIFactory1_pfn = HRESULT (WINAPI *)(REFIID, void**);
+
+static SK_FAR_CreateDXGIFactory1_pfn
+SK_FAR_GetCreateDXGIFactory1 (void)
+{
+  static auto CreateFactory1 =
+    reinterpret_cast <SK_FAR_CreateDXGIFactory1_pfn> (
+      GetProcAddress ( LoadLibraryExW (L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+                         "CreateDXGIFactory1" ) );
+
+  return CreateFactory1;
+}
+
+void
+SK_FAR_FindDisplayListBuilder (const SK_FAR_CodeScan& scan)
+{
+  // Needs the display manager and the list layout (SK_FAR_FindDisplayIndex, which runs first)
+  if (! far_display_layout)
+    return;
+
+  uint8_t* pBuild =
+    scan.find ( { 0x48, 0x8B, 0xC4,                         // mov  rax,rsp
+                  0x56, 0x57, 0x41, 0x54, 0x41, 0x56,       // push rsi | push rdi | push r12 | push r14
+                  0x41, 0x57,                               // push r15
+                  0x48, 0x81, 0xEC, 0x90, 0x01, 0x00, 0x00, // sub  rsp,190h
+                  0x48, 0xC7, 0x44, 0x24, 0x38,             // mov  qword ptr [rsp+38h],-2
+                              0xFE, 0xFF, 0xFF, 0xFF,
+                  0x48, 0x89, 0x58, 0x18,                   // mov  [rax+18h],rbx
+                  0x48, 0x89, 0x68, 0x20,                   // mov  [rax+20h],rbp
+                  0x48, 0x8B, 0x05,   -1,   -1,   -1,   -1, // mov  rax,[cookie]
+                  0x48, 0x33, 0xC4,                         // xor  rax,rsp
+                  0x48, 0x89, 0x84, 0x24, 0x80, 0x01, 0x00, // mov  [rsp+180h],rax
+                              0x00,
+                  0x4C, 0x8B, 0xFA,                         // mov  r15,rdx (allocator)
+                  0x4C, 0x8B, 0xF1,                         // mov  r14,rcx (display manager)
+                  0x48, 0x89, 0x54, 0x24, 0x40,             // mov  [rsp+40h],rdx
+                  0x33, 0xED,                               // xor  ebp,ebp
+                  0x8B, 0xFD,                               // mov  edi,ebp
+                  0x48, 0x8B, 0x49, 0x50,                   // mov  rcx,[rcx+50h] (factory)
+                  0x48, 0x8B, 0x01,                         // mov  rax,[rcx]
+                  0x4C, 0x8D, 0x44, 0x24, 0x30,             // lea  r8,[rsp+30h]
+                  0x33, 0xD2,                               // xor  edx,edx
+                  0xFF, 0x50, 0x38,                         // call [rax+38h] (EnumAdapters)
+                  0x3D, 0x02, 0x00, 0x7A, 0x88              // cmp  eax,887A0002h (NOT_FOUND)
+                }, 1, true );
+
+  uint8_t* pAlloc =
+    scan.find ( { 0x48, 0x8B, 0x87,   -1,   -1,   -1,   -1, // mov  rax,[rdi+allocator]
+                  0x4C, 0x8D, 0x8F, 0x18, 0x01, 0x00, 0x00  // lea  r9,[rdi+118h]
+                }, 1, true );
+
+  const int32_t alloc_ofs =
+    pAlloc != nullptr ? *reinterpret_cast <const int32_t *> (pAlloc + 3) : 0;
+
+  if ( pBuild == nullptr || alloc_ofs <= 0x50 || alloc_ofs >= 0x118 || (alloc_ofs & 7) != 0 ||
+       SK_FAR_GetCreateDXGIFactory1 () == nullptr )
+  {
+    dll_log->Log (L"[FAR Window]  Display list builder not found; the list is not built again after display changes");
+    return;
+  }
+
+  SK_FAR_BuildDisplayList =
+    reinterpret_cast <SK_FAR_BuildDisplayList_pfn> (pBuild);
+  far_display_alloc_ofs = alloc_ofs;
+
+  dll_log->Log ( L"[FAR Window]  Display list built again after display changes @ %p (allocator +%xh)",
+                   pBuild, alloc_ofs );
+
+  uint8_t* pSaved =
+    scan.find ( { 0x48, 0x63, 0x4F,   -1,                   // movsxd rcx,[rdi+item]
+                  0x41, 0x8B, 0x94, 0xCE, -1, -1, -1, -1,   // mov    edx,[r14+rcx*8+sizes]
+                  0x39, 0x15,   -1,   -1,   -1,   -1,       // cmp    [width],edx
+                  0x75, 0x14,                               // jne
+                  0x41, 0x8B, 0x84, 0xCE, -1, -1, -1, -1,   // mov    eax,[r14+rcx*8+sizes+4]
+                  0x39, 0x05,   -1,   -1,   -1,   -1,       // cmp    [height],eax
+                  0x0F, 0x84                                // je
+                }, 1, true );
+
+  const bool requested =
+    nullptr != scan.find ( { 0x44, 0x8B, 0x01,             // mov  r8d,[rcx]
+                             0x44, 0x39, 0x42, 0x08,       // cmp  [rdx+8],r8d
+                             0x75, 0x0C,                   // jne
+                             0x8B, 0x41, 0x04,             // mov  eax,[rcx+4]
+                             0x39, 0x42, 0x0C,             // cmp  [rdx+0Ch],eax
+                             0x75, 0x04,                   // jne
+                             0x32, 0xC0,                   // xor  al,al
+                             0xEB, 0x02,                   // jmp
+                             0xB0, 0x01,                   // mov  al,1
+                             0x44, 0x89, 0x42, 0x08,       // mov  [rdx+8],r8d
+                             0x41, 0xB8, 0x01, 0x00, 0x00, 0x00, // mov r8d,1
+                             0x88, 0x05,   -1,   -1,   -1,   -1, // mov [size changed],al
+                             0x8B, 0x41, 0x04,             // mov  eax,[rcx+4]
+                             0x89, 0x42, 0x0C,             // mov  [rdx+0Ch],eax
+                             0x8B, 0x41, 0x08,             // mov  eax,[rcx+8]
+                             0x89, 0x42, 0x10,             // mov  [rdx+10h],eax
+                             0x8B, 0x41, 0x0C,             // mov  eax,[rcx+0Ch]
+                             0x89, 0x42, 0x18,             // mov  [rdx+18h],eax
+                             0x8B, 0x41, 0x10,             // mov  eax,[rcx+10h]
+                             0x89, 0x42, 0x14,             // mov  [rdx+14h],eax
+                             0x8B, 0x41, 0x14,             // mov  eax,[rcx+14h]
+                             0x89, 0x42, 0x1C,             // mov  [rdx+1Ch],eax
+                             0x44, 0x89, 0x42, 0x20        // mov  [rdx+20h],r8d (a resize due)
+                           }, 1, true );
+
+  const bool running =
+    nullptr != scan.find ( { 0x2B, 0x7D, 0x80,             // sub  edi,[rbp-80h]
+                             0x2B, 0x5D, 0x84,             // sub  ebx,[rbp-7Ch]
+                             0x44, 0x8B, 0xC7,             // mov  r8d,edi
+                             0x44, 0x8B, 0xCB,             // mov  r9d,ebx
+                             0xE8,   -1,   -1,   -1,   -1, // call
+                             0xB8, 0x01, 0x00, 0x00, 0x00, // mov  eax,1
+                             0x89, 0xBE, 0x10, 0x01, 0x00, 0x00, // mov [rsi+110h],edi
+                             0x89, 0x9E, 0x14, 0x01, 0x00, 0x00  // mov [rsi+114h],ebx
+                           }, 1, true );
+
+  const bool modes =
+    nullptr != scan.find ( { 0x48, 0x63, 0x81, 0x18, 0x01, 0x00, 0x00, // movsxd rax,[rcx+118h]
+                             0x4C, 0x8B, 0x81, 0x28, 0x01, 0x00, 0x00, // mov    r8,[rcx+128h]
+                             0x4C, 0x69, 0xC8, 0x18, 0x01, 0x00, 0x00, // imul   r9,rax,118h
+                             0x48, 0x63, 0x81, 0x1C, 0x01, 0x00, 0x00, // movsxd rax,[rcx+11Ch]
+                             0x48, 0x69, 0xC8, 0xB8, 0x00, 0x00, 0x00, // imul   rcx,rax,0B8h
+                             0x4B, 0x03, 0x8C, 0x01, 0x08, 0x01, 0x00, 0x00, // add rcx,[r9+r8+108h]
+                             0x48, 0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, // mov    rax,[rcx+98h]
+                             0x48, 0x89, 0x02,                         // mov    [rdx],rax
+                             0x8B, 0x81, 0xA0, 0x00, 0x00, 0x00,       // mov    eax,[rcx+0A0h]
+                             0x89, 0x42, 0x08,                         // mov    [rdx+8],eax
+                             0xC3                                      // ret
+                           }, 1, true );
+
+  if (pSaved != nullptr)
+  {
+    far_saved_width  =
+      reinterpret_cast <int *> (pSaved + 18 + *reinterpret_cast <int32_t *> (pSaved + 14));
+    far_saved_height =
+      reinterpret_cast <int *> (pSaved + 34 + *reinterpret_cast <int32_t *> (pSaved + 30));
+  }
+
+  far_display_sizes = requested && running && modes && far_saved_width != nullptr &&
+                        far_saved_height == far_saved_width + 1;
+
+  if (far_display_sizes)
+    dll_log->Log ( L"[FAR Window]  The options menu's resolution follows the game's after the list is built "
+                   L"again (saved size @ %p)", far_saved_width );
+  else
+    dll_log->Log ( L"[FAR Window]  The saved resolution or the display manager's sizes not found; the options "
+                   L"menu's resolution does not follow the game's" );
+}
+
+struct far_display_entry_s {
+  RECT rc;
+  UINT modes;
+
+  bool operator== (const far_display_entry_s& other) const
+  {
+    return EqualRect (&rc, &other.rc) && modes == other.modes;
+  }
+};
+
+// The monitors DXGI lists now, as the game's list builder would take them
+static void
+SK_FAR_DisplaysNow (IDXGIFactory1* pFactory, std::vector <far_display_entry_s>& entries)
+{
+  SK_ComPtr <IDXGIAdapter1> pAdapter;
+
+  for ( UINT card = 0 ; SUCCEEDED (pFactory->EnumAdapters1 (card, &pAdapter.p)) ;
+                      ++card, pAdapter.Release () )
+  {
+    SK_ComPtr <IDXGIOutput> pOutput;
+
+    for ( UINT out = 0 ; SUCCEEDED (pAdapter->EnumOutputs (out, &pOutput.p)) ;
+                       ++out, pOutput.Release () )
+    {
+      DXGI_OUTPUT_DESC desc  = { };
+      UINT             modes = 0;
+
+      if ( SUCCEEDED (pOutput->GetDesc (&desc)) &&
+           SUCCEEDED (pOutput->GetDisplayModeList (DXGI_FORMAT_R8G8B8A8_UNORM, 0, &modes, nullptr)) &&
+           modes != 0 )
+      {
+        entries.push_back ({ desc.DesktopCoordinates, modes });
+      }
+    }
+  }
+}
+
+// The game's list: each card's monitors (+108h, B8h each, +110h of them), each with its desktop
+//   rectangle (+A4h) and the number of modes DXGI gave for it (+90h)
+static void
+SK_FAR_DisplaysListed (const uint8_t* pDisplayMgr, std::vector <far_display_entry_s>& entries)
+{
   const uint8_t* pCards =
     *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
   const int      cards  =
@@ -966,50 +1302,428 @@ SK_FAR_FollowWindowMonitor (void)
   if (pCards == nullptr || cards <= 0 || cards > 0xFF)
     return;
 
-  for ( int adapter = 0 ; adapter < cards ; ++adapter )
+  for ( int card = 0 ; card < cards ; ++card )
   {
-    const uint8_t* pCard     = pCards + adapter * 0x118;
-    const uint8_t* pOutputs  = *reinterpret_cast <uint8_t * const *> (pCard + 0x108);
-    const int      outputs   = *reinterpret_cast <const int *>       (pCard + 0x110);
+    const uint8_t* pOutputs = *reinterpret_cast <uint8_t * const *> (pCards + card * 0x118 + 0x108);
+    const int      outputs  = *reinterpret_cast <const int *>       (pCards + card * 0x118 + 0x110);
 
     if (pOutputs == nullptr || outputs <= 0 || outputs > 0xFF)
       continue;
 
-    for ( int output = 0 ; output < outputs ; ++output )
+    for ( int out = 0 ; out < outputs ; ++out )
     {
-      // By the entry's desktop rectangle (+A4h), as the window placement does: the DXGI output
-      //   kept at +80h is not always this entry's (with two monitors it was the other one's, and
-      //     each move selected the other display)
-      const RECT rcOut = *reinterpret_cast <const RECT *> (pOutputs + output * 0xB8 + 0xA4);
-
-      if ( rcOut.right <= rcOut.left || rcOut.bottom <= rcOut.top ||
-           MonitorFromRect (&rcOut, MONITOR_DEFAULTTONULL) != hMonitor )
-        continue;
-
-      const int index = (adapter << 8) | output;
-
-      if (current  [0] != adapter || current  [1] != output ||
-          selected [0] != adapter || selected [1] != output || *far_sysdata_display != index)
-      {
-        dll_log->Log ( L"[FAR Window]  Window moved to %ws: display %d:%d -> %d:%d "
-                       L"(SystemData was %d:%d)",
-                         reinterpret_cast <const wchar_t *> (pOutputs + output * 0xB8),
-                           selected [0], selected [1], adapter, output,
-                             *far_sysdata_display >> 8, *far_sysdata_display & 0xFF );
-
-        SK_FAR_OptionsMenuFollow (selected [0], selected [1], adapter, output);
-
-        current  [0] = adapter; current  [1] = output;
-        selected [0] = adapter; selected [1] = output;
-
-        *far_sysdata_display = index;
-      }
-
-      far_display_applied = index;
-
-      return;
+      entries.push_back ( { *reinterpret_cast <const RECT *> (pOutputs + out * 0xB8 + 0xA4),
+                            *reinterpret_cast <const UINT *> (pOutputs + out * 0xB8 + 0x90) } );
     }
   }
+}
+
+static std::wstring
+SK_FAR_DescribeDisplays (const std::vector <far_display_entry_s>& entries)
+{
+  std::wstring text;
+
+  for ( const auto& entry : entries )
+  {
+    text += SK_FormatStringW ( L"%ws%dx%d at (%d,%d), %u modes", text.empty () ? L"" : L"; ",
+                                 entry.rc.right - entry.rc.left, entry.rc.bottom - entry.rc.top,
+                                   entry.rc.left, entry.rc.top, entry.modes );
+  }
+
+  return text.empty () ? L"none" : text;
+}
+
+// The game's builder, with any fault caught (no C++ objects here, for __try)
+static int
+SK_FAR_CallDisplayListBuilder (uint8_t* pDisplayMgr, void* pAllocator)
+{
+  __try
+  {
+    return SK_FAR_BuildDisplayList (pDisplayMgr, pAllocator);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return -1;
+  }
+}
+
+// The game's list built again with a new factory; false (and the old list kept) if it failed
+static bool
+SK_FAR_RebuildDisplayList (uint8_t* pDisplayMgr)
+{
+  IUnknown** ppFactory  = reinterpret_cast <IUnknown **> (pDisplayMgr + 0x50);
+  uint8_t**  ppCards    = reinterpret_cast <uint8_t  **> (pDisplayMgr + 0x128);
+  int*       pCards     = reinterpret_cast <int       *> (pDisplayMgr + 0x130);
+  void*      pAllocator = *reinterpret_cast <void * const *> (pDisplayMgr + far_display_alloc_ofs);
+
+  if (*ppFactory == nullptr || pAllocator == nullptr)
+    return false;
+
+  SK_ComPtr <IDXGIFactory1> pFactory;
+
+  if (FAILED (SK_FAR_GetCreateDXGIFactory1 () (IID_PPV_ARGS (&pFactory.p))))
+    return false;
+
+  IUnknown* const old_factory = *ppFactory;
+  uint8_t*  const old_list    = *ppCards;
+  const int       old_cards   = *pCards;
+
+  *ppFactory = pFactory.p;
+
+  const int built =
+    SK_FAR_CallDisplayListBuilder (pDisplayMgr, pAllocator);
+
+  *ppFactory = old_factory;
+
+  if (built != 1 || *ppCards == nullptr || *pCards <= 0)
+  {
+    *ppCards = old_list;
+    *pCards  = old_cards;
+
+    dll_log->Log ( L"[FAR Window]  Display list could not be built again (%d); the old one is kept",
+                     built );
+    return false;
+  }
+
+  // The new list's cards and monitors came from this factory: it is kept, as the game keeps its own
+  pFactory.p->AddRef ();
+
+  return true;
+}
+
+// The hook on the game window's thread: notes when Windows last sent the window WM_DISPLAYCHANGE
+static HHOOK                   far_display_hook        = nullptr;
+static HWND                    far_display_hook_window = nullptr;
+static std::atomic <ULONGLONG> far_display_changed     = 0;
+
+static LRESULT CALLBACK
+SK_FAR_DisplayChangeHook (int code, WPARAM wParam, LPARAM lParam)
+{
+  if (code == HC_ACTION && reinterpret_cast <const CWPSTRUCT *> (lParam)->message == WM_DISPLAYCHANGE)
+    far_display_changed = GetTickCount64 ();
+
+  return CallNextHookEx (nullptr, code, wParam, lParam);
+}
+
+// Special K keeps the old copy of FAR loaded after a reload; the hook comes off anyway
+void
+SK_FAR_DisplayList_Shutdown (void)
+{
+  if (far_display_hook != nullptr)
+  {
+    UnhookWindowsHookEx (far_display_hook);
+
+    far_display_hook        = nullptr;
+    far_display_hook_window = nullptr;
+  }
+}
+
+// The saved and requested resolution become the size the game runs at, if the display in use
+//   has that size (on the render thread, the options menu closed; see above)
+static void
+SK_FAR_MatchSavedResolution (uint8_t* pDisplayMgr)
+{
+  if (! far_display_sizes)
+    return;
+
+  int*       requested = reinterpret_cast <int *>       (pDisplayMgr + 0x008);
+  const int* running   = reinterpret_cast <const int *> (pDisplayMgr + 0x110);
+  const int* current   = reinterpret_cast <const int *> (pDisplayMgr + 0x118);
+  const int  due       = *reinterpret_cast <const int *> (pDisplayMgr + 0x020);
+
+  const int width  = running [0],
+            height = running [1];
+
+  if (width <= 0 || height <= 0 || due != 0)
+    return;
+
+  if ( *far_saved_width == width && *far_saved_height == height &&
+       requested [0]    == width && requested [1]     == height )
+    return;
+
+  // The display in use's modes: width, height and refresh, 0Ch each
+  const uint8_t* pCards =
+    *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
+  const int      cards  =
+    *reinterpret_cast <const int *>       (pDisplayMgr + 0x130);
+
+  bool listed = false;
+
+  if (pCards != nullptr && current [0] >= 0 && current [0] < cards)
+  {
+    const uint8_t* pCard    = pCards + current [0] * 0x118;
+    const uint8_t* pOutputs = *reinterpret_cast <uint8_t * const *> (pCard + 0x108);
+    const int      outputs  = *reinterpret_cast <const int *>       (pCard + 0x110);
+
+    if (pOutputs != nullptr && current [1] >= 0 && current [1] < outputs)
+    {
+      const uint8_t* pOutput = pOutputs + current [1] * 0xB8;
+      const int*     pModes  = *reinterpret_cast <int * const *> (pOutput + 0x98);
+      const int      count   = *reinterpret_cast <const int *>   (pOutput + 0xA0);
+
+      for ( int i = 0 ; pModes != nullptr && i < count && ! listed ; ++i )
+      {
+        listed = pModes [i * 3] == width && pModes [i * 3 + 1] == height;
+      }
+    }
+  }
+
+  if (! listed)
+  {
+    dll_log->Log ( L"[FAR Window]  The game runs at %dx%d, which the display in use does not list; the "
+                   L"options menu's resolution stays as saved (%dx%d)",
+                     width, height, *far_saved_width, *far_saved_height );
+    return;
+  }
+
+  dll_log->Log ( L"[FAR Window]  Options menu resolution %dx%d -> %dx%d (the size the game runs at; "
+                 L"it asked for %dx%d)",
+                   *far_saved_width, *far_saved_height, width, height, requested [0], requested [1] );
+
+  *far_saved_width  = width;
+  *far_saved_height = height;
+  requested [0]     = width;
+  requested [1]     = height;
+}
+
+// Called every frame, after the first one
+void
+SK_FAR_RefreshDisplayList (void)
+{
+  static ULONGLONG handled = 0;     // the message last compared after
+  static bool      compare = true;  // once after FAR loads, then after each change
+  static bool      message = false; // the comparison is for a message (else for FAR's load)
+
+  if (SK_FAR_BuildDisplayList == nullptr || ! (far_display_synced && far_display_layout))
+    return;
+
+  // The hook, on the thread of the game's window (again if the game has another window now)
+  const HWND hWnd = game_window.hWnd;
+
+  if (hWnd != far_display_hook_window && IsWindow (hWnd))
+  {
+    SK_FAR_DisplayList_Shutdown ();
+
+    far_display_hook_window = hWnd;
+    far_display_hook        =
+      SetWindowsHookExW ( WH_CALLWNDPROC, SK_FAR_DisplayChangeHook, nullptr,
+                            GetWindowThreadProcessId (hWnd, nullptr) );
+
+    if (far_display_hook == nullptr)
+      dll_log->Log ( L"[FAR Window]  Display changes not watched (error %u); the display list is "
+                     L"compared once, after FAR loaded", GetLastError () );
+  }
+
+  const ULONGLONG now     = GetTickCount64 ();
+  const ULONGLONG changed = far_display_changed.load ();
+
+  if (changed != handled && now - changed >= 500)
+  {
+    handled = changed;
+    compare = true;
+    message = true;
+  }
+
+  // While the options menu is open, it stays to be compared
+  if ((! compare) || now - far_options_menu_seen.load () < 1000)
+    return;
+
+  compare = false;
+
+  const uint8_t* pRenderer = *far_renderer_ptr;
+
+  if (pRenderer == nullptr)
+    return;
+
+  uint8_t* pDisplayMgr =
+    *reinterpret_cast <uint8_t * const *> (pRenderer + far_display_mgr_ofs);
+
+  if (pDisplayMgr == nullptr)
+    return;
+
+  SK_ComPtr <IDXGIFactory1> pFactory;
+
+  if (FAILED (SK_FAR_GetCreateDXGIFactory1 () (IID_PPV_ARGS (&pFactory.p))))
+    return;
+
+  std::vector <far_display_entry_s> now_entries,
+                                    listed_entries;
+
+  SK_FAR_DisplaysNow    (pFactory.p,  now_entries);
+  SK_FAR_DisplaysListed (pDisplayMgr, listed_entries);
+
+  // No monitor at all (the game keeps its virtual one), or nothing changed for the game
+  if (now_entries.empty () || now_entries == listed_entries)
+  {
+    if (std::exchange (message, false))
+      dll_log->Log ( L"[FAR Window]  Displays changed; the game's list still matches them (%ws)",
+                       SK_FAR_DescribeDisplays (now_entries).c_str () );
+    return;
+  }
+
+  message = false;
+
+  dll_log->Log ( L"[FAR Window]  Displays changed; the game's list is built again. It had: %ws",
+                   SK_FAR_DescribeDisplays (listed_entries).c_str () );
+  dll_log->Log ( L"[FAR Window]  DXGI lists now: %ws",
+                   SK_FAR_DescribeDisplays (now_entries).c_str () );
+
+  if (! SK_FAR_RebuildDisplayList (pDisplayMgr))
+    return;
+
+  listed_entries.clear ();
+  SK_FAR_DisplaysListed (pDisplayMgr, listed_entries);
+
+  dll_log->Log ( L"[FAR Window]  The game's list now has: %ws",
+                   SK_FAR_DescribeDisplays (listed_entries).c_str () );
+
+  // The display in use: the window's monitor, else the first in the list
+  const HMONITOR hMonitor =
+    IsWindow (game_window.hWnd) ? MonitorFromWindow (game_window.hWnd, MONITOR_DEFAULTTONEAREST)
+                                : SK_GetCurrentRenderBackend ().monitor;
+
+  int adapter = 0,
+      output  = 0;
+
+  SK_FAR_DisplayListEntry (pDisplayMgr, hMonitor, adapter, output);
+
+  int* current  = reinterpret_cast <int *> (pDisplayMgr + 0x118);
+  int* selected = reinterpret_cast <int *> (pDisplayMgr + 0x120);
+
+  const int index = (adapter << 8) | output;
+
+  dll_log->Log ( L"[FAR Window]  Display in use %d:%d -> %d:%d (the window's monitor)",
+                   selected [0], selected [1], adapter, output );
+
+  current  [0] = adapter; current  [1] = output;
+  selected [0] = adapter; selected [1] = output;
+
+  *far_sysdata_display = index;
+  far_display_applied  = index;
+
+  SK_FAR_MatchSavedResolution (pDisplayMgr);
+}
+
+// HDR as the game started.
+//
+//  The game asks whether its display shows HDR (IDXGIOutput6::GetDesc1: its colour space is
+//    HDR10's) as it creates its swap chain, and again each time it resizes it (applying the
+//      graphics options does), and gives the swap chain the format and colour space of the answer
+//        (R10G10B10A2 and HDR10, else R8G8B8A8 and sRGB). Its rendering is set up for SDR or HDR
+//          only as it starts. A game started over Remote Desktop (no HDR) went black once its
+//            display list had the HDR display in it and a resolution was applied: the swap chain
+//              took HDR10, and the SDR rendering never wrote it. The same for a display whose HDR
+//                is turned on or off in Windows while the game runs.
+//
+//  Once the game's swap chain exists, FAR answers with the colour space the game kept from its
+//    last answer whenever the display's HDR differs from it, so the game keeps the output it
+//      started with until it restarts. Not in the Compat executables, which ask about no HDR.
+//
+//   the question: mov r8,[rcx] | lea rdx,[rbp+desc] | call [r8+0D8h] (GetDesc1) |
+//                   mov ecx,[rbp+colour space] | mov [rdi+kept colour space],ecx | cmp ecx,0Ch |
+//                     jne | mov dword [rdi+kept HDR],1
+//     the call becomes nop | call FAR's thunk (mov r8,rdi: the game's swap chain settings), so it
+//       returns to the game's next instruction
+//   swap chain made: cmp byte [made],0 | jne | xor r9d,r9d | xor r8d,r8d | mov edx,0C8h
+static const uint8_t* far_swapchain_made = nullptr;
+static int32_t        far_hdr_kept_cs    = 0; // the game's colour space, in its swap chain settings
+static int32_t        far_hdr_kept_on    = 0; // and whether it is HDR10's
+
+static HRESULT
+SK_FAR_GameOutputDesc1 (IDXGIOutput6* pOutput, DXGI_OUTPUT_DESC1* pDesc, const uint8_t* pSettings)
+{
+  const HRESULT hr = pOutput->GetDesc1 (pDesc);
+
+  if (SUCCEEDED (hr) && *far_swapchain_made != 0 && pSettings != nullptr)
+  {
+    const auto kept_cs = static_cast <DXGI_COLOR_SPACE_TYPE> (
+      *reinterpret_cast <const int32_t *> (pSettings + far_hdr_kept_cs) );
+    const bool kept_on = 0 !=
+      *reinterpret_cast <const int32_t *> (pSettings + far_hdr_kept_on);
+    const bool hdr_now =
+      pDesc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+
+    // Asked once for each resize
+    if (hdr_now != kept_on)
+    {
+      dll_log->Log ( L"[FAR Window]  %ws's HDR is %ws; the game keeps %ws until it restarts",
+                       pDesc->DeviceName, hdr_now ? L"on" : L"off", kept_on ? L"HDR" : L"SDR" );
+
+      pDesc->ColorSpace = kept_cs;
+    }
+  }
+
+  return hr;
+}
+
+void
+SK_FAR_KeepGameHDR (const SK_FAR_CodeScan& scan)
+{
+  uint8_t* pAsk =
+    scan.find ( { 0x4C, 0x8B, 0x01,                         // mov  r8,[rcx]
+                  0x48, 0x8D, 0x55,   -1,                   // lea  rdx,[rbp+desc]
+                  0x41, 0xFF, 0x90, 0xD8, 0x00, 0x00, 0x00, // call [r8+0D8h] (GetDesc1)
+                  0x8B, 0x4D,   -1,                         // mov  ecx,[rbp+colour space]
+                  0x89, 0x4F,   -1,                         // mov  [rdi+kept colour space],ecx
+                  0x83, 0xF9, 0x0C,                         // cmp  ecx,0Ch (HDR10)
+                  0x75, 0x09,                               // jne
+                  0xC7, 0x47,   -1, 0x01, 0x00, 0x00, 0x00  // mov  dword [rdi+kept HDR],1
+                }, 1, true );
+
+  uint8_t* pMade =
+    scan.find ( { 0x80, 0x3D,   -1,   -1,   -1,   -1, 0x00, // cmp  byte [made],0
+                  0x75, 0x37,                               // jne
+                  0x45, 0x33, 0xC9,                         // xor  r9d,r9d
+                  0x45, 0x33, 0xC0,                         // xor  r8d,r8d
+                  0xBA, 0xC8, 0x00, 0x00, 0x00              // mov  edx,0C8h
+                }, 1, true );
+
+  if (pAsk == nullptr || pMade == nullptr)
+  {
+    dll_log->Log ( L"[FAR Window]  The game's HDR question not found (none in the Compat executables); "
+                   L"HDR not kept as the game started" );
+    return;
+  }
+
+  // The disp8 fields are signed bytes
+  far_hdr_kept_cs = static_cast <int8_t> (pAsk [19]);
+  far_hdr_kept_on = static_cast <int8_t> (pAsk [27]);
+
+  far_swapchain_made =
+    pMade + 7 + *reinterpret_cast <const int32_t *> (pMade + 2);
+
+  uint8_t* const pCall  = pAsk + 7;
+  uint8_t* const pThunk = SK_FAR_AllocNear (pCall, 4096);
+
+  if (pThunk == nullptr)
+    return;
+
+  // mov r8,rdi | jmp qword [rip+0] | dq SK_FAR_GameOutputDesc1
+  const void*   target    = reinterpret_cast <const void *> (&SK_FAR_GameOutputDesc1);
+  const uint8_t thunk [9] = { 0x49, 0x89, 0xF8, 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+
+  memcpy (pThunk,     thunk,   sizeof (thunk));
+  memcpy (pThunk + 9, &target, sizeof (target));
+
+  DWORD dwOldProt = 0;
+  VirtualProtect        (pThunk, 4096, PAGE_EXECUTE_READ, &dwOldProt);
+  FlushInstructionCache (GetCurrentProcess (), pThunk, 17);
+
+  // xchg ax,ax | call thunk (7 bytes, as the game's call)
+  const int64_t rel = pThunk - (pCall + 7);
+
+  if (rel < INT32_MIN || rel > INT32_MAX)
+    return;
+
+  const auto rel32    = static_cast <int32_t> (rel);
+  uint8_t    call [7] = { 0x66, 0x90, 0xE8 };
+
+  memcpy (&call [3], &rel32, sizeof (rel32));
+
+  SK_FAR_PatchCode (pCall, call, sizeof (call));
+
+  dll_log->Log ( L"[FAR Window]  HDR kept as the game started @ %p (swap chain made @ %p)",
+                   pCall, far_swapchain_made );
 }
 
 // Window on its display before the swap chain is created.
