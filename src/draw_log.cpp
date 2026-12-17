@@ -439,6 +439,14 @@ SK_FAR_DrawLog_Active (void)
 //    of a later frame, once the GPU has done them.  Each row has the shaders (Special K's
 //      CRC32C), render target (a dispatch: its first UAV) and viewport, as the draw log does,
 //        to tell the draws apart and match them to a draw log of the same scene.
+//
+//  Two timestamps around each of thousands of small draws (a shadow pass) slow the frame and
+//    the draws themselves, so their times are no good, and neither is the frame's.  FAR.Debug
+//      gputime <frames> passes times passes instead: only the marks (a change of render
+//        targets, the present) and dispatches get timestamps, and the draws and other calls
+//          until the next mark are counted into the mark's row ("draws", "calls"), which takes
+//            the shaders of its first draw; draws after a dispatch, with no mark between, get a
+//              row of their own ("Draws").  About 200 timestamps a frame instead of 10,000.
 struct far_gputime_draw_s
 {
   const char*     kind;
@@ -452,6 +460,9 @@ struct far_gputime_draw_s
   size_t          after;      //   (SIZE_MAX: not timed)
   LONGLONG        qpc;        // when the CPU made the call
   LONGLONG        qpc_end;    //   and when it returned (0: not known)
+  bool            pass  = false; // a mark: in passes mode, the draws up to the next row are its own
+  UINT            draws = 0;     //   the draws counted into it
+  UINT            calls = 0;     //   and the other calls (clears, copies, instanced draws, ...)
 };
 
 struct far_gputime_frame_s
@@ -474,16 +485,23 @@ static SK_ComPtr <ID3D11DeviceContext>                    far_gputime_ctx;      
 static std::unique_ptr <far_gputime_frame_s>              far_gputime_cur;         // the frame being timed
 static std::deque <std::unique_ptr <far_gputime_frame_s>> far_gputime_waiting;     // timed, results not read yet
 static std::vector <SK_ComPtr <ID3D11Query>>              far_gputime_spare;       // timestamp queries to use again
+static bool                                               far_gputime_passes = false; // times only marks and dispatches
 
 std::string
-SK_FAR_StartGPUTime (int frames)
+SK_FAR_StartGPUTime (int frames, bool passes)
 {
   frames = std::clamp (frames, 1, 30);
+
+  if (ReadAcquire (&far_gputime_asked) != 0)
+    return "GPU times are already being taken";
+
+  far_gputime_passes = passes;
 
   if (InterlockedCompareExchange (&far_gputime_asked, frames, 0) != 0)
     return "GPU times are already being taken";
 
-  return std::format ("Timing the GPU's work in the next {} frames to logs\\far_gputime.csv", frames);
+  return std::format ( "Timing the GPU's work {}in the next {} frames to logs\\far_gputime.csv",
+                         passes ? "by pass " : "", frames );
 }
 
 bool
@@ -585,6 +603,47 @@ SK_FAR_GPUTime_Draw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count)
   if (pDevCtx != far_gputime_ctx.p)
   {
     SK_FAR_GPUTime_OtherContext (pDevCtx, kind);
+    return;
+  }
+
+  // Passes: a draw is counted into the mark before it (dispatches are still timed)
+  if (far_gputime_passes && strcmp (kind, "Dispatch") != 0)
+  {
+    auto& draws = far_gputime_cur->draws;
+
+    if (draws.empty () || ! draws.back ().pass)
+    {
+      SK_ComPtr <ID3D11RenderTargetView> pRTV;
+      SK_ComPtr <ID3D11DepthStencilView> pDSV;
+      pDevCtx->OMGetRenderTargets (1, &pRTV.p, &pDSV.p);
+
+      SK_FAR_GPUTime_Mark (pDevCtx, "Draws", 0, pRTV.p, pDSV.p);
+
+      if (draws.empty () || ! draws.back ().pass)
+        return;
+    }
+
+    auto& pass = draws.back ();
+
+    if (pass.draws++ == 0)
+    {
+      SK_ComPtr <ID3D11VertexShader> pVS;
+      SK_ComPtr <ID3D11PixelShader>  pPS;
+
+      pDevCtx->VSGetShader (&pVS.p, nullptr, nullptr);
+      pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
+
+      pass.vs = SK_FAR_ShaderCrc (pVS.p);
+      pass.ps = SK_FAR_ShaderCrc (pPS.p);
+
+      UINT           num_vp = 1;
+      D3D11_VIEWPORT vp     = { };
+      pDevCtx->RSGetViewports (&num_vp, &vp);
+
+      pass.vp_w = vp.Width;
+      pass.vp_h = vp.Height;
+    }
+
     return;
   }
 
@@ -736,9 +795,10 @@ void
 SK_FAR_GPUTime_Mark ( ID3D11DeviceContext*    pDevCtx, const char* kind, UINT count,
                       ID3D11RenderTargetView* pRTV,    ID3D11DepthStencilView* pDSV )
 {
-  SK_FAR_GPUTime_Record ( pDevCtx, kind, count,
-                            SK_FAR_GPUTime_ViewRes (pRTV != nullptr ? static_cast <ID3D11View *> (pRTV)
-                                                                    : static_cast <ID3D11View *> (pDSV)) );
+  if ( SK_FAR_GPUTime_Record ( pDevCtx, kind, count,
+                               SK_FAR_GPUTime_ViewRes (pRTV != nullptr ? static_cast <ID3D11View *> (pRTV)
+                                                                       : static_cast <ID3D11View *> (pDSV)) ) )
+    far_gputime_cur->draws.back ().pass = true;
 }
 
 
@@ -773,6 +833,16 @@ namespace far_gputime_calls
 
     if (This == far_gputime_ctx.p)
       InterlockedIncrement (&on_ctx [slot]);
+
+    // Passes: counted into the mark before it
+    if (far_gputime_passes)
+    {
+      if ( This == far_gputime_ctx.p && far_gputime_cur != nullptr &&
+           (! far_gputime_cur->draws.empty ()) && far_gputime_cur->draws.back ().pass )
+        ++far_gputime_cur->draws.back ().calls;
+
+      return false;
+    }
 
     if (! SK_FAR_GPUTime_Record (This, kind, count, pRes))
       return false;
@@ -1629,7 +1699,7 @@ SK_FAR_GPUTime_Collect (void)
       // ticks: [0] the frame's start, then each draw's before and after, [end] the frame's end
       const auto& draws = frame.draws;
 
-      fprintf ( far_gputime_file, "%ld,-1,start,,,,,,,,,,%.2f,,0.00,0.00,\n", frame.number,
+      fprintf ( far_gputime_file, "%ld,-1,start,,,,,,,,,,%.2f,,0.00,0.00,,,\n", frame.number,
                   us (0, draws.empty () ? frame.end : draws.front ().before) );
 
       // cpu_at_us / gpu_at_us: when the CPU made the call and when the GPU reached it, from the
@@ -1640,14 +1710,15 @@ SK_FAR_GPUTime_Collect (void)
         const size_t next = (i + 1 < draws.size ()) ? draws [i + 1].before : frame.end;
         const size_t done = (d.after != SIZE_MAX)   ? d.after               : next;
 
-        fprintf ( far_gputime_file, "%ld,%zu,%s,%u,%08x,%08x,%d,%u,%u,%.0f,%.0f,%p,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+        fprintf ( far_gputime_file, "%ld,%zu,%s,%u,%08x,%08x,%d,%u,%u,%.0f,%.0f,%p,%.2f,%.2f,%.2f,%.2f,%.2f,%u,%u\n",
                     frame.number, i, d.kind, d.count, d.vs, d.ps, d.rt_fmt, d.rt_w, d.rt_h,
                       d.vp_w, d.vp_h, (void *)d.rt, us (d.before, done), us (done, next),
                         static_cast <double> (d.qpc - frame.qpc) * us_per_qpc, us (0, d.before),
-                          d.qpc_end != 0 ? static_cast <double> (d.qpc_end - d.qpc) * us_per_qpc : 0.0 );
+                          d.qpc_end != 0 ? static_cast <double> (d.qpc_end - d.qpc) * us_per_qpc : 0.0,
+                            d.draws, d.calls );
       }
 
-      fprintf (far_gputime_file, "%ld,,frame,,,,,,,,,,%.2f,,,,\n", frame.number, us (0, frame.end));
+      fprintf (far_gputime_file, "%ld,,frame,,,,,,,,,,%.2f,,,,,,\n", frame.number, us (0, frame.end));
     }
 
     for ( auto& query : frame.stamps )
@@ -1691,7 +1762,7 @@ SK_FAR_GPUTimeEndFrame (void)
       return;
     }
 
-    fputs ("frame,n,kind,count,vs,ps,rt_fmt,rt_w,rt_h,vp_w,vp_h,rt_res,us,after_us,cpu_at_us,gpu_at_us,cpu_us\n", far_gputime_file);
+    fputs ("frame,n,kind,count,vs,ps,rt_fmt,rt_w,rt_h,vp_w,vp_h,rt_res,us,after_us,cpu_at_us,gpu_at_us,cpu_us,draws,calls\n", far_gputime_file);
 
     far_gputime_left   = asked;
     far_gputime_number = 0;

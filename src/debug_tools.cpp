@@ -13008,12 +13008,17 @@ public:
                                          floats.empty () ? 64 : atoi (floats.c_str ()), 0 );
       }
 
-      // gputime [<frames>]
+      // gputime [<frames>] [passes]: passes times whole passes, not each draw
       else if (cmd == "gputime")
       {
-        extern std::string SK_FAR_StartGPUTime (int frames);
-        const std::string n = take ();
-        result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()));
+        extern std::string SK_FAR_StartGPUTime (int frames, bool passes);
+        std::string n      = take ();
+        std::string passes = take ();
+
+        if (n == "passes")
+          std::swap (n, passes);
+
+        result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()), passes == "passes");
       }
 
       // jobprobe [<frames>]
