@@ -57,6 +57,11 @@
 //       on any thread: per frame and by thread (the game logic, the update, the render thread, others)
 //         in the CSV, each call in logs\far_frameprobe_calls.csv, and the costliest in the summary.
 //
+//   In the 2026 code the probe also times how the game logic builds the areas it streams in: the
+//     layouts' loop (a slice of each frame, see area_loading.cpp) and each of its steps, a layout's
+//       first step when it is queued, a layout built at once, and the rooms' loader.  Optional: a
+//         build without them is probed without them.
+//
 
 #include <SpecialK/stdafx.h>
 
@@ -77,7 +82,7 @@ uintptr_t SK_FAR_RepeatUploads_Upload     (uint8_t* item, void* device, const ui
 
 namespace
 {
-  constexpr uint32_t ring = 32768; // entries per stub (a power of two): 8000 frames at 4 a frame
+  constexpr uint32_t ring = 65536; // entries per stub (a power of two): 8000 frames at 8 a frame
 
   struct entry_s
   {
@@ -99,7 +104,8 @@ namespace
   };
 
   // The flush starts each frame: the frames are its calls
-  enum site_id { s_flush, s_jobs, s_job_a, s_job_b, s_logic, s_update, s_yield, s_endjobs, s_count };
+  enum site_id { s_flush, s_jobs, s_job_a, s_job_b, s_logic, s_update, s_yield, s_endjobs,
+                 s_layout, s_step0, s_step, s_queued, s_at_once, s_rooms, s_count };
 
   // The render thread's frame from the flush (exe+75eeca) to the wait for jobs A and B (exe+75ef51);
   //   the Store's build passes the job group in another register
@@ -110,13 +116,15 @@ namespace
     "41 B9 01 00 00 00 48 8D 15 ?? ?? ?? ?? 45 33 C0 48 8B ?? E8 ?? ?? ?? ?? BA 02 00 00 00 48 8B ?? E8";
 
   // call rel32 (lea false), or lea rdx, [rip+rel32] of a job's function (lea true): the first
-  //   pattern found once (the second is another build's), and the call's offset in it
+  //   pattern found once (the second is another build's), and the call's offset in it; an optional
+  //     site the build does not have is not timed
   struct site_s
   {
     const char* name;
     const char* patterns [2];
     ptrdiff_t   offset;
     bool        lea;
+    bool        optional = false;
   };
 
   const site_s sites [s_count] = {
@@ -136,7 +144,25 @@ namespace
 
     // the render jobs at the end (exe+75effc -> exe+846620); the Store's build tests its flags with cmp [], edi
     { "endjobs", { "0F 84 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 00 74",
-                   "0F 84 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 39 3D ?? ?? ?? ?? 74" }, 18, false }
+                   "0F 84 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 39 3D ?? ?? ?? ?? 74" }, 18, false },
+
+    // The game logic's building of the areas it streams in (2026 code only):
+    //   the layouts' loop, steps until the frame's time for it is up (exe+3b88d0 -> exe+3b50c0)
+    { "layout",   { "48 8B F1 48 83 C1 38 E8 ?? ?? ?? ?? 48 8B 5E 30" },               7,  false, true },
+
+    //   its first step (exe+3b5109) and the others (exe+3b514a -> exe+3b5650)
+    { "step 0",   { "48 8B 0B 48 8B F8 E8 ?? ?? ?? ?? 84 C0 74" },                     6,  false, true },
+    { "step",     { "48 8B 0B E8 ?? ?? ?? ?? 84 C0 75 CD" },                           3,  false, true },
+
+    //   a layout queued: its first step, outside the loop (exe+3b4ea3 -> exe+3b5190)
+    { "queued",   { "48 8B 07 FF 50 10 48 8B 4C 24 40 E8 ?? ?? ?? ?? 48 8B 44 24 40" }, 11, false, true },
+
+    //   a layout built at once, all its steps (exe+398f33 -> exe+3b5000)
+    { "at once",  { "48 8B D0 4C 8B C3 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E9" },      13, false, true },
+
+    //   the rooms' loader (exe+7632fa -> exe+82f680)
+    { "rooms",    { "E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? "
+                    "E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 93 0C 01 00 00" }, 0, false, true }
   };
 
   // The flush's call for each upload (exe+24a12c): mov rax, [rbx] | add r8, [rbx+28h] | call [rax+8]
@@ -391,6 +417,12 @@ namespace
 
       if (p == nullptr || (sites [i].lea ? (p [0] != 0x48 || p [1] != 0x8D || p [2] != 0x15) : p [0] != 0xE8))
       {
+        if (sites [i].optional)
+        {
+          found.addr [i] = nullptr;
+          continue;
+        }
+
         found.failed = std::format ("the {} call was not found", sites [i].name);
         return false;
       }
@@ -439,7 +471,7 @@ namespace
   SitesIntact (void)
   {
     for ( int i = 0 ; i < s_count ; ++i )
-      if (TargetOf (found.addr [i], SiteBytes (i)) != found.target [i])
+      if (found.addr [i] != nullptr && TargetOf (found.addr [i], SiteBytes (i)) != found.target [i])
         return false;
 
     return found.upload_far ? SK_FAR_RepeatUploads_SiteIntact ()
@@ -498,6 +530,9 @@ namespace
       uint8_t* p   = found.addr [i];
       size_t   len = SiteBytes (i);
 
+      if (p == nullptr)
+        continue;
+
       memcpy (probe.saved [i], p, len);
 
       uint8_t code [7];
@@ -527,7 +562,8 @@ namespace
   Uninstall (void)
   {
     for ( int i = 0 ; i < s_count ; ++i )
-      WriteCode (found.addr [i], probe.saved [i], SiteBytes (i));
+      if (found.addr [i] != nullptr)
+        WriteCode (found.addr [i], probe.saved [i], SiteBytes (i));
 
     WriteCode (found.upload, probe.saved_upload, sizeof (probe.saved_upload));
   }
@@ -549,6 +585,10 @@ namespace
     uint64_t calls_bytes [far_call_kinds] = { };
     double   create_logic = 0, create_update = 0, create_render = 0, create_other = 0; // buffers, textures, views
     double   spawn_logic  = 0, spawn_update  = 0, spawn_other   = 0;
+
+    // The game logic's building of areas (2026 code)
+    double   layout       = 0, step_max      = 0, queued        = 0, at_once = 0, rooms = 0;
+    uint32_t steps        = 0;
 
     double logic_own (void) const { return logic - update;                    } // the game logic's own systems
     double job_a_own (void) const { return job_a - logic;                     } // job A's own calls
@@ -655,6 +695,31 @@ namespace
     add (s_logic,   &frame_row_s::logic);
     add (s_update,  &frame_row_s::update);
     add (s_endjobs, &frame_row_s::endjobs);
+    add (s_layout,  &frame_row_s::layout);
+    add (s_queued,  &frame_row_s::queued);
+    add (s_at_once, &frame_row_s::at_once);
+    add (s_rooms,   &frame_row_s::rooms);
+
+    // The layouts' steps: how many a frame, and the longest
+    std::vector <double> step_us;
+
+    for ( int site : { s_step0, s_step } )
+    {
+      for ( const auto& e : Entries (site) )
+      {
+        const ptrdiff_t k = frame_of (e.t0);
+
+        if (k < 0)
+          continue;
+
+        const double t = to_us (e.t1 - e.t0);
+
+        rows [k].steps   += 1;
+        rows [k].step_max = std::max (rows [k].step_max, t);
+
+        step_us.push_back (t);
+      }
+    }
 
     // The update's own time: from being resumed (the last yield's end) to its next yield
     {
@@ -751,7 +816,8 @@ namespace
               "jobs_us,job_a_us,job_a_thread,logic_us,update_us,update_own_us,logic_own_us,job_a_own_us,"
               "job_b_us,job_b_thread,endjobs_us,rest_us,"
               "spawns,spawn_us,spawn_logic_us,spawn_update_us,buffers,buffer_us,buffer_kb,textures,texture_us,texture_kb,"
-              "views,view_us,create_logic_us,create_update_us,create_render_us,create_other_us\n", csv );
+              "views,view_us,create_logic_us,create_update_us,create_render_us,create_other_us,"
+              "layout_us,layout_steps,layout_step_max_us,layout_queued_us,layout_at_once_us,rooms_us\n", csv );
 
       for ( size_t i = 0 ; i < used.size () ; ++i )
       {
@@ -765,12 +831,15 @@ namespace
                     r.job_b_tid == 0 ? "" : r.job_b_tid == render_tid ? "render" : "worker",
                     r.endjobs, r.rest () );
 
-        fprintf ( csv, "%u,%.1f,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+        fprintf ( csv, "%u,%.1f,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%u,%.1f,%.1f,%.1f,%.1f,%.1f,",
                     r.calls_n [far_call_spawn],   r.calls_us [far_call_spawn],   r.spawn_logic, r.spawn_update,
                     r.calls_n [far_call_buffer],  r.calls_us [far_call_buffer],  r.calls_bytes [far_call_buffer]  / 1024.0,
                     r.calls_n [far_call_texture], r.calls_us [far_call_texture], r.calls_bytes [far_call_texture] / 1024.0,
                     r.calls_n [far_call_view],    r.calls_us [far_call_view],
                     r.create_logic, r.create_update, r.create_render, r.create_other );
+
+        fprintf ( csv, "%.1f,%u,%.1f,%.1f,%.1f,%.1f\n",
+                    r.layout, r.steps, r.step_max, r.queued, r.at_once, r.rooms );
       }
 
       fclose (csv);
@@ -825,7 +894,12 @@ namespace
       { "spawns (outermost)",            column ([](const frame_row_s& r) { return r.calls_us [far_call_spawn]; }) },
       { "creations (buffers, tex, views)", column ([](const frame_row_s& r) { return r.calls_us [far_call_buffer] +
                                                                                      r.calls_us [far_call_texture] +
-                                                                                     r.calls_us [far_call_view]; }) }
+                                                                                     r.calls_us [far_call_view]; }) },
+      { "area layouts' loop",            column ([](const frame_row_s& r) { return r.layout;              }) },
+      { "  its steps per frame",         column ([](const frame_row_s& r) { return (double)r.steps;       }) },
+      { "layouts queued (first step)",   column ([](const frame_row_s& r) { return r.queued;              }) },
+      { "layouts built at once",         column ([](const frame_row_s& r) { return r.at_once;             }) },
+      { "rooms' loader",                 column ([](const frame_row_s& r) { return r.rooms;               }) }
     };
 
     std::string text =
@@ -835,6 +909,30 @@ namespace
 
     for ( const auto& s : stats )
       text += std::format ("{:<30} {:>9.1f} {:>9.1f} {:>9.1f} {:>9.1f}\n", s.name, s.s.median, s.s.p10, s.s.p90, s.s.mean);
+
+    // The layouts' loop: its steps, and the frames it took the most of
+    if (! step_us.empty ())
+    {
+      const stat_s s    = Stat (step_us);
+      const double most = *std::max_element (step_us.begin (), step_us.end ());
+
+      size_t over [3] = { };
+      double peak     = 0;
+
+      for ( const auto& r : used )
+      {
+        over [0] += r.layout > 1000.0;
+        over [1] += r.layout > 2500.0;
+        over [2] += r.layout > 5000.0;
+        peak      = std::max (peak, r.layout);
+      }
+
+      text += std::format ( "\narea layouts: {} steps, median {:.1f} us, p90 {:.1f}, mean {:.1f}, longest {:.1f}; "
+                            "the loop over 1 ms in {} frames, over 2.5 ms in {}, over 5 ms in {}, at most {:.1f} us\n",
+                            step_us.size (), s.median, s.p90, s.mean, most, over [0], over [1], over [2], peak );
+    }
+
+    text += SK_FAR_AreaLoading_Status () + "\n";
 
     size_t on_render_a = 0, on_render_b = 0;
     for ( const auto& r : used ) { on_render_a += r.job_a_tid == render_tid; on_render_b += r.job_b_tid == render_tid; }
