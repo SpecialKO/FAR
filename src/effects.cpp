@@ -117,14 +117,25 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
 //      blur AO across depth edges. cb12 holds (0.5/W, 0.5/H, W, H) of the
 //        target, and the game already has a full-size one for the upscale.
 //
-//  With full-resolution AO on, passes 1-3 also run at full size into RGBA8
-//    textures of our own (the game's half-size passes still run, in case
-//      anything else reads A), the SAO pass reads the full-size depth instead
-//        of Hi-Z (half-size depth there breaks its normal reconstruction), the
-//          last blur writes the AO texture directly, and the upscale is skipped.
+//  With full-resolution AO on, passes 1-3 run at full size instead, into RGBA8
+//    textures of our own, the SAO pass reads the full-size depth instead of
+//      Hi-Z (half-size depth there breaks its normal reconstruction), the last
+//        blur writes the AO texture directly, and the upscale is skipped. Only
+//          the upscale reads A and B, so the game's half-size passes are skipped
+//            too, once the full-size ones ran in the frame before (until then a
+//              frame whose full-size passes stop half-way still has the game's AO).
 //
 //  The blur pixel shaders keep the game's half-size cb12: they only use it
 //    for their step, and two full-size pixels per step looked best.
+//
+//  Depth mips: the SAO shader (McGuire's Scalable Ambient Obscurance, 12 taps) reads each tap
+//    from a smaller mip the farther it is from the pixel (floor (log2 (distance in pixels)) - 3,
+//      at most mip 5), so that the taps of neighbouring pixels share cache lines. The game's
+//        depth textures have one mip, so every tap read full-size depth from scattered places:
+//          at 3840x2160 the full-size pass took 0.86 ms of the GPU's time, four times the game's
+//            half-size one. FAR gives it a copy of the depth with mips 1-5 built by SAO's own
+//              rule (each texel takes one of the 2x2 below it, in a rotated grid, not their
+//                average, which would be a depth no surface has). FAR.AODepthMips 0 turns it off.
 //
 struct far_sao_s {
   SK_ComPtr <ID3D11Texture2D>          half_a;      // game's A
@@ -139,9 +150,18 @@ struct far_sao_s {
   SK_ComPtr <ID3D11RenderTargetView>   twin_rtv [2];
   SK_ComPtr <ID3D11ShaderResourceView> twin_srv [2];
 
+  // The full-size depth with mips, for the SAO pass
+  static constexpr UINT                depth_mips = 6;
+  SK_ComPtr <ID3D11Texture2D>          mip_tex;
+  SK_ComPtr <ID3D11ShaderResourceView> mip_srv;                 // all mips
+  SK_ComPtr <ID3D11ShaderResourceView> mip_level_srv [depth_mips]; // one mip each
+  SK_ComPtr <ID3D11RenderTargetView>   mip_level_rtv [depth_mips];
+  D3D11_VIEWPORT                       mip_vp        [depth_mips] = { };
+
   ULONG64 sao_frame   = 0;  // frames in which each full-size pass ran
   ULONG64 blur1_frame = 0;
   ULONG64 blur2_frame = 0;
+  ULONG64 skip_frame  = 0;  // the frame whose half-size passes are skipped
 
   bool ready = false;
 
@@ -215,6 +235,57 @@ SK_FAR_LearnSAO ( ID3D11DeviceContext      *pDevCtx,
     }
   }
 
+  // The full-size depth with mips (without them the SAO pass reads the game's)
+  SK_ComPtr <ID3D11Resource> pDepth;
+  pFullDepth->GetResource (&pDepth.p);
+
+  D3D11_TEXTURE2D_DESC depth_desc = { };
+
+  if (SK_FAR_GetTex2DDesc (pDepth.p, &depth_desc) && depth_desc.Format == DXGI_FORMAT_R32_FLOAT)
+  {
+    D3D11_TEXTURE2D_DESC mip_desc = depth_desc;
+                         mip_desc.MipLevels      = far_sao_s::depth_mips;
+                         mip_desc.ArraySize      = 1;
+                         mip_desc.SampleDesc     = { 1, 0 };
+                         mip_desc.Usage          = D3D11_USAGE_DEFAULT;
+                         mip_desc.BindFlags      = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                         mip_desc.CPUAccessFlags = 0;
+                         mip_desc.MiscFlags      = 0;
+
+    bool made =
+      SUCCEEDED (pDev->CreateTexture2D          (&mip_desc,            nullptr, &far_sao.mip_tex.p)) &&
+      SUCCEEDED (pDev->CreateShaderResourceView (far_sao.mip_tex.p,   nullptr, &far_sao.mip_srv.p));
+
+    for ( UINT i = 0 ; made && i < far_sao_s::depth_mips ; ++i )
+    {
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
+      srv_desc.Format                    = DXGI_FORMAT_R32_FLOAT;
+      srv_desc.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv_desc.Texture2D.MostDetailedMip = i;
+      srv_desc.Texture2D.MipLevels       = 1;
+
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = { };
+      rtv_desc.Format                    = DXGI_FORMAT_R32_FLOAT;
+      rtv_desc.ViewDimension             = D3D11_RTV_DIMENSION_TEXTURE2D;
+      rtv_desc.Texture2D.MipSlice        = i;
+
+      made =
+        SUCCEEDED (pDev->CreateShaderResourceView (far_sao.mip_tex.p, &srv_desc, &far_sao.mip_level_srv [i].p)) &&
+        SUCCEEDED (pDev->CreateRenderTargetView   (far_sao.mip_tex.p, &rtv_desc, &far_sao.mip_level_rtv [i].p));
+
+      far_sao.mip_vp [i] = { 0.0f, 0.0f, static_cast <float> (std::max (1U, mip_desc.Width  >> i)),
+                                         static_cast <float> (std::max (1U, mip_desc.Height >> i)), 0.0f, 1.0f };
+    }
+
+    if (! made)
+    {
+      SK_LOG0 ( ( L"Full-resolution SAO: could not make the depth mips" ), L"FAR PlugIn" );
+
+      far_sao.mip_tex = nullptr;
+      far_sao.mip_srv = nullptr;
+    }
+  }
+
   pDevCtx->PSGetConstantBuffers (12, 1, &far_sao.full_cb12.p);
 
   UINT num_viewports = 1;
@@ -233,6 +304,106 @@ SK_FAR_LearnSAO ( ID3D11DeviceContext      *pDevCtx,
 
   SK_LOG0 ( ( L"Full-resolution SAO: %lux%lu", desc.Width, desc.Height ),
               L"FAR PlugIn" );
+
+  return true;
+}
+
+bool __FAR_AODepthMips = true; // FAR.AODepthMips: the full-size SAO pass reads depth with mips
+
+// Builds mips 1-5 of the full-size depth copy (mip 0: the game's depth), by SAO's rotated grid
+static ID3D11PixelShader*
+SK_FAR_GetSAODepthMipShader (ID3D11Device* pDev)
+{
+  static SK_ComPtr <ID3D11PixelShader> ps;
+  static bool                          failed = false;
+
+  if (ps.p != nullptr || failed)
+    return ps.p;
+
+  failed = true;
+
+  static constexpr char hlsl [] =
+    "Texture2D <float> g_Prev : register (t0); // the mip above, as a view of that mip alone  \n"
+    "                                                                                        \n"
+    "float main (float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target                \n"
+    "{                                                                                       \n"
+    "  uint w, h;                                                                            \n"
+    "  g_Prev.GetDimensions (w, h);                                                          \n"
+    "                                                                                        \n"
+    "  // One of the 2x2 texels above: (0,0) (1,0) (0,1) (1,1) in turn (McGuire et al. 2012)  \n"
+    "  const int2 p  = (int2)pos.xy;                                                         \n"
+    "  const int2 at = min (p * 2 + int2 (p.y & 1, p.x & 1), int2 (w, h) - 1);              \n"
+    "                                                                                        \n"
+    "  return g_Prev.Load (int3 (at, 0));                                                    \n"
+    "}                                                                                       \n";
+
+  SK_ComPtr <ID3DBlob> code, errors;
+
+  if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SAODepthMip", nullptr, nullptr,
+                                "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+  {
+    SK_LOG0 ( ( L"Could not compile the SAO depth mip shader: %hs",
+                  errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                      : "no compiler" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &ps.p)))
+  {
+    SK_LOG0 ( ( L"Could not create the SAO depth mip shader" ), L"FAR PlugIn" );
+    return nullptr;
+  }
+
+  failed = false;
+
+  return ps.p;
+}
+
+// Copies the full-size depth into mip 0 and draws mips 1-5 with the game's full-screen quad
+//   (bound for the SAO pass). Leaves the targets, viewport and pixel shader resources to the
+//     caller, which sets its own next; puts the pixel shader back.
+static bool
+SK_FAR_BuildSAODepthMips ( ID3D11DeviceContext *pDevCtx,
+                           UINT                 VertexCount,
+                           UINT                 StartVertexLocation )
+{
+  if (far_sao.mip_tex.p == nullptr)
+    return false;
+
+  SK_ComPtr <ID3D11Device> pDev;
+  pDevCtx->GetDevice (&pDev.p);
+
+  ID3D11PixelShader* pMipPS =
+    SK_FAR_GetSAODepthMipShader (pDev.p);
+
+  if (pMipPS == nullptr)
+    return false;
+
+  SK_ComPtr <ID3D11Resource> pDepth;
+  far_sao.full_depth->GetResource (&pDepth.p);
+
+  if (pDepth.p == nullptr)
+    return false;
+
+  SK_ComPtr <ID3D11PixelShader> pGamePS;
+  pDevCtx->PSGetShader (&pGamePS.p, nullptr, nullptr);
+
+  pDevCtx->CopySubresourceRegion (far_sao.mip_tex.p, 0, 0, 0, 0, pDepth.p, 0, nullptr);
+  pDevCtx->PSSetShader           (pMipPS, nullptr, 0);
+
+  for ( UINT i = 1 ; i < far_sao_s::depth_mips ; ++i )
+  {
+    ID3D11ShaderResourceView* pNone = nullptr;
+    pDevCtx->PSSetShaderResources (0, 1, &pNone); // the mip above was the last target
+
+    pDevCtx->OMSetRenderTargets   (1, &far_sao.mip_level_rtv [i].p, nullptr);
+    pDevCtx->PSSetShaderResources (0, 1, &far_sao.mip_level_srv [i - 1].p);
+    pDevCtx->RSSetViewports       (1, &far_sao.mip_vp [i]);
+
+    _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+  }
+
+  pDevCtx->PSSetShader (pGamePS.p, nullptr, 0);
 
   return true;
 }
@@ -326,8 +497,13 @@ SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
   if (pass == None)
     return false;
 
-  // The game's own half-size pass
-  _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
+  // The game's own half-size pass: only its upscale reads it, which the full-size passes skip;
+  //   so it runs only while they did not complete in the frame before
+  if (pass == SAO && far_sao.blur2_frame + 1 == frame)
+    far_sao.skip_frame = frame;
+
+  if (far_sao.skip_frame != frame)
+    _D3D11_Draw_Original (pDevCtx, VertexCount, StartVertexLocation);
 
   // Save what the full-size pass changes
   D3D11_VIEWPORT viewports [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
@@ -341,9 +517,14 @@ SK_FAR_DrawFullResSAO ( ID3D11DeviceContext *pDevCtx,
   ID3D11RenderTargetView*   pOutRTV = nullptr;
   ID3D11ShaderResourceView* pInSRV  = nullptr;
 
+  // SAO reads the full-size depth with mips, when they could be made
+  if (pass == SAO && __FAR_AODepthMips && SK_FAR_BuildSAODepthMips (pDevCtx, VertexCount, StartVertexLocation))
+    pInSRV = far_sao.mip_srv.p;
+
   switch (pass)
   {
-    case SAO:   pOutRTV = far_sao.twin_rtv [0].p; pInSRV = far_sao.full_depth.p;  far_sao.sao_frame   = frame; break;
+    case SAO:   pOutRTV = far_sao.twin_rtv [0].p; pInSRV = pInSRV != nullptr ? pInSRV : far_sao.full_depth.p;
+                                                                                  far_sao.sao_frame   = frame; break;
     case Blur1: pOutRTV = far_sao.twin_rtv [1].p; pInSRV = far_sao.twin_srv [0].p; far_sao.blur1_frame = frame; break;
     case Blur2: pOutRTV = far_sao.full_ao_rtv.p;  pInSRV = far_sao.twin_srv [1].p; far_sao.blur2_frame = frame; break;
     default: break;

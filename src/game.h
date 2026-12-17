@@ -723,6 +723,7 @@ extern sk::ParameterBool*                     far_ui_smooth_grid;
 extern bool                                   __FAR_SmoothUIGrid;
 extern sk::ParameterBool*                     far_ao_fullres;
 extern bool                                   __FAR_FullResAO;
+extern bool                                   __FAR_AODepthMips;            // the full-size SAO pass reads depth with mips
 extern sk::ParameterInt*                      far_shadow_scale;
 extern int                                    __FAR_ShadowScale;
 extern const GUID                             SKID_FAR_ShadowScale;
