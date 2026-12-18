@@ -1160,6 +1160,24 @@ SK_FAR_DrawSkinBlur ( ID3D11DeviceContext *pDevCtx, bool indexed,
 //              quad of pixels shares one march, each pixel taking every 4th step, unless the
 //                quad straddles an edge. Same picture (the game blurs the shafts twice after
 //                  this), 1.5 ms there.
+//
+//  Fast Sky Shafts: where a pixel sees the sky, nothing ends its ray before the last cascade's
+//    far end (900 m with Sun Shadow Distance at 300 %, where the game takes a step every 15 m or
+//      so: 49 steps, times Sun Shaft Quality's 8): some 490 steps, 4.5 ms at 3840x2160 looking
+//        up in the City Ruins. Yet where nothing under the ray is nearer the sun than the ray, no
+//          step is in shadow. So a compute pass takes the nearest caster to the sun in each 16x16
+//            texels of the 1024x1024 copy (each of whose texels is the nearest of the atlas texels
+//              under it) and in each cascade, and the march works out once per pixel the view
+//                distance past which every step is lit: in each cascade, the ray has left the
+//                  square, or is nearer the sun than that cascade's nearest caster, or is where a
+//                    cascade before it weighs 1 (so it is not read), or, walking back from there
+//                      in pieces under a tile wide, nothing in the tiles under it is nearer the
+//                        sun. From there on each step adds only its particle term, as the full
+//                          step would. A single nearest caster per cascade was not enough: in the
+//                            last one something always reaches the light's near plane (73 texels
+//                              at 0). 4.7 -> 2.5 ms there; the same picture (captures with it on
+//                                and off differ only where two with it on do too).
+//                                  FAR.FastSkyShafts, FAR.SkyShaftLog, FAR.SkyShaftDebug 1 (all lit).
 static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
 static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
 
@@ -1185,6 +1203,23 @@ struct far_sun_shafts_s {
   ULONG64                              atlas_frame = 0;
   UINT                                 atlas_w     = 0; // as last logged
   UINT                                 atlas_h     = 0;
+
+  // Fast Sky Shafts: the copy FAR's shader drew this frame (compared, never used), and the
+  //   nearest caster to the sun in each cascade, worked out from it
+  uintptr_t                             copy_res       = 0;
+  ULONG64                               copy_frame     = 0;
+  SK_ComPtr <ID3D11ComputeShader>       nearest_cs;
+  SK_ComPtr <ID3D11Buffer>              nearest;
+  SK_ComPtr <ID3D11Buffer>              nearest_copy;   // FAR.SkyShaftLog
+  SK_ComPtr <ID3D11UnorderedAccessView> nearest_uav;
+  SK_ComPtr <ID3D11ShaderResourceView>  nearest_srv;
+  bool                                  nearest_failed = false;
+  bool                                  nearest_copied = false;
+  SK_ComPtr <ID3D11Texture2D>           tiles;          // the nearest of each 16x16 texels of the copy
+  SK_ComPtr <ID3D11UnorderedAccessView> tiles_uav;
+  SK_ComPtr <ID3D11ShaderResourceView>  tiles_srv;
+  UINT                                  tiles_w        = 0;
+  UINT                                  tiles_h        = 0;
 } static far_sun_shafts;
 
 // The CRC32C Special K gave the shader bound to the pixel shader stage, 0 if none
@@ -1282,6 +1317,22 @@ SK_FAR_DrawShaftShadowMin ( ID3D11DeviceContext *pDevCtx,
   pDevCtx->PSSetShader         (pOurPS, nullptr, 0);
   _D3D11_DrawIndexed_Original  (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
   pDevCtx->PSSetShader         (pPS.p,  nullptr, 0);
+
+  // Fast Sky Shafts: this target now holds FAR's copy of the whole atlas
+  {
+    auto& state = far_sun_shafts;
+
+    SK_ComPtr <ID3D11RenderTargetView> pRTV;
+    SK_ComPtr <ID3D11Resource>         pCopy;
+
+    pDevCtx->OMGetRenderTargets (1, &pRTV.p, nullptr);
+
+    if (pRTV.p != nullptr)
+      pRTV->GetResource (&pCopy.p);
+
+    state.copy_res   = reinterpret_cast <uintptr_t> (pCopy.p);
+    state.copy_frame = SK_GetFramesDrawn ();
+  }
 
   // Steady Sun Shafts read the atlas itself, bound for this copy (the game's copy is still
   //   drawn, in case anything else reads it)
@@ -1382,6 +1433,49 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "//   texel, filtered as a bilinear sample is                                                \n"
     "SamplerComparisonState g_Shadow_Cmp : register (s13);                                       \n"
     "                                                                                            \n"
+    "// Fast Sky Shafts: the nearest caster to the sun in each cascade, as FAR's pass stored it (bits\n"
+    "//   that sort as the float does); none (0xFFFFFFFF, or 0 with nothing bound) gives a depth \n"
+    "//     nothing is nearer than: no shortcut                                                  \n"
+    "Buffer <uint> g_Shadow_Nearest : register (t13);                                            \n"
+    "                                                                                            \n"
+    "float nearest (uint k)                                                                      \n"
+    "{                                                                                           \n"
+    "  const uint e = g_Shadow_Nearest [k];                                                      \n"
+    "                                                                                            \n"
+    "  if (e == 0xFFFFFFFF || e == 0)                                                            \n"
+    "    return -1e30;                                                                           \n"
+    "                                                                                            \n"
+    "  const float z = asfloat ((e & 0x80000000) ? (e & 0x7FFFFFFF) : ~e);                       \n"
+    "                                                                                            \n"
+    "  // A hair nearer: the copy's 16-bit floats are rounded to the nearest (at most 2^-11 of it)\n"
+    "  return z - abs (z) * (1.0 / 1024.0) - 1e-7;                                               \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "// ... and in each 16x16 texels of the copy (128x128 of the 8192x8192 atlas)                \n"
+    "Texture2D <float> g_Shadow_Tiles : register (t14);                                          \n"
+    "                                                                                            \n"
+    "// Whether no caster in cascade k is nearer the sun than the ray from view distance a to b (in\n"
+    "//   its square): the ray's depth is deepest at an end, the tiles under it (and a texel of the\n"
+    "//     atlas around it, which the test's four reach) no more than 2x2, else no answer       \n"
+    "bool tiles_lit (uint k, float a, float b, float3 o, float3 v, float2 tiles, float2 reach)   \n"
+    "{                                                                                           \n"
+    "  const float3 qa  = o + a * v;                                                             \n"
+    "  const float3 qb  = o + b * v;                                                             \n"
+    "  const float2 off = float2 (k & 1, k >> 1) * 0.5 * tiles;                                  \n"
+    "  const float2 lo  = min (qa.xy, qb.xy) * 0.5 * tiles + off - reach;                        \n"
+    "  const float2 hi  = max (qa.xy, qb.xy) * 0.5 * tiles + off + reach;                        \n"
+    "  const int2   t0  = (int2)clamp (floor (lo), off, off + tiles * 0.5 - 1.0);                \n"
+    "  const int2   t1  = (int2)clamp (floor (hi), off, off + tiles * 0.5 - 1.0);                \n"
+    "                                                                                            \n"
+    "  if (any (t1 - t0 > 1))                                                                    \n"
+    "    return false;                                                                           \n"
+    "                                                                                            \n"
+    "  const float n = min (min (g_Shadow_Tiles.Load (int3 (t0,         0)), g_Shadow_Tiles.Load (int3 (t1.x, t0.y, 0))),\n"
+    "                       min (g_Shadow_Tiles.Load (int3 (t0.x, t1.y, 0)), g_Shadow_Tiles.Load (int3 (t1,         0))));\n"
+    "                                                                                            \n"
+    "  return max (qa.z, qb.z) < n - abs (n) * (1.0 / 1024.0) - 1e-7;                            \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
     "// How much of a point is lit, at q (uv, depth) in cascade k: the four texels around it in  \n"
     "//   its quarter of the atlas, each lit or not, weighed by how close the point is to each   \n"
     "float lit (float3 q, uint k, float2 size)                                                   \n"
@@ -1439,6 +1533,104 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    in0 [j] = max (min (d0.x, d1.x), min (d0.y, d1.y));                                     \n"
     "    in1 [j] = min (max (d0.x, d1.x), max (d0.y, d1.y));                                     \n"
     "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  // Fast Sky Shafts: past this view distance every step is lit, as in each cascade the ray has\n"
+    "  //   left the square or is nearer the sun than anything in it (its depth falls along the ray\n"
+    "  //     while it heads for the sun, and otherwise is deepest where it leaves the square)   \n"
+    "  float lit_from = -1e30;                                                                   \n"
+    "                                                                                            \n"
+    "  float2 tiles;                                                                             \n"
+    "  g_Shadow_Tiles.GetDimensions (tiles.x, tiles.y);                                          \n"
+    "                                                                                            \n"
+    "  // Two texels of the atlas in tiles: past what the test's four texels reach               \n"
+    "  const float2 reach = 2.0 * tiles / size;                                                  \n"
+    "                                                                                            \n"
+    "  // The march's first and last distance                                                    \n"
+    "  const float d0 = Near_Far_Stepnum [0].x;                                                  \n"
+    "  const float d1 = Near_Far_Stepnum [max (count, 1) - 1].y;                                 \n"
+    "                                                                                            \n"
+    "  // Where each cascade weighs 1 (no cascade after it is read there): its square, shrunk to where\n"
+    "  //   the square does not fade out (a hair more), or up to the distance where it starts fading\n"
+    "  float full0 [4], full1 [4];                                                               \n"
+    "                                                                                            \n"
+    "  [unroll]                                                                                  \n"
+    "  for (uint f = 0; f < 4; ++f)                                                              \n"
+    "  {                                                                                         \n"
+    "#if TEST == 2                                                                               \n"
+    "    const float  h  = (f + 1 >= count) ? 0.5 : ((f + 2 == count) ? 0.25 : 0.4);             \n"
+    "    const float2 s  = (abs (v [f].xy) > 1e-20) ? v [f].xy : float2 (1e-20, 1e-20);          \n"
+    "    const float2 e0 = (0.5 - h + 1e-4 - o [f].xy) / s;                                      \n"
+    "    const float2 e1 = (0.5 + h - 1e-4 - o [f].xy) / s;                                      \n"
+    "                                                                                            \n"
+    "    full0 [f] = max (min (e0.x, e1.x), min (e0.y, e1.y));                                   \n"
+    "    full1 [f] = min (max (e0.x, e1.x), max (e0.y, e1.y));                                   \n"
+    "#else                                                                                       \n"
+    "    full0 [f] = in0 [f];                                                                    \n"
+    "    full1 [f] = (f + 1 >= count) ? in1 [f] :                                                \n"
+    "                  min (in1 [f], (1.0 - ((f + 2 == count) ? 0.4 : 0.2)) * Near_Far_Stepnum [f].y * 0.9999);\n"
+    "#endif                                                                                      \n"
+    "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  [unroll]                                                                                  \n"
+    "  for (uint m = 0; m < 4; ++m)                                                              \n"
+    "  {                                                                                         \n"
+    "    if (m < count && in0 [m] < in1 [m])                                                     \n"
+    "    {                                                                                       \n"
+    "      const float zc = nearest (m);                                                         \n"
+    "            float hi = in1 [m];                                                             \n"
+    "                                                                                            \n"
+    "      if (v [m].z < 0.0)                                                                    \n"
+    "        hi = min (hi, (zc - o [m].z) / v [m].z);                                            \n"
+    "      else if (o [m].z + in1 [m] * v [m].z < zc)                                            \n"
+    "        hi = -1e30;                                                                         \n"
+    "                                                                                            \n"
+    "      // Not read where a cascade before it weighs 1: from the end of that on               \n"
+    "      float lo = max (in0 [m], d0);                                                         \n"
+    "                                                                                            \n"
+    "      [unroll]                                                                              \n"
+    "      for (uint r = 0; r < 2; ++r)                                                          \n"
+    "      {                                                                                     \n"
+    "        [unroll]                                                                            \n"
+    "        for (uint j = 0; j < 3; ++j)                                                        \n"
+    "        {                                                                                   \n"
+    "          if (j < m && full0 [j] < lo && lo < full1 [j])                                    \n"
+    "            lo = full1 [j];                                                                 \n"
+    "        }                                                                                   \n"
+    "      }                                                                                     \n"
+    "                                                                                            \n"
+    "      // Then back from there (or from the march's end) through the grid, as long as nothing\n"
+    "      //   in the tiles under the ray is nearer the sun than it; in pieces just under a tile's\n"
+    "      //     width with the test's reach (so under 2x2 tiles), at most 32                   \n"
+    "      const float top = min (hi, d1);                                                       \n"
+    "                                                                                            \n"
+    "      if (zc > -1e29 && top <= lo)                                                          \n"
+    "        hi = -1e30;                                                                         \n"
+    "                                                                                            \n"
+    "      else if (zc > -1e29)                                                                  \n"
+    "      {                                                                                     \n"
+    "        const float rate = max (abs (v [m].x) * tiles.x, abs (v [m].y) * tiles.y) * 0.5;    \n"
+    "        const float len  = (0.98 - 2.0 * max (reach.x, reach.y)) / max (rate, 1e-6);        \n"
+    "        const uint  n    = (uint)min (ceil ((top - lo) / len), 32.0);                       \n"
+    "                                                                                            \n"
+    "        float b = top;                                                                      \n"
+    "                                                                                            \n"
+    "        [loop]                                                                              \n"
+    "        for (uint j = 0; j < n; ++j)                                                        \n"
+    "        {                                                                                   \n"
+    "          const float a = max (lo, b - len);                                                \n"
+    "                                                                                            \n"
+    "          if (! tiles_lit (m, a, b, o [m], v [m], tiles, reach))                            \n"
+    "            break;                                                                          \n"
+    "                                                                                            \n"
+    "          b = a;                                                                            \n"
+    "        }                                                                                   \n"
+    "                                                                                            \n"
+    "        hi = (b <= lo) ? -1e30 : b;                                                         \n"
+    "      }                                                                                     \n"
+    "                                                                                            \n"
+    "      lit_from = max (lit_from, hi);                                                        \n"
+    "    }                                                                                       \n"
+    "  }                                                                                         \n"
     "#endif                                                                                      \n"
     "                                                                                            \n"
     "#if TEST                                                                                    \n"
@@ -1483,8 +1675,16 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    const uint   steps = (len > 0.0) ? (uint)min (ceil (max (limit - first, 0.0) / len),    \n"
     "                                                  4096.0) : 0;                              \n"
     "                                                                                            \n"
+    "    // Fast Sky Shafts: from the first step a hair past lit_from (the steps' own rounding) on,\n"
+    "    //   each adds its particle term only, as the full step would (its shade + rest is 1)   \n"
+    "    const float  tail_d = lit_from * (1.0 + 1.0 / 65536.0) + 1e-3;                          \n"
+    "    const uint   tail   = (len > 0.0 && tail_d > first) ?                                   \n"
+    "                            (uint)min (ceil ((tail_d - first) / len), 4096.0) : 0;          \n"
+    "    const uint   full   = min (steps, tail);                                                \n"
+    "    uint         i      = lane;                                                             \n"
+    "                                                                                            \n"
     "    [loop]                                                                                  \n"
-    "    for (uint i = lane; i < steps; i += stride)                                             \n"
+    "    for (; i < full; i += stride)                                                           \n"
     "    {                                                                                       \n"
     "      const float d = first + i * len;                                                      \n"
     "                                                                                            \n"
@@ -1532,6 +1732,10 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                                                            \n"
     "      sum += particle (d) * (shade + rest);                                                 \n"
     "    }                                                                                       \n"
+    "                                                                                            \n"
+    "    [loop]                                                                                  \n"
+    "    for (; i < steps; i += stride)                                                          \n"
+    "      sum += particle (first + i * len);                                                    \n"
     "#else                                                                                       \n"
     "    const float4 a     = shadow_pos (c, ray, Near_Far_Stepnum [c].x);                       \n"
     "    const float4 b     = shadow_pos (c, ray, Near_Far_Stepnum [c].y);                       \n"
@@ -1631,6 +1835,258 @@ SK_FAR_GetShaftShadowSampler (ID3D11Device* pDev)
   return state.cmp.p;
 }
 
+bool __FAR_FastSkyShafts = true; // Fast Sky Shafts (FAR.FastSkyShafts): no shadow tests where nothing can shadow the ray
+int  __FAR_SkyShaftLog   = 0;    // FAR.SkyShaftLog: log the nearest casters of the next n frames
+int  __FAR_SkyShaftDebug = 0;    // FAR.SkyShaftDebug 1: every step taken as lit (to measure; wrong picture)
+
+// Fast Sky Shafts: from the copy FAR drew of the atlas this frame, the nearest caster to the sun
+//   in each 16x16 of its texels (state.tiles) and in each cascade (state.nearest); false if the
+//     copy given is not that one (then the march takes no shortcut)
+static bool
+SK_FAR_ShaftNearestCasters ( ID3D11DeviceContext      *pDevCtx,
+                             ID3D11Device             *pDev,
+                             ID3D11ShaderResourceView *pCopySRV )
+{
+  auto& state = far_sun_shafts;
+
+  if (pCopySRV == nullptr || pDev == nullptr || state.copy_res == 0 || state.copy_frame != SK_GetFramesDrawn ())
+    return false;
+
+  SK_ComPtr <ID3D11Resource>  pRes;
+  SK_ComPtr <ID3D11Texture2D> pTex;
+
+  pCopySRV->GetResource (&pRes.p);
+
+  if ( reinterpret_cast <uintptr_t> (pRes.p) != state.copy_res ||
+       FAILED (pRes->QueryInterface <ID3D11Texture2D> (&pTex.p)) )
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  pTex->GetDesc (&desc);
+
+  if (desc.Width == 0 || desc.Height == 0 || (desc.Width % 32) != 0 || (desc.Height % 32) != 0)
+    return false;
+
+  if (state.nearest_cs.p == nullptr && (! state.nearest_failed))
+  {
+    state.nearest_failed = true;
+
+    static constexpr char hlsl [] =
+    "Texture2D <float>   g_Copy    : register (t0);                                                      \n"
+    "RWBuffer  <uint>    g_Nearest : register (u0); // per cascade, bits that sort as the float does: 0-3 its\n"
+    "                                               //   nearest; 4-7 its texels at 0 (counted from 0xFFFFFFFF);\n"
+    "                                               //     8-11 its nearest above 0 (the last two for the log)\n"
+    "RWTexture2D <float> g_Tiles   : register (u1); // the nearest of each 16x16 texels of the copy      \n"
+    "                                                                                                    \n"
+    "groupshared uint s_tile, s_above, s_zeros;                                                          \n"
+    "                                                                                                    \n"
+    "uint order (float f)                                                                                \n"
+    "{                                                                                                   \n"
+    "  const uint u = asuint (f);                                                                        \n"
+    "                                                                                                    \n"
+    "  return (u & 0x80000000) ? ~u : (u | 0x80000000);                                                  \n"
+    "}                                                                                                   \n"
+    "                                                                                                    \n"
+    "// A group per tile, a thread per texel (the copy's size is a multiple of 32)                       \n"
+    "[numthreads (16, 16, 1)]                                                                            \n"
+    "void main (uint3 g : SV_GroupID, uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex)            \n"
+    "{                                                                                                   \n"
+    "  if (i == 0)                                                                                       \n"
+    "  {                                                                                                 \n"
+    "    s_tile  = 0xFFFFFFFF;                                                                           \n"
+    "    s_above = 0xFFFFFFFF;                                                                           \n"
+    "    s_zeros = 0;                                                                                    \n"
+    "  }                                                                                                 \n"
+    "                                                                                                    \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                               \n"
+    "                                                                                                    \n"
+    "  const float z = g_Copy.Load (int3 (id.xy, 0));                                                    \n"
+    "                                                                                                    \n"
+    "  InterlockedMin (s_tile, order (z));                                                               \n"
+    "                                                                                                    \n"
+    "  if (z > 0.0) InterlockedMin (s_above, order (z));                                                 \n"
+    "  else         InterlockedAdd (s_zeros, 1);                                                         \n"
+    "                                                                                                    \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                               \n"
+    "                                                                                                    \n"
+    "  if (i == 0)                                                                                       \n"
+    "  {                                                                                                 \n"
+    "    const uint e = s_tile;                                                                          \n"
+    "                                                                                                    \n"
+    "    g_Tiles [g.xy] = asfloat ((e & 0x80000000) ? (e & 0x7FFFFFFF) : ~e);                            \n"
+    "                                                                                                    \n"
+    "    uint w, h;                                                                                      \n"
+    "    g_Copy.GetDimensions (w, h);                                                                    \n"
+    "                                                                                                    \n"
+    "    const uint k = (g.x * 16 >= w / 2 ? 1 : 0) + (g.y * 16 >= h / 2 ? 2 : 0);                       \n"
+    "                                                                                                    \n"
+    "    InterlockedMin (g_Nearest [k], e);                                                              \n"
+    "                                                                                                    \n"
+    "    if (s_zeros != 0)          InterlockedAdd (g_Nearest [k + 4], s_zeros);                         \n"
+    "    if (s_above != 0xFFFFFFFF) InterlockedMin (g_Nearest [k + 8], s_above);                         \n"
+    "  }                                                                                                 \n"
+    "}                                                                                                   \n";
+
+    SK_ComPtr <ID3DBlob> code, errors;
+
+    if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SunShaftNearest", nullptr, nullptr,
+                                  "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)))
+    {
+      SK_LOG0 ( ( L"Could not compile the sun shafts' nearest caster shader: %hs",
+                    errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                        : "no compiler" ), L"FAR PlugIn" );
+      return false;
+    }
+
+    D3D11_BUFFER_DESC buf_desc  = { 12 * sizeof (UINT), D3D11_USAGE_DEFAULT,
+                                    D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0, 0, 0 };
+    D3D11_BUFFER_DESC copy_desc = { 12 * sizeof (UINT), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = { };
+    uav_desc.Format             = DXGI_FORMAT_R32_UINT;
+    uav_desc.ViewDimension      = D3D11_UAV_DIMENSION_BUFFER;
+    uav_desc.Buffer.NumElements = 12;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
+    srv_desc.Format             = DXGI_FORMAT_R32_UINT;
+    srv_desc.ViewDimension      = D3D11_SRV_DIMENSION_BUFFER;
+    srv_desc.Buffer.NumElements = 12;
+
+    if ( FAILED (pDev->CreateComputeShader       (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.nearest_cs.p)) ||
+         FAILED (pDev->CreateBuffer              (&buf_desc,  nullptr, &state.nearest.p))                ||
+         FAILED (pDev->CreateBuffer              (&copy_desc, nullptr, &state.nearest_copy.p))           ||
+         FAILED (pDev->CreateUnorderedAccessView (state.nearest.p, &uav_desc, &state.nearest_uav.p))    ||
+         FAILED (pDev->CreateShaderResourceView  (state.nearest.p, &srv_desc, &state.nearest_srv.p)) )
+    {
+      state.nearest_cs.Release  (); state.nearest.Release     (); state.nearest_copy.Release ();
+      state.nearest_uav.Release (); state.nearest_srv.Release ();
+
+      SK_LOG0 ( ( L"Could not create the sun shafts' nearest caster pass" ), L"FAR PlugIn" );
+      return false;
+    }
+
+    state.nearest_failed = false;
+  }
+
+  if (state.nearest_cs.p == nullptr)
+    return false;
+
+  // The grid, a texel per 16x16 of the copy
+  if (state.tiles_w != desc.Width / 16 || state.tiles_h != desc.Height / 16)
+  {
+    state.tiles_uav.Release ();
+    state.tiles_srv.Release ();
+    state.tiles.Release     ();
+
+    state.tiles_w = 0;
+    state.tiles_h = 0;
+
+    D3D11_TEXTURE2D_DESC tiles_desc = { };
+    tiles_desc.Width            = desc.Width  / 16;
+    tiles_desc.Height           = desc.Height / 16;
+    tiles_desc.MipLevels        = 1;
+    tiles_desc.ArraySize        = 1;
+    tiles_desc.Format           = DXGI_FORMAT_R32_FLOAT;
+    tiles_desc.SampleDesc.Count = 1;
+    tiles_desc.Usage            = D3D11_USAGE_DEFAULT;
+    tiles_desc.BindFlags        = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    if ( FAILED (pDev->CreateTexture2D           (&tiles_desc, nullptr, &state.tiles.p))         ||
+         FAILED (pDev->CreateUnorderedAccessView (state.tiles.p, nullptr, &state.tiles_uav.p))   ||
+         FAILED (pDev->CreateShaderResourceView  (state.tiles.p, nullptr, &state.tiles_srv.p)) )
+    {
+      state.tiles_uav.Release ();
+      state.tiles_srv.Release ();
+      state.tiles.Release     ();
+
+      return false;
+    }
+
+    state.tiles_w = tiles_desc.Width;
+    state.tiles_h = tiles_desc.Height;
+
+    SK_LOG0 ( ( L"Sun shafts: nearest casters in a %lux%lu grid over the %lux%lu shadow copy (Fast Sky Shafts)",
+                  state.tiles_w, state.tiles_h, desc.Width, desc.Height ), L"FAR PlugIn" );
+  }
+
+  // FAR.SkyShaftLog: the nearest casters of a frame before
+  if (state.nearest_copied)
+  {
+    D3D11_MAPPED_SUBRESOURCE mapped = { };
+
+    if (SUCCEEDED (pDevCtx->Map (state.nearest_copy.p, 0, D3D11_MAP_READ, 0, &mapped)))
+    {
+      const UINT* stored = static_cast <const UINT *> (mapped.pData);
+
+      auto depth = [](UINT e) -> float
+      {
+        const UINT bits = (e & 0x80000000) ? (e & 0x7FFFFFFF) : ~e;
+        float      z    = -1.0f;
+
+        if (e != 0xFFFFFFFF)
+          memcpy (&z, &bits, sizeof (float));
+
+        return z;
+      };
+
+      SK_LOG0 ( ( L"Sun shafts: nearest casters to the sun per cascade %.6f %.6f %.6f %.6f (-1: none); "
+                  L"texels at 0: %u %u %u %u; nearest above 0: %.6f %.6f %.6f %.6f",
+                    depth (stored [0]), depth (stored [1]), depth (stored [2]), depth (stored [3]),
+                    stored [4] + 1, stored [5] + 1, stored [6] + 1, stored [7] + 1,
+                    depth (stored [8]), depth (stored [9]), depth (stored [10]), depth (stored [11]) ), L"FAR PlugIn" );
+
+      pDevCtx->Unmap (state.nearest_copy.p, 0);
+    }
+
+    state.nearest_copied = false;
+  }
+
+  SK_ComPtr <ID3D11ComputeShader>       pCS;
+  SK_ComPtr <ID3D11ShaderResourceView>  pCSSRV;
+  SK_ComPtr <ID3D11UnorderedAccessView> pCSUAV [2];
+
+  pDevCtx->CSGetShader               (&pCS.p, nullptr, nullptr);
+  pDevCtx->CSGetShaderResources      (0, 1, &pCSSRV.p);
+  pDevCtx->CSGetUnorderedAccessViews (0, 2, &pCSUAV [0].p);
+
+  static constexpr UINT none [4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+  pDevCtx->ClearUnorderedAccessViewUint (state.nearest_uav.p, none);
+
+  // FAR.SkyShaftDebug 1: the nearest casters at 1e30 (bits 0xF149F2CA), so every step is lit
+  if (__FAR_SkyShaftDebug == 1)
+  {
+    static constexpr UINT all_lit [4] = { 0xF149F2CA, 0xF149F2CA, 0xF149F2CA, 0xF149F2CA };
+    pDevCtx->ClearUnorderedAccessViewUint (state.nearest_uav.p, all_lit);
+  }
+
+  else
+  {
+    ID3D11UnorderedAccessView* uavs [2] = { state.nearest_uav.p, state.tiles_uav.p };
+
+    pDevCtx->CSSetShader               (state.nearest_cs.p, nullptr, 0);
+    pDevCtx->CSSetShaderResources      (0, 1, &pCopySRV);
+    pDevCtx->CSSetUnorderedAccessViews (0, 2, uavs, nullptr);
+
+    _D3D11_Dispatch_Original (pDevCtx, desc.Width / 16, desc.Height / 16, 1);
+
+    ID3D11UnorderedAccessView* game_uavs [2] = { pCSUAV [0].p, pCSUAV [1].p };
+
+    pDevCtx->CSSetUnorderedAccessViews (0, 2, game_uavs, nullptr);
+    pDevCtx->CSSetShaderResources      (0, 1, &pCSSRV.p);
+    pDevCtx->CSSetShader               (pCS.p, nullptr, 0);
+  }
+
+  if (__FAR_SkyShaftLog > 0)
+  {
+    --__FAR_SkyShaftLog;
+
+    pDevCtx->CopyResource (state.nearest_copy.p, state.nearest.p);
+    state.nearest_copied = true;
+  }
+
+  return true;
+}
+
 // Called at a full-screen draw; true if it was the sun shafts and drawn here
 bool
 SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
@@ -1687,6 +2143,22 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
     pDevCtx->PSSetSamplers        (13, 1, &pCmp);
   }
 
+  // Fast Sky Shafts: the nearest casters at t13, or nothing there (no shortcut)...
+  SK_ComPtr <ID3D11ShaderResourceView> pGameT13 [2];
+  ID3D11ShaderResourceView*            pNearest = nullptr;
+
+  if (steady)
+  {
+    if (__FAR_FastSkyShafts && SK_FAR_ShaftNearestCasters (pDevCtx, pDev.p, pGameShadow.p))
+      pNearest = state.nearest_srv.p;
+
+    // ... and the grid at t14
+    ID3D11ShaderResourceView* nearest [2] = { pNearest, pNearest != nullptr ? state.tiles_srv.p : nullptr };
+
+    pDevCtx->PSGetShaderResources (13, 2, &pGameT13 [0].p);
+    pDevCtx->PSSetShaderResources (13, 2, nearest);
+  }
+
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
   _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
   pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
@@ -1694,6 +2166,9 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   if (steady)
   {
     pDevCtx->PSSetShaderResources (11, 1, &pGameShadow.p);
+    ID3D11ShaderResourceView* game [2] = { pGameT13 [0].p, pGameT13 [1].p };
+
+    pDevCtx->PSSetShaderResources (13, 2, game);
     pDevCtx->PSSetSamplers        (13, 1, &pGameSampler.p);
   }
 
