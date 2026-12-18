@@ -56,6 +56,8 @@ namespace
 {
   bool init (uint32_t flags)
   {
+    SK_PlugIn_OpenLog ((flags & SK_PLUGIN_INIT_RELOAD) != 0);
+
     uint32_t missing = 0;
     const bool imgui_ok =
       SK_ImGuiShim_Init (SK_PlugIn_API, &missing);
@@ -106,6 +108,9 @@ namespace
       reason != SK_UNLOAD_EXIT ? SK_PlugIn_RevertCodePatches () : 0;
 
     dll_log->Log (L"[ FAR ] Shutdown (reason %d), %zu code patch(es) reverted", reason, reverted);
+
+    // The next copy (a reload) goes on in the same file
+    SK_PlugIn_CloseLog ();
   }
 }
 

@@ -5004,7 +5004,7 @@ SK_FAR_Input_ControlPanel (void)
           }
 
           if (ReadAcquire (&soft_cursor::load_state) == 3 || soft_cursor::tex_failed)
-            ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.4f, 1.0f), "The game's dart could not be loaded: drawing a plain one (see SpecialK.log)");
+            ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.4f, 1.0f), "The game's dart could not be loaded: drawing a plain one (see FAR.log)");
 
           ImGui::TreePop ();
         }

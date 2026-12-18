@@ -2639,7 +2639,7 @@ namespace {
 
 // -- Mount log ---------------------------------------------------------------
 //
-// Why a ride on a moose or boar ended, in Special K's log, for testers: a mount
+// Why a ride on a moose or boar ended, in FAR's log, for testers: a mount
 //   that ends at once (the animal rears up and throws the rider) is the moose's
 //   per-frame check finding its rider link broken (+2BE0 set, rider handle at +2C80
 //   no longer a live player), or a player state that drops the ride.  Each line
@@ -2889,7 +2889,7 @@ SK_FAR_DebugTools_Init (void)
   // Menu hit boxes and mouse input from the console
   InitMenuDebug ();
 
-  // Why a ride on an animal ended, in Special K's log
+  // Why a ride on an animal ended, in FAR's log
   InitMountLog ();
 }
 

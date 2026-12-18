@@ -43,10 +43,10 @@
 #include <cstdint>
 #include <cstdarg>
 
-// -- Logging: into Special K's log, through the plug-in API ------------------
+// -- Logging: into FAR's own log, logs\FAR.log ---------------------------------
 
-// Special K's iSK_Logger, as far as FAR uses it: dll_log goes to Special K's
-//   log; SK_CreateLog opens a file of FAR's own
+// Special K's iSK_Logger, as far as FAR uses it: dll_log goes to FAR's log (Special K's
+//   while that is not open); SK_CreateLog opens another file of FAR's own
 struct iSK_Logger
 {
   virtual ~iSK_Logger (void) = default;
@@ -59,6 +59,9 @@ struct iSK_Logger
 extern iSK_Logger* dll_log;
 
 iSK_Logger* __stdcall SK_CreateLog (const wchar_t* wszName);
+
+void SK_PlugIn_OpenLog  (bool reload); // FAR's start: logs\FAR.log (a reload goes on at its end)
+void SK_PlugIn_CloseLog (void);        // FAR's shutdown: later lines go to Special K's log
 
 int  SK_PlugIn_LogLevel (void); // Special K's config.system.log_level
 void SK_PlugIn_AssertFailed (const wchar_t* expr, const wchar_t* file, int line);

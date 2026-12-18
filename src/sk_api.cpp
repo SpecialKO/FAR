@@ -68,40 +68,68 @@ namespace
   // A log file of FAR's own, in the profile's logs folder
   struct file_log_s : iSK_Logger
   {
+    file_log_s (void) = default;
+
     explicit file_log_s (const std::wstring& path)
     {
-      fp = _wfsopen (path.c_str (), L"wtc,ccs=UTF-8", _SH_DENYWR);
-
-      // Still held by an earlier copy of FAR (a live reload of a build that kept it open):
-      //   name-1.log, name-2.log ... instead
-      const size_t dot = path.find_last_of (L'.');
-
-      for ( int i = 1 ; fp == nullptr && i < 10 && dot != std::wstring::npos ; ++i )
-      {
-        const std::wstring alt =
-          path.substr (0, dot) + L"-" + std::to_wstring (i) + path.substr (dot);
-
-        fp = _wfsopen (alt.c_str (), L"wtc,ccs=UTF-8", _SH_DENYWR);
-      }
+      Open (path, false);
     }
 
     ~file_log_s (void) override
     {
-      if (fp != nullptr)
-        fclose (fp);
+      Close ();
     }
 
-    void LogV (bool timestamp, const wchar_t* fmt, va_list args) override
+    // A fresh file, or (append) the end of the one there.  Held by another (an earlier copy of
+    //   FAR that kept it open, or another copy of the game on the same profile): name-1.log,
+    //   name-2.log ... instead
+    bool Open (const std::wstring& path, bool append)
     {
-      if (fp == nullptr)
-        return;
-
       std::scoped_lock lock (mutex);
 
+      const wchar_t* mode = append ? L"atc,ccs=UTF-8" : L"wtc,ccs=UTF-8";
+
+      fp     = _wfsopen (path.c_str (), mode, _SH_DENYWR);
+      opened = path;
+
+      const size_t dot = path.find_last_of (L'.');
+
+      for ( int i = 1 ; fp == nullptr && i < 10 && dot != std::wstring::npos ; ++i )
+      {
+        opened =
+          path.substr (0, dot) + L"-" + std::to_wstring (i) + path.substr (dot);
+
+        fp = _wfsopen (opened.c_str (), mode, _SH_DENYWR);
+      }
+
+      return fp != nullptr;
+    }
+
+    void Close (void)
+    {
+      std::scoped_lock lock (mutex);
+
+      if (fp != nullptr)
+        fclose (fp);
+
+      fp = nullptr;
+    }
+
+    // False: no file open
+    bool Write (bool timestamp, const wchar_t* fmt, va_list args)
+    {
+      std::scoped_lock lock (mutex);
+
+      if (fp == nullptr)
+        return false;
+
+      // Special K's clock (UTC, as SK_Timestamp): lines in both logs compare as they are
       if (timestamp)
       {
+        FILETIME   ft;
         SYSTEMTIME st;
-        GetLocalTime (&st);
+        GetSystemTimePreciseAsFileTime (&ft);
+        FileTimeToSystemTime           (&ft, &st);
         fwprintf (fp, L"%02u/%02u/%04u %02u:%02u:%02u.%03u: ",
                       st.wMonth, st.wDay, st.wYear, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
       }
@@ -112,31 +140,77 @@ namespace
         fputwc (L'\n', fp);
 
       fflush (fp);
+
+      return true;
     }
 
-    FILE*      fp = nullptr;
-    std::mutex mutex;
+    void LogV (bool timestamp, const wchar_t* fmt, va_list args) override
+    {
+      Write (timestamp, fmt, args);
+    }
+
+    FILE*        fp = nullptr;
+    std::wstring opened;
+    std::mutex   mutex;
   };
+
+  // FAR's log, logs\FAR.log beside Special K's: while it is not open (before FAR's start,
+  //   after its shutdown, or no file) FAR's lines go to Special K's log
+  struct far_log_s : iSK_Logger
+  {
+    void LogV (bool timestamp, const wchar_t* fmt, va_list args) override
+    {
+      if (! file.Write (timestamp, fmt, args))
+        sk_log.LogV (timestamp, fmt, args);
+    }
+
+    file_log_s file;
+  } far_log;
+
+  // A path under the profile folder for a relative name (as in Special K), its folder made
+  std::wstring
+  ProfilePath (const wchar_t* wszName)
+  {
+    std::wstring path = wszName;
+
+    if (PathIsRelativeW (wszName))
+    {
+      path = std::wstring (SK_GetConfigPath ()) + wszName;
+
+      std::wstring dir = path.substr (0, path.find_last_of (L'\\'));
+      SK_CreateDirectories (dir.c_str ());
+    }
+
+    return path;
+  }
 }
 
-iSK_Logger* dll_log = &sk_log;
+iSK_Logger* dll_log = &far_log;
 
 iSK_Logger*
 __stdcall
 SK_CreateLog (const wchar_t* wszName)
 {
-  // Relative names are under the profile folder, as in Special K
-  std::wstring path = wszName;
+  return new file_log_s (ProfilePath (wszName));
+}
 
-  if (PathIsRelativeW (wszName))
-  {
-    path = std::wstring (SK_GetConfigPath ()) + wszName;
+void
+SK_PlugIn_OpenLog (bool reload)
+{
+  if (! SK_PLUGIN_READY)
+    return;
 
-    std::wstring dir = path.substr (0, path.find_last_of (L'\\'));
-    SK_CreateDirectories (dir.c_str ());
-  }
+  // A reload goes on where the copy before it stopped
+  if (far_log.file.Open (ProfilePath (LR"(logs\FAR.log)"), reload))
+    sk_log.Log (L"FAR's log: %ws", far_log.file.opened.c_str ());
+  else
+    sk_log.Log (L"FAR's log could not be opened: FAR's lines are here");
+}
 
-  return new file_log_s (path);
+void
+SK_PlugIn_CloseLog (void)
+{
+  far_log.file.Close ();
 }
 
 int
