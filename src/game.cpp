@@ -63,6 +63,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = false; // The title screen does not play the intro movie when idle
          bool   __FAR_AutoLoad     = false; // At startup, load the save slot written last instead of waiting at the title screen
+         int    __FAR_TitleBackground = 0; // The title screen's scene: 0 = the game's choice, 1-3 = ruined city, flower field, starry night
 
 
 #define WORKING_FPS_UNCAP
@@ -125,6 +126,7 @@ sk::ParameterBool*    far_foreign_saves             = nullptr;
 sk::ParameterBool*    far_skip_logos                = nullptr;
 sk::ParameterBool*    far_no_idle_movie             = nullptr;
 sk::ParameterBool*    far_auto_load                 = nullptr;
+sk::ParameterInt*     far_title_background          = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
@@ -688,6 +690,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_AreaLoading_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
+  SK_FAR_TitleChoices_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
 
@@ -2800,6 +2803,21 @@ SK_FAR_InitPlugin (void)
       far_no_idle_movie->store (__FAR_NoIdleMovie = false);
     }
 
+    far_title_background =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Title screen background (0 = the game's choice, 1 = ruined city, 2 = flower field, 3 = starry night)"));
+
+    far_title_background->register_to_ini ( far_prefs,
+                                              L"FAR.Title",
+                                                L"Background" );
+
+    if (! static_cast <sk::iParameter *> (far_title_background)->load ())
+    {
+      far_title_background->store (0);
+    }
+
+    __FAR_TitleBackground = std::clamp (far_title_background->get_value (), 0, 3);
+
     far_auto_load =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3598,6 +3616,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));

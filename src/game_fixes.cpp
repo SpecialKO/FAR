@@ -24,11 +24,11 @@
 // NieR:Automata - fixes to the 2021+ code (part of the FAR plug-in)
 //
 //   Finding the 2021+ code's addresses by pattern, and fixes made to it: save games written
-//     by other users, the startup logos and the title screen's idle movie, loading the last
-//       save at startup, windowed mode over Remote Desktop, the leaderboard's range, the
-//         monitor in the options menu and the window's placement, the display list after the
-//           displays change, HDR as the game started, the startup window, and the default
-//             keyboard layout.
+//     by other users, the startup logos and the title screen's idle movie, the title screen's
+//       scene, loading the last save at startup, windowed mode over Remote Desktop,
+//         the leaderboard's range, the monitor in the options menu and the window's placement,
+//           the display list after the displays change, HDR as the game started, the startup
+//             window, and the default keyboard layout.
 //
 
 #include <SpecialK/stdafx.h>
@@ -171,6 +171,171 @@ SK_FAR_PatchCode (uint8_t* pAddr, const uint8_t* pBytes, size_t len)
   }
 }
 
+// The title screen's scene.
+//
+//  The game picks it from the endings in its system data, GameData.dat: GetSystemFlag (n) reads
+//    bit n of the flags at +190h of its block (+198h in the file, the highest bit first).  Bits 0-3
+//      are Endings A-D; bit 4 is set by the save after the Ending E credits.
+//
+//  Scene: the title screen's setup (step 0 of its update, also called from the main menu) picks
+//    one of three: 0Ch, the starry night with a sword in water, after Ending E; else 0Bh, the field
+//      of white flowers at night, after Ending B; else 0Ah, the ruined city in sepia.  Other numbers
+//        show only the sky, without the logo:
+//
+//   mov ecx,4 | call GetSystemFlag | test eax,eax | je | mov ebx,0Ch | jmp set | mov ecx,1 |
+//     call GetSystemFlag | xor ebx,ebx | test eax,eax | setne bl | add ebx,0Ah | set: mov ecx,ebx
+//
+//  The first two instructions (10 bytes) become mov ebx,<scene> | jmp set.  At "Press Any Button"
+//    (step 6), setting the step back to 0 runs the setup again: the logo comes in again and the new
+//      scene replaces the old one.  The pattern leaves out the bytes FAR changes, so a reload of FAR
+//        finds it again.
+//
+//  Only the scenes the player has unlocked can be picked: the ruined city, the flower field after
+//    Ending B, the starry night after Ending E; a pick the player does not have leaves the game's
+//      own.  FAR starts before the game reads GameData.dat, so the title screen's update checks the
+//        pick again before its setup (step 0), when the endings are known.
+using SK_FAR_GetSystemFlag_pfn = int (__fastcall *)(int flag);
+
+static uint8_t*                 far_title_scene_site      = nullptr; // mov ecx,4 | call GetSystemFlag
+static uint8_t                  far_title_scene_orig [10] = { };
+static SK_FAR_GetSystemFlag_pfn far_get_system_flag       = nullptr;
+static int                      far_title_scene_picked    = -1;      // FAR.TitleBackground when last applied
+static int                      far_title_scene_applied   = -1;      // The scene in the code now (0: the game's)
+static volatile LONG            far_title_rerun           = 0;       // Run the title screen's setup again
+static SRWLOCK                  far_title_scene_lock      = SRWLOCK_INIT; // The render thread and the game's both apply
+
+// The scene (1-3: city, flowers, stars) the game picks now, or 0
+static int
+SK_FAR_GameTitleScene (void)
+{
+  if (far_get_system_flag == nullptr)
+    return 0;
+
+  return far_get_system_flag (4) ? 3 :
+         far_get_system_flag (1) ? 2 : 1;
+}
+
+// Whether the player has unlocked a scene (1-3): the ending that brings it to the title screen
+static bool
+SK_FAR_TitleSceneUnlocked (int scene)
+{
+  if (far_get_system_flag == nullptr)
+    return false;
+
+  switch (scene)
+  {
+    case 1:  return true;                         // The ruined city, from the start
+    case 2:  return far_get_system_flag (1) != 0; // The flower field, after Ending B
+    case 3:  return far_get_system_flag (4) != 0; // The starry night, after Ending E
+    default: return false;
+  }
+}
+
+// The scene FAR puts in the code: the one picked if the player has it, else the game's own (0)
+static int
+SK_FAR_TitleSceneInEffect (void)
+{
+  const int scene = std::clamp (__FAR_TitleBackground, 0, 3);
+
+  return SK_FAR_TitleSceneUnlocked (scene) ? scene : 0;
+}
+
+static void
+SK_FAR_ApplyTitleChoices (void)
+{
+  if (far_title_scene_site == nullptr)
+    return;
+
+  AcquireSRWLockExclusive (&far_title_scene_lock);
+
+  __FAR_TitleBackground = std::clamp (__FAR_TitleBackground, 0, 3);
+
+  const int scene = SK_FAR_TitleSceneInEffect ();
+
+  uint8_t code [10] = { 0xBB, static_cast <uint8_t> (0x09 + scene), 0x00, 0x00, 0x00, // mov ebx,<scene>
+                        0xE9, 0x1F, 0x00, 0x00, 0x00 };                              // jmp set
+
+  SK_FAR_PatchCode (far_title_scene_site, scene == 0 ? far_title_scene_orig : code, 10);
+
+  // On the title screen, the new scene is shown at once if it is another one
+  if (far_title_scene_applied != -1)
+  {
+    const int game   = SK_FAR_GameTitleScene ();
+    const int before = far_title_scene_applied != 0 ? far_title_scene_applied : game;
+    const int after  = scene                   != 0 ? scene                   : game;
+
+    if (before != after || game == 0)
+      InterlockedExchange (&far_title_rerun, 1);
+  }
+
+  far_title_scene_picked  = __FAR_TitleBackground;
+  far_title_scene_applied = scene;
+
+  ReleaseSRWLockExclusive (&far_title_scene_lock);
+}
+
+// Changes made in the console (FAR.TitleBackground): between frames, while the game's threads wait
+//   for the render thread
+void
+SK_FAR_TitleChoices_EndFrame (void)
+{
+  if (far_title_scene_site == nullptr || __FAR_TitleBackground == far_title_scene_picked)
+    return;
+
+  SK_FAR_ApplyTitleChoices ();
+
+  far_title_background->store (__FAR_TitleBackground);
+}
+
+// The title screen's update, before the game's: before its setup, the pick follows the endings the
+//   player has; at "Press Any Button", the setup runs again for a new scene
+static void
+SK_FAR_TitleScene_Update (uint8_t* pTitle)
+{
+  if (far_title_scene_site == nullptr)
+    return;
+
+  int step = -1;
+
+  __try
+  {
+    step = *reinterpret_cast <volatile int *> (pTitle + 4);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return;
+  }
+
+  // Step 0: the setup is about to run, with the scene in the code now
+  if (step == 0)
+  {
+    if (SK_FAR_TitleSceneInEffect () != far_title_scene_applied)
+      SK_FAR_ApplyTitleChoices ();
+
+    InterlockedExchange (&far_title_rerun, 0);
+  }
+
+  // Step 6, after a change: the setup runs again; 1-5: it may have picked the old scene, so again
+  //   at step 6
+  else if (step == 6 && ReadAcquire (&far_title_rerun) != 0)
+  {
+    __try
+    {
+      *reinterpret_cast <volatile int *> (pTitle + 4) = 0;
+    }
+
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return;
+    }
+
+    InterlockedExchange (&far_title_rerun, 0);
+
+    dll_log->Log (L"[FAR Title ]  Title screen set up again for its new scene");
+  }
+}
+
 void
 SK_FAR_ApplyTitlePatches (void)
 {
@@ -187,6 +352,8 @@ SK_FAR_ApplyTitlePatches (void)
 
     SK_FAR_PatchCode (far_idle_jbe, &op, 1);
   }
+
+  SK_FAR_ApplyTitleChoices ();
 }
 
 void
@@ -228,6 +395,60 @@ SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[FAR Title ]  Title idle movie timer @ %p", far_idle_jbe);
   else
     dll_log->Log (L"[FAR Title ]  Title idle movie timer not found; the intro still plays when idle");
+
+  // The scene's pick, from the je after the first call on (the 10 bytes before it may be FAR's)
+  uint8_t* pScene =
+    scan.find ( { 0x85, 0xC0,                         // test eax,eax
+                  0x74, 0x07,                         // je
+                  0xBB, 0x0C, 0x00, 0x00, 0x00,       // mov  ebx,0Ch
+                  0xEB, 0x14,                         // jmp  set
+                  0xB9, 0x01, 0x00, 0x00, 0x00,       // mov  ecx,1
+                  0xE8,   -1,   -1,   -1,   -1,       // call GetSystemFlag
+                  0x33, 0xDB,                         // xor  ebx,ebx
+                  0x85, 0xC0,                         // test eax,eax
+                  0x0F, 0x95, 0xC3,                   // setne bl
+                  0x83, 0xC3, 0x0A,                   // add  ebx,0Ah
+                  0x8B, 0xCB                          // set: mov ecx,ebx
+                }, 1, true );
+
+  if (pScene != nullptr)
+  {
+    uint8_t* pSite = pScene - 10;
+    uint8_t* pFlag = pScene + 21 + *reinterpret_cast <int32_t *> (pScene + 17);
+
+    // The game's: mov ecx,4 | call GetSystemFlag; or FAR's: mov ebx,<scene> | jmp set
+    const bool game =
+      pSite [0] == 0xB9 && *reinterpret_cast <uint32_t *> (pSite + 1) == 4 && pSite [5] == 0xE8 &&
+      pSite + 10 + *reinterpret_cast <int32_t *> (pSite + 6) == pFlag;
+
+    const bool ours =
+      pSite [0] == 0xBB && pSite [1] >= 0x0A && pSite [1] <= 0x0C && pSite [5] == 0xE9 &&
+      *reinterpret_cast <int32_t *> (pSite + 6) == 0x1F;
+
+    // GetSystemFlag: mov r8d,ecx | cmp ecx,-1
+    static const uint8_t flag_start [6] = { 0x44, 0x8B, 0xC1, 0x83, 0xF9, 0xFF };
+
+    if ((game || ours) && memcmp (pFlag, flag_start, 6) == 0)
+    {
+      const int32_t call = static_cast <int32_t> (pFlag - (pSite + 10));
+
+      far_title_scene_orig [0] = 0xB9;
+      far_title_scene_orig [1] = 0x04;
+      far_title_scene_orig [2] = 0x00;
+      far_title_scene_orig [3] = 0x00;
+      far_title_scene_orig [4] = 0x00;
+      far_title_scene_orig [5] = 0xE8;
+      memcpy (far_title_scene_orig + 6, &call, 4);
+
+      far_title_scene_site = pSite;
+      far_get_system_flag  = reinterpret_cast <SK_FAR_GetSystemFlag_pfn> (pFlag);
+    }
+  }
+
+  if (far_title_scene_site != nullptr)
+    dll_log->Log (L"[FAR Title ]  Title scene choice @ %p", far_title_scene_site);
+  else
+    dll_log->Log (L"[FAR Title ]  Title scene choice not found; the game picks the title screen's scene");
 }
 
 // Loading the last save at startup.
@@ -304,9 +525,11 @@ static void
 __fastcall
 SK_FAR_TitleUpdate_Detour (uint8_t* pTitle)
 {
+  SK_FAR_TitleScene_Update (pTitle);
+
   SK_FAR_TitleUpdate_Original (pTitle);
 
-  if (far_auto_load_done)
+  if (far_auto_load_done || SK_FAR_LoadAndPlay == nullptr)
     return;
 
   int step = -1;
@@ -403,39 +626,50 @@ SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan)
                   0x73, 0x47                                // jae
                 }, 1, true );
 
-  if (pTitle == nullptr || pLoad == nullptr)
-  {
-    dll_log->Log (L"[FAR Title ]  Title screen update or save loading not found; no loading the last save");
-    return;
-  }
+  // The title screen's scene choice needs the update (it checks the endings there); loading the
+  //   last save needs the save system too
+  if (pLoad == nullptr)
+    dll_log->Log (L"[FAR Title ]  Save loading not found; no loading the last save");
 
   // mov dword ptr [mode],4
-  if (pLoad [0x44] != 0xC7 || pLoad [0x45] != 0x05 || *reinterpret_cast <uint32_t *> (pLoad + 0x4A) != 4)
-  {
+  else if (pLoad [0x44] != 0xC7 || pLoad [0x45] != 0x05 || *reinterpret_cast <uint32_t *> (pLoad + 0x4A) != 4)
     dll_log->Log (L"[FAR Title ]  Save system mode not found; no loading the last save");
-    return;
+
+  else
+  {
+    far_save_mode =
+      reinterpret_cast <volatile int *> (pLoad + 0x4E + *reinterpret_cast <int32_t *> (pLoad + 0x46));
+
+    SK_FAR_LoadAndPlay =
+      reinterpret_cast <SK_FAR_LoadAndPlay_pfn> (pLoad);
   }
-
-  far_save_mode =
-    reinterpret_cast <volatile int *> (pLoad + 0x4E + *reinterpret_cast <int32_t *> (pLoad + 0x46));
-
-  SK_FAR_LoadAndPlay =
-    reinterpret_cast <SK_FAR_LoadAndPlay_pfn> (pLoad);
 
   // A reload of FAR is not a game start: the game is past its title screen, or the player is at it
   far_auto_load_done = SK_FAR_Reloaded;
 
-  if ( MH_OK ==
+  if ( pTitle != nullptr &&
+       MH_OK ==
          SK_CreateFuncHook ( L"NieR:Automata Title Screen Update", pTitle,
                                SK_FAR_TitleUpdate_Detour,
          static_cast_p2p <void> (&SK_FAR_TitleUpdate_Original) ) &&
        MH_OK == SK_EnableHook (pTitle) )
   {
-    dll_log->Log (L"[FAR Title ]  Title screen update @ %p, load and play @ %p", pTitle, pLoad);
+    dll_log->Log (L"[FAR Title ]  Title screen update @ %p, load and play @ %p", pTitle, SK_FAR_LoadAndPlay);
+    return;
   }
 
-  else
-    SK_FAR_LoadAndPlay = nullptr;
+  dll_log->Log (L"[FAR Title ]  Title screen update not found; no loading the last save, and the game picks "
+                L"the title screen's scene");
+
+  SK_FAR_LoadAndPlay = nullptr;
+
+  // Without the update, FAR could not tell which scenes the player has
+  if (far_title_scene_site != nullptr)
+  {
+    SK_FAR_PatchCode (far_title_scene_site, far_title_scene_orig, 10);
+
+    far_title_scene_site = nullptr;
+  }
 }
 
 // Windowed mode in a remote desktop session.
@@ -3047,7 +3281,8 @@ SK_FAR_Startup_DrawSettings (void)
   UNREFERENCED_PARAMETER (advanced);
 
   if ((far_logo_call != nullptr || far_idle_jbe != nullptr || SK_FAR_LoadAndPlay != nullptr ||
-       far_save_owner_je != nullptr) && ImGui::CollapsingHeader ("Startup & Saves"))
+       far_save_owner_je != nullptr || far_title_scene_site != nullptr) &&
+      ImGui::CollapsingHeader ("Startup & Saves"))
   {
     ImGui::TreePush ("");
 
@@ -3074,6 +3309,70 @@ SK_FAR_Startup_DrawSettings (void)
     if (far_idle_jbe != nullptr && ImGui::IsItemHovered ())
       ImGui::SetTooltip ("The title screen plays the intro movie after 30 seconds without input.\n"
                          "This keeps it at the title screen instead.");
+
+    // Only the scenes the player has unlocked; with only the first one, there is nothing to pick
+    int unlocked [3] = { },
+        count        = 0;
+
+    for (int scene = 1; scene <= 3; ++scene)
+    {
+      if (SK_FAR_TitleSceneUnlocked (scene))
+        unlocked [count++] = scene;
+    }
+
+    if (far_title_scene_site != nullptr && count > 1)
+    {
+      static const char* const names [] = { "", "Ruined City", "Flower Field", "Starry Night" };
+      static const char* const when  [] = { "", "before Ending B", "after Ending B", "after Ending E" };
+
+      const int         current = SK_FAR_TitleSceneInEffect ();
+      const std::string game    = std::format ("The Game's Choice ({})", names [SK_FAR_GameTitleScene ()]);
+      const std::string preview = current == 0 ? game : std::format ("{} ({})", names [current], when [current]);
+
+      int pick = -1;
+
+      if (ImGui::BeginCombo ("Title Screen Background", preview.c_str ()))
+      {
+        if (ImGui::Selectable (game.c_str (), current == 0))
+          pick = 0;
+
+        for (int i = 0; i < count; ++i)
+        {
+          const int scene = unlocked [i];
+
+          if (ImGui::Selectable (std::format ("{} ({})", names [scene], when [scene]).c_str (), current == scene))
+            pick = scene;
+        }
+
+        ImGui::EndCombo ();
+      }
+
+      if (pick != -1 && pick != __FAR_TitleBackground)
+      {
+        changed = true;
+
+        __FAR_TitleBackground = pick;
+
+        far_title_background->store (__FAR_TitleBackground);
+        SK_FAR_ApplyTitlePatches    ();
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        ImGui::BeginTooltip    ();
+        ImGui::TextUnformatted ("The game picks the title screen's scene from the endings in your system data "
+                                "(GameData.dat):");
+        ImGui::BulletText      ("the ruined city at first,");
+        ImGui::BulletText      ("the flower field at night after Ending B,");
+        ImGui::BulletText      ("the starry night, a sword in water, after Ending E.");
+        ImGui::TextUnformatted ("This shows the one picked here instead, out of the ones you have unlocked.  "
+                                "Your saves stay as they are.");
+        ImGui::Separator       ();
+        ImGui::TextUnformatted ("At \"Press Any Button\" the title screen changes at once; elsewhere, the next "
+                                "time it comes up.");
+        ImGui::EndTooltip      ();
+      }
+    }
 
     if (SK_FAR_LoadAndPlay != nullptr && ImGui::Checkbox ("Load the Last Save at Startup", &__FAR_AutoLoad))
     {
