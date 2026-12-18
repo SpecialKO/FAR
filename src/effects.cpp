@@ -1177,7 +1177,18 @@ SK_FAR_DrawSkinBlur ( ID3D11DeviceContext *pDevCtx, bool indexed,
 //                            last one something always reaches the light's near plane (73 texels
 //                              at 0). 4.7 -> 2.5 ms there; the same picture (captures with it on
 //                                and off differ only where two with it on do too).
-//                                  FAR.FastSkyShafts, FAR.SkyShaftLog, FAR.SkyShaftDebug 1 (all lit).
+//
+//  Fast Sky Shafts, for each step: a ray that ends on a surface (looking down from a height)
+//    ends among that surface's own texels, so it gets no such tail, nor the work to find one.
+//      There each step first reads the copy: the 2x2 of its texels over the four the test reads.
+//        A step nearer the sun than all of them is lit, without reading the atlas. 2.6 -> 1.6 ms
+//          looking down into the flooded valley from a cliff in the City Ruins. A step counts its
+//            unlit part (1 - unlit, where it was shade + rest), so that a step lit all through
+//              gives exactly 1 either way: shade + rest is not 1 for 3 % of the steps where two
+//                cascades blend. Builds that marked every step the shortcuts take as lit while
+//                  the full test does not found none (and with FAR.SkyShaftDebug 1, many).
+//                    FAR.FastSkyShafts, FAR.SkyShaftLog, FAR.SkyShaftDebug 1 (every step lit)
+//                      and 2 (no check per step).
 static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
 static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
 
@@ -1485,6 +1496,35 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                                                            \n"
     "  return g_Shadow_Tex.SampleCmpLevelZero (g_Shadow_Cmp, uv, q.z);                           \n"
     "}                                                                                           \n"
+    "                                                                                            \n"
+    "// Fast Sky Shafts, for each step: the copy itself (each texel the nearest of a block of the atlas)\n"
+    "Texture2D <float> g_Shadow_Copy : register (t15);                                           \n"
+    "                                                                                            \n"
+    "// lit (), but first against the copy's texels over the four the test reads (csize: the copy's\n"
+    "//   size, 0 for no check; crate: 1 / the atlas texels per copy texel): a point nearer the sun\n"
+    "//     than all of them is lit, 1 as the test gives, without reading the atlas              \n"
+    "float lit_fast (float3 q, uint k, float2 size, float2 csize, float2 crate)                  \n"
+    "{                                                                                           \n"
+    "  [branch]                                                                                  \n"
+    "  if (csize.x > 0.0)                                                                        \n"
+    "  {                                                                                         \n"
+    "    const float2 tile = float2 (k & 1, k >> 1) * 0.5;                                       \n"
+    "    const float2 uv   = clamp (q.xy * 0.5, 0.5 / size, 0.5 - 0.5 / size) + tile;            \n"
+    "                                                                                            \n"
+    "    // The test reads texels a0 and a0 + 1, give or take the sampler's own rounding (so from a0\n"
+    "    //   to a0 + 2 here): 2x2 of the copy's texels hold them, from c0 on                    \n"
+    "    const float2 a0 = max (floor (uv * size - 0.5 - 1.0 / 64.0), 0.0);                      \n"
+    "    const float2 c0 = floor ((a0 + 0.5) * crate);                                           \n"
+    "    const float4 g  = g_Shadow_Copy.GatherRed (g_Z_TexSampler, (c0 + 1.0) / csize);         \n"
+    "    const float  n  = min (min (g.x, g.y), min (g.z, g.w));                                 \n"
+    "                                                                                            \n"
+    "    // (A hair nearer: the copy's 16-bit floats are rounded to the nearest)                 \n"
+    "    if (q.z < n - abs (n) * (1.0 / 1024.0) - 1e-7)                                          \n"
+    "      return 1.0;                                                                           \n"
+    "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  return lit (q, k, size);                                                                  \n"
+    "}                                                                                           \n"
     "#endif                                                                                      \n"
     "                                                                                            \n"
     "float4 main (float4 pos : SV_Position, float2 uv_in : TEXCOORD0) : SV_Target                \n"
@@ -1508,6 +1548,17 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "  uint sw, sh;                                                                              \n"
     "  g_Shadow_Tex.GetDimensions (sw, sh);                                                      \n"
     "  const float2 size = float2 (sw, sh);                                                      \n"
+    "                                                                                            \n"
+    "  // Fast Sky Shafts, for each step: the copy's size (0: no check) and 1 / the atlas texels per\n"
+    "  //   copy texel, for a copy that FAR's copy shader made from blocks of 2x2 to 64x64       \n"
+    "  float2 csize;                                                                             \n"
+    "  g_Shadow_Copy.GetDimensions (csize.x, csize.y);                                           \n"
+    "                                                                                            \n"
+    "  const uint2  cblock = uint2 (sw, sh) / max ((uint2)csize, 1);                             \n"
+    "  const bool   cfast  = csize.x > 0.0 && all (cblock >= 2) && all (cblock <= 64);           \n"
+    "  const float2 crate  = cfast ? 1.0 / (float2)cblock : 0.0;                                 \n"
+    "                                                                                            \n"
+    "  csize = cfast ? csize : 0.0;                                                              \n"
     "                                                                                            \n"
     "  // The ray in each cascade's shadow map (uv, depth) at view distance d is o + d * v       \n"
     "  float3 o [4], v [4];                                                                      \n"
@@ -1571,10 +1622,17 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "#endif                                                                                      \n"
     "  }                                                                                         \n"
     "                                                                                            \n"
+    "  // Only where the march runs to its end with the pixel's surface past it: one that ends at a\n"
+    "  //   surface ends among that surface's own texels, which the tiles never show lit         \n"
+    "  const bool open = depth - 0.1 >= d1;                                                      \n"
+    "                                                                                            \n"
+    "  if (! open)                                                                               \n"
+    "    lit_from = 1e30;                                                                        \n"
+    "                                                                                            \n"
     "  [unroll]                                                                                  \n"
     "  for (uint m = 0; m < 4; ++m)                                                              \n"
     "  {                                                                                         \n"
-    "    if (m < count && in0 [m] < in1 [m])                                                     \n"
+    "    if (open && m < count && in0 [m] < in1 [m])                                             \n"
     "    {                                                                                       \n"
     "      const float zc = nearest (m);                                                         \n"
     "            float hi = in1 [m];                                                             \n"
@@ -1676,7 +1734,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                  4096.0) : 0;                              \n"
     "                                                                                            \n"
     "    // Fast Sky Shafts: from the first step a hair past lit_from (the steps' own rounding) on,\n"
-    "    //   each adds its particle term only, as the full step would (its shade + rest is 1)   \n"
+    "    //   each adds its particle term only, as the full step would (its unlit part is 0)     \n"
     "    const float  tail_d = lit_from * (1.0 + 1.0 / 65536.0) + 1e-3;                          \n"
     "    const uint   tail   = (len > 0.0 && tail_d > first) ?                                   \n"
     "                            (uint)min (ceil ((tail_d - first) / len), 4096.0) : 0;          \n"
@@ -1688,9 +1746,11 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    {                                                                                       \n"
     "      const float d = first + i * len;                                                      \n"
     "                                                                                            \n"
-    "      // Each cascade in turn takes w of what the ones before it left (rest); past every    \n"
-    "      //   cascade, the rest is lit, as the game counts it                                  \n"
-    "      float shade = 0.0;                                                                    \n"
+    "      // Each cascade in turn takes w of what the ones before it left (rest), and of that what\n"
+    "      //   it finds in shadow is unlit; past every cascade, the rest is lit, as the game counts\n"
+    "      //     it. (Kept as the unlit part, so that a step lit all through gives exactly 1, as the\n"
+    "      //       particle-only steps of Fast Sky Shafts take it)                              \n"
+    "      float unlit = 0.0;                                                                    \n"
     "      float rest  = 1.0;                                                                    \n"
     "                                                                                            \n"
     "      [unroll]                                                                              \n"
@@ -1724,13 +1784,13 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                                                            \n"
     "          if (w > 0.0)                                                                      \n"
     "          {                                                                                 \n"
-    "            shade += rest * w * lit (q, k, size);                                           \n"
+    "            unlit += rest * w * (1.0 - lit_fast (q, k, size, csize, crate));                \n"
     "            rest  -= rest * w;                                                              \n"
     "          }                                                                                 \n"
     "        }                                                                                   \n"
     "      }                                                                                     \n"
     "                                                                                            \n"
-    "      sum += particle (d) * (shade + rest);                                                 \n"
+    "      sum += particle (d) * (1.0 - unlit);                                                  \n"
     "    }                                                                                       \n"
     "                                                                                            \n"
     "    [loop]                                                                                  \n"
@@ -1837,7 +1897,7 @@ SK_FAR_GetShaftShadowSampler (ID3D11Device* pDev)
 
 bool __FAR_FastSkyShafts = true; // Fast Sky Shafts (FAR.FastSkyShafts): no shadow tests where nothing can shadow the ray
 int  __FAR_SkyShaftLog   = 0;    // FAR.SkyShaftLog: log the nearest casters of the next n frames
-int  __FAR_SkyShaftDebug = 0;    // FAR.SkyShaftDebug 1: every step taken as lit (to measure; wrong picture)
+int  __FAR_SkyShaftDebug = 0;    // FAR.SkyShaftDebug 1: every step taken as lit (wrong picture), 2: no check per step (to measure)
 
 // Fast Sky Shafts: from the copy FAR drew of the atlas this frame, the nearest caster to the sun
 //   in each 16x16 of its texels (state.tiles) and in each cascade (state.nearest); false if the
@@ -2144,7 +2204,7 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   }
 
   // Fast Sky Shafts: the nearest casters at t13, or nothing there (no shortcut)...
-  SK_ComPtr <ID3D11ShaderResourceView> pGameT13 [2];
+  SK_ComPtr <ID3D11ShaderResourceView> pGameT13 [3];
   ID3D11ShaderResourceView*            pNearest = nullptr;
 
   if (steady)
@@ -2152,11 +2212,14 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
     if (__FAR_FastSkyShafts && SK_FAR_ShaftNearestCasters (pDevCtx, pDev.p, pGameShadow.p))
       pNearest = state.nearest_srv.p;
 
-    // ... and the grid at t14
-    ID3D11ShaderResourceView* nearest [2] = { pNearest, pNearest != nullptr ? state.tiles_srv.p : nullptr };
+    // ... the grid at t14, and the copy at t15 for each step's check (FAR.SkyShaftDebug 2: none)
+    ID3D11ShaderResourceView* nearest [3] =
+      { pNearest,
+        pNearest != nullptr                                ? state.tiles_srv.p : nullptr,
+        pNearest != nullptr && __FAR_SkyShaftDebug != 2   ? pGameShadow.p     : nullptr };
 
-    pDevCtx->PSGetShaderResources (13, 2, &pGameT13 [0].p);
-    pDevCtx->PSSetShaderResources (13, 2, nearest);
+    pDevCtx->PSGetShaderResources (13, 3, &pGameT13 [0].p);
+    pDevCtx->PSSetShaderResources (13, 3, nearest);
   }
 
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
@@ -2166,9 +2229,9 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   if (steady)
   {
     pDevCtx->PSSetShaderResources (11, 1, &pGameShadow.p);
-    ID3D11ShaderResourceView* game [2] = { pGameT13 [0].p, pGameT13 [1].p };
+    ID3D11ShaderResourceView* game [3] = { pGameT13 [0].p, pGameT13 [1].p, pGameT13 [2].p };
 
-    pDevCtx->PSSetShaderResources (13, 2, game);
+    pDevCtx->PSSetShaderResources (13, 3, game);
     pDevCtx->PSSetSamplers        (13, 1, &pGameSampler.p);
   }
 

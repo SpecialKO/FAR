@@ -797,7 +797,7 @@ extern bool                                   __FAR_ShaftSteady;
 extern bool                                   __FAR_SpotShaftGuard;
 extern bool                                   __FAR_FastSkyShafts;          // no shadow tests in the shafts' march where nothing can shade the ray
 extern int                                    __FAR_SkyShaftLog;            // log the nearest casters for n frames
-extern int                                    __FAR_SkyShaftDebug;          // 1: every step taken as lit (to measure)
+extern int                                    __FAR_SkyShaftDebug;          // 1: every step taken as lit, 2: no check per step (to measure)
 extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
 extern D3D11Dev_CreateShaderResourceView_pfn  _D3D11Dev_CreateShaderResourceView_Original;
 extern D3D11Dev_CreateTexture2D_pfn           _D3D11Dev_CreateTexture2D_Original;
