@@ -1189,6 +1189,7 @@ bool SK_FAR_FrameProbe_Recording (void);
 bool SK_FAR_FrameProbe_Hashing   (void); // FAR.Debug frameprobe <n> hash
 void SK_FAR_FrameProbe_Call      (const far_probe_call_s& call);
 void SK_FAR_Jobs_EndFrame       (void); // jobs.cpp: Keep Worker Threads Awake, FAR.Debug jobprobe
+void SK_FAR_EntityProbe_EndFrame (void); // entity_probe.cpp: FAR.Debug entityprobe
 
 // culling.cpp
 void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);

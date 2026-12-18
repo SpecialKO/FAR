@@ -12742,6 +12742,7 @@ constexpr const char* debug_help =
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
+  "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
@@ -13057,6 +13058,14 @@ public:
         extern std::string SK_FAR_StartJobProbe (int frames);
         const std::string n = take ();
         result = SK_FAR_StartJobProbe (n.empty () ? 300 : atoi (n.c_str ()));
+      }
+
+      // entityprobe [<frames>]
+      else if (cmd == "entityprobe")
+      {
+        extern std::string SK_FAR_StartEntityProbe (int frames);
+        const std::string n = take ();
+        result = SK_FAR_StartEntityProbe (n.empty () ? 200 : atoi (n.c_str ()));
       }
 
       // jobspin [<us>|setting]

@@ -692,6 +692,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Rays_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
+  SK_FAR_EntityProbe_EndFrame ();
   SK_FAR_TitleChoices_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
