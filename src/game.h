@@ -712,6 +712,7 @@ extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
 extern sk::ParameterBool*                     far_fast_rays;
+extern sk::ParameterInt*                      far_enemy_rate;
 extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
@@ -738,6 +739,7 @@ extern int                                    __FAR_BufferReuseMB;          // b
 extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
 extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
+extern int                                    __FAR_FarEnemyRate;           // far enemies' updates a second (0: every frame)
 extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
@@ -1007,6 +1009,7 @@ struct SK_FAR_FrameRateDefaults
   bool spread_area_loading   = true;  // Spread Out Area Loading
   bool fast_area_sort        = true;  // Faster Area Sorting
   bool fast_rays             = true;  // Faster Collision Rays
+  int  far_enemy_rate        = 0;     // Far Enemy Updates: every frame (else this many a second)
   bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
@@ -1190,6 +1193,15 @@ bool SK_FAR_FrameProbe_Hashing   (void); // FAR.Debug frameprobe <n> hash
 void SK_FAR_FrameProbe_Call      (const far_probe_call_s& call);
 void SK_FAR_Jobs_EndFrame       (void); // jobs.cpp: Keep Worker Threads Awake, FAR.Debug jobprobe
 void SK_FAR_EntityProbe_EndFrame (void); // entity_probe.cpp: FAR.Debug entityprobe
+
+bool        SK_FAR_EntityPasses_Found   (void); // entity_probe.cpp: the update's entity passes' calls (2021+ code)
+
+// entity_rate.cpp: Far Enemy Updates (FAR.FarEnemyRate; FAR.Debug farrate)
+bool        SK_FAR_EntityRate_Found    (void);
+bool        SK_FAR_EntityRate_Skip     (const uint8_t* obj, uint32_t slot); // entity_probe.cpp's stubs: skip this call
+bool        SK_FAR_EntityRate_Wants    (void);                              // keep the entity passes patched
+void        SK_FAR_EntityRate_EndFrame (void);
+std::string SK_FAR_EntityRate_Command  (const std::string& a, const std::string& b, const std::string& c);
 
 // culling.cpp
 void SK_FAR_InstallManualCulling (const SK_FAR_CodeScan& scan);

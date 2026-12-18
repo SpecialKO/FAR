@@ -228,6 +228,7 @@ struct SK_FAR_FrameRateOptions
   bool spread       = SK_FAR_AreaLoading_Found ();
   bool area_sort    = SK_FAR_AreaSort_Found ();
   bool rays         = SK_FAR_Rays_Found ();
+  bool far_rate     = SK_FAR_EntityRate_Found ();
   bool steam        = SK_FAR_SteamCalls_Found ();
   bool uploads      = SK_FAR_BufferUploads_Installed ();
   bool repeats      = SK_FAR_RepeatUploads_Installed ();
@@ -243,7 +244,7 @@ struct SK_FAR_FrameRateOptions
 //       Screens (it works at 60 FPS too), Ask Steam in the Background, Faster Area Sorting, Faster
 //         Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Skin Blur, Reuse Identical
 //           Buffers, Smaller Buffer Uploads, Skip Repeated Uploads and Spread Out Area Loading on, Keep
-//             Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off
+//             Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off, Far Enemy Updates every frame
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -262,6 +263,7 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.spread)       || __FAR_SpreadAreaLoading   == d.spread_area_loading)   &&
     ((! has.area_sort)    || __FAR_FastAreaSort        == d.fast_area_sort)        &&
     ((! has.rays)         || __FAR_FastRays            == d.fast_rays)             &&
+    ((! has.far_rate)     || __FAR_FarEnemyRate        == d.far_enemy_rate)        &&
     ((! has.steam)        || __FAR_SteamInBackground   == d.steam_in_background)   &&
     ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
     ((! has.repeats)      || __FAR_SkipRepeatUploads   == d.skip_repeat_uploads)   &&
@@ -325,6 +327,12 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_FastRays = d.fast_rays;
     far_fast_rays->store (__FAR_FastRays);
+  }
+
+  if (has.far_rate)
+  {
+    __FAR_FarEnemyRate = d.far_enemy_rate;
+    far_enemy_rate->store (__FAR_FarEnemyRate);
   }
 
   if (has.steam)

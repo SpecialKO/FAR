@@ -40,6 +40,9 @@
 //                 thread's entry of a table (by thread ID), which FAR's function reads before and after
 //                   a method.  Each call also notes where the entity is, for its distance from the player.
 //
+//   Far Enemy Updates (entity_rate.cpp) uses the same stubs: while it is on they stay in, and FAR's
+//     function first asks it whether to skip the call (the probe then records the calls that run).
+//
 //   The update runs inside job A, which ends before Present, so the jobs' code is patched and put
 //     back at the end of a frame, when no thread runs it.  The world queries' calls keep their
 //       return address (only the call's target changes, in one atomic store).  The stubs are in
@@ -122,10 +125,13 @@ namespace
     bool     searched  = false;
     bool     found     = false;
     bool     queries   = false; // the world queries can be timed (sites and TLS slots)
-    bool     jobs_in   = false; // the entity calls go to the stubs (while the probe records)
+    bool     jobs_in   = false; // the entity calls go to the stubs (while the probe records, or the rate is on)
     bool     queries_in = false; // the world queries go to FAR's functions (while the probe records)
     uint8_t* stubs     = nullptr;
   } site;
+
+  // Far enemies' rate (entity_rate.cpp) wants the entity calls: its skips come first
+  bool rate_on = false;
 
   // Each thread's world queries (count, time stamp counter ticks), by thread ID: entry
   //   (ID / 4) & 0xFFFF (Windows' thread IDs are multiples of 4).  Never freed
@@ -319,6 +325,9 @@ namespace
 
     const uint8_t*   vt = *reinterpret_cast <uint8_t* const *>  (obj);
     const method_pfn fn = *reinterpret_cast <const method_pfn *> (vt + slot);
+
+    if (rate_on && SK_FAR_EntityRate_Skip (obj, slot))
+      return;
 
     if (! recording.load (std::memory_order_relaxed))
     {
@@ -1260,6 +1269,13 @@ namespace
   }
 }
 
+// The entity passes' calls were found (Far Enemy Updates needs them)
+bool
+SK_FAR_EntityPasses_Found (void)
+{
+  return (! game_state.is2017 ()) && Find ();
+}
+
 // FAR.Debug entityprobe [<frames>]
 std::string
 SK_FAR_StartEntityProbe (int frames)
@@ -1346,8 +1362,10 @@ SK_FAR_EntityProbe_EndFrame (void)
       break;
   }
 
-  // The entity calls: patched while the probe records
-  InstallJobs (probe.state == 2);
+  // The entity calls: patched while the probe records or far enemies' rate is on
+  rate_on = SK_FAR_EntityRate_Wants () && Find ();
+
+  InstallJobs (rate_on || probe.state == 2);
 }
 
 // Unloading: the game's code goes back (the stubs stay, for any thread still in one)
@@ -1355,6 +1373,8 @@ void
 SK_FAR_EntityProbe_Shutdown (void)
 {
   recording.store (false);
+
+  rate_on = false;
 
   InstallQueries (false);
   InstallJobs    (false);

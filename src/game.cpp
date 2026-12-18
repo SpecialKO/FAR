@@ -120,6 +120,7 @@ sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
 sk::ParameterBool*    far_fast_rays                 = nullptr;
+sk::ParameterInt*     far_enemy_rate                = nullptr;
 sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
@@ -692,6 +693,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Rays_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
+  SK_FAR_EntityRate_EndFrame ();
   SK_FAR_EntityProbe_EndFrame ();
   SK_FAR_TitleChoices_EndFrame ();
 
@@ -2760,6 +2762,21 @@ SK_FAR_InitPlugin (void)
       far_fast_rays->store (__FAR_FastRays = far_framerate_defaults.fast_rays);
     }
 
+    far_enemy_rate =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Enemies far from 2B and the camera are updated this many times a second (0 = every frame)"));
+
+    far_enemy_rate->register_to_ini ( far_prefs,
+                                        L"FAR.FrameRate",
+                                          L"FarEnemyUpdateRate" );
+
+    if (! static_cast <sk::iParameter *> (far_enemy_rate)->load ())
+    {
+      far_enemy_rate->store (far_framerate_defaults.far_enemy_rate);
+    }
+
+    __FAR_FarEnemyRate = far_enemy_rate->get_value ();
+
     far_steam_in_background =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3636,6 +3653,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
@@ -4319,6 +4337,47 @@ SK_FAR_PlugInCfg (void)
                               "this).  This first "
                               "tests whether the ray itself passes through the part's box, and skips the parts it "
                               "misses: the same parts are hit, at the same places." );
+        }
+      }
+
+      // Enemies far from 2B and the camera, updated less often (entity_rate.cpp)
+      if (SK_FAR_EntityRate_Found ())
+      {
+        const int rate = __FAR_FarEnemyRate;
+
+        int pick = rate <= 0 ? 0 : rate == 30 ? 1 : rate == 20 ? 2 : 3;
+
+        // Another rate (FAR.ini, the console) shows as a fourth choice
+        static constexpr char choices [] = "Every Frame (Game Default)\0" "30 a Second\0" "20 a Second\0";
+
+        std::string items (choices, sizeof (choices) - 1);
+
+        if (pick == 3)
+        {
+          items += std::to_string (rate) + " a Second";
+          items += '\0';
+        }
+
+        items += '\0';
+
+        if (ImGui::Combo ("Far Enemy Updates", &pick, items.c_str ()))
+        {
+          changed = true;
+
+          __FAR_FarEnemyRate = pick == 1 ? 30 : pick == 2 ? 20 : pick == 3 ? rate : 0;
+
+          far_enemy_rate->store (__FAR_FarEnemyRate);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "The game updates every machine in the area every frame, however far away (in the "
+                              "City Ruins about 60 of them, 30 to 320 m from 2B: most of the update's time).  This "
+                              "updates those farther than 50 m from 2B, the NPCs and the camera, and out of view "
+                              "unless farther than 150 m, 30 or 20 times a second.  Each update gets the time since "
+                              "the last, as at that frame rate: at 30 a second as much as the game itself ever gives "
+                              "(2 frames), at 20 a second more (3 frames).  In the City Ruins the machines' time went "
+                              "from 5.0 to 2.9 ms a frame.  Far machines may react a little later." );
         }
       }
 

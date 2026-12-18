@@ -10071,6 +10071,21 @@ StartMotionLog (uintptr_t blend, double seconds)
 
 } // namespace
 
+// For FAR's other files: find the camera (once, not while another thread reads it), then read it
+bool
+SK_FAR_Game_FindCamera (void)
+{
+  AutoplayFind ();
+
+  return autoplay.camera != nullptr;
+}
+
+bool
+SK_FAR_Game_Camera (float cam [3], float look [3])
+{
+  return AutoplayCamera (cam, look);
+}
+
 std::wstring
 SK_FAR_DebugTools_SaveFolder (void)
 {
@@ -12743,6 +12758,7 @@ constexpr const char* debug_help =
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
+  "farrate [<hz>|off|reset [<near m> [<in view m>]]] (Far Enemy Updates: enemies far from the players and the camera, and out of view unless farther still, updated <hz> times a second this session; the distances; none: its counts) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
@@ -13066,6 +13082,15 @@ public:
         extern std::string SK_FAR_StartEntityProbe (int frames);
         const std::string n = take ();
         result = SK_FAR_StartEntityProbe (n.empty () ? 200 : atoi (n.c_str ()));
+      }
+
+      // farrate [<hz>|off|reset [<near m> [<in view m>]]]
+      else if (cmd == "farrate")
+      {
+        const std::string a = take ();
+        const std::string b = take ();
+        const std::string c = take ();
+        result = SK_FAR_EntityRate_Command (a, b, c);
       }
 
       // jobspin [<us>|setting]

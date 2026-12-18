@@ -1,0 +1,766 @@
+//
+// Copyright 2026  Aemony
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+// THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+// FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+//
+// NieR:Automata - Far Enemy Updates (part of the FAR plug-in)
+//
+//   The game updates every enemy in the area every frame, however far (in the City Ruins, 61 machines
+//     30 to 320 m away, most of the update's 5 ms of CPU a frame).  Each enemy has its own timer
+//       ([[obj+610h]], a pooled struct: +8 its time group, +0Ch references, +10h and +14h its own scales,
+//         which hit-stop changes, +1Ch the step its methods read, in 60 FPS frames; exe+48f9c0 gives it
+//           in seconds).  Each frame the game's timer update (exe+14bff0, Steam's 2026 build) sets each time
+//             group's step from the frame's (which the game keeps within 1 to 2 frames; FAR lifts the
+//               lower clamp) and the time scales, then jumps to the timer walk (exe+14c090), which sets
+//                 each timer's step: its own scales x its group's.
+//
+//   FAR's jump at the end of the timer update goes to FAR's function, which calls the timer walk and
+//     then, for each enemy (type 2, its object ID's high half) far from the players and the camera, and
+//       out of the camera's view unless farther still, picks whether it runs this frame.  An enemy that
+//         waits gets a step of 0 for the frame and keeps the time it did not run; the frame it runs it
+//           gets all of it, at most 60 / the rate's frames (2 at 30 Hz: the game's own largest step).
+//             Enemies start their waits at different points, so they do not all run in the same frame.
+//               An enemy near again gets the time it kept at once.  A timer two tracked objects share is
+//                 left alone.
+//
+//   The entity passes (entity_probe.cpp's stubs, at the calls of each job) skip a waiting enemy's
+//     [+50h], [+38h] and [+40h], the passes the game itself skips for an entity it has put to rest
+//       ([+680h]); [+60h] and [+58h] still run, with the step of 0.  Everything else that reads the
+//         enemy's timer (its effects, its animation) sees the same steps: the enemy runs as if at the
+//           rate, as the game would at that frame rate.
+//
+//   In the City Ruins (looking down from the cliff, 4K, 30 a second, 50 m, 150 m in view): 38 of 62
+//     enemies far, 31 waiting and 7 running each frame, given 1.8 frames on average; the entities'
+//       methods 5.0 -> 2.9 ms of CPU a frame (world queries 2.2 -> 1.1), the update 2.66 -> 2.35 ms and
+//         the next frame's upload flush 1.71 -> 1.35 ms (a waiting enemy uploads nothing), 170 -> ~180
+//           FPS, where the GPU holds it.  Each pass still waits for its longest call.
+//
+//   FAR.FarEnemyRate ([FAR.FrameRate] FarEnemyUpdateRate): updates a second, 0 = every frame (the
+//     game's; FAR's default), 10 to 60.  FAR.Debug farrate [<hz>|off|reset [<near m> [<in view m>]]]:
+//       the rate for this session (as FAR.FarEnemyRate), the distances; none: the counts.
+//
+//   The decisions are made on the thread that runs the timer update, before the update's passes; the
+//     passes read them from one of three tables, the newest one published.  The jump's 4-byte offset
+//       changes in one atomic store at the end of a frame.  2021+ code only (Steam's and the Store's
+//         2026 builds have the timer update).
+//
+
+#include <SpecialK/stdafx.h>
+
+#include "game.h"
+
+#ifndef __SK_SUBSYSTEM__
+#define __SK_SUBSYSTEM__ L"FAR Rate"
+#endif
+
+#include "patching.h"
+
+#include <intrin.h>
+
+#include <atomic>
+#include <format>
+#include <unordered_map>
+
+bool SK_FAR_Game_FindCamera (void);                          // debug_tools.cpp
+bool SK_FAR_Game_Camera     (float cam [3], float look [3]); // debug_tools.cpp
+
+int __FAR_FarEnemyRate = far_framerate_defaults.far_enemy_rate; // FAR.FarEnemyRate
+
+namespace
+{
+  // The end of the timer update: the last time group's step, then the jump to the timer walk
+  constexpr const char* jump_pattern = "F3 0F 59 91 9C 00 00 00 F3 0F 11 91 A4 00 00 00 E9 ?? ?? ?? ??";
+  constexpr ptrdiff_t   jump_offset  = 16;
+
+  // The timer walk's start (rcx: the timer manager)
+  constexpr const char* walk_pattern = "40 53 48 83 EC 10 4C 8B C1 45 33 D2 0F 1F 40 00 4D 8B 48 40";
+
+  // The entity's offsets (cObj): position, timer holder, object ID (type in the high half)
+  constexpr ptrdiff_t obj_pos    = 0x50;
+  constexpr ptrdiff_t obj_timer  = 0x610;
+  constexpr ptrdiff_t obj_id     = 0x5B8;
+
+  // The timer's
+  constexpr ptrdiff_t timer_refs = 0x0C;
+  constexpr ptrdiff_t timer_step = 0x1C;
+
+  using walk_pfn = void (*) (void* mgr);
+
+  struct
+  {
+    bool     searched  = false;
+    bool     found     = false;
+    bool     installed = false;
+    uint8_t* jump      = nullptr; // the E9 at the end of the timer update
+    int32_t  game_rel  = 0;
+    int32_t  far_rel   = 0;
+    walk_pfn walk      = nullptr;
+    uint8_t* code      = nullptr;
+  } site;
+
+  // Settings (the render thread and the console's thread write, the timer update's reads)
+  std::atomic <int>   rate_hz   { 0 };      // 0: off (the setting, as of the last frame's end)
+  std::atomic <float> near_m    { 50.0f };  // nearer to a player or the camera: every frame
+  std::atomic <float> view_m    { 150.0f }; // in the camera's view and nearer: every frame
+  constexpr float     view_cos  = 0.342f;   // the view: within 70 degrees of where the camera looks
+
+  // The tracked objects: enemies and players (their positions), by the timer update's thread only;
+  //   the passes write seen
+  struct ent_s
+  {
+    const uint8_t*    obj    = nullptr;
+    uint8_t*          timer  = nullptr;
+    uint32_t          objid  = 0;
+    volatile uint32_t seen   = 0;     // the decision's number in the table the passes last found it in
+    float             acc    = 0.0f;  // the time it has not run yet (60 FPS frames)
+    float             wait   = 0.0f;  // how much to gather before it runs
+    bool              player = false;
+    bool              slow   = false; // far, at the rate
+    bool              skip   = false; // waits this frame
+    bool              used   = false;
+  };
+
+  constexpr uint32_t ent_cap = 2048;
+
+  ent_s                                   ents [ent_cap];
+  std::unordered_map <const void*, uint32_t> ent_index;
+
+  // Tables the passes look objects up in (open addressing by the object's address)
+  struct slot_s
+  {
+    const void* obj;
+    uint16_t    idx;
+    uint8_t     skip;
+    uint8_t     pad [5];
+  };
+
+  constexpr uint32_t slot_cap = 4096;
+
+  struct table_s
+  {
+    uint32_t seq;
+    slot_s   slots [slot_cap];
+  };
+
+  table_s                 tables [3];
+  uint32_t                table_next = 0;
+  std::atomic <table_s *> live       { nullptr };
+  uint32_t                seq        = 1;
+
+  uint32_t
+  Hash (const void* p)
+  {
+    const uint64_t x = (reinterpret_cast <uintptr_t> (p) >> 4) * 0x9E3779B97F4A7C15ull;
+
+    return static_cast <uint32_t> (x >> 52); // 12 bits: slot_cap
+  }
+
+  // An object's own fraction in [0, 1): where in the rate's period it first runs
+  float
+  Frac (const void* p)
+  {
+    const uint64_t x = (reinterpret_cast <uintptr_t> (p) >> 4) * 0xD6E8FEB86659FD93ull;
+
+    return static_cast <float> (x >> 40) / 16777216.0f;
+  }
+
+  // Objects the passes met that no table has (type 1 or 2, from the [+40h] pass)
+  constexpr uint32_t                 pend_cap = 1024;
+  const uint8_t*                     pend [pend_cap];
+  std::atomic <uint32_t>             pend_n { 0 };
+
+  // Counts by thread (each thread's own slot but for the rare two whose IDs share one): plain adds
+  struct alignas (64) counts_s
+  {
+    uint64_t calls40; // [+40h] calls
+    uint64_t skipped; // calls skipped
+    uint64_t pad [6];
+  };
+
+  counts_s counts [1024] = { };
+
+  counts_s&
+  Counts (void)
+  {
+    return counts [(__readgsdword (0x48) >> 2) & 1023]; // the TEB's thread ID
+  }
+
+  // The timer update's counts (its thread writes, the console reads)
+  struct
+  {
+    uint64_t decisions = 0;
+    uint64_t tracked   = 0; // enemies with a timer, summed over the decisions
+    uint64_t slow      = 0;
+    uint64_t waiting   = 0;
+    uint64_t runs      = 0; // slow enemies' runs
+    double   given     = 0.0;
+    float    given_max = 0.0f;
+    uint64_t shared    = 0; // enemies left alone: a timer shared
+    uint64_t dropped   = 0; // objects the passes no longer met
+    uint64_t changed   = 0; // objects whose ID or timer changed
+    uint64_t players   = 0;
+    uint64_t no_camera = 0;
+    uint64_t calls40   = 0; // [+40h] calls between decisions, as of the last reset
+  } stats;
+
+  std::atomic <bool> failed { false };
+  bool               drained = true; // off, and every enemy has had its time back
+
+  //////////////////////////////////////////////////////////////////////////////
+  // The decisions (the timer update's thread, before the update's passes)
+  //////////////////////////////////////////////////////////////////////////////
+  void
+  Decide (int hz)
+  {
+    const table_s* prev     = live.load (std::memory_order_relaxed);
+    const uint32_t prev_seq = prev != nullptr ? prev->seq : 0;
+
+    ++seq;
+
+    // New objects
+    const uint32_t np = std::min (pend_n.exchange (0), pend_cap);
+
+    for (uint32_t i = 0; i < np; ++i)
+    {
+      const uint8_t* obj = pend [i];
+
+      if (obj == nullptr || ent_index.contains (obj))
+        continue;
+
+      uint32_t k = 0;
+
+      while (k < ent_cap && ents [k].used)
+        ++k;
+
+      if (k == ent_cap)
+        break;
+
+      const uint32_t id     = *reinterpret_cast <const uint32_t *> (obj + obj_id);
+      const uint8_t* holder = *reinterpret_cast <uint8_t * const *> (obj + obj_timer);
+
+      ent_s& e = ents [k];
+      e        = { };
+      e.obj    = obj;
+      e.objid  = id;
+      e.timer  = holder != nullptr ? *reinterpret_cast <uint8_t * const *> (holder) : nullptr;
+      e.player = (id >> 16) == 1;
+      e.seen   = prev_seq;
+      e.used   = true;
+
+      ent_index [obj] = k;
+    }
+
+    // The players' places and the camera
+    float players [8][3];
+    int   np_pos = 0;
+
+    float cam [3], look [3], fwd [3] = { };
+    bool  have_cam = SK_FAR_Game_Camera (cam, look);
+
+    if (have_cam)
+    {
+      const float dx = look [0] - cam [0], dy = look [1] - cam [1], dz = look [2] - cam [2];
+      const float l  = sqrtf (dx * dx + dy * dy + dz * dz);
+
+      have_cam = l > 1e-3f;
+
+      if (have_cam)
+      {
+        fwd [0] = dx / l; fwd [1] = dy / l; fwd [2] = dz / l;
+      }
+    }
+
+    if (! have_cam)
+      ++stats.no_camera;
+
+    // Each tracked object: still met by the passes (last frame), the same object, the same timer
+    static std::vector <std::pair <const void*, uint32_t>> timers;
+    timers.clear ();
+
+    for (uint32_t k = 0; k < ent_cap; ++k)
+    {
+      ent_s& e = ents [k];
+
+      if (! e.used)
+        continue;
+
+      if (e.seen != prev_seq || prev_seq == 0)
+      {
+        ent_index.erase (e.obj);
+        e.used = false;
+        ++stats.dropped;
+        continue;
+      }
+
+      const uint32_t id     = *reinterpret_cast <const uint32_t *> (e.obj + obj_id);
+      const uint8_t* holder = *reinterpret_cast <uint8_t * const *> (e.obj + obj_timer);
+      uint8_t*       timer  = holder != nullptr ? *reinterpret_cast <uint8_t * const *> (holder) : nullptr;
+
+      if (id != e.objid || timer != e.timer)
+      {
+        e.objid  = id;
+        e.timer  = timer;
+        e.player = (id >> 16) == 1;
+        e.acc    = 0.0f;
+        e.slow   = false;
+        ++stats.changed;
+      }
+
+      e.skip = false;
+
+      if (e.player && np_pos < 8)
+      {
+        memcpy (players [np_pos++], e.obj + obj_pos, sizeof (float) * 3);
+        ++stats.players;
+      }
+
+      if (e.timer != nullptr)
+        timers.push_back ({ e.timer, k });
+    }
+
+    // Timers two tracked objects share: left alone
+    std::sort (timers.begin (), timers.end ());
+
+    static std::vector <bool> shared;
+    shared.assign (ent_cap, false);
+
+    for (size_t i = 1; i < timers.size (); ++i)
+    {
+      if (timers [i].first == timers [i - 1].first)
+      {
+        shared [timers [i].second]     = true;
+        shared [timers [i - 1].second] = true;
+      }
+    }
+
+    const float target = hz > 0 ? 60.0f / static_cast <float> (hz) : 0.0f;
+    const float nm     = near_m.load (std::memory_order_relaxed);
+    const float vm     = view_m.load (std::memory_order_relaxed);
+
+    for (const auto& [t, k] : timers)
+    {
+      ent_s& e = ents [k];
+
+      if (e.player)
+        continue;
+
+      float& step = *reinterpret_cast <float *> (e.timer + timer_step);
+
+      const int32_t refs = *reinterpret_cast <const int32_t *> (e.timer + timer_refs);
+
+      bool far_away = hz > 0 && refs > 0 && ! shared [k] && (e.objid >> 16) == 2;
+
+      if (shared [k])
+        ++stats.shared;
+
+      if (far_away)
+      {
+        const float* p = reinterpret_cast <const float *> (e.obj + obj_pos);
+
+        for (int i = 0; i < np_pos && far_away; ++i)
+        {
+          const float dx = p [0] - players [i][0], dy = p [1] - players [i][1], dz = p [2] - players [i][2];
+
+          far_away = dx * dx + dy * dy + dz * dz >= nm * nm;
+        }
+
+        if (far_away && have_cam)
+        {
+          const float dx = p [0] - cam [0], dy = p [1] - cam [1], dz = p [2] - cam [2];
+          const float d2 = dx * dx + dy * dy + dz * dz;
+
+          if (d2 < nm * nm)
+            far_away = false;
+
+          else if (d2 < vm * vm)
+          {
+            const float d = sqrtf (d2);
+
+            // In the view: nearer than view_m, at the rate only out of it
+            if ((dx * fwd [0] + dy * fwd [1] + dz * fwd [2]) > view_cos * d)
+              far_away = false;
+          }
+        }
+
+        // No camera: only past view_m from every player
+        else if (far_away)
+        {
+          for (int i = 0; i < np_pos && far_away; ++i)
+          {
+            const float dx = p [0] - players [i][0], dy = p [1] - players [i][1], dz = p [2] - players [i][2];
+
+            far_away = dx * dx + dy * dy + dz * dz >= vm * vm;
+          }
+        }
+      }
+
+      ++stats.tracked;
+
+      if (! far_away)
+      {
+        // Near again (or off): the time it kept, now
+        if (e.acc > 0.0f)
+        {
+          step  += e.acc;
+          e.acc  = 0.0f;
+        }
+
+        e.slow = false;
+        continue;
+      }
+
+      ++stats.slow;
+
+      // Just far: its first run comes at its own point of the period
+      if (! e.slow)
+      {
+        e.slow = true;
+        e.acc  = 0.0f;
+        e.wait = target * Frac (e.obj);
+      }
+
+      // The rate may have changed: never more than its step
+      e.wait = std::min (e.wait, target);
+
+      const float total = e.acc + step;
+
+      // Runs now if waiting one more frame (of this frame's step) would gather more than it waits for
+      if (total + step > e.wait)
+      {
+        step   = total;
+        e.acc  = 0.0f;
+        e.wait = target;
+
+        ++stats.runs;
+        stats.given     += total;
+        stats.given_max  = std::max (stats.given_max, total);
+      }
+
+      else
+      {
+        step   = 0.0f;
+        e.acc  = total;
+        e.skip = true;
+
+        ++stats.waiting;
+      }
+    }
+
+    // The table the passes read this frame
+    table_s& t = tables [table_next];
+    table_next = (table_next + 1) % 3;
+
+    memset (t.slots, 0, sizeof (t.slots));
+    t.seq = seq;
+
+    for (uint32_t k = 0; k < ent_cap; ++k)
+    {
+      const ent_s& e = ents [k];
+
+      if (! e.used)
+        continue;
+
+      for (uint32_t h = Hash (e.obj), n = 0; n < slot_cap; ++n, h = (h + 1) & (slot_cap - 1))
+      {
+        if (t.slots [h].obj == nullptr)
+        {
+          t.slots [h].obj  = e.obj;
+          t.slots [h].idx  = static_cast <uint16_t> (k);
+          t.slots [h].skip = e.skip ? 1 : 0;
+          break;
+        }
+      }
+    }
+
+    live.store (&t, std::memory_order_release);
+
+    ++stats.decisions;
+
+    if (hz <= 0)
+      drained = true;
+  }
+
+  // FAR's function at the end of the timer update (rcx: the timer manager)
+  void
+  TimerUpdate (void* mgr)
+  {
+    site.walk (mgr);
+
+    const int hz = rate_hz.load (std::memory_order_relaxed);
+
+    if (hz <= 0 && drained)
+      return;
+
+    if (failed.load (std::memory_order_relaxed))
+      return;
+
+    __try
+    {
+      Decide (hz);
+    }
+
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      failed.store (true);
+      live.store   (nullptr);
+      drained = true;
+    }
+  }
+
+  bool
+  Find (void)
+  {
+    if (site.searched)
+      return site.found;
+
+    site.searched = true;
+
+    if (game_state.is2017 ())
+      return false;
+
+    patch_site_s jump { "timer update's end", jump_pattern, jump_offset };
+    patch_site_s walk { "timer walk",         walk_pattern, 0 };
+
+    if (! (FindSite (jump) && FindSite (walk)))
+      return false;
+
+    site.jump = jump.addr;
+    memcpy (&site.game_rel, site.jump + 1, 4);
+
+    if (site.jump + 5 + site.game_rel != walk.addr)
+    {
+      SK_LOGi0 (L"The timer update does not end with a jump to the timer walk: no Far Enemy Updates");
+      return false;
+    }
+
+    const uintptr_t a = reinterpret_cast <uintptr_t> (site.jump + 1);
+
+    if (! ((a & 7) <= 4 || (a & 15) <= 12))
+      return false;
+
+    site.code = AllocNear (reinterpret_cast <uintptr_t> (site.jump), 4096);
+
+    if (site.code == nullptr)
+      return false;
+
+    site.walk = reinterpret_cast <walk_pfn> (walk.addr);
+
+    // jmp [FAR's function] (the timer update's caller's return address stays on the stack)
+    const void* fn = reinterpret_cast <const void *> (&TimerUpdate);
+
+    emitter_s e { site.code };
+
+    e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 });
+    memcpy (e.p, &fn, 8);
+    e.p += 8;
+
+    FlushInstructionCache (GetCurrentProcess (), site.code, 4096);
+
+    site.far_rel = static_cast <int32_t> (reinterpret_cast <intptr_t> (site.code) - reinterpret_cast <intptr_t> (site.jump + 5));
+    site.found   = true;
+
+    SK_LOGi0 (L"Far Enemy Updates: the timer update's end at %p, FAR's code at %p", site.jump, site.code);
+
+    return true;
+  }
+
+  void
+  Install (bool on)
+  {
+    if (on == site.installed)
+      return;
+
+    StoreDisp (site.jump + 1, on ? site.far_rel : site.game_rel);
+
+    site.installed = on;
+
+    SK_LOGi0 (L"Far Enemy Updates: %ws", on ? L"on" : L"off");
+  }
+}
+
+// The setting: the build has the timer update and the entity passes' calls
+bool
+SK_FAR_EntityRate_Found (void)
+{
+  return Find () && SK_FAR_EntityPasses_Found ();
+}
+
+// entity_probe.cpp's stubs, for each entity call while the passes are patched: true to skip it
+bool
+SK_FAR_EntityRate_Skip (const uint8_t* obj, uint32_t slot)
+{
+  const table_s* t = live.load (std::memory_order_acquire);
+
+  if (t == nullptr)
+    return false;
+
+  if (slot == 0x40)
+    Counts ().calls40++;
+
+  for (uint32_t h = Hash (obj), n = 0; n < slot_cap; ++n, h = (h + 1) & (slot_cap - 1))
+  {
+    const slot_s& s = t->slots [h];
+
+    if (s.obj == obj)
+    {
+      ents [s.idx].seen = t->seq;
+
+      if (s.skip != 0 && (slot == 0x50 || slot == 0x38 || slot == 0x40))
+      {
+        Counts ().skipped++;
+        return true;
+      }
+
+      return false;
+    }
+
+    if (s.obj == nullptr)
+      break;
+  }
+
+  // Not tracked yet: players and enemies
+  if (slot == 0x40)
+  {
+    const uint32_t type = *reinterpret_cast <const uint32_t *> (obj + obj_id) >> 16;
+
+    if (type == 1 || type == 2)
+    {
+      const uint32_t i = pend_n.fetch_add (1, std::memory_order_relaxed);
+
+      if (i < pend_cap)
+        pend [i] = obj;
+    }
+  }
+
+  return false;
+}
+
+// entity_probe.cpp: keep the passes patched
+bool
+SK_FAR_EntityRate_Wants (void)
+{
+  return site.installed;
+}
+
+// At the end of each frame, on the render thread (before entity_probe.cpp's)
+void
+SK_FAR_EntityRate_EndFrame (void)
+{
+  const int hz = __FAR_FarEnemyRate > 0 ? std::clamp (__FAR_FarEnemyRate, 10, 60) : 0;
+
+  rate_hz.store (hz);
+
+  const bool want = hz > 0 && ! failed.load ();
+
+  if (want && ! site.installed)
+  {
+    if (SK_FAR_EntityRate_Found ())
+    {
+      if (! SK_FAR_Game_FindCamera ())
+        SK_LOGi0 (L"Far Enemy Updates: no camera, only the players' distances");
+
+      drained = false;
+      Install (true);
+    }
+  }
+
+  // Off: once every enemy has had its time back
+  else if (! want && site.installed && drained)
+  {
+    Install (false);
+
+    live.store (nullptr);
+
+    for (auto& e : ents)
+      e.used = false;
+
+    ent_index.clear ();
+  }
+}
+
+// Before a reload: the game's code back
+void
+SK_FAR_EntityRate_Shutdown (void)
+{
+  if (site.found)
+    Install (false);
+
+  live.store (nullptr);
+}
+
+// FAR.Debug farrate [<hz>|off [<near m> [<in view m>]]]
+std::string
+SK_FAR_EntityRate_Command (const std::string& a, const std::string& b, const std::string& c)
+{
+  if (! a.empty ())
+  {
+    if (a == "off")
+      __FAR_FarEnemyRate = 0;
+
+    else if (a == "reset")
+    {
+      stats = { };
+
+      for (auto& k : counts)
+        k = { };
+    }
+
+    else
+    {
+      if (! SK_FAR_EntityRate_Found ())
+        return "Far Enemy Updates: the timer update or the entity passes were not found in this build";
+
+      // For this session, as FAR.FarEnemyRate (the next frame's end takes it)
+      __FAR_FarEnemyRate = std::clamp (atoi (a.c_str ()), 0, 60);
+
+      if (! b.empty ()) near_m = std::max (0.0f, static_cast <float> (atof (b.c_str ())));
+      if (! c.empty ()) view_m = std::max (0.0f, static_cast <float> (atof (c.c_str ())));
+
+      stats = { };
+
+      for (auto& k : counts)
+        k = { };
+    }
+  }
+
+  uint64_t calls40 = 0, skipped = 0;
+
+  for (const auto& k : counts)
+  {
+    calls40 += k.calls40;
+    skipped += k.skipped;
+  }
+
+  const double d = static_cast <double> (std::max <uint64_t> (1, stats.decisions));
+
+  return std::format ( "Far Enemy Updates: {}{} (near {:.0f} m, in view {:.0f} m), the jump {}; {} decisions: per decision {:.1f} enemies "
+                       "with a timer, {:.1f} far, {:.1f} waiting, {:.1f} runs (step given {:.2f} frames on average, {:.2f} the most), "
+                       "{:.1f} [+40h] calls, {:.1f} calls skipped; {} left alone (shared timer), {} dropped, {} changed, "
+                       "players seen {:.2f} per decision, no camera {} times{}",
+                         __FAR_FarEnemyRate > 0 ? std::format ("{} a second", __FAR_FarEnemyRate) : std::string ("every frame"),
+                         failed.load () ? " (stopped: an exception)" : "",
+                         near_m.load (), view_m.load (), site.installed ? "installed" : "not installed",
+                         stats.decisions, stats.tracked / d, stats.slow / d, stats.waiting / d, stats.runs / d,
+                         stats.runs != 0 ? stats.given / static_cast <double> (stats.runs) : 0.0, stats.given_max,
+                         calls40 / d, skipped / d, stats.shared, stats.dropped, stats.changed,
+                         stats.players / d, stats.no_camera,
+                         rate_hz.load () <= 0 && ! drained ? " (enemies still owed time)" : "" );
+}
