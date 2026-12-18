@@ -711,6 +711,7 @@ extern sk::ParameterBool*                     far_fast_skin_blur;
 extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
+extern sk::ParameterBool*                     far_fast_rays;
 extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
@@ -736,6 +737,7 @@ extern bool                                   __FAR_ReuseBuffers;           // t
 extern int                                    __FAR_BufferReuseMB;          // budget for the buffers only FAR holds
 extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
+extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
 extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
 extern sk::ParameterInt*                      far_shadow_scale;
@@ -877,6 +879,13 @@ std::string SK_FAR_AreaLoading_Status   (void); // the frame probe, FAR.Debug ar
 void        SK_FAR_AreaLoading_Reset    (void); // FAR.Debug arealoading reset
 void        SK_FAR_AreaLoading_Check    (int n); // FAR.Debug arealoading check [<n>]
 
+// collision_rays.cpp: Faster Collision Rays (2026 code)
+bool        SK_FAR_Rays_Found           (void);
+void        SK_FAR_Rays_EndFrame        (void);
+std::string SK_FAR_Rays_Status          (void);  // FAR.Debug rays
+void        SK_FAR_Rays_Reset           (void);  // FAR.Debug rays reset
+void        SK_FAR_Rays_Check           (int n); // FAR.Debug rays check [<n>]
+
 // steam_calls.cpp: Ask Steam in the Background (2026 Steam code)
 bool        SK_FAR_SteamCalls_Found     (void);
 void        SK_FAR_SteamCalls_EndFrame  (void);
@@ -997,6 +1006,7 @@ struct SK_FAR_FrameRateDefaults
   bool reuse_buffers         = true;  // Reuse Identical Buffers
   bool spread_area_loading   = true;  // Spread Out Area Loading
   bool fast_area_sort        = true;  // Faster Area Sorting
+  bool fast_rays             = true;  // Faster Collision Rays
   bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads

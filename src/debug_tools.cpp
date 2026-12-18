@@ -12738,6 +12738,7 @@ constexpr const char* debug_help =
   "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
   "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
   "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
+  "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
@@ -13101,6 +13102,23 @@ public:
         }
 
         result = SK_FAR_AreaLoading_Status ();
+      }
+
+      // rays [reset|check [<n>]]: Faster Collision Rays' counts
+      else if (cmd == "rays")
+      {
+        const std::string what = take ();
+
+        if (what == "reset")
+          SK_FAR_Rays_Reset ();
+
+        else if (what == "check")
+        {
+          const std::string n = take ();
+          SK_FAR_Rays_Check (n.empty () ? 100000 : atoi (n.c_str ()));
+        }
+
+        result = SK_FAR_Rays_Status ();
       }
 
       // steam [reset|ask]: Ask Steam in the Background's asks and answers

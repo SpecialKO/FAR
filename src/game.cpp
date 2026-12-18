@@ -119,6 +119,7 @@ sk::ParameterBool*    far_fast_skin_blur            = nullptr;
 sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
+sk::ParameterBool*    far_fast_rays                 = nullptr;
 sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
@@ -688,6 +689,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_RepeatUploads_EndFrame ();
   SK_FAR_BufferReuse_EndFrame ();
   SK_FAR_AreaLoading_EndFrame ();
+  SK_FAR_Rays_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_TitleChoices_EndFrame ();
@@ -2743,6 +2745,20 @@ SK_FAR_InitPlugin (void)
       far_fast_area_sort->store (__FAR_FastAreaSort = far_framerate_defaults.fast_area_sort);
     }
 
+    far_fast_rays =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The game's collision rays skip the mesh parts they miss") );
+
+    far_fast_rays->register_to_ini ( far_prefs,
+                                       L"FAR.FrameRate",
+                                         L"FasterCollisionRays" );
+
+    if (! far_fast_rays->load (__FAR_FastRays))
+    {
+      far_fast_rays->store (__FAR_FastRays = far_framerate_defaults.fast_rays);
+    }
+
     far_steam_in_background =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3618,6 +3634,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BufferReuseMB", SK_CreateVar (SK_IVariable::Int,     &__FAR_BufferReuseMB));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
@@ -4279,6 +4296,28 @@ SK_FAR_PlugInCfg (void)
                               "ancestors of both again (in the Amusement Park 2.5 ms in one frame: a stutter at "
                               "high frame rates).  FAR's copy puts each object in the same place, counting each "
                               "one once, about 13 times as fast." );
+        }
+      }
+
+      // The game's collision rays (collision_rays.cpp)
+      if (SK_FAR_Rays_Found ())
+      {
+        if (ImGui::Checkbox ("Faster Collision Rays", &__FAR_FastRays))
+        {
+          changed = true;
+
+          far_fast_rays->store (__FAR_FastRays);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "The game casts rays through the world for its machines and 2B: line of sight, the "
+                              "ground underfoot.  It tries every triangle of each mesh part whose box overlaps a box "
+                              "drawn around the whole ray, and a long ray at a slant has a box that holds much of an "
+                              "area (in the City Ruins, a machine's line-of-sight check took 0.19 ms, 0.08 ms with "
+                              "this).  This first "
+                              "tests whether the ray itself passes through the part's box, and skips the parts it "
+                              "misses: the same parts are hit, at the same places." );
         }
       }
 
