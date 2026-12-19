@@ -73,6 +73,15 @@
 //         light's worker then writes to nothing (a crash).  So cells there is no room for get their cube
 //           maps later, the game's own first (the hook of exe+77c7b0).
 //
+//   The stand-ins: an area can have a simple model of something in another one, for where that is not
+//     loaded or not shown.  The game hides models by lists (MeshControlInfo.mcu) for each place the
+//       player can be in, made for its own 7 cells: with FAR's, a stand-in can be there without a list
+//         that hides it, and cover what it stands for.  FAR hides it while that shows (StandIns).
+//
+//   The Flooded City's sea is one flat model, 10 km wide and 84 m down, in one of its areas.  From
+//     there it goes through everything else that deep, such as the aliens' ship, where a jump lifts
+//       the camera out of the water.  So FAR's cells come without it (Sea), as the far blocks do.
+//
 //   The game's stop of the map (a new stage) waits for its managers to be empty; FAR's counts as a
 //     part of the near one then.  A live reload of FAR leaves the cells as they are: the state is in
 //       memory of its own, and the next copy goes on with it.
@@ -213,6 +222,13 @@ namespace
     "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B "
     "0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 01 FF 50 10 48 8D 8B 4C BE 08 00 BA 00 02 00 00";
 
+  // exe+472270, a map block's update: mov rsi, [its models] | mov ecx, [rdi + rsi + 14h] | and [rdi + rsi
+  //   + 10h], ~1 | call (its story's state?) | ... | or [rdi + rsi + 10h], 1 | inc | add rdi, 18h |
+  //     cmp ebp, [their count] | jl | mov [look at them again], 1
+  constexpr const char* models_pattern =
+    "48 8B B3 D0 08 00 00 8B 4C 37 14 83 64 37 10 FE E8 ?? ?? ?? ?? 85 C0 75 05 83 4C 37 10 01 FF C5 "
+    "48 83 C7 18 3B AB D8 08 00 00 7C D4 C7 83 DC 08 00 00 01 00 00 00";
+
   // In exe+77c7b0: mov rdx, [a cube map's data] | cmp [its size], 16 | jne (none is made)
   constexpr const char* cube_make_pattern =
     "48 8B 53 28 83 7A 10 10 0F 85 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8B 01";
@@ -337,6 +353,23 @@ namespace
   constexpr size_t o_files_dat        = 0x038;
 
   constexpr size_t o_collision_found = 0x50; // int: it has bounds, rays and steps look into it
+
+  // A map block's models: shown while no bit says otherwise
+  struct model_s
+  {
+    int32_t     alpha;  // +00h: which of the block's areas' alphas it has
+    const char* name;   // +08h
+    uint32_t    hidden; // +10h: 1 by the story, 2 by the list for where the player is
+    int32_t     story;  // +14h
+  };
+
+  static_assert (sizeof (model_s) == 0x18);
+
+  constexpr size_t o_block_models  = 0x8D0; // model_s [count]
+  constexpr size_t o_block_count   = 0x8D8; // int
+  constexpr size_t o_block_refresh = 0x8DC; // int: the next update goes by the models' bits again
+
+  constexpr uint32_t hidden_by_far = 0x40000000; // FAR's bit
 
   // All the bounced light (exe+10c56b0), a map block's and its place in the list
   constexpr size_t o_light_lock    = 0x06008; // CRITICAL_SECTION
@@ -637,13 +670,14 @@ namespace
     patch_site_s uncollide { "object's collision's end",      uncollide_pattern, 0 };
     patch_site_s bounds    { "object's collision's bounds",   bounds_pattern,    0 };
     patch_site_s relight   { "map areas' light's update",     light_update_pattern, 0 };
+    patch_site_s models    { "map area's models",             models_pattern,    0 };
     patch_site_s cube_make { "map area's reflections",        cube_make_pattern, 0 };
     patch_site_s cube_find { "map area's reflection",         cube_find_pattern, 0 };
     patch_site_s cube_free { "map area's reflection's end",   cube_free_pattern, 0 };
 
     for (patch_site_s* site : { &update, &cell, &alpha, &create, &make, &free, &request, &leave, &spawn, &open, &end, &clear,
                                 &light, &dark, &dark_slot, &lights, &textures, &collide, &uncollide, &bounds,
-                                &relight, &cube_make, &cube_find, &cube_free })
+                                &relight, &models, &cube_make, &cube_find, &cube_free })
     {
       if (FindSite (*site))
         continue;
@@ -1810,6 +1844,143 @@ namespace
     return block->made || (want && At <int> (Near (), o_valid) != 0 && MakeManager ());
   }
 
+  // -- The stand-ins ------------------------------------------------------------
+
+  // What has one, and where (an area without its first digit: a cell's files differ by the story)
+  struct stand_in_s
+  {
+    uint32_t    area;
+    const char* name;
+    uint32_t    real_area;
+    const char* real_name;
+  };
+
+  constexpr stand_in_s stand_ins [] =
+  {
+    { 0x1319, "g11420_dummybuild", 0x1420, "nolowmap_campbuild5" }, // at the Resistance Camp
+  };
+
+  // The map blocks of an area that are in the world: the game's, then FAR's
+  template <typename F>
+  void
+  EachShown (uint32_t area, F&& f)
+  {
+    auto look = [&](slot_s* slots, int count)
+    {
+      for (int i = 0 ; i < count ; ++i)
+        if (slots [i].state == slot_shown && slots [i].loaded != no_area && (slots [i].loaded & 0xFFFF) == area &&
+            slots [i].entity != nullptr && slots [i].object != nullptr)
+          f (slots [i]);
+    };
+
+    look (NearSlots (), NearCount ());
+    look (Slots     (), cells);
+  }
+
+  model_s*
+  ModelOf (const slot_s& slot, const char* name)
+  {
+    auto* object = static_cast <uint8_t *> (slot.object);
+
+    model_s* models = At <model_s *> (object, o_block_models);
+
+    if (models == nullptr)
+      return nullptr;
+
+    for (int i = 0 ; i < At <int> (object, o_block_count) ; ++i)
+      if (models [i].name != nullptr && strcmp (models [i].name, name) == 0)
+        return &models [i];
+
+    return nullptr;
+  }
+
+  void
+  SetHidden (const slot_s& slot, model_s* model, bool hide)
+  {
+    if (((model->hidden & hidden_by_far) != 0) == hide)
+      return;
+
+    model->hidden ^= hidden_by_far;
+    At <int> (static_cast <uint8_t *> (slot.object), o_block_refresh) = 1;
+  }
+
+  int stand_ins_hidden = 0; // for FAR.Debug areas
+
+  // The game's cells too: it shows both in places.  hide false: as the game has them
+  void
+  StandIns (bool hide)
+  {
+    int count = 0;
+
+    for (const stand_in_s& s : stand_ins)
+    {
+      bool shows = false; // what it stands for, without any of the far block's model left
+
+      if (hide)
+      {
+        EachShown (s.real_area, [&](const slot_s& slot)
+        {
+          float alpha = 0.0f;
+          int   out   = 0;
+
+          SK_FAR_DetailedAreas_Alpha (&alpha, &out, slot.loaded);
+
+          // As exe+472270 does it
+          if (out == 0)
+            alpha *= 2.0f;
+
+          const model_s* model = ModelOf (slot, s.real_name);
+
+          shows |= alpha >= 1.0f && model != nullptr && model->hidden == 0;
+        });
+      }
+
+      EachShown (s.area, [&](const slot_s& slot)
+      {
+        model_s* model = ModelOf (slot, s.name);
+
+        if (model == nullptr)
+          return;
+
+        count += shows ? 1 : 0;
+
+        SetHidden (slot, model, shows);
+      });
+    }
+
+    stand_ins_hidden = count;
+  }
+
+  // -- The sea ------------------------------------------------------------------
+
+  constexpr uint32_t    sea_area = 0x1520;
+  constexpr const char* sea_name = "nolowmap_bg0410_sea";
+
+  int seas_hidden = 0; // for FAR.Debug areas
+
+  // In FAR's cells only: one that becomes the game's gets it back
+  void
+  Sea (void)
+  {
+    int count = 0;
+
+    EachShown (sea_area, [&](const slot_s& slot)
+    {
+      model_s* model = ModelOf (slot, sea_name);
+
+      if (model == nullptr)
+        return;
+
+      const bool own = &slot >= Slots () && &slot < Slots () + cells;
+
+      count += own ? 1 : 0;
+
+      SetHidden (slot, model, own);
+    });
+
+    seas_hidden = count;
+  }
+
   // -- The reflections ---------------------------------------------------------
 
   // The cube maps the game makes for a map block: those of a side of 16
@@ -1994,8 +2165,10 @@ SK_FAR_DetailedAreas_Manager (uint8_t* mgr, void* fade, int* destroy, int enable
     return;
   }
 
-  Passed ();
-  Update (ring, enable != 0, leaving);
+  Passed   ();
+  StandIns (Wanted () && ! leaving);
+  Sea      ();
+  Update   (ring, enable != 0, leaving);
 
   QueryPerformanceCounter   (&t3);
   QueryPerformanceFrequency (&freq);
@@ -2484,6 +2657,9 @@ SK_FAR_DetailedAreas_Status (void)
 
   for (const memory_s& old : block->old)
     waiting += old.size;
+
+  text += std::format ("\n  simple models hidden, as what they stand for shows: {}; the sea hidden in FAR's cells: {}",
+                         stand_ins_hidden, seas_hidden);
 
   return text + std::format ("\n  {} MB for FAR's and the near cells' files, {} MB waits to be freed", bytes >> 20, waiting >> 20);
 }
