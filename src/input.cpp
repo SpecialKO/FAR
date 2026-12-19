@@ -213,6 +213,13 @@ patch_site_s site_mmb2    { "Middle mouse (held)",       "48 83 EC 28 83 B9 24 0
 // The player input update toggles auto-run while the middle mouse button is held:
 //   if (mouse.middle_held) autorun = ! autorun;   (starts only while moving)
 patch_site_s site_mmbrun  { "Middle mouse (auto-run)",   "48 8B 83 C0 01 00 00 44 0F 28 44 24 20 39 68 40 74 11 39 AB 78 06 00 00", 16 };
+// Every frame each character within reach offers the player an action (the prompt, and what the
+//   interact button does): the player's partner type 3Eh, everyone else 3Ch (talk).  3Eh is held,
+//     and only sends the partner ON_TALK: a line or two, then their combat style, which the game's
+//       settings have too (the global script's buddy_9S_ON_TALK, buddy_2B_ON_TALK).  Its jmp's length
+//         is patched: 3Ch ends where the action is put on the list, 5Ch past that, where the game
+//           goes when it has nothing to offer
+patch_site_s site_partner { "Partner's talk action",     "BA 3E 00 00 00 EB 3C 45 33 C9 F3 41 0F 58 F0 48 8B D6 48 8B CB 45 8D 41 01 F3 0F 11 74 24 20 E8 ?? ?? ?? ?? 85 C0 74 3B 48 8B 07 48 8B CF 48 8B 9F 10 06 00 00 FF 90 ?? ?? 00 00 4C 8B C3 BA 3C 00 00 00 48 8D 8F 90 00 00 00 89 44 24 28 48 89 4C 24 20 4C 8D 4F 50 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B AC", 6 };
 // When the mouse locks (gameplay), the cursor's position is saved as fractions of the window
 //   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
 //   appears in the top-left corner; these two movss store them.
@@ -287,6 +294,7 @@ struct settings_s
   bool  no_mouse_pod_fire   = true;
   bool  no_mmb_camera_reset = true;
   bool  no_mmb_autorun      = true;
+  bool  no_partner_talk     = false; // No prompt on the partner (2B, 9S)
   bool  center_cursor       = true;
   bool  fix_lock_cursor     = true;
   bool  soft_cursor         = true;  // Draw the game's own dart as the cursor (Special K's overlay)
@@ -321,6 +329,7 @@ struct settings_s
     sk::ParameterBool*    no_mouse_pod_fire   = nullptr;
     sk::ParameterBool*    no_mmb_camera_reset = nullptr;
     sk::ParameterBool*    no_mmb_autorun      = nullptr;
+    sk::ParameterBool*    no_partner_talk     = nullptr;
     sk::ParameterBool*    center_cursor       = nullptr;
     sk::ParameterBool*    fix_lock_cursor     = nullptr;
     sk::ParameterBool*    soft_cursor         = nullptr;
@@ -391,6 +400,7 @@ bool has_dodge   = false,
      has_threshold = false,
      has_mmb     = false, // Middle mouse button Reset Camera
      has_mmbrun  = false, // Middle mouse button auto-run
+     has_partner = false, // The partner's talk action
      has_cursor  = false, // Center the cursor when menus show it
      has_lockpos = false, // Center the cursor in the window when the mouse locks
      has_input   = false,
@@ -3510,6 +3520,9 @@ ApplySettings (void)
   if (has_mmbrun)
     WriteByte (site_mmbrun.addr, settings.no_mmb_autorun ? 0xEB : 0x74);
 
+  if (has_partner)
+    WriteByte (site_partner.addr, settings.no_partner_talk ? 0x5C : 0x3C);
+
   if (has_cursor)
   {
     static constexpr uint8_t nop8 [8] = { 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -3637,6 +3650,7 @@ LoadSettings (void)
   settings.ini.no_mouse_pod_fire   = Bool  (L"DisableMousePodFire",     L"Disable LMB+RMB Pod Fire",   settings.no_mouse_pod_fire);
   settings.ini.no_mmb_camera_reset = Bool  (L"DisableMiddleMouseCameraReset", L"Disable Middle Mouse Reset Camera", settings.no_mmb_camera_reset);
   settings.ini.no_mmb_autorun      = Bool  (L"DisableMiddleMouseAutoRun",     L"Disable Middle Mouse Auto-Run",     settings.no_mmb_autorun);
+  settings.ini.no_partner_talk     = Bool  (L"DisablePartnerPrompt",          L"Disable the Prompt on the Partner", settings.no_partner_talk);
   settings.ini.center_cursor       = Bool  (L"CenterMenuCursor",              L"Center the Cursor in Menus",        settings.center_cursor);
   settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
   settings.ini.soft_cursor         = Bool  (L"SoftwareCursor",               L"Draw the Game's Dart as the Mouse Cursor", settings.soft_cursor);
@@ -4466,6 +4480,8 @@ InstallPatches (void)
   has_mmb    = found_mmb    && site_mmb1.addr   [0] == 0x74 && site_mmb2.addr [0] == 0x74;
   has_mmbrun = found_mmbrun && site_mmbrun.addr [0] == 0x74;
 
+  has_partner = FindSite (site_partner) && site_partner.addr [0] == 0x3C;
+
   // Pod program selection
   {
     const bool found_wheel   = FindSite (site_wheel1) && FindSite (site_wheel2);
@@ -4542,10 +4558,10 @@ InstallPatches (void)
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
              L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
              L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d, "
-             L"Faster Loading Screens: %d",
+             L"Faster Loading Screens: %d, Partner's Prompt: %d",
                has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
                has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize,
-               has_fastscreens );
+               has_fastscreens, has_partner );
 
   ApplySettings ();
 
@@ -4826,6 +4842,23 @@ SK_FAR_Input_ControlPanel (void)
 
       ImGui::TreePop ();
     }
+
+    // The partner's prompt (the gamepad's button too)
+    ImGui::BeginDisabled (! has_partner);
+    if (ImGui::Checkbox ("Disable the Prompt on 2B / 9S", &settings.no_partner_talk))
+    {
+      changed = true;
+      settings.ini.no_partner_talk->store (settings.no_partner_talk);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ( "Your partner no longer shows the interact button (E by default) when you stand next "
+                          "to them, so it does not get in the way of what else uses it, such as mounting an "
+                          "animal.\n\n"
+                          "How your partner fights, which you can pick by holding that button on them, is also "
+                          "in the game's settings: Game, Partner NPC Combat Style.\n\n"
+                          "Talking to anyone else is not affected." );
+    Unavailable (has_partner);
 
     // The less used mouse options: with Advanced Settings only
     if (SK_FAR_ShowAdvancedSettings ())
