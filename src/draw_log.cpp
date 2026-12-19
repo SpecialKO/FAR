@@ -30,6 +30,7 @@
 #include <SpecialK/stdafx.h>
 
 #include "game.h"
+#include "perf_overlay.h"
 
 
 // FAR.Debug drawlog <frames>: every Draw / DrawIndexed / Dispatch of the next frames to
@@ -475,6 +476,7 @@ struct far_gputime_frame_s
   bool                                  open   = false; // the last draw's start is timed, its end not yet
   LONG                                  number = 0;
   UINT                                  waited = 0;
+  uint64_t                              frame  = 0; // SK_GetFramesDrawn () when it ended (the overlay's)
 };
 
 static volatile LONG                                      far_gputime_asked  = 0;  // frames asked for; 0 again when done
@@ -488,6 +490,19 @@ static std::vector <SK_ComPtr <ID3D11Query>>              far_gputime_spare;    
 static bool                                               far_gputime_passes = false; // times only marks and dispatches
 static uint32_t                                           far_gputime_skip_vs = 0;    // instanced draws with this vertex shader are skipped while timing
 static int                                                far_gputime_skip_vp = -1;   // only in this quarter of the target (right half +1, bottom half +2), -1: anywhere
+
+// The performance overlay (perf_overlay.cpp): while it is on, every frame is timed by pass (no
+//   CSV, none of the context's methods taken) and each frame the GPU has done goes to it
+static volatile bool                                      far_gputime_live      = false;
+static bool                                               far_gputime_live_want = false;
+static std::vector <std::unique_ptr <far_gputime_frame_s>> far_gputime_live_spare;    // frames (and their disjoint queries) to use again
+static std::vector <far_perf_row_s>                       far_gputime_live_rows;
+
+void
+SK_FAR_GPUTime_SetLive (bool on)
+{
+  far_gputime_live_want = on;
+}
 
 // gputime skipvs <crc> [<quarter>] / skipvs off: the timed frames skip the game's instanced draws with
 //   that vertex shader, only in that quarter of the target if given (a shadow cascade of the atlas), to
@@ -508,6 +523,9 @@ SK_FAR_StartGPUTime (int frames, bool passes)
 {
   frames = std::clamp (frames, 1, 30);
 
+  if (far_gputime_live || far_gputime_live_want)
+    return "The performance overlay times the GPU's passes now: turn it off first";
+
   if (ReadAcquire (&far_gputime_asked) != 0)
     return "GPU times are already being taken";
 
@@ -523,7 +541,7 @@ SK_FAR_StartGPUTime (int frames, bool passes)
 bool
 SK_FAR_GPUTime_Active (void)
 {
-  return ReadAcquire (&far_gputime_asked) > 0;
+  return far_gputime_live || ReadAcquire (&far_gputime_asked) > 0;
 }
 
 // A timestamp at this point of the frame being timed; its index in the frame's stamps, or SIZE_MAX
@@ -1735,6 +1753,61 @@ SK_FAR_GPUTime_Collect (void)
                                            D3D11_ASYNC_GETDATA_DONOTFLUSH ) == S_OK;
     }
 
+    // The overlay's: a row from the frame's start to the first mark, then each mark's or dispatch's
+    //   time to the next (a dispatch's with the work after it)
+    if (far_gputime_live)
+    {
+      if (valid)
+      {
+        const double us_per_tick = 1000000.0 / static_cast <double> (disjoint.Frequency);
+        const auto&  draws       = frame.draws;
+
+        auto us = [&](size_t from, size_t to) {
+          return static_cast <float> (static_cast <double> (ticks [to] - ticks [from]) * us_per_tick);
+        };
+
+        auto& rows = far_gputime_live_rows;
+
+        rows.clear ();
+
+        far_perf_row_s start = { };
+        start.kind = far_row_start;
+        start.us   = us (0, draws.empty () ? frame.end : draws.front ().before);
+
+        rows.push_back (start);
+
+        for ( size_t i = 0 ; i < draws.size () ; ++i )
+        {
+          const auto&  d    = draws [i];
+          const size_t next = (i + 1 < draws.size ()) ? draws [i + 1].before : frame.end;
+
+          far_perf_row_s row = { };
+
+          row.us    = us (d.before, next);
+          row.ps    = d.ps;
+          row.rt_w  = static_cast <uint16_t> (std::min (d.rt_w, 65535U));
+          row.rt_h  = static_cast <uint16_t> (std::min (d.rt_h, 65535U));
+          row.draws = static_cast <uint16_t> (std::min (d.draws, 65535U));
+          row.kind  = strcmp (d.kind, "Dispatch") == 0 ? far_row_dispatch :
+                      strcmp (d.kind, "Present")  == 0 ? far_row_present  : far_row_pass;
+
+          rows.push_back (row);
+        }
+
+        SK_FAR_PerfOverlay_AddGPU (frame.frame, rows.data (), rows.size ());
+      }
+
+      for ( auto& query : frame.stamps )
+        far_gputime_spare.push_back (query);
+
+      frame.stamps.clear ();
+
+      far_gputime_live_spare.push_back (std::move (far_gputime_waiting.front ()));
+      far_gputime_waiting.pop_front ();
+
+      continue;
+    }
+
     if (! valid)
       fprintf (far_gputime_file, "%ld,,invalid,,,,,,,,,,,,,,\n", frame.number);
 
@@ -1786,16 +1859,101 @@ SK_FAR_GPUTime_Collect (void)
 void
 SK_FAR_GPUTimeEndFrame (void)
 {
-  if (far_gputime_file != nullptr)
+  // The overlay's timing starts or stops between frames, not while frames are timed to the CSV
+  if (far_gputime_live_want != far_gputime_live && ReadAcquire (&far_gputime_asked) == 0)
+  {
+    if (far_gputime_live_want)
+    {
+      far_gputime_passes = true;
+      far_gputime_live   = true;
+    }
+
+    else
+    {
+      far_gputime_live = false;
+
+      far_gputime_cur.reset          ();
+      far_gputime_waiting.clear      ();
+      far_gputime_live_spare.clear   ();
+      far_gputime_spare.clear        ();
+      far_gputime_ctx.Release        ();
+
+      return;
+    }
+  }
+
+  if (far_gputime_file != nullptr || far_gputime_live)
     SK_FAR_GPUTime_Collect ();
 
   // The frame being timed ends
   if (far_gputime_cur != nullptr)
   {
-    far_gputime_cur->end = SK_FAR_GPUTime_Stamp ();
+    far_gputime_cur->end   = SK_FAR_GPUTime_Stamp ();
+    far_gputime_cur->frame = SK_GetFramesDrawn    ();
 
     far_gputime_ctx->End (far_gputime_cur->disjoint.p);
     far_gputime_waiting.push_back (std::move (far_gputime_cur));
+  }
+
+  // The overlay's next frame (its queries used again)
+  if (far_gputime_live)
+  {
+    if (far_gputime_ctx.p == nullptr)
+      return;
+
+    // Frames the GPU has not done after 8 more are not waited for
+    while (far_gputime_waiting.size () > 8)
+    {
+      auto& old = far_gputime_waiting.front ();
+
+      for ( auto& query : old->stamps )
+        far_gputime_spare.push_back (query);
+
+      old->stamps.clear ();
+
+      far_gputime_live_spare.push_back (std::move (old));
+      far_gputime_waiting.pop_front ();
+    }
+
+    std::unique_ptr <far_gputime_frame_s> frame;
+
+    if (! far_gputime_live_spare.empty ())
+    {
+      frame = std::move (far_gputime_live_spare.back ());
+      far_gputime_live_spare.pop_back ();
+
+      frame->draws.clear ();
+      frame->end    = SIZE_MAX;
+      frame->open   = false;
+      frame->waited = 0;
+    }
+
+    else
+    {
+      frame = std::make_unique <far_gputime_frame_s> ();
+
+      SK_ComPtr <ID3D11Device> pDev;
+      far_gputime_ctx->GetDevice (&pDev.p);
+
+      const D3D11_QUERY_DESC desc = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+
+      if (pDev.p == nullptr || FAILED (pDev->CreateQuery (&desc, &frame->disjoint.p)))
+        return;
+
+      frame->stamps.reserve (256);
+      frame->draws.reserve  (256);
+    }
+
+    frame->number = far_gputime_number++;
+    frame->qpc    = SK_QueryPerf ().QuadPart;
+
+    far_gputime_ctx->Begin (frame->disjoint.p);
+    far_gputime_cur = std::move (frame);
+
+    if (SK_FAR_GPUTime_Stamp () == SIZE_MAX)
+      far_gputime_cur.reset ();
+
+    return;
   }
 
   const LONG asked = ReadAcquire (&far_gputime_asked);

@@ -62,6 +62,10 @@
 //       first step when it is queued, a layout built at once, and the rooms' loader.  Optional: a
 //         build without them is probed without them.
 //
+//   The performance overlay (perf_overlay.cpp) keeps the stubs in while it is on (not the upload
+//     call's, which only the recording needs), and reads each frame's new entries at its end: the
+//       render thread's frame by phase, to the overlay.  A recording started meanwhile shares them.
+//
 
 #include <SpecialK/stdafx.h>
 
@@ -72,6 +76,7 @@
 #endif
 
 #include "patching.h"
+#include "perf_overlay.h"
 
 #include <intrin.h>
 
@@ -231,7 +236,32 @@ namespace
     uint64_t size_hist [8]    = { }; // <=64, <=256, <=1K, <=4K, <=16K, <=64K, <=256K, more
     uint64_t ver_hist  [5]    = { }; // versions kept: <=1, 2, 3, 4, more
     uint64_t uploads_seen     = 0;
+
+    uint64_t end_count [s_count] = { }; // each stub's entries when the recording ended
   } probe;
+
+  // The call sites go to the stubs (the recording's, or the overlay's), and the upload call to
+  //   UploadItem (the recording's only)
+  bool sites_in  = false;
+  bool upload_in = false;
+
+  // The performance overlay: the render thread's frame, from each frame's new entries
+  struct live_frame_s
+  {
+    uint64_t frame   = 0;
+    uint64_t t0      = 0; // its flush's start
+    uint64_t flush   = 0, jobs = 0, job_a = 0, job_b = 0, logic = 0, update = 0, endjobs = 0, area = 0;
+    bool     valid   = false;
+  };
+
+  struct live_s
+  {
+    bool         want    = false; // asked for (applied at the end of a frame)
+    bool         on      = false;
+    std::string  failed;           // why it could not go in
+    uint64_t     cursor [s_count] = { }; // entries read
+    live_frame_s cur;              // the frame since the last flush
+  } live;
 
   // The calls FAR's hooks time while recording (any thread: a slot each, taken with one add)
   struct call_entry_s
@@ -466,17 +496,24 @@ namespace
     return found.failed.empty ();
   }
 
-  // Nothing else has patched the calls since they were found
+  // Nothing else has patched the calls since they were found (the ones in go to the stubs)
   bool
   SitesIntact (void)
   {
     for ( int i = 0 ; i < s_count ; ++i )
-      if (found.addr [i] != nullptr && TargetOf (found.addr [i], SiteBytes (i)) != found.target [i])
+      if ( found.addr [i] != nullptr &&
+           TargetOf (found.addr [i], SiteBytes (i)) != (sites_in ? stubs [i] : found.target [i]) )
         return false;
+
+    if (upload_in)
+      return true;
 
     return found.upload_far ? SK_FAR_RepeatUploads_SiteIntact ()
                             : memcmp (found.upload, upload_original, sizeof (upload_original)) == 0;
   }
+
+  // The block's last 16 bytes of code space: who made it, for a reload of FAR to find it
+  constexpr char block_magic [8] = { 'F', 'A', 'R', 'P', 'R', 'O', 'B', '1' };
 
   bool
   MakeStubs (void)
@@ -484,10 +521,36 @@ namespace
     if (block != nullptr)
       return true;
 
-    block = AllocNear (reinterpret_cast <uintptr_t> (ExeBase ()), block_bytes);
+    // The block an earlier load of FAR made (FAR reloaded), used again instead of 29 MB more: its
+    //   code is written again the same (a thread still in a stub returns through the same bytes),
+    //     the jump to UploadItem to this load's
+    wchar_t env [32] = { };
+
+    if (GetEnvironmentVariableW (L"FAR_FRAMEPROBE_BLOCK", env, static_cast <DWORD> (std::size (env))) > 0)
+    {
+      uint8_t*                 old  = reinterpret_cast <uint8_t *> (wcstoull (env, nullptr, 16));
+      MEMORY_BASIC_INFORMATION info = { };
+
+      if ( old != nullptr && VirtualQuery (old, &info, sizeof (info)) == sizeof (info) &&
+           info.State == MEM_COMMIT && info.AllocationBase == old &&
+           memcmp (old + code_bytes - 16, block_magic, sizeof (block_magic)) == 0 &&
+           *reinterpret_cast <const uint64_t *> (old + code_bytes - 8) == block_bytes )
+      {
+        block = old;
+
+        SK_LOGi0 (L"Frame probe: the stubs an earlier load of FAR made are used again (%p)", block);
+      }
+    }
 
     if (block == nullptr)
-      return false;
+    {
+      block = AllocNear (reinterpret_cast <uintptr_t> (ExeBase ()), block_bytes);
+
+      if (block == nullptr)
+        return false;
+
+      SetEnvironmentVariableW (L"FAR_FRAMEPROBE_BLOCK", std::format (L"{:x}", reinterpret_cast <uintptr_t> (block)).c_str ());
+    }
 
     stub_data = reinterpret_cast <stub_data_s *> (block + code_bytes);
 
@@ -513,6 +576,11 @@ namespace
     memcpy  (e.p, &target, 8);
     e.p += 8;
 
+    const uint64_t size = block_bytes;
+
+    memcpy (block + code_bytes - 16, block_magic, sizeof (block_magic));
+    memcpy (block + code_bytes - 8,  &size,       sizeof (size));
+
     FlushInstructionCache (GetCurrentProcess (), block, code_bytes);
 
     return true;
@@ -521,12 +589,13 @@ namespace
   // On the render thread at the end of a frame, while the game logic and the update wait to be
   //   resumed and no job runs
   void
-  Install (void)
+  InstallSites (void)
   {
+    if (sites_in)
+      return;
+
     for ( int i = 0 ; i < s_count ; ++i )
     {
-      stub_data [i].count = 0;
-
       uint8_t* p   = found.addr [i];
       size_t   len = SiteBytes (i);
 
@@ -545,6 +614,15 @@ namespace
       WriteCode (p, code, len);
     }
 
+    sites_in = true;
+  }
+
+  void
+  InstallUpload (void)
+  {
+    if (upload_in)
+      return;
+
     // add r8, [rbx+28h] | nop | call upload_thunk (what was there goes back after); the call ends
     //   where the game's does
     uint8_t*   p   = found.upload;
@@ -556,16 +634,32 @@ namespace
     memcpy (&code [6], &r32, 4);
 
     WriteCode (p, code, sizeof (code));
+
+    upload_in = true;
   }
 
   void
-  Uninstall (void)
+  UninstallSites (void)
   {
+    if (! sites_in)
+      return;
+
     for ( int i = 0 ; i < s_count ; ++i )
       if (found.addr [i] != nullptr)
         WriteCode (found.addr [i], probe.saved [i], SiteBytes (i));
 
+    sites_in = false;
+  }
+
+  void
+  UninstallUpload (void)
+  {
+    if (! upload_in)
+      return;
+
     WriteCode (found.upload, probe.saved_upload, sizeof (probe.saved_upload));
+
+    upload_in = false;
   }
 
   struct frame_row_s
@@ -599,7 +693,7 @@ namespace
   Entries (int site)
   {
     const auto&    d = stub_data [site];
-    const uint64_t n = std::min <uint64_t> (d.count, ring);
+    const uint64_t n = std::min <uint64_t> (probe.end_count [site], ring);
 
     std::vector <entry_s> list (d.entries, d.entries + n);
 
@@ -1114,6 +1208,44 @@ SK_FAR_StartFrameProbe (int frames, bool hash)
 void
 SK_FAR_FrameProbe_EndFrame (void)
 {
+  // The overlay's stubs go in or out (while recording, they stay in for the recording)
+  if (live.want != live.on)
+  {
+    if (live.want)
+    {
+      live.failed.clear ();
+
+      if      (! FindSites   ()) live.failed = found.failed;
+      else if (! SitesIntact ()) live.failed = "something else has patched the calls since they were found";
+      else if (! MakeStubs   ()) live.failed = "no memory near the game's code";
+
+      if (live.failed.empty ())
+      {
+        InstallSites ();
+
+        for ( int i = 0 ; i < s_count ; ++i )
+          live.cursor [i] = stub_data [i].count;
+
+        live.cur = { };
+        live.on  = true;
+      }
+
+      else
+      {
+        SK_LOGi0 (L"Performance overlay: the CPU's phases are not timed: %hs", live.failed.c_str ());
+        live.want = false;
+      }
+    }
+
+    else
+    {
+      live.on = false;
+
+      if (probe.state != 2)
+        UninstallSites ();
+    }
+  }
+
   switch (probe.state)
   {
     case 1:
@@ -1132,7 +1264,15 @@ SK_FAR_FrameProbe_EndFrame (void)
       probe.frames_left = probe.asked;
       probe.state       = 2;
 
-      Install ();
+      // From 0, the overlay's reading too
+      for ( int i = 0 ; i < s_count ; ++i )
+      {
+        stub_data [i].count = 0;
+        live.cursor [i]     = 0;
+      }
+
+      InstallSites  ();
+      InstallUpload ();
 
       calls_count = 0;
       recording   = true;
@@ -1143,7 +1283,13 @@ SK_FAR_FrameProbe_EndFrame (void)
       {
         recording = false;
 
-        Uninstall ();
+        for ( int i = 0 ; i < s_count ; ++i )
+          probe.end_count [i] = stub_data [i].count;
+
+        UninstallUpload ();
+
+        if (! live.on)
+          UninstallSites ();
 
         probe.drain = 3;
         probe.state = 3;
@@ -1166,10 +1312,139 @@ SK_FAR_FrameProbe_Shutdown (void)
 {
   recording = false;
 
-  if (probe.state == 2)
-    Uninstall ();
+  UninstallUpload ();
+  UninstallSites  ();
 
   probe.state = 0;
+  live.on     = false;
+  live.want   = false;
+}
+
+// The performance overlay: the stubs in while it is on (2021+ code); false and why if they cannot be
+bool
+SK_FAR_FrameProbe_SetLive (bool on, std::string* why)
+{
+  if (on && game_state.is2017 ())
+  {
+    if (why != nullptr) *why = "2021+ code only";
+    return false;
+  }
+
+  if (on && ! FindSites ())
+  {
+    if (why != nullptr) *why = found.failed;
+    return false;
+  }
+
+  live.want = on;
+
+  return true;
+}
+
+// Are the stubs in for the overlay; else why not, if they could not go in
+bool
+SK_FAR_FrameProbe_Live (std::string* why)
+{
+  if (why != nullptr)
+    *why = live.failed;
+
+  return live.on;
+}
+
+// At the end of each frame, on the render thread (perf_overlay.cpp): the new entries go to the
+//   frame since the last flush; a new flush ends the frame before it, which goes to the overlay
+//     with the present's time (present_ticks, of the frame that ends)
+void
+SK_FAR_FrameProbe_LiveFrame (uint64_t frame, uint64_t present_ticks, double ticks_per_us)
+{
+  if (! live.on)
+    return;
+
+  // Each stub's entries since the last read (all written: the threads that write them wait now)
+  auto take = [&](int site, auto&& fn)
+  {
+    if (found.addr [site] == nullptr)
+      return;
+
+    const auto&    d     = stub_data [site];
+    const uint64_t count = *reinterpret_cast <const volatile uint64_t *> (&d.count);
+    uint64_t&      cur   = live.cursor [site];
+
+    if (count < cur)
+      cur = 0;
+
+    if (count - cur > ring)
+      cur = count - ring;
+
+    for ( ; cur < count ; ++cur )
+      fn (d.entries [cur & (ring - 1)]);
+  };
+
+  uint64_t start  = 0,
+           flush  = 0;
+  int      starts = 0;
+
+  take (s_flush, [&](const entry_s& e) { start = e.t0; flush = e.t1 - e.t0; ++starts; });
+
+  auto& cur = live.cur;
+
+  if (starts > 0)
+  {
+    // One new frame: the one before it is done
+    if (starts == 1 && cur.valid && start > cur.t0 && ticks_per_us > 0.0)
+    {
+      const double to_ms = 1.0 / (ticks_per_us * 1000.0);
+
+      auto ms = [&](uint64_t ticks) { return static_cast <float> (static_cast <double> (ticks) * to_ms); };
+
+      far_perf_cpu_s r;
+
+      r.frame  = cur.frame;
+      r.period = ms (start - cur.t0);
+      r.probed = true;
+
+      r.phase [far_cpu_uploads]     = ms (cur.flush);
+      r.phase [far_cpu_logic]       = cur.job_a > cur.update ? ms (cur.job_a - cur.update) : 0.0f;
+      r.phase [far_cpu_update]      = ms (cur.update);
+      r.phase [far_cpu_draw_wait]   = cur.jobs  > cur.job_a  ? ms (cur.jobs  - cur.job_a)  : 0.0f;
+      r.phase [far_cpu_render_jobs] = ms (cur.endjobs);
+
+      float rest = r.period;
+
+      for ( int i = 0 ; i < far_cpu_present ; ++i )
+        rest -= r.phase [i];
+
+      r.phase [far_cpu_present] = std::clamp (ms (present_ticks), 0.0f, std::max (rest, 0.0f));
+      r.phase [far_cpu_other]   = std::max (rest - r.phase [far_cpu_present], 0.0f);
+
+      r.draws = ms (cur.job_b);
+      r.area  = ms (cur.area);
+
+      SK_FAR_PerfOverlay_AddCPU (r);
+    }
+
+    cur       = { };
+    cur.frame = frame;
+    cur.t0    = start;
+    cur.flush = flush;
+    cur.valid = true;
+  }
+
+  auto add = [&](int site, uint64_t& field)
+  {
+    take (site, [&](const entry_s& e) { if (cur.valid && e.t0 >= cur.t0) field += e.t1 - e.t0; });
+  };
+
+  add (s_jobs,    cur.jobs);
+  add (s_job_a,   cur.job_a);
+  add (s_job_b,   cur.job_b);
+  add (s_logic,   cur.logic);
+  add (s_update,  cur.update);
+  add (s_endjobs, cur.endjobs);
+  add (s_layout,  cur.area);
+  add (s_queued,  cur.area);
+  add (s_at_once, cur.area);
+  add (s_rooms,   cur.area);
 }
 
 // FAR's hooks: is the probe recording (any thread)
