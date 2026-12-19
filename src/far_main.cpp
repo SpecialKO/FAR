@@ -48,6 +48,7 @@ void            SK_FAR_EntityRate_Shutdown  (void); // the timer update's end ba
 void            SK_FAR_RepeatUploads_Shutdown (void); // the upload check lets go of its buffers (repeat_uploads.cpp)
 void            SK_FAR_BufferReuse_Shutdown (void); // Reuse Identical Buffers lets go of its buffers (buffer_reuse.cpp)
 void            SK_FAR_AreaLoading_Shutdown (void); // the area layouts' times back to the game's (area_loading.cpp)
+void            SK_FAR_DetailedAreas_Shutdown (void); // the cells further away wait for the next copy of FAR (detailed_areas.cpp)
 void            SK_FAR_Rays_Shutdown        (void); // the rays' box test back to the game's (collision_rays.cpp)
 void            SK_FAR_Scripts_Shutdown     (void); // the scripts' lookup back to the game's (script_lookup.cpp)
 void            SK_FAR_SmallJobs_Shutdown   (void); // the entity levels' jobs back to the game's (small_jobs.cpp)
@@ -102,6 +103,7 @@ namespace
     SK_FAR_RepeatUploads_Shutdown ();
     SK_FAR_BufferReuse_Shutdown ();
     SK_FAR_AreaLoading_Shutdown ();
+    SK_FAR_DetailedAreas_Shutdown ();
     SK_FAR_Rays_Shutdown ();
     SK_FAR_Scripts_Shutdown ();
     SK_FAR_SmallJobs_Shutdown ();

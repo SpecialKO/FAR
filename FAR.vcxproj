@@ -117,6 +117,7 @@
     <ClCompile Include="src\repeat_uploads.cpp" />
     <ClCompile Include="src\buffer_reuse.cpp" />
     <ClCompile Include="src\area_loading.cpp" />
+    <ClCompile Include="src\detailed_areas.cpp" />
     <ClCompile Include="src\collision_rays.cpp" />
     <ClCompile Include="src\script_lookup.cpp" />
     <ClCompile Include="src\small_jobs.cpp" />

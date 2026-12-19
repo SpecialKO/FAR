@@ -791,6 +791,7 @@ extern bool                                   __FAR_ReuseBuffers;           // t
 extern int                                    __FAR_BufferReuseMB;          // budget for the buffers only FAR holds
 extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
+extern bool                                   __FAR_DetailedAreas;          // the cells around the near ones, drawn in detail
 extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
 extern bool                                   __FAR_FastScripts;            // the scripts' functions come from a hash table
 extern bool                                   __FAR_SmallJobs;              // the entities' small jobs run on one thread
@@ -841,6 +842,7 @@ extern sk::ParameterInt*                      far_hdr_ui_brightness;
 extern int                                    __FAR_HDRUIBrightness;
 extern sk::ParameterInt*                      far_lod_dist;
 extern int                                    __FAR_LODDistance;
+extern sk::ParameterBool*                     far_detailed_areas;
 extern volatile float*                        __FAR_LODDistanceScale;
 extern sk::ParameterBool*                     far_manual_culling;
 extern bool                                   __FAR_DisableManualCulling;
@@ -943,6 +945,14 @@ void        SK_FAR_AreaLoading_EndFrame (void);
 std::string SK_FAR_AreaLoading_Status   (void); // the frame probe, FAR.Debug arealoading
 void        SK_FAR_AreaLoading_Reset    (void); // FAR.Debug arealoading reset
 void        SK_FAR_AreaLoading_Check    (int n); // FAR.Debug arealoading check [<n>]
+
+// detailed_areas.cpp: the cells around the game's 7 near ones, in detail, drawn only
+bool        SK_FAR_DetailedAreas_Found    (void);
+void        SK_FAR_DetailedAreas_EndFrame (void);
+void        SK_FAR_DetailedAreas_LoadOne  (bool one, int x, int y); // FAR.Debug areas load <x> <y>|auto
+void        SK_FAR_DetailedAreas_CubeLimit (int n);                 // FAR.Debug areas cubes <n>
+std::string SK_FAR_DetailedAreas_Status   (void);                   // FAR.Debug areas
+std::string SK_FAR_DetailedAreas_Files    (void);                   // FAR.Debug areas files
 
 // collision_rays.cpp: Faster Collision Rays (2026 code)
 bool        SK_FAR_Rays_Found           (void);
@@ -1061,6 +1071,7 @@ struct SK_FAR_GraphicsDefaults
   int   shadow_casters  = 1;     // Extra Shadow Casters: map geometry
   int   lod_dist        = 200;   // Detail Distance, %
   bool  no_culling      = false; // Disable Manual Culling
+  bool  detailed_areas  = false; // Detailed Areas Further Away (a GB of memory)
   bool  bloom_fix       = true;  // Fix Bloom Flicker
   bool  bloom_smooth    = true;  // Smooth Bloom
   int   shaft_steps     = 4;     // Sun Shaft Quality

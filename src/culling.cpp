@@ -2675,6 +2675,25 @@ SK_FAR_LOD_DrawSettings (void)
                            "Higher values draw more detailed models.");
     }
 
+    if ((! game_state.is2017 ()) && SK_FAR_DetailedAreas_Found ())
+    {
+      if (ImGui::Checkbox ("Detailed Areas Further Away", &__FAR_DetailedAreas))
+      {
+        changed = true;
+
+        far_detailed_areas->store (__FAR_DetailedAreas);
+      }
+
+      if (ImGui::IsItemHovered ())
+        SK_FAR_SetTooltip ("The game has only the area the player is in and the six around it in detail. "
+                           "Everything further away is a very simple model, which changes into the "
+                           "detailed one as the player gets closer.\n\n"
+                           "This loads up to twelve more areas, to look at only: enemies, objects and "
+                           "collision are still the near ones'.\n\n"
+                           "Needs about 1 GB more memory and 0.5 GB more video memory. Only two areas "
+                           "are added until the next loading screen.");
+    }
+
     if (SK_FAR_Culling_Installed ())
     {
       if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))

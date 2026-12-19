@@ -13065,6 +13065,7 @@ constexpr const char* debug_help =
   "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
   "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
   "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
+  "areas [files|load <x> <y>|auto|cubes <n>] (Detailed Areas Further Away: the cells, their files; load: this cell only; cubes: as if there were only n places for reflections) | "
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
@@ -13460,6 +13461,29 @@ public:
         }
 
         result = SK_FAR_AreaLoading_Status ();
+      }
+
+      // areas [files|load <x> <y>|auto|cubes <n>]: Detailed Areas Further Away
+      else if (cmd == "areas")
+      {
+        const std::string what = take ();
+
+        if (what == "load")
+        {
+          const std::string x = take (), y = take ();
+
+          if (! (x.empty () || y.empty ()))
+            SK_FAR_DetailedAreas_LoadOne (true, atoi (x.c_str ()), atoi (y.c_str ()));
+        }
+
+        else if (what == "auto")
+          SK_FAR_DetailedAreas_LoadOne (false, -1, -1);
+
+        else if (what == "cubes")
+          SK_FAR_DetailedAreas_CubeLimit (atoi (take ().c_str ()));
+
+        result = what == "files" ? SK_FAR_DetailedAreas_Files ()
+                                 : SK_FAR_DetailedAreas_Status ();
       }
 
       // rays [reset|check [<n>]]: Faster Collision Rays' counts

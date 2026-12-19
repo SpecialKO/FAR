@@ -289,6 +289,8 @@ int                   __FAR_LODDistance             = far_graphics_defaults.lod_
 // Read by FAR's copy of the game's code; on a page of its own that FAR can write
 volatile float* __FAR_LODDistanceScale       = nullptr;
 
+sk::ParameterBool*    far_detailed_areas            = nullptr;   // __FAR_DetailedAreas (detailed_areas.cpp)
+
 sk::ParameterBool*    far_manual_culling            = nullptr;
 
 // 2021+ code: the game hides map models by hand-made lists while the camera is in trigger
@@ -706,6 +708,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_RepeatUploads_EndFrame ();
   SK_FAR_BufferReuse_EndFrame ();
   SK_FAR_AreaLoading_EndFrame ();
+  SK_FAR_DetailedAreas_EndFrame ();
   SK_FAR_Rays_EndFrame ();
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
@@ -3583,6 +3586,18 @@ SK_FAR_InitPlugin (void)
       far_lod_dist->store (__FAR_LODDistance);
     }
 
+    far_detailed_areas =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Draw the Map Areas Around the Near Ones in Detail"));
+
+    far_detailed_areas->register_to_ini ( far_prefs,
+                                            L"FAR.LOD",
+                                              L"DetailedAreas" );
+
+    if (! far_detailed_areas->load (__FAR_DetailedAreas))
+    {
+      far_detailed_areas->store (__FAR_DetailedAreas = far_graphics_defaults.detailed_areas);
+    }
 
     far_manual_culling =
       dynamic_cast <sk::ParameterBool *>
@@ -3843,6 +3858,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BufferReuseMB", SK_CreateVar (SK_IVariable::Int,     &__FAR_BufferReuseMB));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.DetailedAreas",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_DetailedAreas));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));

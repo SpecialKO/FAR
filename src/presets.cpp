@@ -65,14 +65,15 @@ struct SK_FAR_GraphicsPreset
   bool        shadow_fit;     // Fix Distant Shadows Cut Off at an Angle
   bool        fullres_ao;     // Full-Resolution Ambient Occlusion
   bool        no_culling;     // Disable Manual Culling
+  bool        detailed_areas; // Detailed Areas Further Away
 };
 
 static constexpr SK_FAR_GraphicsPreset far_graphics_presets [] = {
-  //  name         scale dist casters cascades                     finest sharp auto   tight  shafts lod   sharpen fit    AO     culling
-  { "Default",     1,    100, 0,      FAR_ShadowCascades_Game,     0,     0,    false, false, 1,     100,  false,  false, false, false },
-  { "High",        2,    150, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  2,     150,  true,   true,  true,  false },
-  { "Very High",   4,    200, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  4,     200,  true,   true,  true,  false },
-  { "Ultra",       4,    300, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  8,     300,  true,   true,  true,  false }
+  //  name         scale dist casters cascades                     finest sharp auto   tight  shafts lod   sharpen fit    AO     culling areas
+  { "Default",     1,    100, 0,      FAR_ShadowCascades_Game,     0,     0,    false, false, 1,     100,  false,  false, false, false,  false },
+  { "High",        2,    150, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  2,     150,  true,   true,  true,  false,  false },
+  { "Very High",   4,    200, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  4,     200,  true,   true,  true,  false,  true },
+  { "Ultra",       4,    300, 1,      FAR_ShadowCascades_Sharpest, 10,    30,   true,  true,  8,     300,  true,   true,  true,  false,  true }
 };
 
 // A preset's Sun Shadow Cascades, By Distance where the game's code has no Sharpest
@@ -133,6 +134,7 @@ SK_FAR_GetGraphicsPreset (void)
     if (game_state.pShadowNoCast    != nullptr && __FAR_ShadowCasters        != p.shadow_casters) continue;
     if (game_state.pLODDistance     != nullptr && __FAR_LODDistance          != p.lod_dist)       continue;
     if (SK_FAR_Culling_Installed ()               && __FAR_DisableManualCulling != p.no_culling)     continue;
+    if (SK_FAR_DetailedAreas_Found ()             && __FAR_DetailedAreas        != p.detailed_areas) continue;
 
     return i;
   }
@@ -160,6 +162,7 @@ SK_FAR_SetGraphicsDefaults (void)
   __FAR_ShadowCasters       = d.shadow_casters;  far_shadow_casters->store  (__FAR_ShadowCasters);
   __FAR_LODDistance         = d.lod_dist;        far_lod_dist->store        (__FAR_LODDistance);
   __FAR_DisableManualCulling = d.no_culling;     far_manual_culling->store  (__FAR_DisableManualCulling);
+  __FAR_DetailedAreas       = d.detailed_areas;  far_detailed_areas->store  (__FAR_DetailedAreas);
   __FAR_BloomFix            = d.bloom_fix;       far_bloom_fix->store       (__FAR_BloomFix);
   __FAR_BloomSmooth         = d.bloom_smooth;    far_bloom_smooth->store    (__FAR_BloomSmooth);
   __FAR_ShaftSteps          = d.shaft_steps;     far_shaft_steps->store     (__FAR_ShaftSteps);
@@ -204,6 +207,7 @@ SK_FAR_SetGraphicsPreset (int preset)
   __FAR_ShaftSteps     = p.shaft_steps;    far_shaft_steps->store    (__FAR_ShaftSteps);
   __FAR_FullResAO      = p.fullres_ao;     far_ao_fullres->store     (__FAR_FullResAO);
   __FAR_LODDistance    = p.lod_dist;       far_lod_dist->store       (__FAR_LODDistance);
+  __FAR_DetailedAreas  = p.detailed_areas; far_detailed_areas->store (__FAR_DetailedAreas);
 
   // Installed: change the copy's multiplier; otherwise the next frame installs it
   if (__FAR_LODDistanceScale != nullptr)
@@ -470,6 +474,8 @@ SK_FAR_DrawPresets (void)
                            "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
                            "Each one first sets every graphics setting back to FAR's default, so fixes turned "
                            "off (Fix Bloom Flicker, Smooth Bloom, Steady Volumetric Lighting...) come back on.\n\n"
+                           "Very High and Ultra turn on Detailed Areas Further Away, which needs about 1 GB more "
+                           "memory and adds most of its areas with the next loading screen.\n\n"
                            "Sun Shadow Resolution takes effect when the game is restarted." );
 
     if (pick >= 0)
