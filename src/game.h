@@ -390,6 +390,7 @@ void        SK_FAR_FPSFixes_Enable             (bool enable);
 std::string SK_FAR_FPSFixes_Summary            (void);        // One line per fix, + installed / - not found
 void        SK_FAR_FPSFixes_SetStateTiming     (bool enable); // Player state changes cost 1/60 s above 60 FPS
 void        SK_FAR_FPSFixes_SetStateTimingSub  (bool enable); // ... also for sub-state changes (test only)
+void        SK_FAR_FPSFixes_PressBufferTick    (void);        // Once per frame, after the game's update
 void        SK_FAR_FPSFixes_StateTimingTick    (void);        // Once per frame, after the game's update
 std::string SK_FAR_FPSFixes_StateTimingStatus  (void);        // On/off, changes seen, frames held back
 

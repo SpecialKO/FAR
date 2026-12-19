@@ -2522,6 +2522,11 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
 //          later than at 60 (measured in the Debug Room: 4th light attack accepted from 0.27 s after
 //            the 3rd at 60, from 0.39 s at 120).  This counts them down by whole 60 FPS frames of
 //              elapsed time instead; at 60 FPS and below it is the game's own countdown.
+//
+//  A frame's countdown is the 60 FPS frames that its time step completes, so it is the same for every
+//    input object and needs nothing kept per object.  (Up to 2.0.12 a table of 8 objects kept each
+//      one's unspent time.  Loading makes new objects, so it filled up, and from then on no press
+//        was ever forgotten: the Flooded City's cannon threw the player off as soon as it was usable.)
 //////////////////////////////////////////////////////////////////////////////
 using InputCountdown_pfn = void (__fastcall *)(uint8_t* input);
       InputCountdown_pfn InputCountdown_Original = nullptr;
@@ -2529,58 +2534,34 @@ using InputCountdown_pfn = void (__fastcall *)(uint8_t* input);
 constexpr ptrdiff_t Input_Buffers     = 0x770;
 constexpr int       Input_BufferCount = 8;
 
-struct input_countdown_s
-{
-  uint8_t* input = nullptr;
-  float    acc   = 0.0f;   // 60 FPS frames of time not yet counted down
-};
+// How far into a 60 FPS frame (0 .. 1) the game's time was when the last frame ended
+std::atomic <float> input_frame_part = 0.0f;
 
-input_countdown_s input_countdown [8];
+float
+InputCountdownStep (void)
+{
+  const auto& g = SK_FAR_Game_Globals ();
+
+  if (rate != nullptr && rate->enabled && g.timer != nullptr && g.timer_get != nullptr)
+    return std::clamp (g.timer_get (g.timer), rate->step_min, rate->step_max);
+
+  return 1.0f;
+}
 
 void
 __fastcall
 InputCountdown_Detour (uint8_t* input)
 {
-  const auto& g = SK_FAR_Game_Globals ();
-
-  float step = 1.0f;
-
-  if (rate != nullptr && rate->enabled && g.timer != nullptr && g.timer_get != nullptr)
-    step = std::clamp (g.timer_get (g.timer), rate->step_min, rate->step_max);
+  const float step = InputCountdownStep ();
 
   // The game's own countdown at 60 FPS and below (a frame's step jitters around 1)
   if (step >= 0.95f)
     return InputCountdown_Original (input);
 
-  // Each input object keeps its own unspent time (the player's, plus any NPC that has one)
-  input_countdown_s* slot = nullptr;
-
-  for (auto& c : input_countdown)
-  {
-    if (c.input == input) { slot = &c; break; }
-    if (c.input == nullptr && slot == nullptr) slot = &c;
-  }
-
-  if (slot == nullptr)
-  {
-    slot = &input_countdown [reinterpret_cast <uintptr_t> (input) % std::size (input_countdown)];
-    slot->acc = 0.0f;
-  }
-
-  if (slot->input != input)
-  {
-    slot->input = input;
-    slot->acc   = 0.0f;
-  }
-
-  slot->acc += step;
-
-  const int frames = static_cast <int> (slot->acc);
+  const int frames = static_cast <int> (input_frame_part + step);
 
   if (frames <= 0)
     return;
-
-  slot->acc -= static_cast <float> (frames);
 
   auto* buffers = reinterpret_cast <int32_t *> (input + Input_Buffers);
 
@@ -5611,6 +5592,14 @@ SK_FAR_FPSFixes_StateTimingStatus (void)
   return std::format ( "player state timing {}{}: {} state changes above 60 FPS, {} frames held back{}",
                          state_timing ? "on" : "off", state_timing_sub ? " (with sub-states)" : "", st_timing.changes, st_timing.frames,
                            st_timing.holding ? " (holding now)" : "" );
+}
+
+void
+SK_FAR_FPSFixes_PressBufferTick (void)
+{
+  const float part = input_frame_part + InputCountdownStep ();
+
+  input_frame_part = part - std::floor (part);
 }
 
 void

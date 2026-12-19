@@ -737,6 +737,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   extern void SK_FAR_FollowWindowMonitor (void);
               SK_FAR_FollowWindowMonitor ();
 
+  SK_FAR_FPSFixes_PressBufferTick ();
   SK_FAR_FPSFixes_StateTimingTick ();
 
   if (far_osd_disclaimer->get_value ())
