@@ -718,6 +718,7 @@ extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
 extern sk::ParameterBool*                     far_fast_rays;
+extern sk::ParameterBool*                     far_fast_scripts;
 extern sk::ParameterInt*                      far_enemy_rate;
 extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
@@ -748,6 +749,7 @@ extern int                                    __FAR_BufferReuseMB;          // b
 extern bool                                   __FAR_SpreadAreaLoading;      // the area layouts' time a frame shrinks above 60 FPS
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
 extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
+extern bool                                   __FAR_FastScripts;            // the scripts' functions come from a hash table
 extern int                                    __FAR_FarEnemyRate;           // far enemies' updates a second (0: every frame)
 extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
@@ -898,6 +900,11 @@ std::string SK_FAR_Rays_Status          (void);  // FAR.Debug rays
 void        SK_FAR_Rays_Reset           (void);  // FAR.Debug rays reset
 void        SK_FAR_Rays_Check           (int n); // FAR.Debug rays check [<n>]
 
+// script_lookup.cpp: Faster Script Lookups (2021+ code)
+bool        SK_FAR_Scripts_Found        (void);
+void        SK_FAR_Scripts_EndFrame     (void);
+std::string SK_FAR_Scripts_Status       (void);       // FAR.Debug scripts
+
 // steam_calls.cpp: Ask Steam in the Background (2026 Steam code)
 bool        SK_FAR_SteamCalls_Found     (void);
 void        SK_FAR_SteamCalls_EndFrame  (void);
@@ -1019,6 +1026,7 @@ struct SK_FAR_FrameRateDefaults
   bool spread_area_loading   = true;  // Spread Out Area Loading
   bool fast_area_sort        = true;  // Faster Area Sorting
   bool fast_rays             = true;  // Faster Collision Rays
+  bool fast_scripts          = true;  // Faster Script Lookups
   int  far_enemy_rate        = 0;     // Far Enemy Updates: every frame (else this many a second)
   bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads

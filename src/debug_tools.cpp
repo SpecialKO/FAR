@@ -12755,6 +12755,7 @@ constexpr const char* debug_help =
   "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
   "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
+  "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
@@ -13161,6 +13162,12 @@ public:
         }
 
         result = SK_FAR_Rays_Status ();
+      }
+
+      // scripts: Faster Script Lookups' table, checked against the game's list
+      else if (cmd == "scripts")
+      {
+        result = SK_FAR_Scripts_Status ();
       }
 
       // steam [reset|ask]: Ask Steam in the Background's asks and answers

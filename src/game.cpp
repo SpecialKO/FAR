@@ -124,6 +124,7 @@ sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
 sk::ParameterBool*    far_fast_rays                 = nullptr;
+sk::ParameterBool*    far_fast_scripts              = nullptr;
 sk::ParameterInt*     far_enemy_rate                = nullptr;
 sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
@@ -700,6 +701,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_BufferReuse_EndFrame ();
   SK_FAR_AreaLoading_EndFrame ();
   SK_FAR_Rays_EndFrame ();
+  SK_FAR_Scripts_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_EntityRate_EndFrame ();
@@ -2772,6 +2774,20 @@ SK_FAR_InitPlugin (void)
       far_fast_rays->store (__FAR_FastRays = far_framerate_defaults.fast_rays);
     }
 
+    far_fast_scripts =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The level scripts' functions are found in a hash table") );
+
+    far_fast_scripts->register_to_ini ( far_prefs,
+                                          L"FAR.FrameRate",
+                                            L"FasterScriptLookups" );
+
+    if (! far_fast_scripts->load (__FAR_FastScripts))
+    {
+      far_fast_scripts->store (__FAR_FastScripts = far_framerate_defaults.fast_scripts);
+    }
+
     far_enemy_rate =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Enemies far from 2B and the camera are updated this many times a second (0 = every frame)"));
@@ -3704,6 +3720,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpreadAreaLoading", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpreadAreaLoading));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
@@ -4413,6 +4430,25 @@ SK_FAR_PlugInCfg (void)
                               "this).  This first "
                               "tests whether the ray itself passes through the part's box, and skips the parts it "
                               "misses: the same parts are hit, at the same places." );
+        }
+      }
+
+      // The level scripts' functions (script_lookup.cpp)
+      if (SK_FAR_Scripts_Found ())
+      {
+        if (ImGui::Checkbox ("Faster Script Lookups", &__FAR_FastScripts))
+        {
+          changed = true;
+
+          far_fast_scripts->store (__FAR_FastScripts);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "The game's level scripts (quest areas, enemy spawners, conditions) look for each "
+                              "function they ask from the start of a list of 869 of them, every frame.  This "
+                              "finds the same function at once in a table (at the Resistance Camp about 0.1 ms "
+                              "less of the game's update per frame)." );
         }
       }
 
