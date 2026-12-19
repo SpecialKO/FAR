@@ -1035,10 +1035,13 @@ namespace
       const auto rel = Stat (g->release), own = Stat (g->own), join = Stat (g->join),
                  tot = Stat (g->total),   l   = Stat (g->latency), b = Stat (g->busy), fj = Stat (g->first_join);
 
-      text += std::format ( "  caller exe+{:x} job exe+{:x} thread {}: {:.2f} forks/frame, {:.1f} us/frame, {:.1f} threads, {:.0f} % woken by flag\n"
+      // Small Jobs on One Thread calls from FAR's code (small_jobs.cpp)
+      const bool in_game = g->caller - base < (1u << 30);
+
+      text += std::format ( "  caller {} job exe+{:x} thread {}: {:.2f} forks/frame, {:.1f} us/frame, {:.1f} threads, {:.0f} % woken by flag\n"
                             "      fork {:.1f} (p90 {:.1f}) = waking {:.1f} + own share {:.1f} + joining {:.1f} (p90 {:.1f}; first worker {:.1f})\n"
                             "      workers: latency {:.1f} (p90 {:.1f}), share {:.1f} (p90 {:.1f}); idle {:.0f} %, forks with every worker idle {:.0f} %\n",
-                            g->caller - base, g->fn - base, g->tid, g->forks / frames, sum / frames,
+                            in_game ? std::format ("exe+{:x}", g->caller - base) : std::string ("FAR"), g->fn - base, g->tid, g->forks / frames, sum / frames,
                             static_cast <double> (g->threads) / std::max <size_t> (1, g->forks),
                             100.0 * g->handed / std::max <size_t> (1, g->threads - g->forks),
                             tot.median, tot.p90, rel.median, own.median, join.median, join.p90, fj.median,

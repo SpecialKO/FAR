@@ -125,6 +125,7 @@ sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
 sk::ParameterBool*    far_fast_rays                 = nullptr;
 sk::ParameterBool*    far_fast_scripts              = nullptr;
+sk::ParameterBool*    far_small_jobs                = nullptr;
 sk::ParameterInt*     far_enemy_rate                = nullptr;
 sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
@@ -702,6 +703,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_AreaLoading_EndFrame ();
   SK_FAR_Rays_EndFrame ();
   SK_FAR_Scripts_EndFrame ();
+  SK_FAR_SmallJobs_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_EntityRate_EndFrame ();
@@ -2788,6 +2790,20 @@ SK_FAR_InitPlugin (void)
       far_fast_scripts->store (__FAR_FastScripts = far_framerate_defaults.fast_scripts);
     }
 
+    far_small_jobs =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The entities' jobs that are faster on one thread run on one") );
+
+    far_small_jobs->register_to_ini ( far_prefs,
+                                        L"FAR.FrameRate",
+                                          L"SmallJobsOnOneThread" );
+
+    if (! far_small_jobs->load (__FAR_SmallJobs))
+    {
+      far_small_jobs->store (__FAR_SmallJobs = far_framerate_defaults.small_jobs);
+    }
+
     far_enemy_rate =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Enemies far from 2B and the camera are updated this many times a second (0 = every frame)"));
@@ -3721,6 +3737,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastAreaSort",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastAreaSort));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
@@ -4449,6 +4466,26 @@ SK_FAR_PlugInCfg (void)
                               "function they ask from the start of a list of 869 of them, every frame.  This "
                               "finds the same function at once in a table (at the Resistance Camp about 0.1 ms "
                               "less of the game's update per frame)." );
+        }
+      }
+
+      // The entities' jobs with little to do (small_jobs.cpp)
+      if (SK_FAR_SmallJobs_Found ())
+      {
+        if (ImGui::Checkbox ("Small Jobs on One Thread", &__FAR_SmallJobs))
+        {
+          changed = true;
+
+          far_small_jobs->store (__FAR_SmallJobs);
+        }
+
+        if (ImGui::IsItemHovered ())
+        {
+          ImGui::SetTooltip ( "The game updates its characters and objects in about 30 steps a frame, and wakes 5 "
+                              "worker threads for each, even where there is less to do than waking them takes (about "
+                              "8 microseconds).  This measures each step both ways and runs the small ones on the one "
+                              "thread that would wait for them (at the Resistance Camp about 0.1 ms less of the "
+                              "game's update per frame)." );
         }
       }
 

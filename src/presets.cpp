@@ -229,6 +229,7 @@ struct SK_FAR_FrameRateOptions
   bool area_sort    = SK_FAR_AreaSort_Found ();
   bool rays         = SK_FAR_Rays_Found ();
   bool scripts      = SK_FAR_Scripts_Found ();
+  bool small_jobs   = SK_FAR_SmallJobs_Found ();
   bool far_rate     = SK_FAR_EntityRate_Found ();
   bool steam        = SK_FAR_SteamCalls_Found ();
   bool uploads      = SK_FAR_BufferUploads_Installed ();
@@ -244,9 +245,9 @@ struct SK_FAR_FrameRateOptions
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
 //       Screens (it works at 60 FPS too), Ask Steam in the Background, Faster Area Sorting, Faster
 //         Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Script Lookups, Faster
-//           Skin Blur, Reuse Identical Buffers, Smaller Buffer Uploads, Skip Repeated Uploads and Spread
-//             Out Area Loading on, Keep Worker Threads Awake and Failsafe: Cap Menus to 60 FPS off, Far
-//               Enemy Updates every frame
+//           Skin Blur, Reuse Identical Buffers, Small Jobs on One Thread, Smaller Buffer Uploads, Skip
+//             Repeated Uploads and Spread Out Area Loading on, Keep Worker Threads Awake and Failsafe:
+//               Cap Menus to 60 FPS off, Far Enemy Updates every frame
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -266,6 +267,7 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.area_sort)    || __FAR_FastAreaSort        == d.fast_area_sort)        &&
     ((! has.rays)         || __FAR_FastRays            == d.fast_rays)             &&
     ((! has.scripts)      || __FAR_FastScripts         == d.fast_scripts)          &&
+    ((! has.small_jobs)   || __FAR_SmallJobs           == d.small_jobs)            &&
     ((! has.far_rate)     || __FAR_FarEnemyRate        == d.far_enemy_rate)        &&
     ((! has.steam)        || __FAR_SteamInBackground   == d.steam_in_background)   &&
     ((! has.uploads)      || __FAR_SmallerUploads      == d.smaller_uploads)       &&
@@ -336,6 +338,12 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_FastScripts = d.fast_scripts;
     far_fast_scripts->store (__FAR_FastScripts);
+  }
+
+  if (has.small_jobs)
+  {
+    __FAR_SmallJobs = d.small_jobs;
+    far_small_jobs->store (__FAR_SmallJobs);
   }
 
   if (has.far_rate)

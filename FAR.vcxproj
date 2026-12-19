@@ -116,6 +116,7 @@
     <ClCompile Include="src\area_loading.cpp" />
     <ClCompile Include="src\collision_rays.cpp" />
     <ClCompile Include="src\script_lookup.cpp" />
+    <ClCompile Include="src\small_jobs.cpp" />
     <ClCompile Include="src\steam_calls.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />

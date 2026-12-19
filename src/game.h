@@ -719,6 +719,7 @@ extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
 extern sk::ParameterBool*                     far_fast_rays;
 extern sk::ParameterBool*                     far_fast_scripts;
+extern sk::ParameterBool*                     far_small_jobs;
 extern sk::ParameterInt*                      far_enemy_rate;
 extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
@@ -750,6 +751,7 @@ extern bool                                   __FAR_SpreadAreaLoading;      // t
 extern bool                                   __FAR_FastAreaSort;           // FAR's copy of the area objects' list insert
 extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
 extern bool                                   __FAR_FastScripts;            // the scripts' functions come from a hash table
+extern bool                                   __FAR_SmallJobs;              // the entities' small jobs run on one thread
 extern int                                    __FAR_FarEnemyRate;           // far enemies' updates a second (0: every frame)
 extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
@@ -905,6 +907,11 @@ bool        SK_FAR_Scripts_Found        (void);
 void        SK_FAR_Scripts_EndFrame     (void);
 std::string SK_FAR_Scripts_Status       (void);       // FAR.Debug scripts
 
+// small_jobs.cpp: Small Jobs on One Thread (2021+ code)
+bool        SK_FAR_SmallJobs_Found      (void);
+void        SK_FAR_SmallJobs_EndFrame   (void);
+std::string SK_FAR_SmallJobs_Status     (bool reset); // FAR.Debug smalljobs [reset]
+
 // steam_calls.cpp: Ask Steam in the Background (2026 Steam code)
 bool        SK_FAR_SteamCalls_Found     (void);
 void        SK_FAR_SteamCalls_EndFrame  (void);
@@ -1027,6 +1034,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_area_sort        = true;  // Faster Area Sorting
   bool fast_rays             = true;  // Faster Collision Rays
   bool fast_scripts          = true;  // Faster Script Lookups
+  bool small_jobs            = true;  // Small Jobs on One Thread
   int  far_enemy_rate        = 0;     // Far Enemy Updates: every frame (else this many a second)
   bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads

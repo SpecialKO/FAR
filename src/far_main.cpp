@@ -49,6 +49,7 @@ void            SK_FAR_BufferReuse_Shutdown (void); // Reuse Identical Buffers l
 void            SK_FAR_AreaLoading_Shutdown (void); // the area layouts' times back to the game's (area_loading.cpp)
 void            SK_FAR_Rays_Shutdown        (void); // the rays' box test back to the game's (collision_rays.cpp)
 void            SK_FAR_Scripts_Shutdown     (void); // the scripts' lookup back to the game's (script_lookup.cpp)
+void            SK_FAR_SmallJobs_Shutdown   (void); // the entity levels' jobs back to the game's (small_jobs.cpp)
 void            SK_FAR_SteamCalls_Shutdown (void); // the game asks Steam itself again, FAR's thread stops (steam_calls.cpp)
 void            SK_FAR_DisplayList_Shutdown (void); // display changes no longer watched (game_fixes.cpp)
 extern HRESULT STDMETHODCALLTYPE
@@ -101,6 +102,7 @@ namespace
     SK_FAR_AreaLoading_Shutdown ();
     SK_FAR_Rays_Shutdown ();
     SK_FAR_Scripts_Shutdown ();
+    SK_FAR_SmallJobs_Shutdown ();
     SK_FAR_SteamCalls_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
 
