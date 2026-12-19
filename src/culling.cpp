@@ -259,8 +259,6 @@ static struct far_culling_s {
 
   int             last_cell  = -2;
 
-  volatile LONG   calls      = 0,
-                  hidden     = 0;
   bool            log        = false;
 
   // Notes on FAR_Culling.ini entries ("key = draw ; note"), by "<section>\n<key>"
@@ -1423,11 +1421,6 @@ SK_FAR_ShouldBeCulled_Detour (uint32_t area_full, const char* name)
 
   const bool culled = blink ? (! hide) : hide;
 
-  InterlockedIncrement (&far_culling.calls);
-
-  if (culled)
-    InterlockedIncrement (&far_culling.hidden);
-
   if (far_culling.log)
   {
     const far_culling_s::model_s m { key, name, name, act, src, game_hides, hide };
@@ -1918,8 +1911,8 @@ SK_FAR_Culling_DrawHere (void)
 
   if (! __FAR_DisableManualCulling)
   {
-    ImGui::TextWrapped ("Level of Detail > Disable Manual Culling is off: the game hides models by its\n"
-                        "own lists, and FAR does not see what it hides.");
+    ImGui::TextWrapped ("Debug Tools > LOD Culling > Disable Manual Culling is off: the game hides models\n"
+                        "by its own lists, and FAR does not see what it hides.");
     return;
   }
 
@@ -2558,14 +2551,58 @@ SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const 
 }
 
 
-// Manual culling's state, under Debug Tools in the control panel (debug_tools.cpp)
-void
-SK_FAR_DrawCullingStatus (void)
+// The game's manual culling was found and hooked
+bool
+SK_FAR_Culling_Installed (void)
 {
-  if (! __FAR_DisableManualCulling)
-    return;
+  return far_culling.pChanged != nullptr;
+}
 
-  ImGui::TextDisabled ("Manual Culling (disabled)");
+// The LOD Culling section, under Debug Tools (debug_tools.cpp); true if a setting changed
+bool
+SK_FAR_Culling_DrawSettings (void)
+{
+  if ((! SK_FAR_Culling_Installed ()) || (! SK_FAR_SubHeader ("LOD Culling")))
+    return false;
+
+  bool changed = false;
+
+  ImGui::TreePush ("");
+
+  if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))
+  {
+    changed = true;
+
+    far_manual_culling->store (__FAR_DisableManualCulling);
+
+    SK_FAR_RecheckCulling ();
+  }
+
+  if (ImGui::IsItemHovered ())
+    SK_FAR_SetTooltip ("The game hides map models by hand-made lists while the camera is in some "
+                       "places, which shows as buildings and terrain popping in. Disabled, only "
+                       "simple (distant) models stay hidden.\n\n"
+                       "Some places overlap in space; the culling lists of LodMod.ini hide what "
+                       "would show through ([SoftFilteredModels] and [HardFilteredModels]).");
+
+  AcquireSRWLockShared (&far_culling.lock);
+  const bool has_lists = far_culling.soft_count + far_culling.hard_count != 0;
+  ReleaseSRWLockShared (&far_culling.lock);
+
+  // Not by FAR_Culling.ini: one changed model makes that, and an import leaves some soft entries behind
+  if (! has_lists)
+  {
+    ImGui::TextUnformatted ("Recommended with it: the LodMod.ini file from the mod LodMod.");
+
+    if (ImGui::Button ("Open LodMod's Nexus Mods Page"))
+      ShellExecuteW (nullptr, L"open", L"https://www.nexusmods.com/nierautomata/mods/165", nullptr, nullptr, SW_SHOWNORMAL);
+
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("Opens https://www.nexusmods.com/nierautomata/mods/165 in the web browser.\n\n"
+                         "FAR only needs the mod's LodMod.ini, for its culling lists. Put it in Special K's profile "
+                         "folder, the game's folder, or Documents\\My Games\\NieR_Automata (Steam) or NieR_Automata_PC "
+                         "(Microsoft Store), then click Reload.");
+  }
 
   AcquireSRWLockShared (&far_culling.lock);
 
@@ -2573,7 +2610,11 @@ SK_FAR_DrawCullingStatus (void)
     ImGui::TextColored (ImVec4 (1.f, .8f, .3f, 1.f), "No LodMod.ini found: no culling lists");
   else
   {
-    ImGui::Text ("%zu soft, %zu hard culling list entries", far_culling.soft_count, far_culling.hard_count);
+    // Older versions of the file have none
+    if (! has_lists)
+      ImGui::TextColored (ImVec4 (1.f, .8f, .3f, 1.f), "LodMod.ini found, but without culling lists: an older version?");
+    else
+      ImGui::Text ("LodMod.ini: %zu soft, %zu hard culling list entries", far_culling.soft_count, far_culling.hard_count);
 
     if (ImGui::IsItemHovered ())
       SK_FAR_SetTooltip ("%hs", SK_WideCharToUTF8 (far_culling.list_file).c_str ());
@@ -2593,13 +2634,35 @@ SK_FAR_DrawCullingStatus (void)
     SK_FAR_SetTooltip ("Looked for in Special K's profile folder, the game's folder, and "
                        "Documents\\My Games\\NieR_Automata[_PC].");
 
-  ImGui::Text ( "Player area %04x, %ld of %ld models hidden",
-                  SK_FAR_GetCullingPlayerArea (), ReadAcquire (&far_culling.hidden),
-                                                  ReadAcquire (&far_culling.calls) );
+  // What it does, while it is on
+  if (! __FAR_DisableManualCulling)
+  {
+    ImGui::TreePop ();
+
+    return changed;
+  }
+
+  // Of the current place's models
+  const uint64_t place  = SK_FAR_GetCullingPlace ();
+  size_t         models = 0,
+                 hidden = 0;
+
+  AcquireSRWLockShared (&far_culling.seen_lock);
+
+  if (far_culling.seen_place == place)
+  {
+    models = far_culling.seen.size ();
+    hidden = std::count_if (far_culling.seen.cbegin (), far_culling.seen.cend (), [](const auto& m) { return m.hide; });
+  }
+
+  ReleaseSRWLockShared (&far_culling.seen_lock);
+
+  ImGui::Text ("Player area %04x, %zu of %zu models hidden", SK_FAR_GetCullingPlayerArea (), hidden, models);
 
   if (ImGui::IsItemHovered ())
     SK_FAR_SetTooltip ("Player area: the current map cell, as [HardFilteredModels] lists it.\n"
-                       "Models: counted since the game was started.");
+                       "Models: the ones the game checked in the current place, its culling trigger or else "
+                       "the map cell.");
 
   ImGui::Checkbox ("Log Culling Decisions", &far_culling.log);
 
@@ -2620,14 +2683,10 @@ SK_FAR_DrawCullingStatus (void)
   if (ImGui::IsItemHovered ())
     SK_FAR_SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides "
                        "to draw or hide it: Debug Tools > View > Manual Culling.");
-}
 
+  ImGui::TreePop ();
 
-// The game's manual culling was found and hooked
-bool
-SK_FAR_Culling_Installed (void)
-{
-  return far_culling.pChanged != nullptr;
+  return changed;
 }
 
 // Graphics > Level of Detail: the control panel (in the control panel's order; true when a setting changed)
@@ -2693,27 +2752,6 @@ SK_FAR_LOD_DrawSettings (void)
                            "Needs about 1 GB more memory and 0.5 GB more video memory. Only two areas "
                            "are added until the next loading screen.");
     }
-
-    if (SK_FAR_Culling_Installed ())
-    {
-      if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))
-      {
-        changed = true;
-
-        far_manual_culling->store (__FAR_DisableManualCulling);
-
-        SK_FAR_RecheckCulling ();
-      }
-
-      if (ImGui::IsItemHovered ())
-        SK_FAR_SetTooltip ("The game hides map models by hand-made lists while the camera is in some "
-                           "places, which shows as buildings and terrain popping in. Disabled, only "
-                           "simple (distant) models stay hidden.\n\n"
-                           "Some places overlap in space; the culling lists of LodMod.ini hide what "
-                           "would show through ([SoftFilteredModels] and [HardFilteredModels]).");
-
-    }
-
 
     ImGui::TreePop ();
   }

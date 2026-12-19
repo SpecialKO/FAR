@@ -402,7 +402,7 @@ bool        SK_FAR_DebugTools_ReplayKeyHeld    (int vKey);    // ... and this vi
 // Actor tracker, a debugging aid (debug_tools.cpp)
 void SK_FAR_DebugTools_Init         (void);
 void SK_FAR_DebugTools_Tick         (void); // Once per frame
-bool SK_FAR_DebugTools_ControlPanel (void); // The overlays, "Open Debug Tools", Frame Rate, Gameplay Fixes
+bool SK_FAR_DebugTools_ControlPanel (void); // The overlays, "Open Debug Tools", Frame Rate, Gameplay Fixes, LOD Culling
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
@@ -433,12 +433,12 @@ void        SK_FAR_EventTimeline_Wait      (uintptr_t cond, uint32_t event, uint
                                             SK_FAR_WaitResult result);
 void        SK_FAR_EventTimeline_Shutdown  (void);                                 // Unloading: writes its file
 std::string SK_FAR_EventTimeline_Command   (const std::string& what, const std::string& arg); // FAR.Debug timeline
-void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (culling.cpp)
 bool SK_FAR_ShowAdvancedSettings (void); // The control panel shows every setting (this session only)
 bool SK_FAR_AdvancedHeader (const char* label, int flags = 0); // A section shown only then (its own colour)
 std::wstring SK_FAR_DebugTools_SaveFolder (void); // The game's save folder, with a trailing backslash
 
-// Manual culling (culling.cpp): the debug tools' Manual Culling window
+// Manual culling (culling.cpp): LOD Culling, under Debug Tools, and the debug tools' Manual Culling window
+bool SK_FAR_Culling_DrawSettings (void);
 bool SK_FAR_Culling_Available  (void);
 void SK_FAR_Culling_DrawWindow (void);
 std::string SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2); // FAR.Debug culling

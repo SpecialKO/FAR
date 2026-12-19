@@ -10306,8 +10306,8 @@ bool SK_FAR_DebugTools_ReplayKeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 
 
 // The Debug Tools section: the overlays, the tools themselves where the game version has them, and the
-//   sections of settings few need to change (Frame Rate: game.cpp, Gameplay Fixes: input.cpp); true if
-//     one changed
+//   sections of settings few need to change (Frame Rate: game.cpp, Gameplay Fixes: input.cpp, LOD
+//     Culling: culling.cpp); true if one changed
 bool
 SK_FAR_DebugTools_ControlPanel (void)
 {
@@ -10427,12 +10427,11 @@ SK_FAR_DebugTools_ControlPanel (void)
       else
         ImGui::TextDisabled ("Entity tracking is off");
     }
-
-    SK_FAR_DrawCullingStatus ();
   }
 
   changed |= SK_FAR_FrameRate_DrawSettings ();
   changed |= SK_FAR_Input_FixesControlPanel ();
+  changed |= SK_FAR_Culling_DrawSettings ();
 
   ImGui::TreePop ();
 
