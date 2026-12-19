@@ -44,7 +44,8 @@
 //   The window shows the average of the last half second (redone 4 times a second), the worst frame
 //     of the last 5 seconds, or one frame held.  The history below draws each frame as a column (CPU
 //       and GPU, by phase and group); with the control panel open, the mouse on a column shows that
-//         frame, a click holds it.
+//         frame, a click holds it.  The history stands still while the mouse is on it (new frames
+//           are still kept), and the lists above it are always as high, so a frame stays under it.
 //
 
 #include <SpecialK/stdafx.h>
@@ -138,6 +139,7 @@ namespace
   struct frame_s
   {
     uint64_t                     id        = UINT64_MAX;
+    double                       at        = 0.0;        // when it was done (Now)
     bool                         has_cpu   = false;
     bool                         has_gpu   = false;
     far_perf_cpu_s               cpu;
@@ -163,7 +165,7 @@ namespace
     int            cpu_frames = 0;
     int            gpu_frames = 0;
     uint64_t       id         = 0;     // one frame's
-    double         age        = 0.0;   //   seconds ago
+    double         at         = 0.0;   //   when it was done
     far_perf_cpu_s cpu;
     float          gpu [far_gpu_groups] = { };
     float          gpu_total  = 0.0f;
@@ -172,11 +174,27 @@ namespace
 
   enum view_mode_e { view_average, view_worst, view_held };
 
+  // The last frames: each in its id's slot
+  struct history_s
+  {
+    std::vector <frame_s> frames;
+    uint64_t              newest = 0; // the newest frame with its CPU time
+
+    const frame_s*
+    Find (uint64_t id) const
+    {
+      const frame_s& f = frames [id & (history - 1)];
+
+      return f.id == id ? &f : nullptr;
+    }
+  };
+
   struct overlay_s
   {
     std::mutex            lock;
-    std::vector <frame_s> frames;
-    uint64_t              newest      = 0;   // the newest frame with its CPU time
+    history_s             live;
+    history_s             still;             // a copy, shown while the mouse is on the history, so that
+    bool                  paused      = false; //   a frame stays under the mouse
 
     bool                  applied     = false;
     uint64_t              tsc0        = 0;
@@ -189,12 +207,11 @@ namespace
     DWORD                 ran_thread  = 0;   //   of this thread
 
     view_mode_e           mode        = view_average;
-    uint64_t              held        = 0;
+    view_s                held;              // the frame held
     view_s                shown;
     double                shown_at    = -1.0;
     view_mode_e           shown_mode  = view_average;
-    uint64_t              shown_held  = 0;
-    view_s                hovered;
+    view_s                hovered;           // the frame under the mouse
     float                 scale_ms    = 0.0f;
   } ov;
 
@@ -210,11 +227,12 @@ namespace
   frame_s&
   Slot (uint64_t id)
   {
-    frame_s& f = ov.frames [id & (history - 1)];
+    frame_s& f = ov.live.frames [id & (history - 1)];
 
     if (f.id != id)
     {
       f.id        = id;
+      f.at        = 0.0;
       f.has_cpu   = false;
       f.has_gpu   = false;
       f.gpu_total = 0.0f;
@@ -224,14 +242,6 @@ namespace
     }
 
     return f;
-  }
-
-  const frame_s*
-  Find (uint64_t id)
-  {
-    const frame_s& f = ov.frames [id & (history - 1)];
-
-    return f.id == id ? &f : nullptr;
   }
 
   // The passes of a frame, by shader, group and target size, into a view's list.  Not the present's
@@ -286,20 +296,13 @@ namespace
 
     v.valid      = f.has_cpu || f.has_gpu;
     v.id         = f.id;
+    v.at         = f.at;
     v.cpu        = f.cpu;
     v.cpu_frames = f.has_cpu ? 1 : 0;
     v.gpu_frames = f.has_gpu ? 1 : 0;
     v.gpu_total  = f.gpu_total;
 
     std::copy (std::begin (f.gpu), std::end (f.gpu), std::begin (v.gpu));
-
-    // Seconds ago: the frames since, at their own times
-    double ago = 0.0;
-    for ( uint64_t id = ov.newest ; id > f.id && ov.newest - id < history ; --id )
-      if (const frame_s* g = Find (id); g != nullptr && g->has_cpu)
-        ago += g->cpu.period / 1000.0;
-
-    v.age = ago;
 
     std::map <std::tuple <uint32_t, uint16_t, uint16_t, uint8_t, uint8_t>, pass_s> by;
     AddPasses    (by, f);
@@ -318,9 +321,9 @@ namespace
 
     double time = 0.0;
 
-    for ( uint64_t i = 0 ; i < history && i <= ov.newest && time < 500.0 ; ++i )
+    for ( uint64_t i = 0 ; i < history && i <= ov.live.newest && time < 500.0 ; ++i )
     {
-      const frame_s* f = Find (ov.newest - i);
+      const frame_s* f = ov.live.Find (ov.live.newest - i);
 
       if (f == nullptr)
         continue;
@@ -385,14 +388,14 @@ namespace
 
   // The longest frame of the last 5 seconds
   const frame_s*
-  Worst (uint64_t* out_id = nullptr)
+  Worst (const history_s& in, uint64_t* out_id = nullptr)
   {
     const frame_s* worst = nullptr;
     double         time  = 0.0;
 
-    for ( uint64_t i = 0 ; i < history && i <= ov.newest && time < 5000.0 ; ++i )
+    for ( uint64_t i = 0 ; i < history && i <= in.newest && time < 5000.0 ; ++i )
     {
-      const frame_s* f = Find (ov.newest - i);
+      const frame_s* f = in.Find (in.newest - i);
 
       if (f == nullptr || ! f->has_cpu)
         continue;
@@ -585,7 +588,7 @@ namespace
     ImGui::Text     ("%.2f", total);
   }
 
-  // Nice ms for a scale: 1, 2, 2.5 or 5 times a power of ten, at least v
+  // Nice ms for a scale: 1, 1.5, 2, 3 or 5 times a power of ten, at least v
   float
   NiceCeil (float v)
   {
@@ -594,7 +597,7 @@ namespace
 
     const float p = std::pow (10.0f, std::floor (std::log10 (v)));
 
-    for ( float m : { 1.0f, 2.0f, 2.5f, 5.0f, 10.0f } )
+    for ( float m : { 1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 10.0f } )
       if (m * p >= v)
         return m * p;
 
@@ -602,9 +605,9 @@ namespace
   }
 
   // The history: a column per frame, newest right, CPU above GPU; the frame under the mouse (or
-  //   UINT64_MAX)
+  //   UINT64_MAX), and whether the mouse's button is down on it
   uint64_t
-  DrawHistory (bool inputs, uint64_t marked)
+  DrawHistory (const history_s& in, bool inputs, uint64_t marked, bool& pressed)
   {
     ImDrawList* dl    = ImGui::GetWindowDrawList ();
     const float fs    = ImGui::GetFontSize       ();
@@ -617,26 +620,31 @@ namespace
 
     // The scale: the visible frames' longest, rounded up
     float most = 0.0f;
-    for ( int i = 0 ; i < cols && static_cast <uint64_t> (i) <= ov.newest ; ++i )
-      if (const frame_s* f = Find (ov.newest - i); f != nullptr)
+    for ( int i = 0 ; i < cols && static_cast <uint64_t> (i) <= in.newest ; ++i )
+      if (const frame_s* f = in.Find (in.newest - i); f != nullptr)
         most = std::max ({ most, f->has_cpu ? f->cpu.period : 0.0f, f->has_gpu ? f->gpu_total : 0.0f });
 
-    const float target = NiceCeil (most);
+    // Up at once; down once the long frames are gone, with some room left, so that frames about as
+    //   long as a step do not switch it back and forth
+    if (most > ov.scale_ms || ov.scale_ms <= 0.0f)
+      ov.scale_ms = NiceCeil (most);
 
-    // Up at once, down only when it is less than half
-    if (target > ov.scale_ms || target < ov.scale_ms * 0.5f || ov.scale_ms <= 0.0f)
-      ov.scale_ms = target;
+    else if (const float smaller = NiceCeil (most * 1.1f); smaller < ov.scale_ms)
+      ov.scale_ms = smaller;
 
     const float scale = ov.scale_ms;
 
-    uint64_t hover = UINT64_MAX;
+    uint64_t worst_id  = 0;
+    int      worst_col = -1;
 
-    int worst_col = -1;
-    {
-      uint64_t worst_id = 0;
-      if (Worst (&worst_id) != nullptr && ov.newest - worst_id < static_cast <uint64_t> (cols))
-        worst_col = cols - 1 - static_cast <int> (ov.newest - worst_id);
-    }
+    if (Worst (in, &worst_id) != nullptr && in.newest - worst_id < static_cast <uint64_t> (cols))
+      worst_col = cols - 1 - static_cast <int> (in.newest - worst_id);
+
+    const ImVec2 mouse   = ImGui::GetMousePos ();
+    bool         on_mark = false; // the mouse is on the worst frame's triangle
+
+    const ImVec2 top (x_end - w, ImGui::GetCursorScreenPos ().y);
+    float        bottom = top.y;
 
     for ( int graph = 0 ; graph < 2 ; ++graph )
     {
@@ -658,10 +666,10 @@ namespace
       {
         const uint64_t back = static_cast <uint64_t> (cols - 1 - c);
 
-        if (back > ov.newest)
+        if (back > in.newest)
           continue;
 
-        const frame_s* f = Find (ov.newest - back);
+        const frame_s* f = in.Find (in.newest - back);
 
         if (f == nullptr || (gpu ? ! f->has_gpu : ! f->has_cpu))
           continue;
@@ -695,17 +703,25 @@ namespace
         }
       }
 
-      // The worst frame of the last 5 seconds, and the frame shown
+      // The worst frame of the last 5 seconds, and the frame shown.  The mouse anywhere on the
+      //   triangle is on the worst frame: its own column is a single pixel
       if (worst_col >= 0)
       {
-        const float x = g1.x - static_cast <float> (cols - worst_col) + 0.5f;
-        dl->AddTriangleFilled ( ImVec2 (x - fs * 0.3f, g0.y), ImVec2 (x + fs * 0.3f, g0.y),
-                                ImVec2 (x, g0.y + fs * 0.35f), IM_COL32 (255, 80, 80, 255) );
+        const float x    = g1.x - static_cast <float> (cols - worst_col) + 0.5f;
+        const float half = fs * 0.5f;
+        const float tip  = g0.y + fs * 0.75f;
+
+        const bool over = inputs && mouse.x >= x - half && mouse.x <= x + half && mouse.y >= g0.y && mouse.y <= tip;
+
+        on_mark |= over;
+
+        dl->AddTriangleFilled ( ImVec2 (x - half, g0.y), ImVec2 (x + half, g0.y), ImVec2 (x, tip),
+                                over ? IM_COL32 (255, 170, 150, 255) : IM_COL32 (255, 80, 80, 255) );
       }
 
-      if (marked != UINT64_MAX && ov.newest >= marked && ov.newest - marked < static_cast <uint64_t> (cols))
+      if (marked != UINT64_MAX && in.newest >= marked && in.newest - marked < static_cast <uint64_t> (cols))
       {
-        const float x = g1.x - static_cast <float> (ov.newest - marked) - 0.5f;
+        const float x = g1.x - static_cast <float> (in.newest - marked) - 0.5f;
         dl->AddLine (ImVec2 (x, g0.y), ImVec2 (x, g1.y), IM_COL32 (255, 255, 255, 200), 1.0f);
       }
 
@@ -716,25 +732,48 @@ namespace
         dl->AddText (ImVec2 (g0.x + fs * 0.2f, g0.y), IM_COL32 (255, 255, 255, 140), s);
       }
 
-      if (inputs && ImGui::IsMouseHoveringRect (g0, g1))
-      {
-        const int c = static_cast <int> (ImGui::GetMousePos ().x - (g1.x - static_cast <float> (cols)));
-
-        if (c >= 0 && c < cols && static_cast <uint64_t> (cols - 1 - c) <= ov.newest)
-          hover = ov.newest - static_cast <uint64_t> (cols - 1 - c);
-      }
+      bottom = g1.y;
 
       ImGui::SetCursorScreenPos (ImVec2 (p0.x, p0.y + h + fs * 0.15f));
       ImGui::Dummy              (ImVec2 (avail, 0.0f));
     }
 
+    uint64_t hover = UINT64_MAX;
+
+    // One button over both graphs: pressing it does not move the window, and the mouse can go along
+    //   the frames while it is down
+    if (inputs)
+    {
+      const ImVec2 after = ImGui::GetCursorScreenPos ();
+
+      ImGui::SetCursorScreenPos (top);
+      ImGui::InvisibleButton    ("##FAR_Perf_History", ImVec2 (w, bottom - top.y));
+
+      pressed = ImGui::IsItemActive ();
+
+      if (pressed || ImGui::IsItemHovered ())
+      {
+        const int      c    = static_cast <int> (mouse.x - (x_end - static_cast <float> (cols)));
+        const uint64_t back = static_cast <uint64_t> (cols - 1 - std::clamp (c, 0, cols - 1));
+
+        hover = on_mark ? worst_id : in.newest - std::min (back, in.newest);
+      }
+
+      ImGui::SetCursorScreenPos (after);
+      ImGui::Dummy              (ImVec2 (0.0f, 0.0f));
+    }
+
     return hover;
   }
 
+  // (Always as high, whatever the view has: the history below must not move under the mouse as the
+  //   views change)
   void
   DrawView (const view_s& v)
   {
     const float fs = ImGui::GetFontSize ();
+
+    auto pad = [&](int rows, int to) { for ( ; rows < to ; ++rows ) ImGui::Dummy (ImVec2 (0.0f, fs)); };
 
     // The frame: its time, the rate, what sets it
     ImU32       bound_color;
@@ -774,6 +813,8 @@ namespace
       ImGui::TableNextColumn ();
       ImGui::TextDisabled    ("CPU (render thread), ms");
 
+      int rows = 0;
+
       if (v.cpu_frames > 0)
       {
         int order [far_cpu_phases];
@@ -787,6 +828,7 @@ namespace
             continue;
 
           ListRow (cpu_colors [i], cpu_names [i], v.cpu.phase [i], v.cpu.period, false, cpu_tips [i]);
+          ++rows;
         }
 
         if (v.cpu.probed)
@@ -795,11 +837,15 @@ namespace
                     "The draw calls, made on a worker thread beside the game logic and the update: the render "
                     "thread waits for them only when they take longer (\"Waiting for draw calls\")." );
 
-          if (v.cpu.area >= 0.01f)
-            ListRow ( cpu_colors [far_cpu_logic], "of which areas", v.cpu.area, v.cpu.period, true,
-                      "Of the game logic: building the areas it streams in (layouts and rooms)." );
+          ListRow ( cpu_colors [far_cpu_logic], "Game logic: areas", v.cpu.area, v.cpu.period, true,
+                    "Of the game logic: building the areas it streams in (layouts and rooms)." );
+
+          rows += 2;
         }
       }
+
+      // (The GPU's list beside it has 8 rows at most)
+      pad (rows, SK_FAR_FrameProbe_Live (nullptr) ? far_cpu_phases + 2 : 8);
 
       ImGui::TableNextColumn ();
       ImGui::TextDisabled    ("GPU, ms");
@@ -827,7 +873,6 @@ namespace
     }
 
     // The costliest passes
-    if (! v.passes.empty ())
     {
       ImGui::Spacing      ();
       ImGui::TextDisabled ("Costliest GPU passes, ms");
@@ -854,6 +899,8 @@ namespace
 
         ListRow (gpu_colors [p.group], line, p.ms, v.gpu_total, false, gpu_names [p.group]);
       }
+
+      pad (static_cast <int> (v.passes.size ()), 8);
     }
   }
 }
@@ -892,9 +939,12 @@ SK_FAR_PerfOverlay_EndFrame (void)
       QueryPerformanceCounter   (&qpc);
       QueryPerformanceFrequency (&freq);
 
-      ov.frames.assign (history, frame_s { });
+      ov.live.frames.assign (history, frame_s { });
 
-      ov.newest      = 0;
+      ov.live.newest = 0;
+      ov.paused      = false;
+      ov.hovered     = { };
+      ov.held        = { };
       ov.tsc0        = now;
       ov.qpc0        = qpc.QuadPart;
       ov.qpc_us      = 1e6 / static_cast <double> (freq.QuadPart);
@@ -913,8 +963,8 @@ SK_FAR_PerfOverlay_EndFrame (void)
     {
       std::scoped_lock lock (ov.lock);
 
-      ov.frames.clear  ();
-      ov.frames.shrink_to_fit ();
+      ov.live  = { };
+      ov.still = { };
     }
   }
 
@@ -988,15 +1038,16 @@ SK_FAR_PerfOverlay_AddCPU (const far_perf_cpu_s& cpu)
 {
   std::scoped_lock lock (ov.lock);
 
-  if (ov.frames.empty ())
+  if (ov.live.frames.empty ())
     return;
 
   frame_s& f = Slot (cpu.frame);
 
   f.cpu     = cpu;
   f.has_cpu = true;
+  f.at      = Now ();
 
-  ov.newest = std::max (ov.newest, cpu.frame);
+  ov.live.newest = std::max (ov.live.newest, cpu.frame);
 }
 
 // A frame the GPU has done: its rows into groups (a pass with no draws of its own goes with the
@@ -1006,7 +1057,7 @@ SK_FAR_PerfOverlay_AddGPU (uint64_t frame, const far_perf_row_s* rows, size_t co
 {
   std::scoped_lock lock (ov.lock);
 
-  if (ov.frames.empty () || (ov.newest > frame && ov.newest - frame >= history))
+  if (ov.live.frames.empty () || (ov.live.newest > frame && ov.live.newest - frame >= history))
     return;
 
   frame_s& f = Slot (frame);
@@ -1047,7 +1098,7 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
 
   std::scoped_lock lock (ov.lock);
 
-  if (ov.frames.empty ())
+  if (ov.live.frames.empty ())
     return;
 
   const float fs     = ImGui::GetFontSize ();
@@ -1070,8 +1121,7 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
     const double now = Now ();
 
     // What the tables show: made again 4 times a second (the average, the worst), or a held frame
-    const bool stale = ov.shown_at < 0.0 || now - ov.shown_at >= 0.25 || ov.shown_mode != ov.mode ||
-                       (ov.mode == view_held && ov.shown_held != ov.held);
+    const bool stale = ov.shown_at < 0.0 || now - ov.shown_at >= 0.25 || ov.shown_mode != ov.mode;
 
     if (stale)
     {
@@ -1082,21 +1132,21 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
           break;
 
         case view_worst:
-          if (const frame_s* w = Worst (); w != nullptr)
+          if (const frame_s* w = Worst (ov.live); w != nullptr)
             ov.shown = FrameView (*w);
           break;
 
         case view_held:
-          // Kept as it was once the frame is gone from the history
-          if (const frame_s* f = Find (ov.held); f != nullptr)
-            ov.shown = FrameView (*f);
+          ov.shown = ov.held;
           break;
       }
 
       ov.shown_at   = now;
       ov.shown_mode = ov.mode;
-      ov.shown_held = ov.held;
     }
+
+    // The frame under the mouse in the history (found there last time), else the mode's
+    const view_s& show = ov.hovered.valid ? ov.hovered : ov.shown;
 
     // The mode
     if (inputs)
@@ -1118,22 +1168,16 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
                                   ov.mode == view_worst   ? "Worst frame of the last 5 s" : "Held frame" );
     }
 
-    if (ov.mode != view_average && ov.shown.valid)
+    if (show.valid && show.at > 0.0)
     {
       ImGui::SameLine     ();
-      ImGui::TextDisabled ("(%.1f s ago)", ov.shown.age);
+      ImGui::TextDisabled ("(%.1f s ago)", std::max (now - show.at, 0.0));
     }
 
     ImGui::Separator ();
 
-    // The frame the mouse was on in the history last frame, else the mode's
-    const view_s* show = &ov.shown;
-
-    if (ov.hovered.valid)
-      show = &ov.hovered;
-
-    if (show->valid)
-      DrawView (*show);
+    if (show.valid)
+      DrawView (show);
     else
       ImGui::TextDisabled ("(waiting for frames)");
 
@@ -1142,27 +1186,51 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
       ImGui::TextDisabled ("The CPU's phases are not timed: %s", why.c_str ());
 
     ImGui::Spacing ();
-    ImGui::TextDisabled (inputs ? "History (the mouse on a frame shows it, a click holds it)" : "History");
+    ImGui::TextDisabled ( ov.paused ? "History, paused (a click holds the frame)" :
+                          inputs    ? "History (the mouse on a frame shows it, a click holds it)" : "History" );
 
     const uint64_t marked = ov.hovered.valid ? ov.hovered.id :
                             ov.mode == view_average ? UINT64_MAX : ov.shown.id;
 
-    const uint64_t hover = DrawHistory (inputs, marked);
+    bool           pressed = false;
+    const uint64_t hover   = DrawHistory (ov.paused ? ov.still : ov.live, inputs, marked, pressed);
+
+    if (hover == UINT64_MAX)
+    {
+      ov.hovered = { };
+      ov.paused  = false;
+    }
+
+    // The mouse comes onto the history: it stands still from here on (new frames go on into the live
+    //   one), up to the newest frame the GPU's times are in for
+    else if (! ov.paused)
+    {
+      ov.still  = ov.live;
+      ov.paused = true;
+
+      for ( int i = 0 ; i < 16 && ov.still.newest > 0 ; ++i )
+      {
+        if (const frame_s* f = ov.still.Find (ov.still.newest); f != nullptr && f->has_cpu && f->has_gpu)
+          break;
+
+        --ov.still.newest;
+      }
+    }
 
     // The frame under the mouse shows from the next frame on; a click holds it
-    ov.hovered = { };
-
-    if (hover != UINT64_MAX)
+    else
     {
-      if (const frame_s* f = Find (hover); f != nullptr)
-      {
+      if (ov.hovered.valid && ov.hovered.id == hover)
+        ;
+
+      else if (const frame_s* f = ov.still.Find (hover); f != nullptr)
         ov.hovered = FrameView (*f);
 
-        if (ImGui::IsMouseClicked (ImGuiMouseButton_Left))
-        {
-          ov.mode = view_held;
-          ov.held = hover;
-        }
+      if (pressed && ov.hovered.valid)
+      {
+        ov.held     = ov.hovered;
+        ov.mode     = view_held;
+        ov.shown_at = -1.0;
       }
     }
   }
