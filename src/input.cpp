@@ -5186,6 +5186,23 @@ SK_FAR_Input_FixesControlPanel (void)
                           "so menus no longer need the 60 FPS limit." );
     Unavailable (has_repeat);
 
+    // Not an input fix: game_fixes.cpp's
+    const bool has_stream = SK_FAR_BossStreamFound ();
+
+    ImGui::BeginDisabled (! has_stream);
+    if (ImGui::Checkbox ("Fix the Flooded City Boss's Missing Attack", &__FAR_FixBossStream))
+    {
+      changed = true;
+      far_fix_boss_stream->store  (__FAR_FixBossStream);
+      SK_FAR_ApplyBossStreamPatch ();
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ( "In the flying fight, the core's rapid stream of bullets was heard but never seen: a "
+                          "mistake in the game made the bullets appear far below, at the height of the sea.\n\n"
+                          "With the fix they come out of the core at you, so the fight is a little harder." );
+    Unavailable (has_stream);
+
     ImGui::TreePop ();
   }
 

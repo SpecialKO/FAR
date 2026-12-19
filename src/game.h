@@ -726,6 +726,7 @@ extern bool                                   __FAR_EventTimelineAlways;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
+extern bool                                   __FAR_FixBossStream;
 #if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
 extern bool                                   __FAR_PlayTimePast99;         // the play time counts on past 99:59:59
 #endif
@@ -771,6 +772,7 @@ extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
+extern sk::ParameterBool*                     far_fix_boss_stream;
 #if 0 // Count Play Time Past 99 Hours
 extern sk::ParameterBool*                     far_play_time_past_99;
 #endif
@@ -1341,6 +1343,9 @@ void SK_FAR_ApplySaveOwnerPatch (void);
 void SK_FAR_ApplyPlayTimePatch (void);
 #endif
 void SK_FAR_ApplyTitlePatches (void);
+void SK_FAR_FindBossStream (const SK_FAR_CodeScan& scan);
+bool SK_FAR_BossStreamFound (void);
+void SK_FAR_ApplyBossStreamPatch (void);
 void SK_FAR_DefaultKeyboardLayout (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindDisplayIndex (const SK_FAR_CodeScan& scan);

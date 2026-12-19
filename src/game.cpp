@@ -61,6 +61,7 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_StateTiming = far_framerate_defaults.state_timing; // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = far_framerate_defaults.fix_rates; // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
+         bool   __FAR_FixBossStream = true; // The Flooded City boss's rapid stream of bullets flies where the player is (2021+ code)
 #if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
          bool   __FAR_PlayTimePast99 = false; // The play time counts on past 99:59:59
 #endif
@@ -132,6 +133,7 @@ sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
+sk::ParameterBool*    far_fix_boss_stream           = nullptr;
 #if 0 // Count Play Time Past 99 Hours
 sk::ParameterBool*    far_play_time_past_99         = nullptr;
 #endif
@@ -2917,6 +2919,23 @@ SK_FAR_InitPlugin (void)
     SK_FAR_FindPlayTimeCap    (SK_FAR_CodeScan { });
     SK_FAR_ApplyPlayTimePatch ();
 #endif
+
+    far_fix_boss_stream =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The Flooded City boss's rapid stream of bullets flies where the player is") );
+
+    far_fix_boss_stream->register_to_ini ( far_prefs,
+                                             L"FAR.Gameplay",
+                                               L"FixFloodedCityBossAttack" );
+
+    if (! far_fix_boss_stream->load (__FAR_FixBossStream))
+    {
+      far_fix_boss_stream->store (__FAR_FixBossStream = true);
+    }
+
+    SK_FAR_FindBossStream       (SK_FAR_CodeScan { });
+    SK_FAR_ApplyBossStreamPatch ();
 
     far_skip_logos =
         dynamic_cast <sk::ParameterBool *>

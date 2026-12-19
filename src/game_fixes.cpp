@@ -28,7 +28,7 @@
 //       scene, loading the last save at startup, windowed mode over Remote Desktop,
 //         the leaderboard's range, the monitor in the options menu and the window's placement,
 //           the display list after the displays change, HDR as the game started, the startup
-//             window, and the default keyboard layout.
+//             window, the default keyboard layout, and the Flooded City boss's missing attack.
 //
 
 #include <SpecialK/stdafx.h>
@@ -303,6 +303,125 @@ SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
     dll_log->Log (L"[ FARSaves ]  Save owner check @ %p", far_save_owner_je);
   else
     dll_log->Log (L"[ FARSaves ]  Save owner check not found; saves of other users stay hidden");
+}
+
+// The Flooded City boss's missing attack.
+//
+//  In the flying fight, the boss's core (Em4000Core) goes through a fixed round of attacks, and one
+//    of them, a rapid stream of 120 bullets at the player (state 5, exe+5BEA80), was only heard.  Its
+//      bullets start on the plane the flight unit flies in: the game turns the place they leave the
+//        core from, and the place they go to, into that plane's space, sets the part across the plane
+//          to 0, and turns them back.  With the camera to the side, it does so with the transform for
+//            places (exe+266190), as the core's other attacks do; but in the angled view and the one
+//              from above (the fight has only the angled one) with the one for directions
+//                (exe+2660D0), which leaves out where the plane is.  The bullets flew in a plane
+//                  through the world's origin: at the Flooded City's height of -24 with the player at
+//                    210, where they were gone after 0.28 s.  2017's debug build has the same mistake.
+//
+//   lea r8,[to the plane]   | lea rdx,[rsp+60h] | lea rcx,[rsp+60h] | call directions |
+//   lea r8,[from the plane] | mov [rsp+64h],edi | lea rdx,[rsp+60h] | lea rcx,[rsp+60h] | call directions |
+//     and both again for [rsp+50h] (rsp+60h: from, rsp+50h: to; edi is 0)
+//
+//  The four calls go to the transform for places instead.  The side view's code just before has the
+//    same instructions (with [rsp+60h] set to 0) and calls it; the call before the four turns a
+//      random offset into the world's space, a direction, and stays as it is.  The two matrices are
+//        at rbp+0F0h and +0B0h, or at -10h and -50h in the Compat exes, so the calls' places differ.
+static uint8_t* far_stream_calls [4] = { };     // the E8 of each call
+static uint8_t* far_stream_directions = nullptr; // where the game's go
+static uint8_t* far_stream_places     = nullptr; // and where they should
+
+bool
+SK_FAR_BossStreamFound (void)
+{
+  return far_stream_calls [0] != nullptr;
+}
+
+void
+SK_FAR_ApplyBossStreamPatch (void)
+{
+  if (! SK_FAR_BossStreamFound ())
+    return;
+
+  for ( auto* pCall : far_stream_calls )
+  {
+    const int32_t rel =
+      static_cast <int32_t> ((__FAR_FixBossStream ? far_stream_places : far_stream_directions) - (pCall + 5));
+
+    SK_FAR_PatchCode (pCall + 1, reinterpret_cast <const uint8_t *> (&rel), sizeof (rel));
+  }
+}
+
+void
+SK_FAR_FindBossStream (const SK_FAR_CodeScan& scan)
+{
+  auto target = [](const uint8_t* pCall)
+  {
+    int32_t rel;
+    memcpy (&rel, pCall + 1, 4);
+
+    return const_cast <uint8_t *> (pCall) + 5 + rel;
+  };
+
+  // The angled view's second call, from its mov [rsp+64h],edi: the only such code
+  uint8_t* pAngled =
+    scan.find ( { 0x89, 0x7C, 0x24, 0x64,       // mov  [rsp+64h],edi
+                  0x48, 0x8D, 0x54, 0x24, 0x60, // lea  rdx,[rsp+60h]
+                  0x48, 0x8D, 0x4C, 0x24, 0x60, // lea  rcx,[rsp+60h]
+                  0xE8                          // call directions
+                }, 1, true );
+
+  std::vector <uint8_t *> calls;
+  uint8_t                *pSide   = nullptr,
+                         *pOffset = nullptr;
+
+  if (pAngled != nullptr)
+  {
+    // All four: lea rdx,[rsp+n] | lea rcx,[rsp+n] | call, n = 60h or 50h
+    for ( uint8_t* p = pAngled - 0x20; p < pAngled + 0x40; ++p )
+    {
+      if ( p [0] == 0x48 && p [1] == 0x8D && p [2] == 0x54 && p [3] == 0x24 && (p [4] == 0x60 || p [4] == 0x50) &&
+           p [5] == 0x48 && p [6] == 0x8D && p [7] == 0x4C && p [8] == 0x24 &&  p [9] == p [4] && p [10] == 0xE8 )
+        calls.push_back (p + 10);
+    }
+
+    // The side view's second call, the same but for mov [rsp+60h],edi
+    for ( uint8_t* p = pAngled - 0xE0; p < pAngled - 0x60; ++p )
+    {
+      if (memcmp (p, "\x89\x7C\x24\x60\x48\x8D\x54\x24\x60\x48\x8D\x4C\x24\x60\xE8", 15) == 0)
+        pSide = p + 14;
+    }
+
+    // The random offset's: lea rdx,[rbp-80h] | lea rcx,[rbp-80h] | call directions
+    for ( uint8_t* p = pAngled - 0x60; p < pAngled - 0x30; ++p )
+    {
+      if (memcmp (p, "\x48\x8D\x55\x80\x48\x8D\x4D\x80\xE8", 9) == 0)
+        pOffset = p + 8;
+    }
+  }
+
+  bool found =
+    calls.size () == 4 && pSide != nullptr && pOffset != nullptr && target (pSide) != target (pOffset);
+
+  if (found)
+  {
+    far_stream_places     = target (pSide);
+    far_stream_directions = target (pOffset);
+
+    // FAR's if this is a live reload: the game's code stays as it is
+    for ( auto* pCall : calls )
+      found = found && (target (pCall) == far_stream_directions || target (pCall) == far_stream_places);
+  }
+
+  if (found)
+  {
+    std::copy (calls.begin (), calls.end (), far_stream_calls);
+
+    dll_log->Log ( L"[ FARFixes ]  The Flooded City boss's rapid stream @ %p (transforms: %p, for places %p)",
+                     calls [0], far_stream_directions, far_stream_places );
+  }
+
+  else
+    dll_log->Log (L"[ FARFixes ]  The Flooded City boss's rapid stream was not found; it stays unseen");
 }
 
 // Startup logos and the title screen's idle movie.
