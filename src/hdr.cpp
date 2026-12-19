@@ -576,7 +576,8 @@ SK_FAR_HDR_DrawSettings (void)
 
       if (ImGui::IsItemHovered ())
         ImGui::SetTooltip ("How bright the game's menus, HUD and subtitles are: the brightness of their\n"
-                           "white. The game's is 200 nits. The world keeps its brightness.\n\n"
+                           "white. The game's is 200 nits. The world keeps its brightness. FAR's\n"
+                           "mouse cursor follows it.\n\n"
                            "Goes up to the peak brightness above, so with the game's default peak the\n"
                            "UI can only be made darker. Ctrl+Click to type in a value.");
 

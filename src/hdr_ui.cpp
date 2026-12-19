@@ -154,22 +154,14 @@ struct far_hdr_ui_s {
   ULONG                        seen_frames = 0;
 } static far_hdr_ui;
 
-// The UI's white in nits as it is drawn (its setting, within what the output can show: the game's
-//   own output squeezes all above 200 nits, so there it can only be darker)
-static float
-SK_FAR_HDRUI_Nits (void)
+// The UI's white in nits as UI Brightness has it, within what the output can show (the game's own
+//   output squeezes all above 200 nits, so there it can only be darker).  FAR's mouse cursor too.
+float
+SK_FAR_HDRUIWhiteNits (void)
 {
   const int peak = std::max (FAR_HDR_GAME_PEAK, SK_FAR_GetHDRPeak ());
 
   return static_cast <float> (std::clamp (__FAR_HDRUIBrightness, FAR_HDR_UI_MIN, peak));
-}
-
-// The white of the game's UI in nits while it outputs HDR10; else 0
-float
-SK_FAR_HDRUIWhiteNits (void)
-{
-  return SK_FAR_HDRGameWhiteNits () > 0.0f ? SK_FAR_HDRUI_Nits ()
-                                           : 0.0f;
 }
 
 void
@@ -179,7 +171,7 @@ SK_FAR_HDRUI_EndFrame (void)
 
   const float white = game_state.is2017 () ? 0.0f : SK_FAR_HDRGameWhiteNits ();
 
-  state.scale             = white > 0.0f ? SK_FAR_HDRUI_Nits () / white : 1.0f;
+  state.scale             = white > 0.0f ? SK_FAR_HDRUIWhiteNits () / white : 1.0f;
   state.tonemapped_before = state.tonemapped;
   state.tonemapped        = false;
   state.draws             = 0;
@@ -853,7 +845,7 @@ SK_FAR_HDRUI_Status (const std::string& what)
 
   std::string text =
     std::format ( "UI Brightness: {} nits set, the UI's white at {:.0f} nits (scale {:.3f}); {}",
-                    __FAR_HDRUIBrightness, SK_FAR_HDRUIWhiteNits (), state.scale,
+                    __FAR_HDRUIBrightness, SK_FAR_HDRGameWhiteNits () * state.scale, state.scale,
                     state.watch ? std::format ("draws in {} frames:", state.seen_frames)
                                 : "\"hdrui watch\" counts the draws" );
 

@@ -291,8 +291,6 @@ struct settings_s
   bool  fix_lock_cursor     = true;
   bool  soft_cursor         = true;  // Draw the game's own dart as the cursor (Special K's overlay)
   float soft_cursor_size    = 1.0f;
-  bool  soft_cursor_match   = true;   // HDR: the game's own white (when it outputs HDR10)
-  float soft_cursor_nits    = 300.0f; // Its white in HDR, in nits (about the Windows cursor's SDR white)
   bool  custom_cursor      = false;
   std::wstring
         cursor_file;        // .cur or .ani; relative to the game's Special K profile
@@ -327,8 +325,6 @@ struct settings_s
     sk::ParameterBool*    fix_lock_cursor     = nullptr;
     sk::ParameterBool*    soft_cursor         = nullptr;
     sk::ParameterFloat*   soft_cursor_size    = nullptr;
-    sk::ParameterFloat*   soft_cursor_nits    = nullptr;
-    sk::ParameterBool*    soft_cursor_match   = nullptr;
     sk::ParameterBool*    custom_cursor       = nullptr;
     sk::ParameterStringW* cursor_file         = nullptr;
     sk::ParameterBool*    camera_fix          = nullptr;
@@ -2538,11 +2534,8 @@ DrawSoftCursor (bool control_panel_open)
 
   ImDrawList* draw = ImGui::GetForegroundDrawList ();
 
-  // Its own HDR brightness (ignored in SDR), back to the overlay's after it
-  const float game_white = settings.soft_cursor_match ? SK_FAR_HDRUIWhiteNits () : 0.0f;
-  const float nits       = game_white > 0.0f ? game_white : std::clamp (settings.soft_cursor_nits, 80.0f, 10000.0f);
-
-  draw->AddCallback (SK_ImGui_HDRNitsCallback, SK_ImGui_HDRNitsData (nits));
+  // As bright as the game's UI in HDR (UI Brightness; ignored in SDR), back to the overlay's after it
+  draw->AddCallback (SK_ImGui_HDRNitsCallback, SK_ImGui_HDRNitsData (SK_FAR_HDRUIWhiteNits ()));
 
   const float outline = std::max (1.0f, display_height / 1080.0f);
   const ImVec2 around [] = {
@@ -3648,8 +3641,6 @@ LoadSettings (void)
   settings.ini.fix_lock_cursor     = Bool  (L"FixCursorLockPosition",         L"Fix the Cursor Lock Position",      settings.fix_lock_cursor);
   settings.ini.soft_cursor         = Bool  (L"SoftwareCursor",               L"Draw the Game's Dart as the Mouse Cursor", settings.soft_cursor);
   settings.ini.soft_cursor_size    = Float (L"SoftwareCursorSize",           L"Software Mouse Cursor Size",        settings.soft_cursor_size);
-  settings.ini.soft_cursor_match   = Bool  (L"SoftwareCursorMatchGameHDR",   L"Software Mouse Cursor Matches the Game's HDR White", settings.soft_cursor_match);
-  settings.ini.soft_cursor_nits    = Float (L"SoftwareCursorHDRNits",        L"Software Mouse Cursor HDR Brightness (nits)", settings.soft_cursor_nits);
   settings.ini.custom_cursor       = Bool  (L"CustomCursor",                 L"Use a Custom Mouse Cursor",         settings.custom_cursor);
 
   settings.ini.cursor_file =
@@ -3681,6 +3672,13 @@ LoadSettings (void)
       }
 
       sec.remove_key (L"MouseSensitivity");
+    }
+
+    // The software cursor had its own HDR brightness; it is UI Brightness now
+    for (const auto* key : { L"SoftwareCursorMatchGameHDR", L"SoftwareCursorHDRNits" })
+    {
+      if (sec.contains_key (key))
+        sec.remove_key (key);
     }
   }
 
@@ -4951,7 +4949,8 @@ SK_FAR_Input_ControlPanel (void)
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
           ImGui::SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
                               "the game wherever the game shows the mouse cursor (menus, map, hacking, the Pod's "
-                              "aim...), in place of the Windows arrow.\n\n"
+                              "aim...), in place of the Windows arrow.  In HDR it is as bright as the game's "
+                              "interface (UI Brightness in the HDR section).\n\n"
                               "The art is read from the game's files (data\\data009.cpk); a plain dart is drawn "
                               "if it cannot be.  The Windows cursor returns while Special K's control panel is open." );
         Unavailable (has_softcursor);
@@ -4964,44 +4963,6 @@ SK_FAR_Input_ControlPanel (void)
           {
             changed = true;
             settings.ini.soft_cursor_size->store (settings.soft_cursor_size);
-          }
-
-          if (ImGui::Checkbox ("Match the Game's HDR Brightness", &settings.soft_cursor_match))
-          {
-            changed = true;
-            settings.ini.soft_cursor_match->store (settings.soft_cursor_match);
-          }
-
-          if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the white of the game's menus "
-                                "(UI Brightness in the HDR section, 200 nits by default).  Otherwise the brightness "
-                                "below is used." );
-
-          const float game_white = SK_FAR_HDRUIWhiteNits ();
-
-          if (settings.soft_cursor_match && game_white > 0.0f)
-          {
-            ImGui::SameLine     ();
-            ImGui::TextDisabled ("(%.0f nits)", game_white);
-          }
-
-          // Matching the game: set by the game, while it outputs HDR (this brightness is used otherwise)
-          ImGui::BeginDisabled (settings.soft_cursor_match);
-          if (ImGui::SliderFloat ("Cursor Brightness (HDR)", &settings.soft_cursor_nits, 80.0f, 1500.0f, "%.0f nits"))
-          {
-            changed = true;
-            settings.ini.soft_cursor_nits->store (settings.soft_cursor_nits);
-          }
-          ImGui::EndDisabled ();
-
-          if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-          {
-            if (settings.soft_cursor_match)
-              ImGui::SetTooltip ( "Uncheck Match the Game's HDR Brightness to set the dart's brightness yourself.  While\n"
-                                  "the game does not output HDR itself (Special K's HDR), the dart uses this brightness." );
-            else
-              ImGui::SetTooltip ( "The dart's white while the game shows HDR (no effect in SDR).  The Windows "
-                                  "cursor is drawn at the SDR content brightness set in Windows' HDR settings." );
           }
 
           if (ReadAcquire (&soft_cursor::load_state) == 3 || soft_cursor::tex_failed)
