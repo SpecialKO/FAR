@@ -177,6 +177,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_sleep     { "Script frame waits (sleep, WaitFunc)" },
              rate_signals   { "Script signals (history)" },
              rate_triggers  { "Script event triggers (kept signals)" },
+             rate_sceneends { "Script scene ends (the next scene's start)" },
              rate_inputbuf  { "Button press buffers (20 frames)" },
              rate_rootblend { "Root motion blend-in weight" },
              rate_dodgeend  { "Dodge end countdown" },
@@ -2567,6 +2568,90 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
   LeaveCriticalSection (cs);
 
   return hit;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Script scene ends
+//
+//   The script block that plays an in-engine cutscene (PhaseEventAction) says that it is done as
+//     soon as the scene's time is 2 ticks (1/30 s) before its end.  The scene itself runs to its last
+//       tick and is cleaned up the frame after that, and a story part that waits for the block
+//         starts 2 frames after it was done.
+//
+//   * At 60 FPS the clean-up comes 1 frame after the block was done, so before the next part.  At
+//       120 FPS it comes 2 frames after, when the next part has started its own scene: the clean-up
+//         then takes away what that scene has just set (no control, its place for the player, ...).
+//           At the Flooded City's cannon, where the flight unit lands (94_15 to 94_30), the black
+//             bars then stay and the player can't move.
+//
+//   Above 60 FPS the block is done once the scene's clock has ended: the clean-up comes in that same
+//     frame.  Movies end 2 ticks early in both, so nothing changes for them.
+//////////////////////////////////////////////////////////////////////////////
+using SceneTotal_pfn = int32_t (*)(const int32_t* scene); // Its length in ticks, -1 if it is gone
+using SceneTime_pfn  = float   (*)(const int32_t* scene); // Its time
+
+struct
+{
+  SceneTotal_pfn total = nullptr;
+  SceneTime_pfn  time  = nullptr;
+  const uint8_t* slots = nullptr; // The game's 8 scenes
+  std::unordered_map <const int32_t *, float>
+                 waits;           // How long each block has waited, in 60 FPS frames
+} scene_ends;
+
+constexpr ptrdiff_t SceneSlotSize   = 0x60,
+                    SceneSlotScene  = 0x04,      // Folder, number, part
+                    SceneSlotEvent  = 0x28,
+                    EventClockFlags = 0xAC;
+
+constexpr uint32_t  EventClockEnded = 0x40080;   // Last tick reached (40000h), ready for its clean-up (80h)
+constexpr float     SceneEndMaxWait = 6.0f;      // Never hold the story up: 3 times what the end can take
+
+bool
+SceneClockEnded (const int32_t* scene)
+{
+  for (int i = 0; i < 8; ++i)
+  {
+    const uint8_t* slot  = scene_ends.slots + i * SceneSlotSize;
+    const uint32_t flags = *reinterpret_cast <const uint32_t *> (slot);
+
+    // In use, and not being replaced: as the game looks them up
+    if ((flags & 0x80000001) != 1 || memcmp (slot + SceneSlotScene, scene, 12) != 0)
+      continue;
+
+    const uint8_t* event = *reinterpret_cast <const uint8_t* const *> (slot + SceneSlotEvent);
+
+    return event == nullptr ||
+             (*reinterpret_cast <const uint32_t *> (event + EventClockFlags) & EventClockEnded) != 0;
+  }
+
+  return true;
+}
+
+// Replaces the block's call for the length, whose only use is the test "time >= length - 2"
+int32_t
+SceneTotal_Detour (const int32_t* scene)
+{
+  const int32_t total = scene_ends.total (scene);
+
+  if (rate == nullptr || (! rate->enabled) || total <= 0)
+    return total;
+
+  const float step = FrameStepNow ();
+
+  if (step >= 1.0f || scene_ends.time (scene) < static_cast <float> (total - 2) || SceneClockEnded (scene))
+  {
+    scene_ends.waits.erase (scene);
+    return total;
+  }
+
+  float& waited  = scene_ends.waits [scene];
+         waited += std::max (step, 0.01f);
+
+  if (waited > SceneEndMaxWait)
+    return total;
+
+  return std::numeric_limits <int32_t>::max (); // Not yet
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5290,6 +5375,46 @@ InstallRateFixes (void)
     finish (rate_triggers, ok);
   }
 
+  // Script scene ends, see SceneTotal_Detour.  lea rcx,[rdi+50h] | call time | movaps xmm6,xmm0 |
+  //   lea rcx,[rdi+50h] | call length | sub eax,2 | movd xmm1,eax | cvtdq2ps | comiss xmm6,xmm1 | jb
+  {
+    auto site  = FindAll ("Script scene end test",
+      "48 8D 4F 50 E8 ?? ?? ?? ?? 0F 28 F0 48 8D 4F 50 E8 ?? ?? ?? ?? 83 E8 02 66 0F 6E C8 0F 5B C9 0F 2F F1 0F 82", 0);
+
+    // The scene's update: mov edx,[rbx+ACh] (its clock's flags) | test dl,dl | js | bt edx,11h | ...
+    auto flags = FindAll ("Scene clock flags",
+      "8B 93 AC 00 00 00 84 D2 78 ?? 0F BA E2 11 73 ?? 0F BA E2 0C 72", 0);
+
+    bool ok = all ({ &site, &flags });
+
+    if (ok)
+    {
+      uint8_t* call  = site [0] + 16;
+      uint8_t* total = DecodeRipTarget (call, 1, 5);
+
+      // xor r10d,r10d | lea rdx,[first slot's part]
+      ok = total != nullptr && memcmp (total, "\x45\x33\xD2\x48\x8D\x15", 6) == 0;
+
+      if (ok)
+      {
+        scene_ends.total = reinterpret_cast <SceneTotal_pfn> (total);
+        scene_ends.time  = reinterpret_cast <SceneTime_pfn>  (DecodeRipTarget (site [0] + 4, 1, 5));
+        scene_ends.slots = DecodeRipTarget (total + 3, 3, 7) - 0x0C;
+
+        uint8_t* t = e.p;
+        e.bytes ({ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 }); // jmp [rip+0] | dq target
+        const void* target = reinterpret_cast <const void *> (SceneTotal_Detour);
+        memcpy (e.p, &target, 8);
+        e.p += 8;
+
+        const auto rel32 = static_cast <int32_t> (t - (call + 5));
+        WriteCode (call + 1, &rel32, 4);
+      }
+    }
+
+    finish (rate_sceneends, ok);
+  }
+
   // Menu list widgets (Items list and others): a scroll or highlight step runs while a
   //   progress value goes up by 1.0 per frame to its length (5 for the list scroll).  At 60
   //     FPS that is 83 ms, longer than the 50 ms key repeat, so held keys scrolled slower
@@ -5635,7 +5760,7 @@ SK_FAR_FPSFixes_Summary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
