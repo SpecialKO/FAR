@@ -184,9 +184,36 @@ struct rtx_ring_s
   }
 };
 
+// What every copy of FAR in the game uses together (after a reload, the movies that were open
+//   play on in the copy before, and the new one draws them).  The name's 1 is this layout.
+struct movie_shared_s
+{
+  std::atomic <uint32_t> picture;   // see game_picture
+  std::atomic <uint32_t> ring_id;   // the last ring's: no two copies' frames have the same
+};
+
+movie_shared_s&
+MovieShared (void)
+{
+  static movie_shared_s own = { };
+
+  wchar_t name [64] = { };
+  swprintf_s (name, L"Local\\FAR.Movies.1.%lu", GetCurrentProcessId ());
+
+  // Zeroed by the first copy, and not closed: it is there until the game exits
+  HANDLE map =
+    CreateFileMappingW (INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof (movie_shared_s), name);
+
+  void* view =
+    map != nullptr ? MapViewOfFile (map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof (movie_shared_s)) : nullptr;
+
+  return view != nullptr ? *static_cast <movie_shared_s *> (view) : own;
+}
+
+movie_shared_s&               movie_shared = MovieShared ();
+
 std::mutex                    rtx_lock;
 std::shared_ptr <rtx_ring_s>  rtx_current;      // the ring of the movie that opened last
-uint8_t                       rtx_next_id = 0;  // under rtx_lock
 
 // Seen by the render thread at the game's movie draws
 std::atomic <bool>            rtx_draw_failed { false };  // FAR's movie shader cannot be used
@@ -196,7 +223,11 @@ std::atomic <UINT>            rtx_target_gen  { 0 };      // changes with it (an
 
 // The picture size of the last frame decoded for the game to convert itself (MPV's, and FAR's
 //   H.264 frames without a processed copy): w | h << 16.  For RTX Video at the draw.
-std::atomic <uint32_t>        game_picture    { 0 };
+std::atomic <uint32_t>&       game_picture = movie_shared.picture;
+
+// FAR was reloaded: this copy only plays the movies it had open (see SK_FAR_Movies_Shutdown),
+//   and the new one draws them
+std::atomic <bool>            movies_old_copy { false };
 
 // What the last movie used, for the control panel
 std::mutex                    status_lock;
@@ -959,7 +990,7 @@ private:
     {
       std::scoped_lock lock (rtx_lock);
 
-      ring->id    = ++rtx_next_id;
+      ring->id    = static_cast <uint8_t> (++movie_shared.ring_id);
       rtx_ring_   = ring;
       rtx_current = ring;
     }
@@ -1674,8 +1705,8 @@ using slot_void_pfn = void    (*)(void* h);
 using slot_int_pfn  = int32_t (*)(void* h);
 
 void*         mpv_slots   [cri_vdec_slots] = { };   // MPV's video interface, as it was
-void**        h264_slots  = nullptr;                // FAR's copies, attached as ids 5 and 9: outlive
-void**        vp9_slots   = nullptr;                //   FAR (open movies call through them, see Shutdown)
+void**        h264_slots  = nullptr;                // FAR's copies, attached as ids 5 and 9: never freed
+void**        vp9_slots   = nullptr;                //   (open movies call through them after a reload too)
 slot_void_pfn mpv_destroy = nullptr;
 slot_void_pfn mpv_execute = nullptr;
 slot_void_pfn mpv_reset   = nullptr;
@@ -2024,13 +2055,15 @@ OutputFrame (void* h, far_frame_s& f, cri_chunk_s& unit)
 
   // RTX Video: which ring slice holds this frame's processed copy (see rtx_ring_s); without
   //   one, the draw processes the game's textures, the picture this size
-  if (! (locked && f.rtx_slot >= 0))
+  const int rtx_slot = movies_old_copy.load () ? -1 : f.rtx_slot;
+
+  if (! (locked && rtx_slot >= 0))
     game_picture.store (w | (hgt << 16));
 
-  if (locked && f.rtx_slot >= 0 && dst.size <= size && w >= rtx_tag_bytes)
+  if (locked && rtx_slot >= 0 && dst.size <= size && w >= rtx_tag_bytes)
   {
     const uint8_t id   = f.rtx_id,
-                  slot = static_cast <uint8_t> (f.rtx_slot);
+                  slot = static_cast <uint8_t> (rtx_slot);
 
     const uint8_t tag [rtx_tag_bytes] = {
       rtx_tag_a, rtx_tag_b, id, slot, uint8_t (~id), uint8_t (~slot),
@@ -3418,7 +3451,10 @@ SK_FAR_Movies_Setup (const std::wstring& folder)
 
 void SK_FAR_Movies_ReleaseGameObjects (void);
 
-// Before FAR's code goes away (a reload): out of CRI Mana's table
+// Before another copy of FAR takes over (a reload): out of CRI Mana's table, for movies opened
+//   from now on.  The ones that are open play on in this copy: the game opens a cutscene's movie
+//     long before it plays it, and closes one whose decoder stops for good (the cutscene is then
+//       only heard).
 void
 SK_FAR_Movies_Shutdown (void)
 {
@@ -3465,67 +3501,38 @@ SK_FAR_Movies_Shutdown (void)
 
   codec_attached = h264_attached = vp9_attached = false;
 
-  // Movies still open keep calling the slots through FAR's table, which stays: they go to
-  //   MPV's destroy and execute, and to "return 0" for the rest (no init, nothing decoded,
-  //     and no reset: MPV's would start parsing the H.264 or VP9 data as MPEG-1)
-  auto* stub =
-    static_cast <uint8_t *> (VirtualAlloc (nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+  // Special K leaves the old copy's code in memory after a reload; this makes sure of it
+  HMODULE self = nullptr;
+  GetModuleHandleExW ( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                         reinterpret_cast <LPCWSTR> (&SK_FAR_Movies_Shutdown), &self );
 
-  DWORD old = 0;
+  // This copy draws no more: no frames processed for it (the decoders let go of theirs at the
+  //   next frame, as at a change of the settings)
+  movies_old_copy.store (true);
+  __FAR_RTXVideoSR  = false;
+  __FAR_RTXVideoHDR = false;
+  rtx_target_gen.fetch_add (1);
 
-  if (stub == nullptr || (stub [0] = 0x31, stub [1] = 0xC0, stub [2] = 0xC3, // xor eax,eax | ret
-                          ! VirtualProtect (stub, 16, PAGE_EXECUTE_READ, &old)))
-  {
-    // Without it, FAR's code has to stay
-    HMODULE self = nullptr;
-    GetModuleHandleExW ( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast <LPCWSTR> (&SK_FAR_Movies_Shutdown), &self );
-
-    SK_LOGi0 (L"Movies: no memory for the unload stub; FAR's code stays loaded");
-    return;
-  }
-
-  FlushInstructionCache (GetCurrentProcess (), stub, 16);
-
-  for (void** slots : { h264_slots, vp9_slots })
-  {
-    auto Set = [&](size_t slot, void* fn) { InterlockedExchangePointer (&slots [slot / 8], fn); };
-
-    Set (0x00, stub);
-    Set (0x08, stub);
-    Set (0x20, mpv_slots [0x20 / 8]);
-    Set (0x38, mpv_slots [0x38 / 8]);
-    Set (0x40, stub);
-    Set (0x50, stub);
-  }
-
-  // A thread may still be in one of FAR's slots (or about to enter one it already read)
-  for (int quiet = 0; quiet < 3; )
-  {
-    Sleep (1);
-    quiet = slots_running.load () == 0 ? quiet + 1 : 0;
-  }
-
-  // Their decoders stop, and the movies end as a decoding error would end them
-  std::vector <far_decoder_s *> decoders;
+  size_t open = 0;
 
   {
     std::scoped_lock lock (handles_lock);
 
     for (auto& [h, s] : handles)
     {
-      HandleI32 (h, 0x18) = 4;
-      decoders.push_back (s.decoder);
-    }
+      if (s.decoder == nullptr || s.failed)
+        continue;
 
-    handles.clear ();
+      ++open;
+
+      // The size of the frames already waiting to be shown, for the new copy's draws
+      if (const uint32_t w = HandleU32 (h, 0xF8), hgt = HandleU32 (h, 0xFC); w != 0 && hgt != 0)
+        game_picture.store (w | (hgt << 16));
+    }
   }
 
-  for (auto* decoder : decoders)
-    delete decoder;
-
-  if (! decoders.empty ())
-    SK_LOGi0 (L"Movies: %zu of FAR's open movie(s) stopped as FAR unloads", decoders.size ());
+  if (open != 0)
+    SK_LOGi0 (L"Movies: %zu open movie(s) play on in this copy of FAR", open);
 }
 
 int
@@ -3737,6 +3744,7 @@ struct rtx_own_s
   uint32_t picture = 0;
   UINT     out_w   = 0, out_h = 0, gen = ~0u;
   bool     usable  = false, hdr = false;
+  bool     hdr_out = false;   // the game's output was HDR10
   int      logged  = -1;
 
   void release (void)
@@ -3852,17 +3860,22 @@ ProcessGameFrame (ID3D11Device* pDev, ID3D11DeviceContext* pDevCtx, bool blend, 
   if (out_w == 0 || out_h == 0)
     return false;
 
-  // A new picture size, size drawn at, or settings
-  if (o.picture != picture || o.out_w != out_w || o.out_h != out_h || o.gen != rtx_target_gen.load ())
+  // A new picture size, size drawn at, or settings, or the game's output turned HDR10 (FAR sees
+  //   that at the frame's end: after a reload, a movie's first draw comes before it)
+  const bool hdr_out = SK_FAR_HDRGameWhiteNits () > 0.0f;
+
+  if (o.picture != picture || o.out_w != out_w || o.out_h != out_h || o.gen != rtx_target_gen.load () ||
+      (hdr_out && ! o.hdr_out))
   {
     o.release ();
 
+    o.hdr_out = hdr_out;
     o.picture = picture;
     o.out_w   = out_w;
     o.out_h   = out_h;
     o.gen     = rtx_target_gen.load ();
 
-    const bool hdr = __FAR_RTXVideoHDR && SK_FAR_HDRGameWhiteNits () > 0.0f;
+    const bool hdr = __FAR_RTXVideoHDR && hdr_out;
     const bool sr  = __FAR_RTXVideoSR  && (out_w > pic_w || out_h > pic_h);
 
     auto status = [&](int what, std::wstring text)
