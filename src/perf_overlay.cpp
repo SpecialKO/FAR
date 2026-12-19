@@ -169,6 +169,7 @@ namespace
     far_perf_cpu_s cpu;
     float          gpu [far_gpu_groups] = { };
     float          gpu_total  = 0.0f;
+    float          gpu_busy   = 0.0f;  // not idle; one frame's: the most of it and the frames before
     std::vector <pass_s> passes;       // most first
   };
 
@@ -290,7 +291,7 @@ namespace
 
   // One frame
   view_s
-  FrameView (const frame_s& f)
+  FrameView (const history_s& in, const frame_s& f)
   {
     view_s v;
 
@@ -303,6 +304,31 @@ namespace
     v.gpu_total  = f.gpu_total;
 
     std::copy (std::begin (f.gpu), std::end (f.gpu), std::begin (v.gpu));
+
+    // Its sleep may be in any phase (the driver holds up a buffer upload), but only in Present and
+    //   "Waiting & other" is it a wait for the GPU or a limit: what they took over their usual work,
+    //     from the frames before it
+    auto waits = [](const far_perf_cpu_s& c) { return c.phase [far_cpu_present] + c.phase [far_cpu_other]; };
+
+    float work   = 0.0f;
+    int   worked = 0;
+
+    for ( uint64_t i = 1 ; i <= 32 && i <= f.id ; ++i )
+    {
+      if (const frame_s* g = in.Find (f.id - i); g != nullptr && g->has_cpu && waits (g->cpu) > g->cpu.wait)
+      {
+        work += waits (g->cpu) - g->cpu.wait;
+        ++worked;
+      }
+    }
+
+    if (worked > 0)
+      v.cpu.wait = std::clamp (waits (f.cpu) - work / static_cast <float> (worked), 0.0f, f.cpu.wait);
+
+    // The GPU is up to 3 frames behind: the render thread waits for one of those
+    for ( uint64_t i = 0 ; i <= 3 && i <= f.id ; ++i )
+      if (const frame_s* g = in.Find (f.id - i); g != nullptr && g->has_gpu)
+        v.gpu_busy = std::max (v.gpu_busy, g->gpu_total - g->gpu [far_gpu_present]);
 
     std::map <std::tuple <uint32_t, uint16_t, uint16_t, uint8_t, uint8_t>, pass_s> by;
     AddPasses    (by, f);
@@ -377,6 +403,8 @@ namespace
 
       for ( float& g : v.gpu )
         g /= n;
+
+      v.gpu_busy = v.gpu_total - v.gpu [far_gpu_present];
     }
 
     FinishPasses (v, by);
@@ -486,13 +514,17 @@ namespace
     //     the jobs do counts as sleep).  Within 4 % of that they are too close to tell which sets it.
     const float lead = cpu_wait - gpu_wait + 0.05f;
 
-    if (std::abs (lead) < 0.04f)
+    // A GPU that was idle for a good part of the frame did not set it, whoever waited (one long frame's
+    //   idle time can be in the next frame's passes)
+    const bool gpu_busy = v.gpu_busy > 0.8f * c.period;
+
+    if (gpu_busy && std::abs (lead) < 0.04f)
     {
       color = IM_COL32 (225, 205, 80, 255);
       return "CPU- and GPU-bound";
     }
 
-    if (lead < 0.0f)
+    if (! gpu_busy || lead < 0.0f)
     {
       color = IM_COL32 (255, 170, 80, 255);
       return "CPU-bound";
@@ -1133,7 +1165,7 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
 
         case view_worst:
           if (const frame_s* w = Worst (ov.live); w != nullptr)
-            ov.shown = FrameView (*w);
+            ov.shown = FrameView (ov.live, *w);
           break;
 
         case view_held:
@@ -1224,7 +1256,7 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
         ;
 
       else if (const frame_s* f = ov.still.Find (hover); f != nullptr)
-        ov.hovered = FrameView (*f);
+        ov.hovered = FrameView (ov.still, *f);
 
       if (pressed && ov.hovered.valid)
       {
