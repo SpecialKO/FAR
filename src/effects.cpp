@@ -1202,6 +1202,7 @@ enum {
 struct far_sun_shafts_s {
   SK_ComPtr <ID3D11PixelShader> ps     [4][3]; // 1x, 2x, 4x, 8x steps; FAR_ShaftTest_*
   bool                          failed [4][3] = { };
+  int                           ps_debug      = 0;   // FAR.SkyShaftDebug 9 to 11, compiled into them
 
   SK_ComPtr <ID3D11SamplerState> cmp;       // Steady Sun Shafts: the shadow test's sampler
   bool                           cmp_failed = false;
@@ -1229,6 +1230,14 @@ struct far_sun_shafts_s {
   SK_ComPtr <ID3D11Texture2D>           tiles;          // the nearest of each 16x16 texels of the copy
   SK_ComPtr <ID3D11UnorderedAccessView> tiles_uav;
   SK_ComPtr <ID3D11ShaderResourceView>  tiles_srv;
+
+  // Particle Sums: each cascade's particle terms, added up per dither value (4096 steps x 64 rows)
+  SK_ComPtr <ID3D11ComputeShader>       sums_cs     [4];  // 1x, 2x, 4x, 8x steps
+  bool                                  sums_failed [4] = { };
+  SK_ComPtr <ID3D11Texture2D>           sums;
+  SK_ComPtr <ID3D11UnorderedAccessView> sums_uav;
+  SK_ComPtr <ID3D11ShaderResourceView>  sums_srv;
+  bool                                  sums_tex_failed = false;
   UINT                                  tiles_w        = 0;
   UINT                                  tiles_h        = 0;
 } static far_sun_shafts;
@@ -1393,6 +1402,17 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
 
   auto& state = far_sun_shafts;
 
+  // FAR.SkyShaftDebug 9 to 11 are compiled in: made again when it changes
+  const int debug = (__FAR_SkyShaftDebug >= 9 && __FAR_SkyShaftDebug <= 11) ? __FAR_SkyShaftDebug : 0;
+
+  if (debug != state.ps_debug)
+  {
+    for ( auto& row : state.ps     ) for ( auto& ps : row ) ps.Release ();
+    for ( auto& row : state.failed ) for ( auto& f  : row ) f = false;
+
+    state.ps_debug = debug;
+  }
+
   if (state.ps [idx][var].p != nullptr || state.failed [idx][var])
     return state.ps [idx][var].p;
 
@@ -1505,6 +1525,9 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "//     than all of them is lit, 1 as the test gives, without reading the atlas              \n"
     "float lit_fast (float3 q, uint k, float2 size, float2 csize, float2 crate)                  \n"
     "{                                                                                           \n"
+    "  // (One way out: FXC handles a return inside a branch of a function called in a loop badly)\n"
+    "  bool sure = false;                                                                        \n"
+    "                                                                                            \n"
     "  [branch]                                                                                  \n"
     "  if (csize.x > 0.0)                                                                        \n"
     "  {                                                                                         \n"
@@ -1519,11 +1542,45 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    const float  n  = min (min (g.x, g.y), min (g.z, g.w));                                 \n"
     "                                                                                            \n"
     "    // (A hair nearer: the copy's 16-bit floats are rounded to the nearest)                 \n"
-    "    if (q.z < n - abs (n) * (1.0 / 1024.0) - 1e-7)                                          \n"
-    "      return 1.0;                                                                           \n"
+    "    sure = q.z < n - abs (n) * (1.0 / 1024.0) - 1e-7;                                       \n"
     "  }                                                                                         \n"
     "                                                                                            \n"
-    "  return lit (q, k, size);                                                                  \n"
+    "  float l = 1.0;                                                                            \n"
+    "                                                                                            \n"
+    "  [branch]                                                                                  \n"
+    "  if (! sure)                                                                               \n"
+    "    l = lit (q, k, size);                                                                   \n"
+    "                                                                                            \n"
+    "  return l;                                                                                 \n"
+    "}                                                                                           \n"
+    "#endif                                                                                      \n"
+    "                                                                                            \n"
+    "#if TEST                                                                                    \n"
+    "// Particle Sums: FAR's table of the particle terms of each cascade's steps with each dither\n"
+    "//   value (row c * 16 + j), added up: at i, those of steps i, i - 4, i - 8 ... down to i & 3,\n"
+    "//     made this frame with this march's own step distances; none bound: width 0            \n"
+    "Texture2D <float> g_Particle_Sums : register (t16);                                         \n"
+    "                                                                                            \n"
+    "float psum (uint row, int i)                                                                \n"
+    "{                                                                                           \n"
+    "  return (i >= 0) ? g_Particle_Sums.Load (int3 (i, row, 0)) : 0.0;                          \n"
+    "}                                                                                           \n"
+    "                                                                                            \n"
+    "// The particle terms of steps a, a + stride, a + 2 * stride ... below n (stride 1 or 4)    \n"
+    "float particles (uint row, uint a, uint n, uint stride)                                     \n"
+    "{                                                                                           \n"
+    "  float s = 0.0;                                                                            \n"
+    "                                                                                            \n"
+    "  [unroll]                                                                                  \n"
+    "  for (uint k = 0; k < 4; ++k)                                                              \n"
+    "  {                                                                                         \n"
+    "    const uint b = a + k;                                                                   \n"
+    "                                                                                            \n"
+    "    if ((k & (stride - 1)) == 0 && b < n)                                                   \n"
+    "      s += psum (row, (int)(b + ((n - 1 - b) & ~3u))) - psum (row, (int)b - 4);             \n"
+    "  }                                                                                         \n"
+    "                                                                                            \n"
+    "  return s;                                                                                 \n"
     "}                                                                                           \n"
     "#endif                                                                                      \n"
     "                                                                                            \n"
@@ -1559,6 +1616,11 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "  const float2 crate  = cfast ? 1.0 / (float2)cblock : 0.0;                                 \n"
     "                                                                                            \n"
     "  csize = cfast ? csize : 0.0;                                                              \n"
+    "  // Particle Sums: whether FAR's table is bound                                            \n"
+    "  uint pw, ph;                                                                              \n"
+    "  g_Particle_Sums.GetDimensions (pw, ph);                                                   \n"
+    "                                                                                            \n"
+    "  const bool sums = pw >= 4096 && ph >= 64;                                                 \n"
     "                                                                                            \n"
     "  // The ray in each cascade's shadow map (uv, depth) at view distance d is o + d * v       \n"
     "  float3 o [4], v [4];                                                                      \n"
@@ -1693,20 +1755,28 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                                                            \n"
     "#if TEST                                                                                    \n"
     "  // Each 2x2 quad of pixels shares one march: each pixel takes every 4th step of it, all with\n"
-    "  //   the quad's dither, and the four sums are added up within the quad (ddx/ddy_fine) at the\n"
-    "  //     end. A quad whose depths differ by over a tenth straddles an edge: there each pixel\n"
-    "  //       marches all of its own steps, as before                                          \n"
+    "  //   the quad's dither, and at the end each adds up the sums of the pixels in the quad at a\n"
+    "  //     like depth to its own (within a tenth of the nearer one: ddx/ddy_fine), scaled up to\n"
+    "  //       four. A quad all alike adds up all four, as each covers a quarter of the steps; a\n"
+    "  //         pixel alone at its depth (an edge) has only its own quarter, which the game's blurs\n"
+    "  //           after it (by depth) average with its like neighbours                         \n"
     "  const int2   pp   = (int2)pos.xy;                                                         \n"
     "  const float2 sgn  = float2 ((pp.x & 1) ? -1.0 : 1.0, (pp.y & 1) ? -1.0 : 1.0);            \n"
     "  const float  zx   = depth + sgn.x * ddx_fine (depth);                                     \n"
     "  const float  zy   = depth + sgn.y * ddy_fine (depth);                                     \n"
     "  const float  zxy  = zx    + sgn.y * ddy_fine (zx);                                        \n"
-    "  const bool   edge = max (max (depth, zx), max (zy, zxy)) >                                \n"
-    "                      min (min (depth, zx), min (zy, zxy)) * 1.1;                           \n"
-    "  const int2   qp   = pp >> 1;                                                              \n"
-    "  const uint   lane   = edge ? 0 : (uint)((pp.x & 1) | ((pp.y & 1) << 1));                  \n"
-    "  const uint   stride = edge ? 1 : 4;                                                       \n"
-    "  const float  djit   = edge ? jit : dither [((qp.y & 3) << 2) | (qp.x & 3)];               \n"
+    "                                                                                            \n"
+    "  // (FAR.SkyShaftDebug 9: all alike, edges or not: wrong at edges)                         \n"
+    "  const bool   lx   = (SHAFT_DEBUG == 9) || abs (zx  - depth) <= min (zx,  depth) * 0.1;    \n"
+    "  const bool   ly   = (SHAFT_DEBUG == 9) || abs (zy  - depth) <= min (zy,  depth) * 0.1;    \n"
+    "  const bool   ld   = (SHAFT_DEBUG == 9) || abs (zxy - depth) <= min (zxy, depth) * 0.1;    \n"
+    "  const uint   n    = 1 + (lx ? 1 : 0) + (ly ? 1 : 0) + (ld ? 1 : 0);                       \n"
+    "                                                                                            \n"
+    "  const int2   qp     = pp >> 1;                                                            \n"
+    "  const uint   lane   = (uint)((pp.x & 1) | ((pp.y & 1) << 1));                             \n"
+    "  const uint   stride = 4;                                                                  \n"
+    "  const uint   jidx   = (uint)(((qp.y & 3) << 2) | (qp.x & 3));                             \n"
+    "  const float  djit   = dither [jidx];                                                      \n"
     "#else                                                                                       \n"
     "  const uint   lane   = 0;                                                                  \n"
     "  const uint   stride = 1;                                                                  \n"
@@ -1714,6 +1784,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "#endif                                                                                      \n"
     "                                                                                            \n"
     "  float3 light = 0.0;                                                                       \n"
+    "  uint   nfull = 0;   // (FAR.SkyShaftDebug 11: the steps fully tested)                     \n"
     "                                                                                            \n"
     "  [loop]                                                                                    \n"
     "  for (uint c = 0; c < count; ++c)                                                          \n"
@@ -1730,7 +1801,10 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    //   length is 0 / 0, a NaN. d < limit compiles to an exit on d >= limit, never true   \n"
     "    //     for a NaN, and the GPU stayed in the loop until Windows reset it. None then, and \n"
     "    //       at most 4096, whatever the distances.                                          \n"
-    "    const uint   steps = (len > 0.0) ? (uint)min (ceil (max (limit - first, 0.0) / len),    \n"
+    "    // (FAR.SkyShaftDebug 10: no steps, only what comes before them; a test the compiler    \n"
+    "    //   cannot see through, so it keeps all of that)                                       \n"
+    "    const uint   steps = (SHAFT_DEBUG == 10 && asuint (g_TargetUvParam.x) != 0x7F7FFFFF) ? 0 :\n"
+    "                         (len > 0.0) ? (uint)min (ceil (max (limit - first, 0.0) / len),    \n"
     "                                                  4096.0) : 0;                              \n"
     "                                                                                            \n"
     "    // Fast Sky Shafts: from the first step a hair past lit_from (the steps' own rounding) on,\n"
@@ -1745,6 +1819,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    for (; i < full; i += stride)                                                           \n"
     "    {                                                                                       \n"
     "      const float d = first + i * len;                                                      \n"
+    "      nfull += 1;                                                                           \n"
     "                                                                                            \n"
     "      // Each cascade in turn takes w of what the ones before it left (rest), and of that what\n"
     "      //   it finds in shadow is unlit; past every cascade, the rest is lit, as the game counts\n"
@@ -1790,12 +1865,28 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "        }                                                                                   \n"
     "      }                                                                                     \n"
     "                                                                                            \n"
-    "      sum += particle (d) * (1.0 - unlit);                                                  \n"
+    "      // Particle Sums: the table has every step's particle term; only the unlit parts are  \n"
+    "      //   sampled here, and taken out                                                      \n"
+    "      [branch]                                                                              \n"
+    "      if (sums)                                                                             \n"
+    "      {                                                                                     \n"
+    "        if (unlit > 0.0)                                                                    \n"
+    "          sum -= particle (d) * unlit;                                                      \n"
+    "      }                                                                                     \n"
+    "                                                                                            \n"
+    "      else                                                                                  \n"
+    "        sum += particle (d) * (1.0 - unlit);                                                \n"
     "    }                                                                                       \n"
     "                                                                                            \n"
-    "    [loop]                                                                                  \n"
-    "    for (; i < steps; i += stride)                                                          \n"
-    "      sum += particle (first + i * len);                                                    \n"
+    "    if (sums)                                                                               \n"
+    "      sum += particles (c * 16 + jidx, lane, steps, stride);                                \n"
+    "                                                                                            \n"
+    "    else                                                                                    \n"
+    "    {                                                                                       \n"
+    "      [loop]                                                                                \n"
+    "      for (; i < steps; i += stride)                                                        \n"
+    "        sum += particle (first + i * len);                                                  \n"
+    "    }                                                                                       \n"
     "#else                                                                                       \n"
     "    const float4 a     = shadow_pos (c, ray, Near_Far_Stepnum [c].x);                       \n"
     "    const float4 b     = shadow_pos (c, ray, Near_Far_Stepnum [c].y);                       \n"
@@ -1826,12 +1917,20 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "  }                                                                                         \n"
     "                                                                                            \n"
     "#if TEST                                                                                    \n"
-    "  // The quad's four sums: the pixel's, its neighbour's across, then the other row's        \n"
-    "  const float3 across = light + sgn.x * ddx_fine (light);                                   \n"
-    "  const float3 row    = light + across;                                                     \n"
-    "  const float3 quad   = row   + (row + sgn.y * ddy_fine (row));                             \n"
+    "  // The quad's sums: the pixel's, across, the other row's and diagonal; those at a like depth\n"
+    "  const float3 across = light  + sgn.x * ddx_fine (light);                                  \n"
+    "  const float3 down   = light  + sgn.y * ddy_fine (light);                                  \n"
+    "  const float3 diag   = across + sgn.y * ddy_fine (across);                                 \n"
     "                                                                                            \n"
-    "  light = edge ? light : quad;                                                              \n"
+    "  light = (light + (lx ? across : 0.0) + (ly ? down : 0.0) + (ld ? diag : 0.0)) * (4.0 / n);\n"
+    "#endif                                                                                      \n"
+    "#if SHAFT_DEBUG == 10 && TEST                                                                \n"
+    "  light += min (abs (lit_from), 1.0) * 1e-30;                                               \n"
+    "#endif                                                                                      \n"
+    "                                                                                            \n"
+    "#if SHAFT_DEBUG == 11 && TEST                                                                \n"
+    "  // Red: the steps this pixel tested fully (64: full), green: not all of its quad alike    \n"
+    "  light = float3 (nfull / 64.0, (n < 4) ? 0.25 : 0.0, 0.0);                                 \n"
     "#endif                                                                                      \n"
     "                                                                                            \n"
     "  return float4 (light, 0.0);                                                               \n"
@@ -1839,8 +1938,10 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
 
   const char* const        scale [4] = { "1", "2", "4", "8" };
   const char* const        tests [3] = { "0", "1", "2" };
-  const D3D_SHADER_MACRO defines [3] = { { "SHAFT_STEPS", scale [idx] },
-                                         { "TEST",        tests [var] }, { nullptr, nullptr } };
+  const char* const        debugs [12] = { "0", "0", "0", "0", "0", "0", "0", "0", "0", "9", "10", "11" };
+  const D3D_SHADER_MACRO defines [4] = { { "SHAFT_STEPS", scale [idx] },
+                                         { "TEST",        tests [var] },
+                                         { "SHAFT_DEBUG", debugs [debug] }, { nullptr, nullptr } };
 
   SK_ComPtr <ID3DBlob> code, errors;
 
@@ -1897,7 +1998,116 @@ SK_FAR_GetShaftShadowSampler (ID3D11Device* pDev)
 
 bool __FAR_FastSkyShafts = true; // Fast Sky Shafts (FAR.FastSkyShafts): no shadow tests where nothing can shadow the ray
 int  __FAR_SkyShaftLog   = 0;    // FAR.SkyShaftLog: log the nearest casters of the next n frames
-int  __FAR_SkyShaftDebug = 0;    // FAR.SkyShaftDebug 1: every step taken as lit (wrong picture), 2: no check per step (to measure)
+bool __FAR_ShaftSums      = true; // Particle Sums (FAR.ShaftSums): the march reads its particle terms from a table
+int  __FAR_SkyShaftDebug = 0;    // FAR.SkyShaftDebug 1: every step taken as lit (wrong picture), 2: no check per step (to measure),
+                                 //   3: no shafts, 4 to 7: 1, 2, 4 or 8 times the game's steps, 8: log the particle texture once,
+                                 //   9: every quad shares its march, edges too (wrong at edges), 10: no steps (the set-up's
+                                 //   cost), 11: a heat map (red: steps tested fully, green: a quad not all at a like depth)
+
+// FAR.SkyShaftDebug 8: the particle texture the march reads (t12) and its sampler (s12), in the log
+static void
+SK_FAR_LogShaftParticles (ID3D11DeviceContext* pDevCtx, ID3D11Device* pDev)
+{
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV;
+  SK_ComPtr <ID3D11SamplerState>       pSmp;
+
+  pDevCtx->PSGetShaderResources (12, 1, &pSRV.p);
+  pDevCtx->PSGetSamplers        (12, 1, &pSmp.p);
+
+  if (pSmp.p != nullptr)
+  {
+    D3D11_SAMPLER_DESC s = { };
+    pSmp->GetDesc (&s);
+
+    SK_LOG0 ( ( L"Sun shafts: particle sampler filter %x, address %d %d, lod %.1f to %.1f, bias %.2f",
+                  s.Filter, s.AddressU, s.AddressV, s.MinLOD, s.MaxLOD, s.MipLODBias ), L"FAR PlugIn" );
+  }
+
+  SK_ComPtr <ID3D11Resource>  pRes;
+  SK_ComPtr <ID3D11Texture2D> pTex;
+
+  if (pSRV.p != nullptr)
+    pSRV->GetResource (&pRes.p);
+
+  if (pRes.p == nullptr || FAILED (pRes->QueryInterface (IID_PPV_ARGS (&pTex.p))))
+  {
+    SK_LOG0 ( ( L"Sun shafts: no particle texture" ), L"FAR PlugIn" );
+    return;
+  }
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  pTex->GetDesc (&desc);
+
+  SK_LOG0 ( ( L"Sun shafts: particle texture %ux%u, format %d, %u mips, %u in its array",
+                desc.Width, desc.Height, desc.Format, desc.MipLevels, desc.ArraySize ), L"FAR PlugIn" );
+
+  D3D11_TEXTURE2D_DESC sd = desc;
+  sd.MipLevels      = 1;
+  sd.ArraySize      = 1;
+  sd.Usage          = D3D11_USAGE_STAGING;
+  sd.BindFlags      = 0;
+  sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  sd.MiscFlags      = 0;
+
+  SK_ComPtr <ID3D11Texture2D> pStage;
+
+  if (FAILED (pDev->CreateTexture2D (&sd, nullptr, &pStage.p)))
+    return;
+
+  pDevCtx->CopySubresourceRegion (pStage.p, 0, 0, 0, 0, pTex.p, 0, nullptr);
+
+  D3D11_MAPPED_SUBRESOURCE m = { };
+
+  if (FAILED (pDevCtx->Map (pStage.p, 0, D3D11_MAP_READ, 0, &m)))
+    return;
+
+  auto half = [](uint16_t h) -> float
+  {
+    const uint32_t e = (h >> 10) & 0x1F, f = h & 0x3FF;
+    const float    v = (e == 0) ? ldexpf (static_cast <float> (f), -24) :
+                                  ldexpf (static_cast <float> (f | 0x400), static_cast <int> (e) - 25);
+    return (h & 0x8000) ? -v : v;
+  };
+
+  auto texel = [&](UINT x, UINT y) -> float
+  {
+    const uint8_t* row = static_cast <const uint8_t *> (m.pData) + static_cast <size_t> (y) * m.RowPitch;
+
+    switch (desc.Format)
+    {
+      case DXGI_FORMAT_R8_UNORM:
+      case DXGI_FORMAT_A8_UNORM:            return row [x] / 255.0f;
+      case DXGI_FORMAT_R8G8_UNORM:          return row [x * 2] / 255.0f;
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return row [x * 4] / 255.0f;
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return row [x * 4 + 2] / 255.0f;
+      case DXGI_FORMAT_R16_UNORM:           return reinterpret_cast <const uint16_t *> (row) [x] / 65535.0f;
+      case DXGI_FORMAT_R16_FLOAT:           return half (reinterpret_cast <const uint16_t *> (row) [x]);
+      case DXGI_FORMAT_R16G16_FLOAT:        return half (reinterpret_cast <const uint16_t *> (row) [x * 2]);
+      case DXGI_FORMAT_R16G16B16A16_FLOAT:  return half (reinterpret_cast <const uint16_t *> (row) [x * 4]);
+      case DXGI_FORMAT_R32_FLOAT:           return reinterpret_cast <const float *> (row) [x];
+      case DXGI_FORMAT_R32G32B32A32_FLOAT:  return reinterpret_cast <const float *> (row) [x * 4];
+      default:                              return -1.0f;
+    }
+  };
+
+  // Rows 0, the middle and the last, at up to 64 points along each (the march reads v = 0)
+  const UINT rows [3] = { 0, desc.Height / 2, desc.Height - 1 };
+  const UINT every    = std::max (1U, desc.Width / 64);
+
+  for ( UINT r : rows )
+  {
+    std::wstring line;
+
+    for ( UINT x = 0; x < desc.Width; x += every )
+      line += std::format (L" {:.4f}", texel (x, r));
+
+    SK_LOG0 ( ( L"Sun shafts: particle row %u (every %u texels):%ls", r, every, line.c_str () ), L"FAR PlugIn" );
+  }
+
+  pDevCtx->Unmap (pStage.p, 0);
+}
 
 // Fast Sky Shafts: from the copy FAR drew of the atlas this frame, the nearest caster to the sun
 //   in each 16x16 of its texels (state.tiles) and in each cascade (state.nearest); false if the
@@ -2147,6 +2357,201 @@ SK_FAR_ShaftNearestCasters ( ID3D11DeviceContext      *pDevCtx,
   return true;
 }
 
+// Particle Sums: each step of the march adds the particle texture at its view distance (u = d /
+//   150 m, clamped, so past 150 m it is the same at every step), and that distance is the same
+//     for every pixel with the same dither value: cascade c's step i is at Near_Far_Stepnum [c].x
+//       + (dither + i) * its step length, whatever the pixel. Only where its ray ends differs. So
+//         a pass works out, for each cascade and each of the 16 dither values, the particle terms
+//           of all steps (up to the march's 4096) with the march's own arithmetic, texture and
+//             sampler, and adds them up (each pixel of a 2x2 quad takes every 4th step: so each
+//               sum is of steps i, i - 4, i - 8 ...); the march then reads the sum over any of its
+//                 stretches as two values, and samples the texture only where a step is in
+//                   shadow (to take that part out). The sky's ~270 steps (8x) were each a sample.
+//                     The sums are added in another order than the march's, so they can differ in
+//                       their last bits. FAR.ShaftSums.
+static ID3D11ShaderResourceView*
+SK_FAR_ShaftParticleSums (ID3D11DeviceContext* pDevCtx, ID3D11Device* pDev, int steps)
+{
+  auto& state = far_sun_shafts;
+
+  const int idx = (steps >= 8) ? 3 : (steps >= 4) ? 2 : (steps >= 2) ? 1 : 0;
+
+  if (state.sums_cs [idx].p == nullptr && (! state.sums_failed [idx]))
+  {
+    state.sums_failed [idx] = true;
+
+    static constexpr char hlsl [] =
+    "cbuffer CB : register (b8) { float4 Near_Far_Stepnum [4];                                           \n"
+    "                             float4 LightColor       [4];                                           \n"
+    "                             float4 LightDirView_Range15;                                           \n"
+    "                             float4 ScatterParam_Range7; }                                          \n"
+    "                                                                                                    \n"
+    "SamplerState        g_Particle_TexSampler : register (s12);                                         \n"
+    "Texture2D           g_Particle_Tex        : register (t12);                                         \n"
+    "RWTexture2D <float> g_Sums                : register (u0);                                          \n"
+    "                                                                                                    \n"
+    "// The march's (FAR_SunShafts)                                                                      \n"
+    "static const float dither [16] = { 0.0,    0.5,    0.125,  0.625,  0.75,   0.25,   0.875,  0.375,   \n"
+    "                                   0.1875, 0.6875, 0.0625, 0.5625, 0.9375, 0.4375, 0.8125, 0.3125 };\n"
+    "                                                                                                    \n"
+    "groupshared float4 s_scan [256];                                                                    \n"
+    "                                                                                                    \n"
+    "// A group per cascade and dither value (row c * 16 + j), a thread per 16 steps of it              \n"
+    "[numthreads (256, 1, 1)]                                                                            \n"
+    "void main (uint3 g : SV_GroupID, uint t : SV_GroupIndex)                                            \n"
+    "{                                                                                                   \n"
+    "  const uint   c     = g.x >> 4;                                                                    \n"
+    "  const uint   j     = g.x & 15;                                                                    \n"
+    "                                                                                                    \n"
+    "  // As the march works out its steps                                                              \n"
+    "  const float  len   = (Near_Far_Stepnum [c].y - Near_Far_Stepnum [c].x)                            \n"
+    "                     / (Near_Far_Stepnum [c].z * SHAFT_STEPS);                                      \n"
+    "  const float  first = Near_Far_Stepnum [c].x + dither [j] * len;                                   \n"
+    "                                                                                                    \n"
+    "  // The march takes at most ceil (Near_Far_Stepnum [c].z * SHAFT_STEPS) of them                   \n"
+    "  const bool   used  = c < (uint)LightColor [0].w && len > 0.0;                                     \n"
+    "  const float  most  = used ? min (ceil (Near_Far_Stepnum [c].z * SHAFT_STEPS) + 1.0, 4096.0) : 0.0; \n"
+    "                                                                                                    \n"
+    "  float run [16];                                                                                   \n"
+    "                                                                                                    \n"
+    "  [unroll]                                                                                          \n"
+    "  for (uint k = 0; k < 16; ++k)                                                                     \n"
+    "  {                                                                                                 \n"
+    "    const uint  i = t * 16 + k;                                                                     \n"
+    "    const float d = first + i * len;                                                                \n"
+    "    const float f = ((float)i < most) ?                                                             \n"
+    "      g_Particle_Tex.SampleLevel (g_Particle_TexSampler,                                            \n"
+    "                                  float2 (d * LightDirView_Range15.w, 0.0), 0).x : 0.0;             \n"
+    "                                                                                                    \n"
+    "    run [k] = f;                                                                                    \n"
+    "  }                                                                                                 \n"
+    "                                                                                                    \n"
+    "  // Added up within each lane                                                                     \n"
+    "  [unroll]                                                                                          \n"
+    "  for (uint r = 4; r < 16; ++r)                                                                     \n"
+    "    run [r] += run [r - 4];                                                                         \n"
+    "                                                                                                    \n"
+    "  // Each lane's (i & 3) total over the threads before this one                                    \n"
+    "  s_scan [t] = float4 (run [12], run [13], run [14], run [15]);                                     \n"
+    "                                                                                                    \n"
+    "  GroupMemoryBarrierWithGroupSync ();                                                               \n"
+    "                                                                                                    \n"
+    "  [unroll]                                                                                          \n"
+    "  for (uint o = 1; o < 256; o <<= 1)                                                                \n"
+    "  {                                                                                                 \n"
+    "    const float4 v = (t >= o) ? s_scan [t - o] : 0.0;                                               \n"
+    "                                                                                                    \n"
+    "    GroupMemoryBarrierWithGroupSync ();                                                             \n"
+    "                                                                                                    \n"
+    "    s_scan [t] += v;                                                                                \n"
+    "                                                                                                    \n"
+    "    GroupMemoryBarrierWithGroupSync ();                                                             \n"
+    "  }                                                                                                 \n"
+    "                                                                                                    \n"
+    "  const float4 before = (t > 0) ? s_scan [t - 1] : 0.0;                                             \n"
+    "                                                                                                    \n"
+    "  [unroll]                                                                                          \n"
+    "  for (uint m = 0; m < 16; ++m)                                                                     \n"
+    "    g_Sums [uint2 (t * 16 + m, g.x)] = run [m] + before [m & 3];                                    \n"
+    "}                                                                                                   \n";
+
+    const char* const        scale [4] = { "1", "2", "4", "8" };
+    const D3D_SHADER_MACRO defines [2] = { { "SHAFT_STEPS", scale [idx] }, { nullptr, nullptr } };
+
+    SK_ComPtr <ID3DBlob> code, errors;
+
+    if (FAILED (SK_D3D_Compile (hlsl, sizeof (hlsl) - 1, "FAR_SunShaftSums", defines, nullptr,
+                                  "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p)) ||
+        FAILED (pDev->CreateComputeShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.sums_cs [idx].p)))
+    {
+      SK_LOG0 ( ( L"Could not make the sun shafts' particle sum shader: %hs",
+                    errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
+                                        : "no compiler" ), L"FAR PlugIn" );
+      return nullptr;
+    }
+
+    state.sums_failed [idx] = false;
+  }
+
+  if (state.sums_cs [idx].p == nullptr)
+    return nullptr;
+
+  if (state.sums.p == nullptr && (! state.sums_tex_failed))
+  {
+    state.sums_tex_failed = true;
+
+    D3D11_TEXTURE2D_DESC desc = { };
+    desc.Width            = 4096;
+    desc.Height           = 64;
+    desc.MipLevels        = 1;
+    desc.ArraySize        = 1;
+    desc.Format           = DXGI_FORMAT_R32_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage            = D3D11_USAGE_DEFAULT;
+    desc.BindFlags        = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+    if ( FAILED (pDev->CreateTexture2D           (&desc, nullptr, &state.sums.p))         ||
+         FAILED (pDev->CreateUnorderedAccessView (state.sums.p, nullptr, &state.sums_uav.p)) ||
+         FAILED (pDev->CreateShaderResourceView  (state.sums.p, nullptr, &state.sums_srv.p)) )
+    {
+      state.sums_uav.Release ();
+      state.sums_srv.Release ();
+      state.sums.Release     ();
+
+      SK_LOG0 ( ( L"Could not create the sun shafts' particle sums" ), L"FAR PlugIn" );
+      return nullptr;
+    }
+
+    state.sums_tex_failed = false;
+
+    SK_LOG0 ( ( L"Sun shafts: the march reads its particle terms from a table (Particle Sums)" ),
+                L"FAR PlugIn" );
+  }
+
+  if (state.sums.p == nullptr)
+    return nullptr;
+
+  // The march's own: its cascades (cb8), the particle texture (t12) and its sampler (s12)
+  SK_ComPtr <ID3D11Buffer>             pCB;
+  SK_ComPtr <ID3D11ShaderResourceView> pParticles;
+  SK_ComPtr <ID3D11SamplerState>       pSampler;
+
+  pDevCtx->PSGetConstantBuffers (8,  1, &pCB.p);
+  pDevCtx->PSGetShaderResources (12, 1, &pParticles.p);
+  pDevCtx->PSGetSamplers        (12, 1, &pSampler.p);
+
+  if (pCB.p == nullptr || pParticles.p == nullptr || pSampler.p == nullptr)
+    return nullptr;
+
+  SK_ComPtr <ID3D11ComputeShader>       pCS;
+  SK_ComPtr <ID3D11Buffer>              pCSCB;
+  SK_ComPtr <ID3D11ShaderResourceView>  pCSSRV;
+  SK_ComPtr <ID3D11SamplerState>        pCSSampler;
+  SK_ComPtr <ID3D11UnorderedAccessView> pCSUAV;
+
+  pDevCtx->CSGetShader               (&pCS.p, nullptr, nullptr);
+  pDevCtx->CSGetConstantBuffers      (8,  1, &pCSCB.p);
+  pDevCtx->CSGetShaderResources      (12, 1, &pCSSRV.p);
+  pDevCtx->CSGetSamplers             (12, 1, &pCSSampler.p);
+  pDevCtx->CSGetUnorderedAccessViews (0,  1, &pCSUAV.p);
+
+  pDevCtx->CSSetShader               (state.sums_cs [idx].p, nullptr, 0);
+  pDevCtx->CSSetConstantBuffers      (8,  1, &pCB.p);
+  pDevCtx->CSSetShaderResources      (12, 1, &pParticles.p);
+  pDevCtx->CSSetSamplers             (12, 1, &pSampler.p);
+  pDevCtx->CSSetUnorderedAccessViews (0,  1, &state.sums_uav.p, nullptr);
+
+  _D3D11_Dispatch_Original (pDevCtx, 64, 1, 1);
+
+  pDevCtx->CSSetUnorderedAccessViews (0,  1, &pCSUAV.p, nullptr);
+  pDevCtx->CSSetSamplers             (12, 1, &pCSSampler.p);
+  pDevCtx->CSSetShaderResources      (12, 1, &pCSSRV.p);
+  pDevCtx->CSSetConstantBuffers      (8,  1, &pCSCB.p);
+  pDevCtx->CSSetShader               (pCS.p, nullptr, 0);
+
+  return state.sums_srv.p;
+}
+
 // Called at a full-screen draw; true if it was the sun shafts and drawn here
 bool
 SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
@@ -2162,6 +2567,27 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
 
   SK_ComPtr <ID3D11Device> pDev;
   pDevCtx->GetDevice (&pDev.p);
+
+  // FAR.SkyShaftDebug 3: no shafts (the target cleared), to see what they add to the picture
+  if (__FAR_SkyShaftDebug == 3)
+  {
+    SK_ComPtr <ID3D11RenderTargetView> pRTV;
+    pDevCtx->OMGetRenderTargets (1, &pRTV.p, nullptr);
+
+    static constexpr float zero [4] = { };
+
+    if (pRTV.p != nullptr)
+      pDevCtx->ClearRenderTargetView (pRTV.p, zero);
+
+    return true;
+  }
+
+  // FAR.SkyShaftDebug 8: the particle texture, once
+  if (__FAR_SkyShaftDebug == 8 && pDev.p != nullptr)
+  {
+    __FAR_SkyShaftDebug = 0;
+    SK_FAR_LogShaftParticles (pDevCtx, pDev.p);
+  }
 
   // Steady Sun Shafts: the shadow atlas in place of the game's copy of it, if bound for that
   //   copy this frame (not kept any longer), tested with FAR's comparison sampler; without
@@ -2186,8 +2612,12 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
     (game_state.shadow_casters_stage != 0)   ? FAR_ShaftTest_Square   :
                                                FAR_ShaftTest_Distance;
 
+  // (FAR.SkyShaftDebug 4 to 7: 1x to 8x, to time them)
+  const int steps = (__FAR_SkyShaftDebug >= 4 && __FAR_SkyShaftDebug <= 7) ?
+                      (1 << (__FAR_SkyShaftDebug - 4)) : __FAR_ShaftSteps;
+
   ID3D11PixelShader* pOurPS =
-    (pDev.p != nullptr) ? SK_FAR_GetSunShaftShader (pDev.p, __FAR_ShaftSteps, test) : nullptr;
+    (pDev.p != nullptr) ? SK_FAR_GetSunShaftShader (pDev.p, steps, test) : nullptr;
 
   if (pOurPS == nullptr)
     return false;
@@ -2222,6 +2652,18 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
     pDevCtx->PSSetShaderResources (13, 3, nearest);
   }
 
+  // Particle Sums at t16, or nothing there (the march samples every step)
+  SK_ComPtr <ID3D11ShaderResourceView> pGameT16;
+
+  if (steady)
+  {
+    ID3D11ShaderResourceView* pSums =
+      (__FAR_ShaftSums && pDev.p != nullptr) ? SK_FAR_ShaftParticleSums (pDevCtx, pDev.p, steps) : nullptr;
+
+    pDevCtx->PSGetShaderResources (16, 1, &pGameT16.p);
+    pDevCtx->PSSetShaderResources (16, 1, &pSums);
+  }
+
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
   _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
   pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
@@ -2229,6 +2671,7 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
   if (steady)
   {
     pDevCtx->PSSetShaderResources (11, 1, &pGameShadow.p);
+    pDevCtx->PSSetShaderResources (16, 1, &pGameT16.p);
     ID3D11ShaderResourceView* game [3] = { pGameT13 [0].p, pGameT13 [1].p, pGameT13 [2].p };
 
     pDevCtx->PSSetShaderResources (13, 3, game);

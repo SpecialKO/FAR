@@ -3669,6 +3669,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastSkyShafts", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSkyShafts));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSums",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSums));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkyShaftLog",   SK_CreateVar (SK_IVariable::Int,     &__FAR_SkyShaftLog));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkyShaftDebug", SK_CreateVar (SK_IVariable::Int,     &__FAR_SkyShaftDebug));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));

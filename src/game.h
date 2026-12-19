@@ -807,6 +807,7 @@ extern sk::ParameterBool*                     far_shaft_steady;
 extern bool                                   __FAR_ShaftSteady;
 extern bool                                   __FAR_SpotShaftGuard;
 extern bool                                   __FAR_FastSkyShafts;          // no shadow tests in the shafts' march where nothing can shade the ray
+extern bool                                   __FAR_ShaftSums;              // the shafts' march reads its particle terms from a table
 extern int                                    __FAR_SkyShaftLog;            // log the nearest casters for n frames
 extern int                                    __FAR_SkyShaftDebug;          // 1: every step taken as lit, 2: no check per step (to measure)
 extern D3D11Dev_CreateBuffer_pfn              _D3D11Dev_CreateBuffer_Original;
