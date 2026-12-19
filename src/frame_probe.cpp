@@ -251,6 +251,7 @@ namespace
     uint64_t frame   = 0;
     uint64_t t0      = 0; // its flush's start
     uint64_t flush   = 0, jobs = 0, job_a = 0, job_b = 0, logic = 0, update = 0, endjobs = 0, area = 0;
+    uint64_t wait    = 0; // the render thread slept, other than for the jobs
     bool     valid   = false;
   };
 
@@ -1353,9 +1354,10 @@ SK_FAR_FrameProbe_Live (std::string* why)
 
 // At the end of each frame, on the render thread (perf_overlay.cpp): the new entries go to the
 //   frame since the last flush; a new flush ends the frame before it, which goes to the overlay
-//     with the present's time (present_ticks, of the frame that ends)
+//     with the present's time (present_ticks, of the frame that ends).  asleep_ticks: how long the
+//       render thread did not run since the last call
 void
-SK_FAR_FrameProbe_LiveFrame (uint64_t frame, uint64_t present_ticks, double ticks_per_us)
+SK_FAR_FrameProbe_LiveFrame (uint64_t frame, uint64_t present_ticks, uint64_t asleep_ticks, double ticks_per_us)
 {
   if (! live.on)
     return;
@@ -1419,6 +1421,7 @@ SK_FAR_FrameProbe_LiveFrame (uint64_t frame, uint64_t present_ticks, double tick
 
       r.draws = ms (cur.job_b);
       r.area  = ms (cur.area);
+      r.wait  = ms (cur.wait);
 
       SK_FAR_PerfOverlay_AddCPU (r);
     }
@@ -1445,6 +1448,13 @@ SK_FAR_FrameProbe_LiveFrame (uint64_t frame, uint64_t present_ticks, double tick
   add (s_queued,  cur.area);
   add (s_at_once, cur.area);
   add (s_rooms,   cur.area);
+
+  // The render thread sleeps while the game logic and the draw calls run (cur.jobs); the rest of its
+  //   sleep is a wait for the GPU, V-Sync or a limit (and short ones: locks, the render jobs' ends)
+  if (starts > 0)
+    cur.wait = asleep_ticks > cur.jobs ? asleep_ticks - cur.jobs : 0;
+  else
+    cur.wait += asleep_ticks;
 }
 
 // FAR's hooks: is the probe recording (any thread)

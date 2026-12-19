@@ -38,7 +38,7 @@
 //         with no draws of its own (clears, copies, FAR's own work there) goes with the pass before.
 //           The timestamps measure when the GPU gets to each point: while the GPU waits for the CPU
 //             (the CPU or a limit sets the frame rate), the waits are in the passes' times, mostly in
-//               "Present & waiting" at the frame's start.  The GPU's times arrive 2 or 3 frames after
+//               "Idle" at the frame's start.  The GPU's times arrive 2 or 3 frames after
 //                 the CPU's.
 //
 //   The window shows the average of the last half second (redone 4 times a second), the worst frame
@@ -86,15 +86,15 @@ namespace
   };
 
   const char* const gpu_names [far_gpu_groups] = {
-    "Present & waiting", "Depth prepass", "Lights & reflections", "Sun shadows", "Shadow mask",
+    "Idle (waiting for CPU)", "Depth prepass", "Lights & reflections", "Sun shadows", "Shadow mask",
     "Volumetric lighting", "Ambient occlusion", "Skin blur", "Scene (models)", "Water",
     "Effects & particles", "Motion blur", "Bloom & exposure", "Post-processing", "Tone map & output",
     "HUD & menus", "Other"
   };
 
   const char* const gpu_tips [far_gpu_groups] = {
-    "Special K's present work (its HDR, overlays), the frame's first clears, and time the GPU waited for "
-      "the CPU's next frame.",
+    "The GPU had nothing to do: it waited for the CPU's next frame.  Up to about 0.15 ms of it is work, "
+      "which the timing cannot tell apart: the present itself and the frame's first clears and copies.",
     "The scene's depth, drawn first.",
     "Light culling (tiles) and picking the reflection cubes (FAR's Faster Reflection Cubes).",
     "The sun's shadow cascades (FAR's shadow resolution and cascades).",
@@ -110,7 +110,8 @@ namespace
     "Motion blur and the motion vectors.",
     "Bloom and the exposure.",
     "Other post-processing: depth of field, anti-aliasing, screen filters.",
-    "Tone mapping, sharpening and the HDR output.",
+    "Tone mapping, sharpening and the HDR output.  With V-Sync, the GPU's wait for a free screen buffer "
+      "shows here too.",
     "The HUD, menus and text.",
     "Shaders FAR does not know (Special K's, some effects)."
   };
@@ -184,6 +185,8 @@ namespace
     double                ticks_us    = 0.0; // time stamp counter ticks per microsecond
     uint64_t              begin       = 0;   // this frame's present began
     uint64_t              present_end = 0;   //   and ended
+    uint64_t              ran         = 0;   // the render thread's own time (ticks) when it began
+    DWORD                 ran_thread  = 0;   //   of this thread
 
     view_mode_e           mode        = view_average;
     uint64_t              held        = 0;
@@ -231,12 +234,17 @@ namespace
     return f.id == id ? &f : nullptr;
   }
 
-  // The passes of a frame, by shader, group and target size, into a view's list
+  // The passes of a frame, by shader, group and target size, into a view's list.  Not the present's
+  //   rows: they are no passes, but mostly the GPU's wait for the next frame, whose first commands
+  //     bring the timestamp after the present.
   void
   AddPasses (std::map <std::tuple <uint32_t, uint16_t, uint16_t, uint8_t, uint8_t>, pass_s>& by, const frame_s& f)
   {
     for ( const auto& r : f.rows )
     {
+      if (r.kind == far_row_start || r.kind == far_row_present)
+        continue;
+
       auto& p = by [{ r.ps, r.rt_w, r.rt_h, r.group, r.kind }];
 
       p.ms    += r.us / 1000.0f;
@@ -323,6 +331,7 @@ namespace
         v.cpu.period   += f->cpu.period;
         v.cpu.draws    += f->cpu.draws;
         v.cpu.area     += f->cpu.area;
+        v.cpu.wait     += f->cpu.wait;
         v.cpu.probed    = v.cpu.probed || f->cpu.probed;
 
         for ( int p = 0 ; p < far_cpu_phases ; ++p )
@@ -351,6 +360,7 @@ namespace
       v.cpu.period /= n;
       v.cpu.draws  /= n;
       v.cpu.area   /= n;
+      v.cpu.wait   /= n;
 
       for ( float& p : v.cpu.phase )
         p /= n;
@@ -399,7 +409,35 @@ namespace
     return worst;
   }
 
-  // What sets the frame rate, from where the render thread's time goes
+  // The refresh rate of the window's monitor (asked once a second: 1-2 us), 0 if unknown
+  float
+  RefreshRate (void)
+  {
+    static float  hz   = 0.0f;
+    static double next = 0.0;
+
+    if (const double now = Now (); now >= next)
+    {
+      next = now + 1.0;
+
+      MONITORINFOEXW mi = { };
+      DEVMODEW       dm = { };
+
+      mi.cbSize = sizeof (mi);
+      dm.dmSize = sizeof (dm);
+
+      // (0 and 1 Hz stand for the display's default)
+      hz = ( GetMonitorInfoW (MonitorFromWindow (game_window.hWnd, MONITOR_DEFAULTTONEAREST), &mi) &&
+             EnumDisplaySettingsW (mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1 )
+         ? static_cast <float> (dm.dmDisplayFrequency) : 0.0f;
+    }
+
+    return hz;
+  }
+
+  // What sets the frame rate, from who waits: the render thread for the GPU (GPU-bound), the GPU for
+  //   the CPU (CPU-bound), or both for V-Sync or a limit.  The time in Present and "Waiting & other"
+  //     does not tell: 0.8 ms or so of it is work (Special K's windows, the game's input).
   const char*
   Bound (const view_s& v, ImU32& color)
   {
@@ -407,29 +445,54 @@ namespace
 
     const auto& c = v.cpu;
 
-    if (v.cpu_frames == 0 || c.period <= 0.0f || ! c.probed)
+    if (v.cpu_frames == 0 || v.gpu_frames == 0 || c.period <= 0.0f || ! c.probed)
       return "";
 
-    const float wait  = c.phase [far_cpu_present] + c.phase [far_cpu_other];
     const float limit = __target_fps;
 
-    if (wait < 0.12f * c.period)
-    {
-      color = IM_COL32 (255, 170, 80, 255);
-      return "CPU-bound";
-    }
-
-    if (limit > 0.0f && std::abs (c.period - 1000.0f / limit) < 0.04f * c.period)
+    // (First: Special K's limiter spins for part of its wait, which is not sleep)
+    if (limit > 0.0f && std::abs (c.period - 1000.0f / limit) < 0.02f * c.period)
     {
       color = IM_COL32 (150, 200, 255, 255);
       return "Frame rate limit";
     }
 
-    // The GPU waited for the CPU at the frame's start: V-Sync (or the display) sets the rate
-    if (v.gpu_frames > 0 && v.gpu [far_gpu_present] > 0.15f * c.period)
+    const float cpu_wait = c.wait                   / c.period; // of the frame
+    const float gpu_wait = v.gpu [far_gpu_present] / c.period;
+
+    // V-Sync, by the rate: the GPU's wait for a free back buffer is then in the pass that draws to it
+    //   first (Tone map & output), not in its present.  Special K's present interval: 0 is off,
+    //     -1 the game's own setting (on or off)
+    const int   interval = config.render.framerate.present_interval;
+    const float refresh  = interval != 0 ? RefreshRate () / static_cast <float> (std::max (interval, 1)) : 0.0f;
+
+    if (refresh > 0.0f && cpu_wait > 0.04f && std::abs (c.period - 1000.0f / refresh) < 0.02f * c.period)
+    {
+      color = IM_COL32 (150, 200, 255, 255);
+      return "V-Sync";
+    }
+
+    if (std::min (cpu_wait, gpu_wait) > 0.10f)
     {
       color = IM_COL32 (150, 200, 255, 255);
       return "Waiting (V-Sync or limit)";
+    }
+
+    // The two are about 5 % of the frame apart when neither waits: the GPU's has Special K's own work
+    //   in it (0.15 ms at 3840x2160), and the CPU's is as much short (what the render thread runs while
+    //     the jobs do counts as sleep).  Within 4 % of that they are too close to tell which sets it.
+    const float lead = cpu_wait - gpu_wait + 0.05f;
+
+    if (std::abs (lead) < 0.04f)
+    {
+      color = IM_COL32 (225, 205, 80, 255);
+      return "CPU- and GPU-bound";
+    }
+
+    if (lead < 0.0f)
+    {
+      color = IM_COL32 (255, 170, 80, 255);
+      return "CPU-bound";
     }
 
     color = IM_COL32 (120, 230, 120, 255);
@@ -688,11 +751,14 @@ namespace
     ImGui::PopStyleColor   ();
 
     if (*bound != '\0' && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "CPU-bound: the render thread is busy nearly all of the frame.\n"
+      ImGui::SetTooltip ( "Here the CPU waited %.2f ms a frame, and the GPU %.2f ms (idle).\n\n"
+                          "CPU-bound: the GPU waits for the CPU's next frame.\n"
                           "GPU-bound: the render thread waits for the GPU before the present.\n"
-                          "Waiting: neither is busy all of the frame; V-Sync or a limit sets the rate.\n\n"
+                          "CPU- and GPU-bound: both are busy nearly all of the frame.\n"
+                          "V-Sync, Frame rate limit, Waiting: both wait; the display or a limit sets the rate.\n\n"
                           "The GPU's times include the time it waits for the CPU, so they add up to the\n"
-                          "frame's time whatever sets it: they show what the GPU costs only when GPU-bound." );
+                          "frame's time whatever sets it: they show what the GPU costs only when GPU-bound.",
+                            v.cpu.wait, v.gpu [far_gpu_present] );
 
     // The two bars, on one scale: the longer fills the width
     const float scale = std::max ({ period, v.gpu_total, 0.1f }) * 1.02f;
@@ -770,10 +836,7 @@ namespace
       {
         char name [96];
 
-        if (p.kind == far_row_start || p.kind == far_row_present)
-          snprintf (name, sizeof (name), "%s", p.kind == far_row_start ? "Present (Special K)" : "Frame start, waiting");
-
-        else if (p.ps == 0)
+        if (p.ps == 0)
           snprintf (name, sizeof (name), "no draws (clears, copies, FAR)");
 
         else if (const auto* s = FindShader (p.ps); s != nullptr)
@@ -838,6 +901,8 @@ SK_FAR_PerfOverlay_EndFrame (void)
       ov.ticks_us    = 0.0;
       ov.begin       = 0;
       ov.present_end = 0;
+      ov.ran         = 0;
+      ov.ran_thread  = 0;
       ov.mode        = view_average;
       ov.shown       = { };
       ov.shown_at    = -1.0;
@@ -870,10 +935,25 @@ SK_FAR_PerfOverlay_EndFrame (void)
   const uint64_t frame   = SK_GetFramesDrawn ();
   const uint64_t present = (ov.begin != 0 && ov.present_end > ov.begin) ? ov.present_end - ov.begin : 0;
 
+  // How long this thread did not run since the last frame's end (its own time is counted in the time
+  //   stamp counter's ticks)
+  uint64_t asleep = 0;
+
+  if ( ULONG64 ran = 0 ; QueryThreadCycleTime (GetCurrentThread (), &ran) )
+  {
+    const DWORD thread = GetCurrentThreadId ();
+
+    if (ov.begin != 0 && ov.ran_thread == thread && ran > ov.ran && now - ov.begin > ran - ov.ran)
+      asleep = (now - ov.begin) - (ran - ov.ran);
+
+    ov.ran        = ran;
+    ov.ran_thread = thread;
+  }
+
   if (ov.ticks_us > 0.0)
   {
     if (SK_FAR_FrameProbe_Live (nullptr))
-      SK_FAR_FrameProbe_LiveFrame (frame, present, ov.ticks_us);
+      SK_FAR_FrameProbe_LiveFrame (frame, present, asleep, ov.ticks_us);
 
     // No probe (the 2017 code): the frame's time, its present and the rest
     else if (ov.begin != 0)

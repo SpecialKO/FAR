@@ -51,13 +51,15 @@ struct far_perf_cpu_s
   float    phase [far_cpu_phases] = { }; // ms
   float    draws  = 0.0f;                // ms of the draw calls (job B, on a worker beside the game logic)
   float    area   = 0.0f;                // ms of the game logic building streamed areas
+  float    wait   = 0.0f;                // ms the render thread slept, other than for the game logic and the
+                                         //   draw calls: for the GPU, V-Sync or a limit
   bool     probed = false;               // the frame probe timed the phases (else only present and other)
 };
 
 // The GPU's work by group, in the frame's order
 enum far_gpu_group_e : uint8_t
 {
-  far_gpu_present, // the present (Special K's work, overlays) and the frame's start (clears)
+  far_gpu_present, // idle until the CPU's next frame, with the present and the frame's start (clears)
   far_gpu_depth,   // the depth prepass
   far_gpu_lights,  // light culling, reflection cubes
   far_gpu_shadows, // the sun's shadow cascades
@@ -110,7 +112,7 @@ void                     SK_FAR_PerfOverlay_AddGPU     (uint64_t frame, const fa
 // frame_probe.cpp: the probe's timing stubs stay in while the overlay is on (2021+ code)
 bool                     SK_FAR_FrameProbe_SetLive     (bool on, std::string* why);
 bool                     SK_FAR_FrameProbe_Live        (std::string* why);
-void                     SK_FAR_FrameProbe_LiveFrame   (uint64_t frame, uint64_t present_ticks, double ticks_per_us);
+void                     SK_FAR_FrameProbe_LiveFrame   (uint64_t frame, uint64_t present_ticks, uint64_t asleep_ticks, double ticks_per_us);
 
 // draw_log.cpp: the GPU's passes timed every frame while the overlay is on
 void                     SK_FAR_GPUTime_SetLive        (bool on);
