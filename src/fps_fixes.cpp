@@ -147,6 +147,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_bossgun   { "Engels gun stream (one shot per frame)" },
              rate_em4laser  { "Em4000 laser wait and sweep" },
              rate_empcore   { "Em4000 EMP core turn, spin and bone ease" },
+             rate_corestream{ "Em4000 core rapid stream (one shot per 1/30 s)" },
              rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
              rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
              rate_adampull  { "Em5000 (Adam) pull toward a point (state 3F0)" },
@@ -1212,6 +1213,62 @@ BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
   e.bytes ({ 0x9D });                                             // popfq
   e.jmp   (site + len);
+
+  return stub;
+}
+
+// mov dword ptr [reg+disp],T (10 bytes): a countdown of T seconds reloaded once it is at 0 or below,
+//   for something that repeats while it runs.  What it had gone past 0 was dropped, so every round
+//     came out as whole frames, and one more when rounding left a hair over 0: 1/30 s is 2 frames
+//       at 60 FPS, but 5 instead of 4 at 120.  Above 60 FPS this loads the time less what the last
+//         round ran over, and a hair (frame_eps) less, so that whole frames end where they should.
+//   Keeps every register and the flags.
+uint8_t*
+BuildRateReloadCarry (emitter_s& e, uint8_t* site)
+{
+  const uint8_t reg = site [1] & 7;
+
+  SK_ReleaseAssert (site [0] == 0xC7 && (site [1] & 0xF8) == 0x80 && reg != 4);
+
+  int32_t disp;
+  float   time, hair = rate->frame_eps / rate->x60;
+
+  memcpy (&disp, site + 2, 4);
+  memcpy (&time, site + 6, 4);
+
+  uint8_t* data = e.p;
+
+  memcpy (e.p, &time, 4); e.p += 4;
+  memcpy (e.p, &hair, 4); e.p += 4;
+
+  uint8_t* stub = e.p;
+
+  auto timer = [&](uint8_t op, uint8_t xmm)                       // op xmm,[reg+disp]
+  {
+    e.bytes ({ 0xF3, 0x0F, op, static_cast <uint8_t> (0x80 | (xmm << 3) | reg) });
+    e.i32   (disp);
+  };
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 0, data);                                // xmm0 = T
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
+  auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
+  timer   (sse_movss, 1);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0  (what is left + T)
+  SseRip  (e, sse_subss, 0, data + 4);
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0xC1 });                           // minss xmm0,xmm1
+  e.bind8 (at60);
+  timer   (sse_store, 0);
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x9D });                                             // popfq
+  e.jmp   (site + 10);
 
   return stub;
 }
@@ -3615,6 +3672,20 @@ InstallRateFixes (void)
     finish (rate_empcore, ok);
   }
 
+  // Em4000Core's rapid stream (the flying fight, attack state 5, exe+5BEA80): a bullet whenever the
+  //   countdown +1A60 is out, which then gets 1/30 s again.  Measured over the attack's 4 s: 121
+  //     bullets at 60 FPS, 96 to 100 at 120.
+  {
+    auto reload = FindAll ("Em4000 core stream reload", "C7 83 60 1A 00 00 89 88 08 3D", 0);
+
+    const bool ok = all ({ &reload });
+
+    if (ok)
+      jumps.push_back ({ reload [0], BuildRateReloadCarry (e, reload [0]), 10 }); // mov dword [rbx+1A60h],1/30
+
+    finish (rate_corestream, ok);
+  }
+
   // Em2000 (the machine that burrows through sand and rock; em2002 parts), following a path
   //   (exe+6B0DA0): its head moves +2CAC0 x +C84 x exe+4939E0 () x +2CDA0 a frame, and +C84 and
   //     exe+4939E0 are both its time step, so the step was taken twice and it moved half as far
@@ -4914,6 +4985,7 @@ InstallRateFixes (void)
       { "F3 0F 58 05 ?? ?? ?? ?? C1 E8 08", 0, 1, ease_add, 0 }, // exe+5BE6BA Em1050 +2D1C addss 0.2618
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 70 1A 00 00", 0, 1, ease_add, 0 }, // exe+5BF601 Em1050 +1A70 addss 0.03491
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 74 1A 00 00", 0, 1, ease_add, 0 }, // exe+5C1C73 Em1050 +1A74 addss 0.004363
+      { "F3 0F 10 87 6C 1A 00 00 F3 0F 58 05", 8, 1, ease_add, 0 }, // exe+5C208F Em4000Core +1A6C addss 0.008727 (the five lasers' sweep, -45 to 45 degrees)
       { "F3 0F 5C 05 ?? ?? ?? ?? 41 0F 2F C0 F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CAA24 Em1050 +275C4 subss 0.05
       { "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 83 C4 75 02 00", 0, 1, ease_add, 0 }, // exe+5CB1CD Em1050 +275C4 addss 0.003333
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 C0 75 02 00", 0, 1, ease_add, 0 }, // exe+5CAA97 Em1050 +275C0 addss 0.01745 (sway phase)
@@ -5560,7 +5632,7 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
