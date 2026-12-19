@@ -153,6 +153,10 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_fxcache   { "Effect model cache (kept 5 frames)" },
              rate_slowmo    { "Slow motion and hit-stop lengths (frames)" },
              rate_camsnap   { "Camera snap after a reset (frames)" },
+             rate_slowend   { "Enemy slow motion's end (hold and ease)" },
+             rate_shell     { "Rail cannon shell's flight" },
+             rate_camsway   { "Camera sway (rail cannon's sight)" },
+             rate_cannonseat{ "Rail cannon mounting pull" },
              rate_turnsnap  { "Instant character turns (rate 1)" },
              rate_crossfade { "Lighting crossfades" },
              rate_shmup     { "Shoot 'em up flyers (Em0030)" },
@@ -731,6 +735,22 @@ BuildRateLoadDivide (emitter_s& e, uint8_t* site, size_t len, int xmm)
   e.call   (rate_step_fn);
   SseRip   (e, sse_divss, xmm, &rate->step);
   e.jmp    (site + len);
+
+  return stub;
+}
+
+// movss xmm,[rip+x] (8 bytes, moved) | xmm /= step
+uint8_t*
+BuildRateRipDivide (emitter_s& e, uint8_t* site, int xmm)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x10 && (site [3] & 0xC7) == 0x05);
+
+  uint8_t* stub = e.p;
+
+  SseRip   (e, sse_movss, xmm, DecodeRipTarget (site, 4, 8));
+  e.call   (rate_step_fn);
+  SseRip   (e, sse_divss, xmm, &rate->step);
+  e.jmp    (site + 8);
 
   return stub;
 }
@@ -1340,6 +1360,56 @@ BuildRateChaseRipMul (emitter_s& e, uint8_t* chase, uint8_t* site)
   e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
+
+  return stub;
+}
+
+// movss xmmN,[rip+k]  (8 bytes at 'site'): a chase share k, once per frame  ->  chase (k)
+uint8_t*
+BuildRateChaseRipLoad (emitter_s& e, uint8_t* chase, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x10 && (site [3] & 0xC7) == 0x05);
+
+  const int n    = (site [3] >> 3) & 7;
+  uint8_t*  stub = e.p;
+
+  SseRip        (e, sse_movss, n, DecodeRipTarget (site, 4, 8));
+  EmitRateChase (e, chase, n);
+  e.jmp         (site + 8);
+
+  return stub;
+}
+
+// dec eax | mov dword [rbx+held],1  (12 bytes at 'site'), eax a count of frames, held only ever
+//   tested for 0: the time that is not a whole 60 FPS frame yet is kept in held above its lowest
+//     bit (x 65536), and eax goes down by the whole ones.
+uint8_t*
+BuildRateHeldFrames (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xFF && site [1] == 0xC8 && site [2] == 0xC7 && site [3] == 0x83);
+
+  int32_t held;
+  memcpy (&held, site + 4, 4);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x51, 0x52 });                                       // push rcx | push rdx
+  e.bytes ({ 0x8B, 0x8B }); e.i32 (held);                         // mov ecx,[rbx+held]
+  e.bytes ({ 0xD1, 0xE9 });                                       // shr ecx,1
+  e.bytes ({ 0x81, 0xE1 }); e.i32 (0xFFFF);                       // and ecx,0FFFFh
+  RateOp  (e, { 0x03 }, 1, &rate->step_q16);                      // add ecx,[step_q16]
+  e.bytes ({ 0x89, 0xCA });                                       // mov edx,ecx
+  e.bytes ({ 0xC1, 0xEA, 0x10 });                                 // shr edx,16
+  e.bytes ({ 0x29, 0xD0 });                                       // sub eax,edx
+  e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
+  e.bytes ({ 0x85, 0xC0 });                                       // test eax,eax
+  e.bytes ({ 0x0F, 0x48, 0xC2 });                                 // cmovs eax,edx
+  e.bytes ({ 0x81, 0xE1 }); e.i32 (0xFFFF);                       // and ecx,0FFFFh
+  e.bytes ({ 0x8D, 0x4C, 0x09, 0x01 });                           // lea ecx,[rcx+rcx+1]
+  e.bytes ({ 0x89, 0x8B }); e.i32 (held);                         // mov [rbx+held],ecx
+  e.bytes ({ 0x5A, 0x59 });                                       // pop rdx | pop rcx
+  e.jmp   (site + 12);
 
   return stub;
 }
@@ -3727,6 +3797,77 @@ InstallRateFixes (void)
     finish (rate_slowmo, ok);
   }
 
+  // The end of an enemy's slow motion after a perfect dodge (exe+6faba0, each enemy's update): its
+  //   slow time group is kept for [+5F34] more frames (10, one fewer per frame), then its speed eases
+  //     back over 25 frames (the share [+5F2C] of the slow motion left, 1.0, down by 0.04 per frame).
+  {
+    auto hold = FindAll ("Enemy slow motion's hold", "85 C0 0F 8E ?? ?? ?? ?? FF C8 C7 83 ?? ?? 00 00 01 00 00 00 89 83", 8);
+    auto ease = FindAll ("Enemy slow motion's ease", "F3 0F 5C 05 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? 44 0F 29 44 24 20 F3 0F 11 83", 0);
+
+    const bool ok = all ({ &hold, &ease });
+
+    if (ok)
+    {
+      jumps.push_back ({ hold [0], BuildRateHeldFrames      (e, hold [0]), 12 }); // dec eax | mov dword [rbx+5F30h],1
+      jumps.push_back ({ ease [0], BuildRateAddScaledRipAny (e, ease [0]),  8 }); // subss xmm0,[0.04]
+    }
+
+    finish (rate_slowend, ok);
+  }
+
+  // The rail cannon of the Flooded City (the Kaiju's approach, phase 94_30).  Its shell
+  //   (exe+511190) moves by its speed [+860h] each frame: the 1150 m to the Kaiju took 0.9 s at 60
+  //     FPS and 0.09 s at 430, so the shot the camera follows was over before it could be seen.
+  {
+    auto move = FindAll ("Rail cannon shell's move", "4C 8D 87 60 08 00 00 48 8D 56 50 48 8D 4E 50 E8", 15);
+
+    const bool ok = all ({ &move });
+
+    if (ok) // call vec4 add ([rsi+50h] += [rdi+860h])
+      jumps.push_back ({ move [0], BuildRateVecAdd (e, move [0]), 5 });
+
+    finish (rate_shell, ok);
+  }
+
+  // The camera's sway (exe+7440f0: two motions on each axis, speed += acceleration, position += speed,
+  //   both once per frame, turning around at random points), which the cannon's sight has: 4.2 s a
+  //     sway at 60 FPS, 0.65 s at 430.  The sight's inner ring (exe+996980) is put 8 frames' worth
+  //       of the sight's last move behind it.
+  {
+    auto accel1 = FindAll ("Camera sway speed (1)",    "F3 0F 10 41 E0 F3 0F 59 41 30 F3 0F 58 01 F3 0F 11 01",                        0);
+    auto speed1 = FindAll ("Camera sway position (1)", "F3 0F 58 41 F0 F3 0F 11 41 F0 F3 0F 10 49 10",                                 0);
+    auto accel2 = FindAll ("Camera sway speed (2)",    "F3 0F 59 89 E0 00 00 00 F3 0F 58 89 B0 00 00 00 F3 0F 11 89 B0 00 00 00",      0);
+    auto speed2 = FindAll ("Camera sway position (2)", "F3 0F 58 89 A0 00 00 00 F3 0F 11 89 A0 00 00 00 F3 0F 10 91 C0 00 00 00",      0);
+    auto ring   = FindAll ("Rail cannon sight's ring", "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 E7 48 8D 4D F7 E8 ?? ?? ?? ?? 48 8D 55 F7 48 8D 8F B0 00 00 00", 0);
+
+    const bool ok = all ({ &accel1, &speed1, &accel2, &speed2, &ring });
+
+    if (ok)
+    {
+      jumps.push_back ({ accel1 [0], BuildRateLoadScale    (e, accel1 [0], 10, 0), 10 }); // movss xmm0,[rcx-20h] | mulss xmm0,[rcx+30h]
+      jumps.push_back ({ speed1 [0], BuildRateScaleThenAdd (e, speed1 [0],  5, 0),  5 }); // addss xmm0,[rcx-10h]
+      jumps.push_back ({ accel2 [0], BuildRateLoadScale    (e, accel2 [0],  8, 1),  8 }); // mulss xmm1,[rcx+0E0h]
+      jumps.push_back ({ speed2 [0], BuildRateScaleThenAdd (e, speed2 [0],  8, 1),  8 }); // addss xmm1,[rcx+0A0h]
+      jumps.push_back ({ ring   [0], BuildRateRipDivide    (e, ring   [0],     2),  8 }); // movss xmm2,[8.0]
+    }
+
+    finish (rate_camsway, ok);
+  }
+
+  // Mounting the cannon: the player is drawn to the seat by a tenth of the way left per frame
+  {
+    auto pull = FindAll ("Rail cannon mounting pull", "F7 86 88 08 00 00 00 00 01 00 74", 0x1E);
+
+    bool ok = all ({ &pull });
+
+    ok = ok && pull [0][0] == 0xF3 && pull [0][1] == 0x0F && pull [0][2] == 0x10 && pull [0][3] == 0x15;
+
+    if (ok) // movss xmm2,[0.1]
+      jumps.push_back ({ pull [0], BuildRateChaseRipLoad (e, BuildRateChase (e), pull [0]), 8 });
+
+    finish (rate_cannonseat, ok);
+  }
+
   // Engels (boss, 1-3): gun mode 2 spawns a bullet every frame while its animation event is on
   {
     auto shot = FindAll ("Engels gun stream", "BA 10 00 00 00 48 8B CF E8 ?? ?? ?? ?? FF 87 30 C4 02 00 83 BF 30 C4 02 00 05", 8);
@@ -5438,7 +5579,7 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
