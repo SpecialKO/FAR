@@ -305,7 +305,7 @@ struct settings_s
   float hack_stick_radius   = 150.0f; // Mouse counts per radian of turn
   bool  pod_aim             = true;   // Pod in 2D views: aim at the mouse cursor
 
-  SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Shift" };
+  SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Ctrl"  };
 #if 0 // Self-Destruct is the game's "B-Mode" key
   SK_Keybind suicide_key { "NieR_SelfDestructKey", L"X"          };
 #endif
