@@ -684,6 +684,9 @@ extern bool                                   __FAR_KeepWorkersAwake;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
+#if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
+extern bool                                   __FAR_PlayTimePast99;         // the play time counts on past 99:59:59
+#endif
 extern bool                                   __FAR_SkipLogos;
 extern bool                                   __FAR_NoIdleMovie;
 extern bool                                   __FAR_AutoLoad;
@@ -718,6 +721,9 @@ extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
+#if 0 // Count Play Time Past 99 Hours
+extern sk::ParameterBool*                     far_play_time_past_99;
+#endif
 extern sk::ParameterBool*                     far_skip_logos;
 extern sk::ParameterBool*                     far_no_idle_movie;
 extern sk::ParameterBool*                     far_auto_load;
@@ -1214,6 +1220,9 @@ bool SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags = 0);
 
 // game_fixes.cpp
 void SK_FAR_ApplySaveOwnerPatch (void);
+#if 0 // Count Play Time Past 99 Hours
+void SK_FAR_ApplyPlayTimePatch (void);
+#endif
 void SK_FAR_ApplyTitlePatches (void);
 void SK_FAR_DefaultKeyboardLayout (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindAutoLoad (const SK_FAR_CodeScan& scan);
@@ -1223,6 +1232,10 @@ void SK_FAR_KeepGameHDR (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindGameHDRSwitch (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindOptionsMenu (const SK_FAR_CodeScan& scan);
 void SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan);
+void SK_FAR_FixSlotPlayTime (const SK_FAR_CodeScan& scan);
+#if 0 // Count Play Time Past 99 Hours
+void SK_FAR_FindPlayTimeCap (const SK_FAR_CodeScan& scan);
+#endif
 void SK_FAR_FindTitlePatches (const SK_FAR_CodeScan& scan);
 void SK_FAR_TitleChoices_EndFrame (void);
 void SK_FAR_FixLeaderboardRange (const SK_FAR_CodeScan& scan);

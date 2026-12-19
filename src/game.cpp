@@ -60,6 +60,9 @@ volatile LONG   __FAR_init        = FALSE;
          bool   __FAR_StateTiming = far_framerate_defaults.state_timing; // Player state changes cost 1/60 s above 60 FPS
          bool   __FAR_FixRates    = far_framerate_defaults.fix_rates; // Frame-counted animations follow the frame time (2021+ code)
          bool   __FAR_ForeignSaves = true; // Load save games written by other users (other accounts, or Steam <-> Microsoft Store)
+#if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
+         bool   __FAR_PlayTimePast99 = false; // The play time counts on past 99:59:59
+#endif
          bool   __FAR_SkipLogos    = true; // Skip the startup logo movies
          bool   __FAR_NoIdleMovie  = false; // The title screen does not play the intro movie when idle
          bool   __FAR_AutoLoad     = false; // At startup, load the save slot written last instead of waiting at the title screen
@@ -125,6 +128,9 @@ sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
+#if 0 // Count Play Time Past 99 Hours
+sk::ParameterBool*    far_play_time_past_99         = nullptr;
+#endif
 sk::ParameterBool*    far_skip_logos                = nullptr;
 sk::ParameterBool*    far_no_idle_movie             = nullptr;
 sk::ParameterBool*    far_auto_load                 = nullptr;
@@ -2808,6 +2814,28 @@ SK_FAR_InitPlugin (void)
     // Before the game reads its saves, which can be before the first frame
     SK_FAR_FindSaveOwnerCheck  (SK_FAR_CodeScan { });
     SK_FAR_ApplySaveOwnerPatch ();
+
+    // Saves of over 99 hours crash the Load, Save and Continue screens
+    SK_FAR_FixSlotPlayTime (SK_FAR_CodeScan { });
+
+#if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
+    far_play_time_past_99 =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"The play time counts on past 99:59:59") );
+
+    far_play_time_past_99->register_to_ini ( far_prefs,
+                                               L"FAR.Saves",
+                                                 L"PlayTimePast99Hours" );
+
+    if (! far_play_time_past_99->load (__FAR_PlayTimePast99))
+    {
+      far_play_time_past_99->store (__FAR_PlayTimePast99 = false);
+    }
+
+    SK_FAR_FindPlayTimeCap    (SK_FAR_CodeScan { });
+    SK_FAR_ApplyPlayTimePatch ();
+#endif
 
     far_skip_logos =
         dynamic_cast <sk::ParameterBool *>

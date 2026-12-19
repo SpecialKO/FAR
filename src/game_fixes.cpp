@@ -94,6 +94,180 @@ SK_FAR_ApplySaveOwnerPatch (void)
   }
 }
 
+// Play time and the save slots
+//
+//  The play time is hours (u16) and the frames of the current hour (a float, 1/60 s).  Each
+//    update adds the frame step to the frames, and when a whole hour has passed moves it to the
+//      hours; if the hours would pass 99 it puts them back to 99 and the frames to 215999.9375,
+//        just short of the hour: the play time stops at 99:59:59.  Saves keep the play time as
+//          seconds (64 bits, in each slot's header, next to its date), loading turns them back into
+//            hours with no limit, and the menus print it as %02d:%02d:%02d.
+//
+//  The slot list of the Load, Save and Continue screens prints each slot's play time with sprintf_s
+//    into a 9-byte buffer: 99:59:59 just fits, and 100 hours or more makes sprintf_s end the game (a
+//      fail-fast: no crash report, from Special K or Windows).  The game never writes such a save
+//        itself, but an edited save, or one from a game that counted past 99 hours (the setting
+//          below, turned off), crashes those screens.  The buffer is a 16-byte stack slot (the
+//            function's short strings share rbp-60h to -51h; the next local is at rbp-50h, checked
+//              in Steam's 2021 and 2026 builds, their Compat exes and the Store's; the 2017 builds'
+//                slot list differs), so FAR always passes 16.
+//
+//   lea r8,["%02d:%02d:%02d"] | mov eax,[rsi+1Ch] | xor edx,edx | mov r9d,[rsi+14h] |
+//     mov [rsp+28h],eax | mov [rbp-60h],rdx | mov [rbp-58h],dl | mov edx,9 (the size)
+uint8_t* far_slot_time_size = nullptr; // the slot list's buffer size: 9, FAR's 16
+
+// Every match of a pattern, at 'offset' into it; with jcc, only where a jbe or FAR's jmp is there
+static std::vector <uint8_t *>
+SK_FAR_FindAllCode (const std::vector <int>& pattern, ptrdiff_t offset, bool jcc)
+{
+  std::vector <uint8_t> bytes (pattern.size ()),
+                        mask  (pattern.size ());
+
+  for ( size_t i = 0; i < pattern.size (); ++i )
+  {
+    bytes [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : pattern [i]);
+    mask  [i] = static_cast <uint8_t> (pattern [i] < 0 ? 0x00 : 0xFF);
+  }
+
+  std::vector <uint8_t *> found;
+
+  for ( uint8_t* p = SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), nullptr, 1);
+                 p != nullptr;
+                 p = SK_FAR_ScanCode (bytes.data (), mask.data (), bytes.size (), p + 1, 1) )
+  {
+    // The jbe, or the jmp FAR made of it (a live reload keeps the game's code as it is)
+    if ((! jcc) || p [offset] == 0x76 || p [offset] == 0xEB)
+      found.push_back (p + offset);
+  }
+
+  return found;
+}
+
+void
+SK_FAR_FixSlotPlayTime (const SK_FAR_CodeScan& scan)
+{
+  UNREFERENCED_PARAMETER (scan);
+
+  // The size: 9, or FAR's 16 after a live reload
+  auto slot =
+    SK_FAR_FindAllCode (
+      { 0x4C, 0x8D, 0x05,   -1,   -1,   -1,   -1,       // lea   r8,["%02d:%02d:%02d"]
+        0x8B, 0x46, 0x1C,                               // mov   eax,[rsi+1Ch]
+        0x33, 0xD2,                                     // xor   edx,edx
+        0x44, 0x8B, 0x4E, 0x14,                         // mov   r9d,[rsi+14h]
+        0x89, 0x44, 0x24, 0x28,                         // mov   [rsp+28h],eax
+        0x48, 0x89, 0x55, 0xA0,                         // mov   [rbp-60h],rdx
+        0x88, 0x55, 0xA8,                               // mov   [rbp-58h],dl
+        0xBA,   -1, 0x00, 0x00, 0x00                    // mov   edx,9
+      }, 0, false );
+
+  far_slot_time_size = nullptr;
+
+  if (slot.size () == 1)
+  {
+    uint8_t*    p   = slot [0];
+    const char* fmt = reinterpret_cast <const char *> (p + 7 + *reinterpret_cast <int32_t *> (p + 3));
+
+    if ((p [28] == 9 || p [28] == 16) && strcmp (fmt, "%02d:%02d:%02d") == 0)
+      far_slot_time_size = p + 28;
+  }
+
+  if (far_slot_time_size != nullptr && *far_slot_time_size != 16)
+  {
+    DWORD dwOldProt = 0;
+
+    if (VirtualProtect (far_slot_time_size, 1, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      *far_slot_time_size = 16;
+
+      FlushInstructionCache (GetCurrentProcess (), far_slot_time_size, 1);
+      VirtualProtect        (far_slot_time_size, 1, dwOldProt, &dwOldProt);
+    }
+  }
+
+  if (far_slot_time_size != nullptr)
+    dll_log->Log (L"[ FARSaves ]  Save slots' play time: 16 bytes @ %p (the game's 9 end it at 100 hours)",
+                    far_slot_time_size);
+  else
+    dll_log->Log (L"[ FARSaves ]  Save slots' play time not found (%zu matches)", slot.size ());
+}
+
+// Count Play Time Past 99 Hours: built and tested, then turned off (2026-12-19).  Without FAR, the
+//   game crashes on its Load, Save and Continue screens with a save of over 99 hours (see above), so
+//     a save that counted past them could no longer be used without FAR.
+#if 0
+//  The limit's jbe (over 99 hours: put them back) becomes a jmp.  The time a save spent held at
+//    99:59:59 was not counted anywhere.  Offered only where the slot list's fix was found too.
+//
+//  Steam (2017, 2021, 2026; the Compat exes too), and one of the Microsoft Store's three play times:
+//   add ax,dx | mov [hours],ax | cmp ax,63h | jbe | movss xmm0,[215999.9375] | mov eax,63h
+//  The Microsoft Store's other two (updated together, the limit in r8w):
+//   cmp ax,r8w | jbe | mov [hours],r8w | mov dword [frames],215999.9375
+std::vector <uint8_t *> far_play_time_jbe;
+
+void
+SK_FAR_ApplyPlayTimePatch (void)
+{
+  const uint8_t op =
+    __FAR_PlayTimePast99 ? 0xEB : 0x76; // jmp : jbe
+
+  for ( auto* pJcc : far_play_time_jbe )
+  {
+    if (*pJcc == op)
+      continue;
+
+    DWORD dwOldProt = 0;
+
+    if (VirtualProtect (pJcc, 1, PAGE_EXECUTE_READWRITE, &dwOldProt))
+    {
+      *pJcc = op;
+
+      FlushInstructionCache (GetCurrentProcess (), pJcc, 1);
+      VirtualProtect        (pJcc, 1, dwOldProt, &dwOldProt);
+    }
+  }
+}
+
+void
+SK_FAR_FindPlayTimeCap (const SK_FAR_CodeScan& scan)
+{
+  UNREFERENCED_PARAMETER (scan);
+
+  far_play_time_jbe.clear ();
+
+  auto one =
+    SK_FAR_FindAllCode (
+      { 0x66, 0x83, 0xF8, 0x63,                         // cmp   ax,63h
+          -1,   -1,                                     // jbe (or jmp)
+        0xF3, 0x0F, 0x10, 0x05,   -1,   -1,   -1,   -1, // movss xmm0,[215999.9375]
+        0xB8, 0x63, 0x00, 0x00, 0x00                    // mov   eax,63h
+      }, 4, true );
+
+  auto two =
+    SK_FAR_FindAllCode (
+      { 0x66, 0x41, 0x3B, 0xC0,                         // cmp   ax,r8w
+          -1,   -1,                                     // jbe (or jmp)
+        0x66, 0x44, 0x89, 0x05,   -1,   -1,   -1,   -1, // mov   [hours],r8w
+        0xC7, 0x05,   -1,   -1,   -1,   -1,             // mov   dword [frames],
+        0xFC, 0xEF, 0x52, 0x48                          //   215999.9375
+      }, 4, true );
+
+  // Steam: one; the Microsoft Store: one and two.  Only where the slot list can show it.
+  if (far_slot_time_size != nullptr && one.size () == 1 && (two.empty () || two.size () == 2))
+  {
+    far_play_time_jbe = one;
+    far_play_time_jbe.insert (far_play_time_jbe.end (), two.begin (), two.end ());
+  }
+
+  for ( auto* pJcc : far_play_time_jbe )
+    dll_log->Log (L"[ FARSaves ]  Play time limit @ %p", pJcc);
+
+  if (far_play_time_jbe.empty ())
+    dll_log->Log (L"[ FARSaves ]  Play time limit not found (%zu, %zu matches); it stops at 99:59:59",
+                    one.size (), two.size ());
+}
+#endif // Count Play Time Past 99 Hours
+
 void
 SK_FAR_FindSaveOwnerCheck (const SK_FAR_CodeScan& scan)
 {
@@ -3282,7 +3456,11 @@ SK_FAR_Startup_DrawSettings (void)
   UNREFERENCED_PARAMETER (advanced);
 
   if ((far_logo_call != nullptr || far_idle_jbe != nullptr || SK_FAR_LoadAndPlay != nullptr ||
-       far_save_owner_je != nullptr || far_title_scene_site != nullptr) &&
+       far_save_owner_je != nullptr || far_title_scene_site != nullptr
+#if 0 // Count Play Time Past 99 Hours: turned off
+       || (! far_play_time_jbe.empty ())
+#endif
+      ) &&
       ImGui::CollapsingHeader ("Startup & Saves"))
   {
     ImGui::TreePush ("");
@@ -3415,6 +3593,27 @@ SK_FAR_Startup_DrawSettings (void)
                            "Saving again makes them yours: the game writes your user ID into them.\n"
                            "Takes effect the next time the game reads its saves (e.g. the Load menu).");
     }
+
+#if 0 // Count Play Time Past 99 Hours: turned off
+    if (! far_play_time_jbe.empty ())
+    {
+      if (ImGui::Checkbox ("Count Play Time Past 99 Hours", &__FAR_PlayTimePast99))
+      {
+        changed = true;
+
+        far_play_time_past_99->store (__FAR_PlayTimePast99);
+        SK_FAR_ApplyPlayTimePatch    ();
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("The game stops counting play time at 99:59:59.  This lets it count on, and the\n"
+                           "menus and save slots show 100 hours and more; saves have room for it.\n\n"
+                           "The time a save already spent at 99:59:59 was not counted and stays lost.\n\n"
+                           "Without FAR, the game crashes when its Load or Save screen shows a save of over\n"
+                           "99 hours (FAR fixes that whether this is on or not): keep such saves to games\n"
+                           "with FAR.  With this off, a loaded save goes back to 99:59:59 at its next hour.");
+    }
+#endif
 
     ImGui::TreePop ();
   }
