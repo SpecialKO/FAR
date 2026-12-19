@@ -470,8 +470,8 @@ SK_FAR_HDR_DrawSettings (void)
     }
 
     if (hdr_hide_available && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Unchecked, Special K hides the display's HDR support from the game, so it\n"
-                         "shows in SDR and offers no HDR in its options (Special K's \"Disable This\n"
+      SK_FAR_SetTooltip ("Unchecked, Special K hides the display's HDR support from the game, so it "
+                         "shows in SDR and offers no HDR in its options (Special K's \"Disable This "
                          "Game's Native HDR\").\n\n"
                          "Takes effect the next time the game starts.");
 
@@ -524,17 +524,17 @@ SK_FAR_HDR_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights\n"
+        SK_FAR_SetTooltip ("The game tone maps and colour grades its HDR output like SDR, so highlights "
                            "end at 200-300 nits (its white is 200), whatever its own peak brightness.\n\n"
-                           "FAR keeps everything up to that white as the game has it, and lets brighter\n"
-                           "highlights (sky, sun, lights) rise smoothly up to this; pick about your\n"
+                           "FAR keeps everything up to that white as the game has it, and lets brighter "
+                           "highlights (sky, sun, lights) rise smoothly up to this; pick about your "
                            "display's peak brightness. Replaces the game's peak brightness setting.\n\n"
-                           "Follows the display's peak brightness (Special K's HDR calibration, or\n"
-                           "else what the display reports) until set. Ctrl+Click to type in a value,\n"
+                           "Follows the display's peak brightness (Special K's HDR calibration, or "
+                           "else what the display reports) until set. Ctrl+Click to type in a value, "
                            "up to 4000 nits.");
 
       if ((! peak_usable) && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip ("Available once the game shows HDR: High Dynamic Range checked, \"Use HDR\"\n"
+        SK_FAR_SetTooltip ("Available once the game shows HDR: High Dynamic Range checked, \"Use HDR\" "
                            "on in Windows' display settings, and the game's own HDR option on.");
 
       if (! display)
@@ -551,7 +551,7 @@ SK_FAR_HDR_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
+          SK_FAR_SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR "
                              "calibration, or else what the display reports.",
                                static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
       }
@@ -575,10 +575,10 @@ SK_FAR_HDR_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("How bright the game's menus, HUD and subtitles are: the brightness of their\n"
-                           "white. The game's is 200 nits. The world keeps its brightness. FAR's\n"
+        SK_FAR_SetTooltip ("How bright the game's menus, HUD and subtitles are: the brightness of their "
+                           "white. The game's is 200 nits. The world keeps its brightness. FAR's "
                            "mouse cursor follows it.\n\n"
-                           "Goes up to the peak brightness above, so with the game's default peak the\n"
+                           "Goes up to the peak brightness above, so with the game's default peak the "
                            "UI can only be made darker. Ctrl+Click to type in a value.");
 
       if (__FAR_HDRUIBrightness != FAR_HDR_UI_GAME)
@@ -595,7 +595,7 @@ SK_FAR_HDR_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game's own UI brightness, 200 nits.");
+          SK_FAR_SetTooltip ("The game's own UI brightness, 200 nits.");
       }
 
       ImGui::EndDisabled ();

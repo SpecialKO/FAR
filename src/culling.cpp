@@ -1937,7 +1937,7 @@ SK_FAR_Culling_DrawHere (void)
     ImGui::Text ("No culling trigger here, map cell %04x", cell);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Culling trigger: the game's culling volume the camera is in (area:index).\n"
+    SK_FAR_SetTooltip ("Culling trigger: the game's culling volume the camera is in (area:index).\n"
                        "Map cell: as LodMod.ini numbers them in [HardFilteredModels].");
 
   const auto seen = SK_FAR_GetCullingModels ();
@@ -1955,7 +1955,7 @@ SK_FAR_Culling_DrawHere (void)
   ImGui::Combo ("Overrides For", &scope_sel, "This Trigger\0This Map Cell\0Everywhere\0");
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Where the Draw checkboxes apply. A trigger's override wins over a map cell's,\n"
+    SK_FAR_SetTooltip ("Where the Draw checkboxes apply. A trigger's override wins over a map cell's, "
                        "which wins over one everywhere; all of them win over LodMod.ini's lists.");
 
   const far_cull_scope_e scope = static_cast <far_cull_scope_e> (scope_sel);
@@ -1965,8 +1965,8 @@ SK_FAR_Culling_DrawHere (void)
   ImGui::Combo ("Show", &show_sel, "Hidden by the Game\0All Models\0Overridden\0Differs from the Game\0Suspect\0");
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Suspect: models FAR draws though the game hides them, where that may look wrong:\n"
-                       "the camera is inside one, or another drawn model fills about the same space\n"
+    SK_FAR_SetTooltip ("Suspect: models FAR draws though the game hides them, where that may look wrong: "
+                       "the camera is inside one, or another drawn model fills about the same space "
                        "(a stand-in drawn with its detailed model). Point at a model to mark it on screen.");
 
   ImGui::SameLine ();
@@ -2058,7 +2058,7 @@ SK_FAR_Culling_DrawHere (void)
       ImGui::EndDisabled ();
 
       if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip ("Draw %s: checked = always drawn, empty = always hidden,\n"
+        SK_FAR_SetTooltip ("Draw %s: checked = always drawn, empty = always hidden, "
                            "dash = no override%s. Click to cycle.",
                              SK_FAR_CullingScopeName (scope),
                                cur == far_cull_act_e::Game ? " (here: the game decides, from FAR_Culling.ini)" : "");
@@ -2074,7 +2074,7 @@ SK_FAR_Culling_DrawHere (void)
       {
         SK_FAR_HoverCulling (m);
 
-        ImGui::SetTooltip ("%s\nThe game %s it here.%s%s", m.key.c_str (), m.game ? "hides" : "draws",
+        SK_FAR_SetTooltip ("%s\nThe game %s it here.%s%s", m.key.c_str (), m.game ? "hides" : "draws",
                              why.empty () ? "" : "\nSuspect: ", why.c_str ());
       }
 
@@ -2098,7 +2098,7 @@ SK_FAR_Culling_DrawHere (void)
         SK_FAR_BlinkCulling (blinking ? std::string () : m.key);
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Draws and hides this model in turn for a few seconds, and marks it on screen\n"
+        SK_FAR_SetTooltip ("Draws and hides this model in turn for a few seconds, and marks it on screen "
                            "(its box, or an arrow at the screen edge when it is out of view).");
 
       ImGui::PopID ();
@@ -2144,9 +2144,9 @@ SK_FAR_Culling_DrawEntries (void)
   ImGui::EndDisabled ();
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("Copies LodMod.ini's lists (%zu hard, %zu soft) into FAR_Culling.ini, to change them here:\n"
+    SK_FAR_SetTooltip ("Copies LodMod.ini's lists (%zu hard, %zu soft) into FAR_Culling.ini, to change them here:\n"
                        "  hard entries become Hide for their map cell, soft ones Game everywhere.\n"
-                       "Entries already in FAR_Culling.ini are kept. LodMod.ini still applies under FAR's entries,\n"
+                       "Entries already in FAR_Culling.ini are kept. LodMod.ini still applies under FAR's entries, "
                        "so to undo a LodMod entry, set it to Draw or Game rather than removing it.",
                          hard_count, soft_count);
 
@@ -2236,7 +2236,7 @@ SK_FAR_Culling_DrawEntries (void)
                                      act == 1 ? far_cull_act_e::Hide : far_cull_act_e::Game );
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Draw: always drawn, Hide: always hidden, Game: the game decides.");
+          SK_FAR_SetTooltip ("Draw: always drawn, Hide: always hidden, Game: the game decides.");
 
         ImGui::TableNextColumn  ();
         ImGui::SetNextItemWidth (-FLT_MIN);
@@ -2291,7 +2291,7 @@ SK_FAR_Culling_DrawWindow (void)
     }
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("The models the game checks where the camera is, and FAR's decision for each.");
+      SK_FAR_SetTooltip ("The models the game checks where the camera is, and FAR's decision for each.");
 
     if (ImGui::BeginTabItem ("All Entries"))
     {
@@ -2300,7 +2300,7 @@ SK_FAR_Culling_DrawWindow (void)
     }
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Every entry of FAR_Culling.ini, wherever it applies: change, remove or note them.");
+      SK_FAR_SetTooltip ("Every entry of FAR_Culling.ini, wherever it applies: change, remove or note them.");
 
     ImGui::EndTabBar ();
   }
@@ -2576,7 +2576,7 @@ SK_FAR_DrawCullingStatus (void)
     ImGui::Text ("%zu soft, %zu hard culling list entries", far_culling.soft_count, far_culling.hard_count);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("%hs", SK_WideCharToUTF8 (far_culling.list_file).c_str ());
+      SK_FAR_SetTooltip ("%hs", SK_WideCharToUTF8 (far_culling.list_file).c_str ());
   }
 
   ReleaseSRWLockShared (&far_culling.lock);
@@ -2590,7 +2590,7 @@ SK_FAR_DrawCullingStatus (void)
   }
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Looked for in Special K's profile folder, the game's folder, and\n"
+    SK_FAR_SetTooltip ("Looked for in Special K's profile folder, the game's folder, and "
                        "Documents\\My Games\\NieR_Automata[_PC].");
 
   ImGui::Text ( "Player area %04x, %ld of %ld models hidden",
@@ -2598,13 +2598,13 @@ SK_FAR_DrawCullingStatus (void)
                                                   ReadAcquire (&far_culling.calls) );
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Player area: the current map cell, as [HardFilteredModels] lists it.\n"
+    SK_FAR_SetTooltip ("Player area: the current map cell, as [HardFilteredModels] lists it.\n"
                        "Models: counted since the game was started.");
 
   ImGui::Checkbox ("Log Culling Decisions", &far_culling.log);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Writes each model's area, name and whether it is hidden to the log\n"
+    SK_FAR_SetTooltip ("Writes each model's area, name and whether it is hidden to the log "
                        "whenever the game checks them (moving between culling areas).");
 
   AcquireSRWLockShared (&far_culling.lock);
@@ -2618,7 +2618,7 @@ SK_FAR_DrawCullingStatus (void)
     ImGui::Text ("No culling trigger here, %zu FAR_Culling.ini overrides", overrides);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides\n"
+    SK_FAR_SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides "
                        "to draw or hide it: Debug Tools > View > Manual Culling.");
 }
 
@@ -2669,8 +2669,8 @@ SK_FAR_LOD_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("How far away objects keep their detailed models. The game picks them by size\n"
-                           "on screen, so turning the camera, which moves it around the player, swaps\n"
+        SK_FAR_SetTooltip ("How far away objects keep their detailed models. The game picks them by size "
+                           "on screen, so turning the camera, which moves it around the player, swaps "
                            "nearby buildings between their detailed and simple models.\n\n"
                            "Higher values draw more detailed models.");
     }
@@ -2687,10 +2687,10 @@ SK_FAR_LOD_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game hides map models by hand-made lists while the camera is in some\n"
-                           "places, which shows as buildings and terrain popping in. Disabled, only\n"
+        SK_FAR_SetTooltip ("The game hides map models by hand-made lists while the camera is in some "
+                           "places, which shows as buildings and terrain popping in. Disabled, only "
                            "simple (distant) models stay hidden.\n\n"
-                           "Some places overlap in space; the culling lists of LodMod.ini hide what\n"
+                           "Some places overlap in space; the culling lists of LodMod.ini hide what "
                            "would show through ([SoftFilteredModels] and [HardFilteredModels]).");
 
     }

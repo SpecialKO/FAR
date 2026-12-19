@@ -245,9 +245,9 @@ struct SK_FAR_FrameRateOptions
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
 //       Screens (it works at 60 FPS too), Ask Steam in the Background, Faster Area Sorting, Faster
 //         Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Script Lookups, Faster
-//           Skin Blur, Reuse Identical Buffers, Small Jobs on One Thread, Smaller Buffer Uploads, Skip
-//             Repeated Uploads and Spread Out Area Loading on, Keep Worker Threads Awake and Failsafe:
-//               Cap Menus to 60 FPS off, Far Enemy Updates every frame
+//           Skin Blur, Keep Worker Threads Awake, Reuse Identical Buffers, Small Jobs on One Thread,
+//             Smaller Buffer Uploads, Skip Repeated Uploads, Spread Out Area Loading and Cap Far Enemy
+//               Updates to 30 FPS on, Failsafe: Cap Menus to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -428,7 +428,7 @@ SK_FAR_PresetRow (const char* label, const char* const* names, int count, int cu
   ImGui::TextUnformatted         (label);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("%s", tooltip);
+    SK_FAR_SetTooltip ("%s", tooltip);
 
   for ( int i = 0 ; i < count ; ++i )
   {
@@ -438,7 +438,7 @@ SK_FAR_PresetRow (const char* label, const char* const* names, int count, int cu
       clicked = i;
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("%s", tooltip);
+      SK_FAR_SetTooltip ("%s", tooltip);
   }
 
   if (current < 0)
@@ -466,9 +466,9 @@ SK_FAR_DrawPresets (void)
 
     const int pick =
       SK_FAR_PresetRow ( "Graphics", names, static_cast <int> (std::size (names)), SK_FAR_GetGraphicsPreset (),
-                           "The shadow, lighting and detail settings together.  Default is the game's own;\n"
+                           "The shadow, lighting and detail settings together.  Default is the game's own; "
                            "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
-                           "Each one first sets every graphics setting back to FAR's default, so fixes turned\n"
+                           "Each one first sets every graphics setting back to FAR's default, so fixes turned "
                            "off (Fix Bloom Flicker, Smooth Bloom, Steady Volumetric Lighting...) come back on.\n\n"
                            "Sun Shadow Resolution takes effect when the game is restarted." );
 
@@ -492,13 +492,14 @@ SK_FAR_DrawPresets (void)
     const int pick =
       SK_FAR_PresetRow ( "Frame Rate", names, 2, SK_FAR_GetFrameRatePreset (),
                            "60 FPS: the game's frame rate limit and none of the frame-rate fixes, with faster loading screens.\n"
-                           "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every\n"
+                           "Unlocked: no 60 FPS limit (Special K's limiter sets the frame rate), with every "
                            "fix that keeps the game's speed and timing as at 60 FPS, and faster loading screens.\n\n"
-                           "Both first set every frame rate option back to FAR's default: Faster Loading Screens,\n"
-                           "Ask Steam in the Background, Faster Area Sorting, Faster Pause Menu, Faster Reflection\n"
-                           "Cubes, Faster Skin Blur, Reuse Identical Buffers, Smaller Buffer Uploads, Skip Repeated\n"
-                           "Uploads and Spread Out Area Loading on, Keep Worker Threads Awake and Failsafe: Cap\n"
-                           "Menus to 60 FPS off." );
+                           "Both first set every frame rate option back to FAR's default: Faster Loading Screens, "
+                           "Ask Steam in the Background, Cap Far Enemy Updates to 30 FPS, Faster Area Sorting, "
+                           "Faster Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Script "
+                           "Lookups, Faster Skin Blur, Keep Worker Threads Awake, Reuse Identical Buffers, "
+                           "Small Jobs on One Thread, Smaller Buffer Uploads, "
+                           "Skip Repeated Uploads and Spread Out Area Loading on, and Failsafe: Cap Menus to 60 FPS off." );
 
     if (pick >= 0)
     {
@@ -510,7 +511,7 @@ SK_FAR_DrawPresets (void)
   ImGui::Checkbox ("Advanced Settings", &far_show_advanced);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Shows every setting, the graphics and frame rate ones one by one, and the debug tools.\n"
+    SK_FAR_SetTooltip ("Shows every setting, the graphics and frame rate ones one by one, and the debug tools.\n"
                        "Off again whenever the game starts.");
 
   ImGui::Spacing ();
@@ -518,7 +519,37 @@ SK_FAR_DrawPresets (void)
   return changed;
 }
 
-// A header inside one of FAR's sections (Graphics > Shadows): slate blue, not the sections' red
+// FAR's tooltips wrap at about 600 pixels (33 times the height of Special K's font at its usual
+//   size), so their texts only break lines between paragraphs and list entries
+void
+SK_FAR_BeginTooltip (void)
+{
+  ImGui::BeginTooltip    ();
+  ImGui::PushTextWrapPos (ImGui::GetFontSize () * 33.0f);
+}
+
+void
+SK_FAR_EndTooltip (void)
+{
+  ImGui::PopTextWrapPos ();
+  ImGui::EndTooltip     ();
+}
+
+void
+SK_FAR_SetTooltip (const char* fmt, ...)
+{
+  SK_FAR_BeginTooltip ();
+
+  va_list   args;
+  va_start (args, fmt);
+  ImGui::TextV (fmt, args);
+  va_end   (args);
+
+  SK_FAR_EndTooltip ();
+}
+
+// A header inside one of FAR's sections (Graphics > Shadows, Debug Tools > Frame Rate): slate blue, not
+//   the sections' red
 bool
 SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags)
 {
@@ -534,7 +565,7 @@ SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags)
   return open;
 }
 
-// A section shown only with Advanced Settings (Graphics, Frame Rate...): amber, not the red of the
+// A section shown only with Advanced Settings (Graphics, Debug Tools): amber, not the red of the
 //   sections always shown
 bool
 SK_FAR_AdvancedHeader (const char* label, ImGuiTreeNodeFlags flags)

@@ -310,6 +310,7 @@ D3D11_Draw_Override (
 // Keyboard & Mouse input fixes (input.cpp)
 void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
+bool SK_FAR_Input_FixesControlPanel (void); // Gameplay Fixes, under Debug Tools
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
@@ -398,7 +399,7 @@ bool        SK_FAR_DebugTools_ReplayKeyHeld    (int vKey);    // ... and this vi
 // Actor tracker, a debugging aid (debug_tools.cpp)
 void SK_FAR_DebugTools_Init         (void);
 void SK_FAR_DebugTools_Tick         (void); // Once per frame
-bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools"
+bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools", Frame Rate, Gameplay Fixes
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
@@ -1046,11 +1047,11 @@ struct SK_FAR_FrameRateDefaults
   bool fast_rays             = true;  // Faster Collision Rays
   bool fast_scripts          = true;  // Faster Script Lookups
   bool small_jobs            = true;  // Small Jobs on One Thread
-  int  far_enemy_rate        = 0;     // Far Enemy Updates: every frame (else this many a second)
+  int  far_enemy_rate        = 30;    // Cap Far Enemy Updates to 30 FPS: on (updates a second; 0: every frame)
   bool steam_in_background   = true;  // Ask Steam in the Background
   bool smaller_uploads       = true;  // Smaller Buffer Uploads
   bool skip_repeat_uploads   = true;  // Skip Repeated Uploads
-  bool keep_workers_awake    = false; // Keep Worker Threads Awake (a CPU core's worth of spinning)
+  bool keep_workers_awake    = true;  // Keep Worker Threads Awake (a CPU core's worth of spinning)
   bool state_timing          = true;  // 60 FPS Action Timing
   bool fix_rates             = true;  // Fix Frame-Counted Animations
   bool cap_menus             = false; // Failsafe: Cap Menus to 60 FPS
@@ -1264,6 +1265,9 @@ void SK_FAR_RecheckCulling (void);
 
 // presets.cpp
 bool SK_FAR_DrawPresets (void);
+void SK_FAR_SetTooltip   (_In_z_ _Printf_format_string_ const char* fmt, ...); // Wrapped, as ImGui's is not
+void SK_FAR_BeginTooltip (void); // The same for one with more than text (BulletText does not wrap)
+void SK_FAR_EndTooltip   (void);
 bool SK_FAR_SubHeader (const char* label, ImGuiTreeNodeFlags flags = 0);
 
 // game_fixes.cpp
@@ -1299,5 +1303,6 @@ bool SK_FAR_Shadows_DrawSettings (void); // shadows.cpp
 bool SK_FAR_LOD_DrawSettings (void); // culling.cpp
 bool SK_FAR_HDR_DrawSettings (void); // hdr.cpp
 bool SK_FAR_Startup_DrawSettings (void); // game_fixes.cpp
+bool SK_FAR_FrameRate_DrawSettings (void); // game.cpp; under Debug Tools
 
 #endif /* __SK__PlugIn__FAR_Game_H__ */

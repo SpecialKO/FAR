@@ -54,8 +54,9 @@
 //           FPS, where the GPU holds it.  Each pass still waits for its longest call.
 //
 //   FAR.FarEnemyRate ([FAR.FrameRate] FarEnemyUpdateRate): updates a second, 0 = every frame (the
-//     game's; FAR's default), 10 to 60.  FAR.Debug farrate [<hz>|off|reset [<near m> [<in view m>]]]:
-//       the rate for this session (as FAR.FarEnemyRate), the distances; none: the counts.
+//     game's), 10 to 60; the control panel's checkbox sets 30 (FAR's default) or 0.
+//       FAR.Debug farrate [<hz>|off|reset [<near m> [<in view m>]]]: the rate for this session (as
+//         FAR.FarEnemyRate), the distances; none: the counts.
 //
 //   The decisions are made on the thread that runs the timer update, before the update's passes; the
 //     passes read them from one of three tables, the newest one published.  The jump's 4-byte offset

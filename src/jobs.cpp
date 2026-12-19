@@ -36,7 +36,7 @@
 //       kernel, and FAR's copy of exe+270c80 hands a job to a spinning worker with a flag instead of a
 //         semaphore, then spins on the workers' done flags before it sleeps.  The sewer at 3840x2160,
 //           uncapped: update 1.60 -> 1.31 ms a frame, 262 -> 281 FPS, 4.65 -> 5.55 cores of CPU time;
-//             the City Ruins at 60 FPS: 1.69 -> 2.15 cores, for nothing.  So it is off by default.
+//             the City Ruins at 60 FPS: 1.69 -> 2.15 cores, for nothing.  On by default all the same.
 //
 //     Each side falls back to the game's semaphores:
 //       - waking: a worker's state goes 1 (spinning) -> 2 (handed a job) by the fork's CAS, or

@@ -3474,7 +3474,7 @@ SK_FAR_Startup_DrawSettings (void)
     }
 
     if (far_logo_call != nullptr && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("The game starts at the title screen without playing the logo movies.\n"
+      SK_FAR_SetTooltip ("The game starts at the title screen without playing the logo movies.\n"
                          "Takes effect the next time the game starts.");
 
     if (far_idle_jbe != nullptr && ImGui::Checkbox ("No Intro Movie When Idle", &__FAR_NoIdleMovie))
@@ -3486,7 +3486,7 @@ SK_FAR_Startup_DrawSettings (void)
     }
 
     if (far_idle_jbe != nullptr && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("The title screen plays the intro movie after 30 seconds without input.\n"
+      SK_FAR_SetTooltip ("The title screen plays the intro movie after 30 seconds without input. "
                          "This keeps it at the title screen instead.");
 
     // Only the scenes the player has unlocked; with only the first one, there is nothing to pick
@@ -3538,7 +3538,7 @@ SK_FAR_Startup_DrawSettings (void)
 
       if (ImGui::IsItemHovered ())
       {
-        ImGui::BeginTooltip    ();
+        SK_FAR_BeginTooltip ();
         ImGui::TextUnformatted ("The game picks the title screen's scene from the endings in your system data "
                                 "(GameData.dat):");
         ImGui::BulletText      ("the ruined city at first,");
@@ -3549,7 +3549,7 @@ SK_FAR_Startup_DrawSettings (void)
         ImGui::Separator       ();
         ImGui::TextUnformatted ("At \"Press Any Button\" the title screen changes at once; elsewhere, the next "
                                 "time it comes up.");
-        ImGui::EndTooltip      ();
+        SK_FAR_EndTooltip ();
       }
     }
 
@@ -3562,12 +3562,12 @@ SK_FAR_Startup_DrawSettings (void)
 
     if (SK_FAR_LoadAndPlay != nullptr && ImGui::IsItemHovered ())
     {
-      ImGui::BeginTooltip ();
+      SK_FAR_BeginTooltip ();
       ImGui::TextUnformatted ("At startup the game loads the save slot written last instead of showing the "
                               "main menu, as if it had been picked in Load.");
       ImGui::BulletText      ("Hold Shift while the game starts to go to the main menu instead.");
       ImGui::BulletText      ("Takes effect the next time the game starts.");
-      ImGui::EndTooltip      ();
+      SK_FAR_EndTooltip ();
     }
 
     if (SK_FAR_LoadAndPlay != nullptr && far_auto_load_slot >= 0)
@@ -3587,8 +3587,8 @@ SK_FAR_Startup_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game hides save games written by another user, such as saves copied from\n"
-                           "a friend, from another account, or between the Steam and Microsoft Store\n"
+        SK_FAR_SetTooltip ("The game hides save games written by another user, such as saves copied from "
+                           "a friend, from another account, or between the Steam and Microsoft Store "
                            "versions.  This shows and loads them anyway.\n\n"
                            "Saving again makes them yours: the game writes your user ID into them.\n"
                            "Takes effect the next time the game reads its saves (e.g. the Load menu).");
@@ -3606,11 +3606,11 @@ SK_FAR_Startup_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("The game stops counting play time at 99:59:59.  This lets it count on, and the\n"
+        SK_FAR_SetTooltip ("The game stops counting play time at 99:59:59.  This lets it count on, and the "
                            "menus and save slots show 100 hours and more; saves have room for it.\n\n"
                            "The time a save already spent at 99:59:59 was not counted and stays lost.\n\n"
-                           "Without FAR, the game crashes when its Load or Save screen shows a save of over\n"
-                           "99 hours (FAR fixes that whether this is on or not): keep such saves to games\n"
+                           "Without FAR, the game crashes when its Load or Save screen shows a save of over "
+                           "99 hours (FAR fixes that whether this is on or not): keep such saves to games "
                            "with FAR.  With this off, a loaded save goes back to 99:59:59 at its next hour.");
     }
 #endif

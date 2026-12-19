@@ -3104,7 +3104,7 @@ SK_FAR_Shadows_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM\n"
+        SK_FAR_SetTooltip ("Sharper shadows of characters and objects at the cost of GPU time and VRAM "
                            "(64 MiB at 4096, 256 MiB at 8192, 1 GiB at 16384 per target, two targets).\n\n"
                            "Takes effect when the game is restarted.");
 
@@ -3118,7 +3118,7 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
+          SK_FAR_SetTooltip ("The game blurs shadow edges by a few texels of its 2048x2048 shadow map.\n\n"
                              "On:  the blur shrinks with the resolution, for sharper shadow edges.\n"
                              "Off: the shadows keep the game's softness, only smoother.");
       }
@@ -3133,9 +3133,9 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game makes each shadow cascade too narrow for the part of the view it\n"
-                             "covers, so shadows at the sides of the screen end along a straight line.\n"
-                             "Fixing it covers the whole view, with each cascade 20-40%% larger (a little\n"
+          SK_FAR_SetTooltip ("The game makes each shadow cascade too narrow for the part of the view it "
+                             "covers, so shadows at the sides of the screen end along a straight line. "
+                             "Fixing it covers the whole view, with each cascade 20-40%% larger (a little "
                              "softer shadows; a higher Sun Shadow Resolution makes up for it).");
       }
 
@@ -3149,11 +3149,11 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game sizes each shadow cascade to the view, so when the camera zooms (in\n"
-                             "cutscenes, or entering some rooms) every cascade is drawn at a new scale each\n"
-                             "frame and fine shadows, a tree's leaves, shimmer. Holds each cascade's size while\n"
-                             "the camera zooms, changing it a few times in steps (a little softer meanwhile),\n"
-                             "and goes back to the game's the next time the camera moves after the zoom,\n"
+          SK_FAR_SetTooltip ("The game sizes each shadow cascade to the view, so when the camera zooms (in "
+                             "cutscenes, or entering some rooms) every cascade is drawn at a new scale each "
+                             "frame and fine shadows, a tree's leaves, shimmer. Holds each cascade's size while "
+                             "the camera zooms, changing it a few times in steps (a little softer meanwhile), "
+                             "and goes back to the game's the next time the camera moves after the zoom, "
                              "where the change is lost in the motion.");
       }
 
@@ -3173,17 +3173,17 @@ SK_FAR_Shadows_DrawSettings (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Which of the four shadow cascades each point reads; the nearer ones are sharper.\n\n"
-                           "Game Default: the nearest whose square seen from the sun holds it. But each cascade\n"
-                           "  only has the objects that cast shadows up to its distance from the camera, so\n"
-                           "  shadows beyond that end along slanted lines, and come and go as the camera moves.\n\n"
-                           "By Distance: by distance from the camera, each cascade fading into the next over\n"
-                           "  the last quarter of its distance. How sharp shadows are depends only on that.\n\n"
-                           "Sharpest: the game's choice, with every object drawn into every nearer cascade too,\n"
-                           "  each cascade fading into the next towards the edge of its square. Sharper further\n"
-                           "  out, mostly towards and away from the sun, but where shadows soften follows the\n"
-                           "  sun's direction (slanted lines). Draws more shadows (0.1 ms per frame on an\n"
-                           "  RTX 4090 in the city).");
+        SK_FAR_SetTooltip ("Which of the four shadow cascades each point reads; the nearer ones are sharper.\n\n"
+                           "Game Default: the nearest whose square seen from the sun holds it. But each cascade "
+                           "only has the objects that cast shadows up to its distance from the camera, so "
+                           "shadows beyond that end along slanted lines, and come and go as the camera moves.\n\n"
+                           "By Distance: by distance from the camera, each cascade fading into the next over "
+                           "the last quarter of its distance. How sharp shadows are depends only on that.\n\n"
+                           "Sharpest: the game's choice, with every object drawn into every nearer cascade too, "
+                           "each cascade fading into the next towards the edge of its square. Sharper further "
+                           "out, mostly towards and away from the sun, but where shadows soften follows the "
+                           "sun's direction (slanted lines). Draws more shadows (0.1 ms per frame on an "
+                           "RTX 4090 in the city).");
 
       if (game_state.pShadowFarCopy != nullptr)
       {
@@ -3208,12 +3208,12 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-          ImGui::SetTooltip ("How far from the camera the 1st shadow cascade, the sharpest, reaches (the game's:\n"
-                             "5-15 m, 5 m in the city). With Sun Shadow Cascades at By Distance, it reaches that\n"
+          SK_FAR_SetTooltip ("How far from the camera the 1st shadow cascade, the sharpest, reaches (the game's: "
+                             "5-15 m, 5 m in the city). With Sun Shadow Cascades at By Distance, it reaches that "
                              "far whichever way the camera looks.\n\n"
-                             "Its shadow map is the same size whatever its distance, so the further it reaches,\n"
-                             "the softer its shadows, the characters' own among them: about 2 mm per texel at\n"
-                             "5 m, 5 mm at 10 m and 14 mm at 30 m (Sun Shadow Resolution 8192x8192; twice that\n"
+                             "Its shadow map is the same size whatever its distance, so the further it reaches, "
+                             "the softer its shadows, the characters' own among them: about 2 mm per texel at "
+                             "5 m, 5 mm at 10 m and 14 mm at 30 m (Sun Shadow Resolution 8192x8192; twice that "
                              "at 4096x4096). The 2nd and 3rd cascades then reach at least 2 and 4 times as far.\n\n"
                              "Not with Sun Shadow Cascades at Game Default.");
 
@@ -3246,17 +3246,17 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-          ImGui::SetTooltip ("How far from the camera the sharp shadows reach, before they fade over another\n"
-                             "third of that distance into the last cascade, which is much softer (with Sun\n"
+          SK_FAR_SetTooltip ("How far from the camera the sharp shadows reach, before they fade over another "
+                             "third of that distance into the last cascade, which is much softer (with Sun "
                              "Shadow Cascades at Sharpest, also as far as their squares reach beyond it).\n\n"
-                             "Every cascade has a shadow map of the same size, so the closer the nearer ones\n"
-                             "end, the sharper their shadows. The nearest (Finest Sun Shadows Up To) and the\n"
+                             "Every cascade has a shadow map of the same size, so the closer the nearer ones "
+                             "end, the sharper their shadows. The nearest (Finest Sun Shadows Up To) and the "
                              "last (Sun Shadow Distance) are set on their own.\n\n"
-                             "As Far as the View Reaches: measured on the GPU every frame, and the cascades\n"
-                             "share what is in view evenly, by ratio: in a corridor the nearer three cover it all\n"
-                             "and stay short; over open land all four share it, up to the Sun Shadow Distance.\n"
-                             "The 1st then reaches at most Finest Sun Shadows Up To. Changes in steps, at once\n"
-                             "when the view reaches further, otherwise once it has for a moment, mostly while\n"
+                             "As Far as the View Reaches: measured on the GPU every frame, and the cascades "
+                             "share what is in view evenly, by ratio: in a corridor the nearer three cover it all "
+                             "and stay short; over open land all four share it, up to the Sun Shadow Distance. "
+                             "The 1st then reaches at most Finest Sun Shadows Up To. Changes in steps, at once "
+                             "when the view reaches further, otherwise once it has for a moment, mostly while "
                              "the camera moves.\n\n"
                              "Not with Sun Shadow Cascades at Game Default.");
 
@@ -3272,11 +3272,11 @@ SK_FAR_Shadows_DrawSettings (void)
           }
 
           if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip ("The game makes each cascade's shadow map cover a square as wide as the view at\n"
-                               "its distance, whichever way the camera looks; in a corridor, or looking at a wall,\n"
-                               "little of that is in view. Moves the 1st-3rd cascades' squares onto what is, and\n"
-                               "shrinks them to it (up to 8x sharper), in steps: at once when more comes into\n"
-                               "view, otherwise once it could shrink by two steps for a moment. What comes into\n"
+            SK_FAR_SetTooltip ("The game makes each cascade's shadow map cover a square as wide as the view at "
+                               "its distance, whichever way the camera looks; in a corridor, or looking at a wall, "
+                               "little of that is in view. Moves the 1st-3rd cascades' squares onto what is, and "
+                               "shrinks them to it (up to 8x sharper), in steps: at once when more comes into "
+                               "view, otherwise once it could shrink by two steps for a moment. What comes into "
                                "view during a fast turn is read from the next cascade for a few frames.");
 
           ImGui::TreePop ();
@@ -3288,8 +3288,8 @@ SK_FAR_Shadows_DrawSettings (void)
       ImGui::Checkbox ("Show Shadow Cascades", &__FAR_ShadowCascadeOverlay);
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Debug: colours the screen by the shadow cascade each pixel reads: red, green, blue\n"
-                           "and yellow for the 1st to the 4th (the nearest to the farthest), mixed where one fades\n"
+        SK_FAR_SetTooltip ("Debug: colours the screen by the shadow cascade each pixel reads: red, green, blue "
+                           "and yellow for the 1st to the 4th (the nearest to the farthest), mixed where one fades "
                            "into the next, darker in shadow, as Sun Shadow Cascades picks them. Not saved.");
 
       if (game_state.pShadowFarSplit != nullptr)
@@ -3311,10 +3311,10 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city).\n"
+          SK_FAR_SetTooltip ("How far ahead of the camera the sun casts shadows (160 m in the city). "
                              "Shadows of distant buildings no longer come and go as the camera turns.\n\n"
-                             "The three farther shadow cascades grow, evenly spaced from the first,\n"
-                             "so their shadows get softer; a higher Sun Shadow Resolution makes up\n"
+                             "The three farther shadow cascades grow, evenly spaced from the first, "
+                             "so their shadows get softer; a higher Sun Shadow Resolution makes up "
                              "for it. The nearest, with the characters' shadows, stays as it is.");
       }
 
@@ -3330,10 +3330,10 @@ SK_FAR_Shadows_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("The game leaves some objects out of the sun shadows, among them the low-detail\n"
-                             "buildings drawn beyond the area around the camera that is loaded in full detail.\n"
+          SK_FAR_SetTooltip ("The game leaves some objects out of the sun shadows, among them the low-detail "
+                             "buildings drawn beyond the area around the camera that is loaded in full detail. "
                              "Their shadows then appear and disappear as that area moves while walking.\n\n"
-                             "Map Geometry lets the city's own geometry cast shadows; All Objects also\n"
+                             "Map Geometry lets the city's own geometry cast shadows; All Objects also "
                              "includes the few props the game leaves out. Both add shadow drawing work.");
       }
 

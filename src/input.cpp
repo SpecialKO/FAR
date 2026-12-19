@@ -4679,6 +4679,16 @@ SK_FAR_Game_Globals (void)
   return game_globals;
 }
 
+static void
+Unavailable (bool available)
+{
+  if (! available)
+  {
+    ImGui::SameLine     ();
+    ImGui::TextDisabled ("(not supported by this game version)");
+  }
+}
+
 bool
 SK_FAR_Input_ControlPanel (void)
 {
@@ -4710,15 +4720,6 @@ SK_FAR_Input_ControlPanel (void)
       param->store (binding->human_readable);
 
     return changed;
-  };
-
-  auto Unavailable = [](bool available)
-  {
-    if (! available)
-    {
-      ImGui::SameLine     ();
-      ImGui::TextDisabled ("(not supported by this game version)");
-    }
   };
 
   // Key bindings, mouse buttons and sensitivity
@@ -4764,7 +4765,7 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::EndGroup   ();
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Click a key to rebind it.\n\n"
+      SK_FAR_SetTooltip ( "Click a key to rebind it.\n\n"
                           "Next / Previous Pod Program step through Pod programs without the Shortcuts wheel, like "
                           "the game's Alt + Right / Left (whose Alt cannot be rebound).\n\n"
                           "Open Debug Menu opens the game's built-in debug menu (normally Right Trigger + Back on "
@@ -4789,7 +4790,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
+      SK_FAR_SetTooltip ( "The game's own Keyboard settings accept the middle mouse button and mouse buttons 4 and 5.\n\n"
                           "Actions bound to them have no key while this is off (bind them again)." );
     Unavailable (has_mouse);
 
@@ -4802,7 +4803,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
+      SK_FAR_SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
                           "and the camera diving in on fast flicks.\n\n"
                           "Requires a CPU with SSE4.1." );
     Unavailable (has_camera);
@@ -4818,9 +4819,9 @@ SK_FAR_Input_ControlPanel (void)
       }
 
       if (ImGui::IsItemHovered () && site_sens.addr != nullptr)
-        ImGui::SetTooltip ( "The mouse ignores the game's Horizontal and Vertical camera sensitivity, "
+        SK_FAR_SetTooltip ( "The mouse ignores the game's Horizontal and Vertical camera sensitivity, "
                             "which now only affect the gamepad.\n\n"
-                            "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees\n"
+                            "Same scale as Source engine games (CS, Apex, ...): 1.00 turns 0.022 degrees "
                             "per mouse count, the same both ways. Ctrl+Click to type in a value." );
 
       ImGui::TreePop ();
@@ -4839,7 +4840,7 @@ SK_FAR_Input_ControlPanel (void)
       ImGui::EndDisabled ();
 
       if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip ( "Side-scrolling and top-down sections: the cursor stays visible and the Pod "
+        SK_FAR_SetTooltip ( "Side-scrolling and top-down sections: the cursor stays visible and the Pod "
                             "turns toward it, keeping its aim while the mouse rests.\n\n"
                             "The game's own mouse aim follows only each frame's movement, so the Pod "
                             "snapped back to 2B's facing as soon as the mouse stopped.\n\n"
@@ -4887,7 +4888,7 @@ SK_FAR_Input_ControlPanel (void)
         ImGui::EndDisabled ();
     #if 0 // Steering
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+          SK_FAR_SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
                               "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
                               "Steering: the aim turns toward the direction the mouse moves, by how far it moves.\n\n"
                               "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise).\n\n"
@@ -4896,7 +4897,7 @@ SK_FAR_Input_ControlPanel (void)
                               "The mouse aims once it moves, until the gamepad's stick is used." );
     #elif 0 // Game: the original mouse aim as an option
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
+          SK_FAR_SetTooltip ( "Game: the ship aims in the direction the mouse moved during the last frame, "
                               "so small movements swing it around and it stops aiming when the mouse rests.\n\n"
                               "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
                               "the cursor is hidden and the aim stays while the mouse rests.\n\n"
@@ -4904,7 +4905,7 @@ SK_FAR_Input_ControlPanel (void)
                               "The mouse aims once it moves, until the gamepad's stick is used." );
     #else
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ( "Hacking and the flight unit's 360 degree sections.\n\n"
+          SK_FAR_SetTooltip ( "Hacking and the flight unit's 360 degree sections.\n\n"
                               "Knob: only moving the mouse around the ship turns the aim (clockwise / counter-clockwise); "
                               "the cursor is hidden and the aim stays while the mouse rests.\n\n"
                               "Mouse Cursor: the ship turns toward the mouse cursor.\n\n"
@@ -4923,7 +4924,7 @@ SK_FAR_Input_ControlPanel (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ( "How far the mouse moves (in counts) to turn the aim by one radian (57 degrees).\n\n"
+            SK_FAR_SetTooltip ( "How far the mouse moves (in counts) to turn the aim by one radian (57 degrees).\n\n"
                                 "Smaller turns faster; larger turns slower and finer." );
 
           ImGui::TreePop ();
@@ -4947,7 +4948,7 @@ SK_FAR_Input_ControlPanel (void)
         }
         ImGui::EndDisabled ();
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-          ImGui::SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
+          SK_FAR_SetTooltip ( "A software cursor: the dart from the game's own interface art, drawn on top of "
                               "the game wherever the game shows the mouse cursor (menus, map, hacking, the Pod's "
                               "aim...), in place of the Windows arrow.  In HDR it is as bright as the game's "
                               "interface (UI Brightness in the HDR section).\n\n"
@@ -4979,7 +4980,7 @@ SK_FAR_Input_ControlPanel (void)
         }
         ImGui::EndDisabled ();
         if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-          ImGui::SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
+          SK_FAR_SetTooltip ( "Replaces the game's Windows arrow with a cursor file (.cur or .ani) while the game "
                               "shows the cursor.  Only this game's window is affected.\n\n"
                               "Not used while the game's dart is drawn as the cursor." );
         Unavailable (has_mouse);
@@ -5005,7 +5006,7 @@ SK_FAR_Input_ControlPanel (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
+            SK_FAR_SetTooltip ( "Path to a .cur or .ani file, absolute or relative to this game's Special K profile "
                                 "folder.  Press Enter to load it." );
 
           if ((! settings.cursor_file.empty ()) && settings.cursor_file == custom_cursor_state.failed_file)
@@ -5024,8 +5025,23 @@ SK_FAR_Input_ControlPanel (void)
     ImGui::TreePop ();
   }
 
+  if (changed)
+    ApplySettings ();
+
+  return changed;
+}
+
+// The Gameplay Fixes section, under Debug Tools (debug_tools.cpp); true if a setting changed
+bool
+SK_FAR_Input_FixesControlPanel (void)
+{
+  if (! ready)
+    return false;
+
+  bool changed = false;
+
   // Changes to how the game itself behaves
-  if (SK_FAR_ShowAdvancedSettings () && SK_FAR_AdvancedHeader ("Gameplay Fixes"))
+  if (SK_FAR_SubHeader ("Gameplay Fixes"))
   {
     ImGui::TreePush ("");
 
@@ -5037,7 +5053,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
+      SK_FAR_SetTooltip ("Double-tapping a movement key no longer dodges; use the Dodge key instead.");
     Unavailable (has_dodge);
 
     ImGui::BeginDisabled (! has_taunt);
@@ -5048,7 +5064,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
+      SK_FAR_SetTooltip ("A2 no longer taunts when Light Attack is held; use the Taunt key instead.");
     Unavailable (has_taunt);
 
     ImGui::BeginDisabled (! has_pod);
@@ -5059,7 +5075,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
+      SK_FAR_SetTooltip ("Pressing Light and Heavy Attack (mouse) together no longer fires the Pod.");
     Unavailable (has_pod);
 
     ImGui::BeginDisabled (! has_mmb);
@@ -5070,7 +5086,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
+      SK_FAR_SetTooltip ( "The middle mouse button no longer resets the camera; the key bound to Reset Camera "
                           "in the game's settings (End by default) still does.\n\n"
                           "Frees Mouse 3 for other actions in the game's key bindings." );
     Unavailable (has_mmb);
@@ -5083,7 +5099,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
+      SK_FAR_SetTooltip ( "The middle mouse button no longer toggles auto-run while moving; the key bound to "
                           "Auto-Run in the game's settings (R by default) still does." );
     Unavailable (has_mmbrun);
 
@@ -5095,7 +5111,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
+      SK_FAR_SetTooltip ( "When a menu (such as the Shortcuts wheel) shows the mouse cursor, it appears "
                           "in the middle of the game window instead of the top-left corner." );
     Unavailable (has_cursor);
 
@@ -5107,7 +5123,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+      SK_FAR_SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
                           "window (shown for a moment in its bottom-right corner) instead of to its middle." );
     Unavailable (has_lockpos);
 
@@ -5119,7 +5135,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Right selects the next Pod program (A -> B -> C) in both the Shortcuts wheel and the "
+      SK_FAR_SetTooltip ( "Right selects the next Pod program (A -> B -> C) in both the Shortcuts wheel and the "
                           "small selector in the bottom-left corner, with the keyboard and the D-Pad alike.\n\n"
                           "The selector's new program slides in from the side that was pressed, and its arrows "
                           "no longer light up (the game only lit the wrong one)." );
@@ -5133,7 +5149,7 @@ SK_FAR_Input_ControlPanel (void)
     }
     ImGui::EndDisabled ();
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
+      SK_FAR_SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
                           "so menus no longer need the 60 FPS limit." );
     Unavailable (has_repeat);
 

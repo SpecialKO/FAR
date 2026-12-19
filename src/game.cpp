@@ -3922,7 +3922,7 @@ SK_FAR_PlugInCfg (void)
       }
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("For Debug Purposes ONLY, please leave enabled ;)");
+        SK_FAR_SetTooltip ("For Debug Purposes ONLY, please leave enabled ;)");
 
 
       if (! far_bloom.disable)
@@ -3951,12 +3951,12 @@ SK_FAR_PlugInCfg (void)
         }
 
         if (ImGui::IsItemHovered ()) {
-          ImGui::BeginTooltip ();
+          SK_FAR_BeginTooltip ();
           ImGui::Text        ("Improve Bloom Quality");
           ImGui::Separator   ();
           ImGui::BulletText  ("Performance Cost is Negligible");
           ImGui::BulletText  ("Changing this setting requires a full application restart");
-          ImGui::EndTooltip  ();
+          SK_FAR_EndTooltip ();
         }
 
         ImGui::EndGroup ();
@@ -3978,7 +3978,7 @@ SK_FAR_PlugInCfg (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("For Debug Purposes ONLY, please leave enabled ;)");
+          SK_FAR_SetTooltip ("For Debug Purposes ONLY, please leave enabled ;)");
 
 
         if (! far_ao.disable)
@@ -4010,12 +4010,12 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ()) {
-            ImGui::BeginTooltip ();
+            SK_FAR_BeginTooltip ();
             ImGui::Text        ("Improve AO Quality");
             ImGui::Separator   ();
             ImGui::BulletText  ("Performance Cost is Negligible");
             ImGui::BulletText  ("Changing this setting requires a full application restart");
-            ImGui::EndTooltip  ();
+            SK_FAR_EndTooltip ();
           }
 
           ImGui::EndGroup ();
@@ -4047,8 +4047,8 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Computes ambient occlusion at full resolution instead of half,\n"
-                               "which reduces shimmering on fine detail, for about the GPU time\n"
+            SK_FAR_SetTooltip ("Computes ambient occlusion at full resolution instead of half, "
+                               "which reduces shimmering on fine detail, for about the GPU time "
                                "of the game's own (0.3 ms at 3840x2160 on an RTX 4090).");
 
           if (ImGui::Checkbox ("Fix Bloom Flicker", &__FAR_BloomFix))
@@ -4059,8 +4059,8 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("One level of the game's bloom is still sized for 1600x900, which makes the\n"
-                               "glow of small lights flicker as they move, more so at high resolutions.\n"
+            SK_FAR_SetTooltip ("One level of the game's bloom is still sized for 1600x900, which makes the "
+                               "glow of small lights flicker as they move, more so at high resolutions. "
                                "Draws that level at the size the rest of the bloom expects.");
 
           if (ImGui::Checkbox ("Smooth Bloom", &__FAR_BloomSmooth))
@@ -4071,8 +4071,8 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game's bloom is an eighth of the resolution and stretched onto the screen,\n"
-                               "which gives the glow around lights square, blocky edges at high resolutions.\n"
+            SK_FAR_SetTooltip ("The game's bloom is an eighth of the resolution and stretched onto the screen, "
+                               "which gives the glow around lights square, blocky edges at high resolutions. "
                                "Upscales it with a smooth filter instead, at a small GPU cost.");
 
           int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
@@ -4092,10 +4092,10 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The sunlight scattered in the air: the haze of sunlit scenes and the sun shafts\n"
+            SK_FAR_SetTooltip ("The sunlight scattered in the air: the haze of sunlit scenes and the sun shafts "
                                "(god rays) in it, so it costs GPU time even where no shafts can be seen.\n\n"
-                               "The game ray marches it in only 4 to 12 steps per shadow cascade, which makes\n"
-                               "the shafts blocky. More steps give smoother, more detailed shafts at some GPU\n"
+                               "The game ray marches it in only 4 to 12 steps per shadow cascade, which makes "
+                               "the shafts blocky. More steps give smoother, more detailed shafts at some GPU "
                                "cost; the brightness stays the same.");
 
           if (ImGui::Checkbox ("Steady Volumetric Lighting", &__FAR_ShaftSteady))
@@ -4106,15 +4106,15 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game's sun shafts (god rays) test a coarse copy of the sun's shadows, all\n"
-                               "or nothing at each step (in the distance a texel every 2 m or so), and switch\n"
-                               "to a far coarser cascade at a set distance: their edges flicker, and that line\n"
-                               "sweeps along them as the camera moves. Tests the shadows themselves, blends\n"
-                               "neighbouring texels and fades from one cascade into the next (with Sharpest\n"
-                               "Sun Shadow Cascades, the finest one at each point, as the shadows do), so the\n"
+            SK_FAR_SetTooltip ("The game's sun shafts (god rays) test a coarse copy of the sun's shadows, all "
+                               "or nothing at each step (in the distance a texel every 2 m or so), and switch "
+                               "to a far coarser cascade at a set distance: their edges flicker, and that line "
+                               "sweeps along them as the camera moves. Tests the shadows themselves, blends "
+                               "neighbouring texels and fades from one cascade into the next (with Sharpest "
+                               "Sun Shadow Cascades, the finest one at each point, as the shadows do), so the "
                                "shafts move smoothly and light through foliage is less blocked.\n\n"
-                               "Costs up to about 1.5 ms per frame at 3840x2160 with 8x Volumetric Lighting\n"
-                               "Quality, where the sky fills the view (each 2x2 pixels share one march, except\n"
+                               "Costs up to about 1.5 ms per frame at 3840x2160 with 8x Volumetric Lighting "
+                               "Quality, where the sky fills the view (each 2x2 pixels share one march, except "
                                "across edges); less with fewer steps.");
         }
 
@@ -4124,10 +4124,10 @@ SK_FAR_PlugInCfg (void)
           ImGui::TextDisabled ("Global Illumination Quality: Ultra (Faster Reflection Cubes)");
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Faster Reflection Cubes tests per tile only the light volumes that can still be\n"
-                               "picked there, so the game's full quality costs about what Off did. A lower\n"
-                               "quality or a Minimum Light Extent would only drop reflection cubes (at Off, a\n"
-                               "reddish cast), so both are left out while it is on. Your settings are kept and\n"
+            SK_FAR_SetTooltip ("Faster Reflection Cubes tests per tile only the light volumes that can still be "
+                               "picked there, so the game's full quality costs about what Off did. A lower "
+                               "quality or a Minimum Light Extent would only drop reflection cubes (at Off, a "
+                               "reddish cast), so both are left out while it is on. Your settings are kept and "
                                "apply again with it off.");
         }
 
@@ -4183,12 +4183,12 @@ SK_FAR_PlugInCfg (void)
 
           if (ImGui::IsItemHovered ())
           {
-            ImGui::BeginTooltip ();
+            SK_FAR_BeginTooltip ();
             ImGui::Text         ("Global Illumination Simulates Indirect Light Bouncing");
             ImGui::Separator    ();
             ImGui::BulletText   ("Lower quality for better performance, but less realistic lighting in shadows.");
             ImGui::BulletText   ("Please direct thanks for this feature to DrDaxxy ;)");
-            ImGui::EndTooltip   ();
+            SK_FAR_EndTooltip ();
           }
 
           {
@@ -4203,12 +4203,12 @@ SK_FAR_PlugInCfg (void)
 
             if (ImGui::IsItemHovered ())
             {
-              ImGui::BeginTooltip ();
+              SK_FAR_BeginTooltip ();
               ImGui::Text         ("Fine-tune Light Culling");
               ImGui::Separator    ();
               ImGui::BulletText   ("Higher values are faster, but will produce visible artifacts.");
               ImGui::BulletText   ("Use Park Ruins: Attraction Sq. as a reference when adjusting this.");
-              ImGui::EndTooltip   ();
+              SK_FAR_EndTooltip ();
             }
           }
         }
@@ -4219,10 +4219,10 @@ SK_FAR_PlugInCfg (void)
           ImGui::Checkbox ("Show Reflection Cubes", &__FAR_ReflectionCubeOverlay);
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("Debug: colours the screen by the reflection cube each pixel reads, the cube the game\n"
-                               "picks for each pixel from the level's box-shaped volumes (what Global Illumination\n"
-                               "Quality trims): mixed where two blend, darker outside every volume, white lines\n"
-                               "where the cube changes. The legend lists the cubes and how much of the screen each\n"
+            SK_FAR_SetTooltip ("Debug: colours the screen by the reflection cube each pixel reads, the cube the game "
+                               "picks for each pixel from the level's box-shaped volumes (what Global Illumination "
+                               "Quality trims): mixed where two blend, darker outside every volume, white lines "
+                               "where the cube changes. The legend lists the cubes and how much of the screen each "
                                "lights. Not saved.");
 
           if (__FAR_ReflectionCubeOverlay || __FAR_ReflectionCubeSolo >= 0)
@@ -4236,8 +4236,8 @@ SK_FAR_PlugInCfg (void)
               ImGui::RadioButton ("Volumes Each Tile Tests", &__FAR_ReflectionCubeView, 1);
 
               if (ImGui::IsItemHovered ())
-                ImGui::SetTooltip ("Debug: colours each 32 x 18 pixel tile by the volumes FAR's tiled pass (Faster\n"
-                                   "Reflection Cubes) tests there; the game's pass tests every slot. White marks a pixel\n"
+                SK_FAR_SetTooltip ("Debug: colours each 32 x 18 pixel tile by the volumes FAR's tiled pass (Faster "
+                                   "Reflection Cubes) tests there; the game's pass tests every slot. White marks a pixel "
                                    "where the game's pass and FAR's differ (FAR.ReflectionCubeView). Not saved.");
             }
 
@@ -4245,7 +4245,7 @@ SK_FAR_PlugInCfg (void)
                                  __FAR_ReflectionCubeSolo < 0 ? "The game's choice" : "%d" );
 
             if (ImGui::IsItemHovered ())
-              ImGui::SetTooltip ("Debug: every pixel reads this one cube instead of the ones the game picks for it,\n"
+              SK_FAR_SetTooltip ("Debug: every pixel reads this one cube instead of the ones the game picks for it, "
                                  "to see what the choice changes on screen (FAR.ReflectionCubeSolo). Not saved.");
 
             ImGui::TreePop ();
@@ -4271,509 +4271,6 @@ SK_FAR_PlugInCfg (void)
     extern bool SK_FAR_Movies_DrawSettings (void);
 
     changed |= SK_FAR_Movies_DrawSettings ();
-
-    if (advanced && game_state.patchable && SK_FAR_AdvancedHeader ("Frame Rate"))
-    {
-      ImGui::TreePush ("");
-
-      // What each frame's CPU and GPU time goes to, live (perf_overlay.cpp)
-      if (ImGui::Checkbox ("Show Performance Overlay", &__FAR_PerfOverlay))
-      {
-        changed = true;
-
-        far_perf_overlay->store (__FAR_PerfOverlay);
-      }
-
-      if (ImGui::IsItemHovered ())
-      {
-        ImGui::SetTooltip ( "A window with what each frame's time goes to, live: the CPU's (the render thread's "
-                            "frame by phase: the game logic, the update, the draw calls, the present) and the "
-                            "GPU's (by group: shadows, the scene, volumetric lighting...), with the "
-                            "costliest GPU passes and a history of the last frames.  With the control panel "
-                            "open, the mouse on a frame in the history shows it and a click holds it; the "
-                            "worst frame of the last 5 seconds is marked.\n\n"
-                            "While it is shown every frame is timed, which costs about 0.1 ms a frame (2-3 %% "
-                            "of 210 FPS at 3840x2160)." );
-      }
-
-      bool remove_cap = far_uncap_fps->get_value ();
-
-#ifdef WORKING_FPS_UNCAP
-      if (ImGui::Checkbox ("Remove 60 FPS Cap  ", &remove_cap))
-      {
-        changed = true;
-
-        SK_FAR_SetFramerateCap (remove_cap);
-        far_uncap_fps->store   (remove_cap);
-
-        if (! remove_cap)
-        {
-                               __FAR_FastLoads = false;
-          far_fastload->store (__FAR_FastLoads);
-        }
-      }
-
-      if (ImGui::IsItemHovered ())
-      {
-        ImGui::BeginTooltip  ();
-        ImGui::Text          ("Can be toggled with "); ImGui::SameLine ();
-        ImGui::TextColored   (ImVec4 (1.0f, 0.8f, 0.1f, 1.0f), "Ctrl + Shift + .");
-        ImGui::Separator     ();
-        ImGui::TreePush      ("");
-
-        if (game_state.is2017 ())
-        {
-          ImGui::TextColored (ImVec4 (0.9f, 0.9f, 0.9f, 1.0f), "Two things to consider when enabling this");
-          ImGui::TreePush    ("");
-          ImGui::BulletText  ("The game has no refresh rate setting, edit dxgi.ini to establish fullscreen refresh rate.");
-          ImGui::BulletText  ("The mod is pre-configured with a 59.94 FPS framerate limit, adjust accordingly.");
-          ImGui::TreePop     ();
-        }
-
-        else
-        {
-          if (SK_FAR_Input_MenuRepeatFixed ())
-            ImGui::BulletText ("Menus run uncapped too, unless Failsafe: Cap Menus to 60 FPS is checked");
-          else
-            ImGui::BulletText ("Menus stay capped to 60 FPS: their key repeat counts frames (see Gameplay Fixes > Menu Key Repeat Independent of Frame Rate)");
-        }
-
-        ImGui::TreePop       ();
-        ImGui::EndTooltip    ();
-      }
-
-      // Not on the 2021+ code with Faster Loading Screens (see useFastLoads)
-      if (remove_cap && (! game_state.is2017 ()) &&
-          (! (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())))
-      {
-        ImGui::SameLine ();
-
-        if (ImGui::Checkbox ("Fast Load Mode", &__FAR_FastLoads))
-        {
-          changed = true;
-
-          far_fastload->store (__FAR_FastLoads);
-
-          if (__FAR_FastLoads)
-          {
-            SK_FAR_SetFramerateCap (true);
-            far_uncap_fps->store   (true);
-          }
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ("Disables framerate limits during load screens to speed things the hell up.");
-        }
-      }
-
-#endif
-
-      // Loading screens wait for their animations, not only for the load (input.cpp)
-      if (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())
-      {
-        if (ImGui::Checkbox ("Faster Loading Screens", &__FAR_FastScreens))
-        {
-          changed = true;
-
-          far_fast_screens->store         (__FAR_FastScreens);
-          SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Loading screens play their whole animation however soon the load is done; "
-                              "its text types one character every few frames.  This plays it faster while "
-                              "loading, so loads are quick without lifting the framerate limit." );
-        }
-      }
-
-      // The frozen world behind the pause menu (game.cpp)
-      if (! game_state.is2017 ())
-      {
-        if (ImGui::Checkbox ("Faster Pause Menu", &__FAR_FastPauseMenu))
-        {
-          changed = true;
-
-          far_fast_pause_menu->store (__FAR_FastPauseMenu);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Behind the pause menu the game redraws the paused world's lighting and "
-                              "post-processing every frame, though every tab but the Map covers it.  This "
-                              "draws it once when the menu opens and reuses it while the menu stays open "
-                              "(at 3840x2160 about 2.5x the framerate in the Quests tab)." );
-        }
-      }
-
-      // The reflection cube picker, tiled (reflections.cpp)
-      if (! game_state.is2017 ())
-      {
-        if (ImGui::Checkbox ("Faster Reflection Cubes", &__FAR_FastReflectionCubes))
-        {
-          changed = true;
-
-          far_fast_reflection_cubes->store (__FAR_FastReflectionCubes);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Every frame the game picks the reflection cubes for each pixel by testing every "
-                              "slot of the level's list (128) at every pixel.  This tests per tile of 32 x 18 "
-                              "pixels only the volumes that can still be picked there, for the same result.  "
-                              "Global Illumination Quality and Minimum Light Extent are left out while it is on: "
-                              "the full quality costs about what Off did, and they would only drop cubes." );
-        }
-      }
-
-      // The skin blur, around the skin (effects.cpp)
-      if (! game_state.is2017 ())
-      {
-        if (ImGui::Checkbox ("Faster Skin Blur", &__FAR_FastSkinBlur))
-        {
-          changed = true;
-
-          far_fast_skin_blur->store (__FAR_FastSkinBlur);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Every frame the game blurs the characters' skin (subsurface scattering) in six "
-                              "passes over the whole screen, for the few pixels of skin.  This draws them only "
-                              "in the rectangle around the skin that the blur can reach (at 3840x2160 about "
-                              "0.15 ms less GPU time).  The skin looks the same, but for faint traces of earlier "
-                              "frames that the game leaves in its blur buffers and blurs on." );
-        }
-      }
-
-      // Geometry the game builds again (buffer_reuse.cpp)
-      if (! game_state.is2017 ())
-      {
-        if (ImGui::Checkbox ("Reuse Identical Buffers", &__FAR_ReuseBuffers))
-        {
-          changed = true;
-
-          far_reuse_buffers->store (__FAR_ReuseBuffers);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Crossing the edges of the cells the world streams in, the game builds the same "
-                              "geometry again (in the Amusement Park 27 MB, 5-7 ms in one frame: a stutter at "
-                              "high frame rates).  FAR keeps the large geometry buffers the game creates and "
-                              "gives it the kept one when it creates the same bytes again.  Keeps up to 512 MB "
-                              "of video memory that the game no longer uses (FAR.BufferReuseMB)." );
-        }
-      }
-
-      // The area layouts' time a frame (area_loading.cpp)
-      if (SK_FAR_AreaLoading_Found ())
-      {
-        if (ImGui::Checkbox ("Spread Out Area Loading", &__FAR_SpreadAreaLoading))
-        {
-          changed = true;
-
-          far_spread_area_loading->store (__FAR_SpreadAreaLoading);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Crossing into a new part of the world, the game builds its layout a slice at a "
-                              "time: up to 5 ms of each frame, 30 %% of a frame at 60 FPS but 60 %% at 120 FPS (a "
-                              "stutter at each crossing).  Above 60 FPS this shrinks the slices with the frame "
-                              "time (2.5 ms at 120 FPS), so each second still gets as much loading as at 60 FPS: "
-                              "areas are ready as soon, over more frames.  Loading screens keep the game's slices." );
-        }
-      }
-
-      // The areas' objects' sorted list (area_loading.cpp)
-      if (SK_FAR_AreaSort_Found ())
-      {
-        if (ImGui::Checkbox ("Faster Area Sorting", &__FAR_FastAreaSort))
-        {
-          changed = true;
-
-          far_fast_area_sort->store (__FAR_FastAreaSort);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Crossing into a new part of the world, the game adds each object of its layout to "
-                              "one sorted list of all of them, and at every object it passes it counts the "
-                              "ancestors of both again (in the Amusement Park 2.5 ms in one frame: a stutter at "
-                              "high frame rates).  FAR's copy puts each object in the same place, counting each "
-                              "one once, about 13 times as fast." );
-        }
-      }
-
-      // The game's collision rays (collision_rays.cpp)
-      if (SK_FAR_Rays_Found ())
-      {
-        if (ImGui::Checkbox ("Faster Collision Rays", &__FAR_FastRays))
-        {
-          changed = true;
-
-          far_fast_rays->store (__FAR_FastRays);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "The game casts rays through the world for its machines and 2B: line of sight, the "
-                              "ground underfoot.  It tries every triangle of each mesh part whose box overlaps a box "
-                              "drawn around the whole ray, and a long ray at a slant has a box that holds much of an "
-                              "area (in the City Ruins, a machine's line-of-sight check took 0.19 ms, 0.08 ms with "
-                              "this).  This first "
-                              "tests whether the ray itself passes through the part's box, and skips the parts it "
-                              "misses: the same parts are hit, at the same places." );
-        }
-      }
-
-      // The level scripts' functions (script_lookup.cpp)
-      if (SK_FAR_Scripts_Found ())
-      {
-        if (ImGui::Checkbox ("Faster Script Lookups", &__FAR_FastScripts))
-        {
-          changed = true;
-
-          far_fast_scripts->store (__FAR_FastScripts);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "The game's level scripts (quest areas, enemy spawners, conditions) look for each "
-                              "function they ask from the start of a list of 869 of them, every frame.  This "
-                              "finds the same function at once in a table (at the Resistance Camp about 0.1 ms "
-                              "less of the game's update per frame)." );
-        }
-      }
-
-      // The entities' jobs with little to do (small_jobs.cpp)
-      if (SK_FAR_SmallJobs_Found ())
-      {
-        if (ImGui::Checkbox ("Small Jobs on One Thread", &__FAR_SmallJobs))
-        {
-          changed = true;
-
-          far_small_jobs->store (__FAR_SmallJobs);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "The game updates its characters and objects in about 30 steps a frame, and wakes 5 "
-                              "worker threads for each, even where there is less to do than waking them takes (about "
-                              "8 microseconds).  This measures each step both ways and runs the small ones on the one "
-                              "thread that would wait for them (at the Resistance Camp about 0.1 ms less of the "
-                              "game's update per frame)." );
-        }
-      }
-
-      // Enemies far from 2B and the camera, updated less often (entity_rate.cpp)
-      if (SK_FAR_EntityRate_Found ())
-      {
-        const int rate = __FAR_FarEnemyRate;
-
-        int pick = rate <= 0 ? 0 : rate == 30 ? 1 : rate == 20 ? 2 : 3;
-
-        // Another rate (FAR.ini, the console) shows as a fourth choice
-        static constexpr char choices [] = "Every Frame (Game Default)\0" "30 a Second\0" "20 a Second\0";
-
-        std::string items (choices, sizeof (choices) - 1);
-
-        if (pick == 3)
-        {
-          items += std::to_string (rate) + " a Second";
-          items += '\0';
-        }
-
-        items += '\0';
-
-        if (ImGui::Combo ("Far Enemy Updates", &pick, items.c_str ()))
-        {
-          changed = true;
-
-          __FAR_FarEnemyRate = pick == 1 ? 30 : pick == 2 ? 20 : pick == 3 ? rate : 0;
-
-          far_enemy_rate->store (__FAR_FarEnemyRate);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "The game updates every machine in the area every frame, however far away (in the "
-                              "City Ruins about 60 of them, 30 to 320 m from 2B: most of the update's time).  This "
-                              "updates those farther than 50 m from 2B, the NPCs and the camera, and out of view "
-                              "unless farther than 150 m, 30 or 20 times a second.  Each update gets the time since "
-                              "the last, as at that frame rate: at 30 a second as much as the game itself ever gives "
-                              "(2 frames), at 20 a second more (3 frames).  In the City Ruins the machines' time went "
-                              "from 5.0 to 2.9 ms a frame.  Far machines may react a little later." );
-        }
-      }
-
-      // The game's questions to Steam each frame (steam_calls.cpp)
-      if (SK_FAR_SteamCalls_Found ())
-      {
-        if (ImGui::Checkbox ("Ask Steam in the Background", &__FAR_SteamInBackground))
-        {
-          changed = true;
-
-          far_steam_in_background->store (__FAR_SteamInBackground);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Each frame the game asks the Steam client for the time on Steam's servers (and "
-                              "whether you are logged on) and waits for the answer.  Every few seconds the Steam "
-                              "client keeps it waiting 3 to 11 ms: a stutter.  FAR asks Steam once, on a thread "
-                              "of its own, counts the seconds itself and asks again once an hour; the game gets "
-                              "FAR's answers right away." );
-        }
-      }
-
-      // Buffer uploads that are mostly zeros (uploads.cpp)
-      if (SK_FAR_BufferUploads_Installed ())
-      {
-        if (ImGui::Checkbox ("Smaller Buffer Uploads", &__FAR_SmallerUploads))
-        {
-          changed = true;
-
-          far_smaller_uploads->store (__FAR_SmallerUploads);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Every frame the game sends some buffers to the graphics card whole, though "
-                              "nearly all of them is zeros (3.2 MB for 12 KB of data at the title screen).  "
-                              "This sends only the data and has the graphics card write the zeros itself, "
-                              "for the same result (about 0.25 ms less of the GPU's time per frame)." );
-        }
-      }
-
-      // Buffer uploads of the bytes the buffer already has (repeat_uploads.cpp)
-      if (SK_FAR_RepeatUploads_Installed ())
-      {
-        if (ImGui::Checkbox ("Skip Repeated Uploads", &__FAR_SkipRepeatUploads))
-        {
-          changed = true;
-
-          far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Every frame the game sends each small buffer it marked as changed to the "
-                              "graphics card again, though about half of them hold the same bytes as last "
-                              "time.  This keeps a copy of what each buffer last got and skips the uploads "
-                              "that would send it the same bytes, for the same result (about 0.4 ms less "
-                              "of the render thread's time per frame in a quiet scene)." );
-        }
-      }
-
-      // The game's worker threads spin between jobs instead of sleeping (jobs.cpp)
-      if (SK_FAR_Jobs_Found ())
-      {
-        const bool enough = SK_FAR_Jobs_CpuThreads () >= SK_FAR_Jobs_MinThreads ();
-
-        ImGui::BeginDisabled (! enough);
-
-        if (ImGui::Checkbox ("Keep Worker Threads Awake", &__FAR_KeepWorkersAwake))
-        {
-          changed = true;
-
-          far_keep_workers_awake->store (__FAR_KeepWorkersAwake);
-        }
-
-        ImGui::EndDisabled ();
-
-        if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        {
-          ImGui::BeginTooltip    ();
-          ImGui::TextUnformatted ( "About 50 times a frame the game splits work between 5 worker threads, and after "
-                                   "each piece the workers go to sleep: waking them again and waiting for them costs "
-                                   "about 7 microseconds each time, often more than the work.  This keeps the workers "
-                                   "(and the thread waiting for them) awake for up to 50 microseconds after each piece "
-                                   "instead, so the next one starts at once.\n\n"
-                                   "In a quiet scene at 3840x2160 with no frame rate limit: about 0.3 ms less of the "
-                                   "game's update per frame, 7 to 13 % more FPS, for about one more CPU core's worth "
-                                   "of time.  It gains nothing while the graphics card or a frame rate limit sets the "
-                                   "frame rate, yet still costs CPU time (about half a core at 60 FPS), so it is off "
-                                   "by default." );
-
-          if (! enough)
-          {
-            ImGui::Separator ();
-            ImGui::Text      ( "Needs %d or more CPU threads for the game; it may run on %d.",
-                                 SK_FAR_Jobs_MinThreads (), SK_FAR_Jobs_CpuThreads () );
-          }
-
-          ImGui::EndTooltip ();
-        }
-      }
-
-      // Each change of the player's action state costs one whole frame (input.cpp)
-      if (game_state.is2021 ())
-      {
-        if (ImGui::Checkbox ("60 FPS Action Timing", &__FAR_StateTiming))
-        {
-          changed = true;
-
-          far_state_timing->store     (__FAR_StateTiming);
-          SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Each time the player's action changes (dodge, fall, landing, attacks...) the game "
-                              "spends one whole frame on it, so above 60 FPS action chains run a little ahead "
-                              "and dodges carry slightly farther.  This holds the player still for the rest of "
-                              "1/60 s after each change, as at 60 FPS." );
-        }
-      }
-
-      // Animations and movement that step a fixed amount every frame (input.cpp)
-      if (game_state.is2021 () && SK_FAR_FPSFixes_Available ())
-      {
-        if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
-        {
-          changed = true;
-
-          far_fix_rates->store      (__FAR_FixRates);
-          SK_FAR_FPSFixes_Enable (__FAR_FixRates);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::BeginTooltip ();
-          ImGui::TextUnformatted ( "Some animations and movement step a fixed amount every frame, so above 60 FPS "
-                                   "they run faster.  This scales them by the frame time:" );
-          ImGui::Separator       ();
-          ImGui::TextUnformatted (SK_FAR_FPSFixes_Summary ().c_str ());
-          ImGui::TextUnformatted ("At 60 FPS they are unchanged.");
-          ImGui::EndTooltip      ();
-        }
-      }
-
-#ifdef WORKING_FPS_UNCAP
-      // Menus run uncapped once their key repeat follows the time step (input.cpp)
-      if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
-      {
-        if (ImGui::Checkbox ("Failsafe: Cap Menus to 60 FPS", &__FAR_CapMenus))
-        {
-          changed = true;
-
-          far_cap_menus->store (__FAR_CapMenus);
-        }
-
-        if (ImGui::IsItemHovered ())
-        {
-          ImGui::SetTooltip ( "Menus run uncapped, with held keys repeating at the same speed at any framerate, "
-                              "but their animations still play faster above 60 FPS, so scrolling a held list "
-                              "is somewhat faster.  This brings back the 60 FPS limit in menus." );
-        }
-      }
-#endif
-
-      ImGui::TreePop ();
-    }
 
     if (advanced && (game_state.is2017 () /*|| game_state.is2021 ()*/) && SK_FAR_AdvancedHeader ("Camera and HUD"))
     {
@@ -4871,6 +4368,495 @@ SK_FAR_PlugInCfg (void)
   ImGui::PopID ();
 
   return true;
+}
+
+// The Frame Rate section, under Debug Tools (debug_tools.cpp); true if a setting changed
+bool
+SK_FAR_FrameRate_DrawSettings (void)
+{
+  if (! game_state.patchable)
+    return false;
+
+  bool changed = false;
+
+  if (SK_FAR_SubHeader ("Frame Rate"))
+  {
+    ImGui::TreePush ("");
+
+    bool remove_cap = far_uncap_fps->get_value ();
+
+#ifdef WORKING_FPS_UNCAP
+    if (ImGui::Checkbox ("Remove 60 FPS Cap  ", &remove_cap))
+    {
+      changed = true;
+
+      SK_FAR_SetFramerateCap (remove_cap);
+      far_uncap_fps->store   (remove_cap);
+
+      if (! remove_cap)
+      {
+                             __FAR_FastLoads = false;
+        far_fastload->store (__FAR_FastLoads);
+      }
+    }
+
+    if (ImGui::IsItemHovered ())
+    {
+      SK_FAR_BeginTooltip ();
+      ImGui::Text          ("Can be toggled with "); ImGui::SameLine ();
+      ImGui::TextColored   (ImVec4 (1.0f, 0.8f, 0.1f, 1.0f), "Ctrl + Shift + .");
+      ImGui::Separator     ();
+      ImGui::TreePush      ("");
+
+      if (game_state.is2017 ())
+      {
+        ImGui::TextColored (ImVec4 (0.9f, 0.9f, 0.9f, 1.0f), "Two things to consider when enabling this");
+        ImGui::TreePush    ("");
+        ImGui::Bullet      ();
+        ImGui::TextUnformatted ("The game has no refresh rate setting, edit dxgi.ini to establish fullscreen refresh rate.");
+        ImGui::BulletText  ("The mod is pre-configured with a 59.94 FPS framerate limit, adjust accordingly.");
+        ImGui::TreePop     ();
+      }
+
+      else
+      {
+        if (SK_FAR_Input_MenuRepeatFixed ())
+          ImGui::BulletText ("Menus run uncapped too, unless Failsafe: Cap Menus to 60 FPS is checked");
+        else
+        {
+          ImGui::Bullet          ();
+          ImGui::TextUnformatted ("Menus stay capped to 60 FPS: their key repeat counts frames (see Gameplay Fixes > "
+                                  "Menu Key Repeat Independent of Frame Rate)");
+        }
+      }
+
+      ImGui::TreePop       ();
+      SK_FAR_EndTooltip ();
+    }
+
+    // Not on the 2021+ code with Faster Loading Screens (see useFastLoads)
+    if (remove_cap && (! game_state.is2017 ()) &&
+        (! (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())))
+    {
+      ImGui::SameLine ();
+
+      if (ImGui::Checkbox ("Fast Load Mode", &__FAR_FastLoads))
+      {
+        changed = true;
+
+        far_fastload->store (__FAR_FastLoads);
+
+        if (__FAR_FastLoads)
+        {
+          SK_FAR_SetFramerateCap (true);
+          far_uncap_fps->store   (true);
+        }
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ("Disables framerate limits during load screens to speed things the hell up.");
+      }
+    }
+
+#endif
+
+    // Loading screens wait for their animations, not only for the load (input.cpp)
+    if (game_state.is2021 () && SK_FAR_Input_FastLoadScreensAvailable ())
+    {
+      if (ImGui::Checkbox ("Faster Loading Screens", &__FAR_FastScreens))
+      {
+        changed = true;
+
+        far_fast_screens->store         (__FAR_FastScreens);
+        SK_FAR_Input_SetFastLoadScreens (__FAR_FastScreens);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Loading screens play their whole animation however soon the load is done; "
+                            "its text types one character every few frames.  This plays it faster while "
+                            "loading, so loads are quick without lifting the framerate limit." );
+      }
+    }
+
+    // The frozen world behind the pause menu (game.cpp)
+    if (! game_state.is2017 ())
+    {
+      if (ImGui::Checkbox ("Faster Pause Menu", &__FAR_FastPauseMenu))
+      {
+        changed = true;
+
+        far_fast_pause_menu->store (__FAR_FastPauseMenu);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Behind the pause menu the game redraws the paused world's lighting and "
+                            "post-processing every frame, though every tab but the Map covers it.  This "
+                            "draws it once when the menu opens and reuses it while the menu stays open "
+                            "(at 3840x2160 about 2.5x the framerate in the Quests tab)." );
+      }
+    }
+
+    // The reflection cube picker, tiled (reflections.cpp)
+    if (! game_state.is2017 ())
+    {
+      if (ImGui::Checkbox ("Faster Reflection Cubes", &__FAR_FastReflectionCubes))
+      {
+        changed = true;
+
+        far_fast_reflection_cubes->store (__FAR_FastReflectionCubes);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Every frame the game picks the reflection cubes for each pixel by testing every "
+                            "slot of the level's list (128) at every pixel.  This tests per tile of 32 x 18 "
+                            "pixels only the volumes that can still be picked there, for the same result.  "
+                            "Global Illumination Quality and Minimum Light Extent are left out while it is on: "
+                            "the full quality costs about what Off did, and they would only drop cubes." );
+      }
+    }
+
+    // The skin blur, around the skin (effects.cpp)
+    if (! game_state.is2017 ())
+    {
+      if (ImGui::Checkbox ("Faster Skin Blur", &__FAR_FastSkinBlur))
+      {
+        changed = true;
+
+        far_fast_skin_blur->store (__FAR_FastSkinBlur);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Every frame the game blurs the characters' skin (subsurface scattering) in six "
+                            "passes over the whole screen, for the few pixels of skin.  This draws them only "
+                            "in the rectangle around the skin that the blur can reach (at 3840x2160 about "
+                            "0.15 ms less GPU time).  The skin looks the same, but for faint traces of earlier "
+                            "frames that the game leaves in its blur buffers and blurs on." );
+      }
+    }
+
+    // Geometry the game builds again (buffer_reuse.cpp)
+    if (! game_state.is2017 ())
+    {
+      if (ImGui::Checkbox ("Reuse Identical Buffers", &__FAR_ReuseBuffers))
+      {
+        changed = true;
+
+        far_reuse_buffers->store (__FAR_ReuseBuffers);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Crossing the edges of the cells the world streams in, the game builds the same "
+                            "geometry again (in the Amusement Park 27 MB, 5-7 ms in one frame: a stutter at "
+                            "high frame rates).  FAR keeps the large geometry buffers the game creates and "
+                            "gives it the kept one when it creates the same bytes again.  Keeps up to 512 MB "
+                            "of video memory that the game no longer uses (FAR.BufferReuseMB)." );
+      }
+    }
+
+    // The area layouts' time a frame (area_loading.cpp)
+    if (SK_FAR_AreaLoading_Found ())
+    {
+      if (ImGui::Checkbox ("Spread Out Area Loading", &__FAR_SpreadAreaLoading))
+      {
+        changed = true;
+
+        far_spread_area_loading->store (__FAR_SpreadAreaLoading);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Crossing into a new part of the world, the game builds its layout a slice at a "
+                            "time: up to 5 ms of each frame, 30 %% of a frame at 60 FPS but 60 %% at 120 FPS (a "
+                            "stutter at each crossing).  Above 60 FPS this shrinks the slices with the frame "
+                            "time (2.5 ms at 120 FPS), so each second still gets as much loading as at 60 FPS: "
+                            "areas are ready as soon, over more frames.  Loading screens keep the game's slices." );
+      }
+    }
+
+    // The areas' objects' sorted list (area_loading.cpp)
+    if (SK_FAR_AreaSort_Found ())
+    {
+      if (ImGui::Checkbox ("Faster Area Sorting", &__FAR_FastAreaSort))
+      {
+        changed = true;
+
+        far_fast_area_sort->store (__FAR_FastAreaSort);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Crossing into a new part of the world, the game adds each object of its layout to "
+                            "one sorted list of all of them, and at every object it passes it counts the "
+                            "ancestors of both again (in the Amusement Park 2.5 ms in one frame: a stutter at "
+                            "high frame rates).  FAR's copy puts each object in the same place, counting each "
+                            "one once, about 13 times as fast." );
+      }
+    }
+
+    // The game's collision rays (collision_rays.cpp)
+    if (SK_FAR_Rays_Found ())
+    {
+      if (ImGui::Checkbox ("Faster Collision Rays", &__FAR_FastRays))
+      {
+        changed = true;
+
+        far_fast_rays->store (__FAR_FastRays);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "The game casts rays through the world for its machines and 2B: line of sight, the "
+                            "ground underfoot.  It tries every triangle of each mesh part whose box overlaps a box "
+                            "drawn around the whole ray, and a long ray at a slant has a box that holds much of an "
+                            "area (in the City Ruins, a machine's line-of-sight check took 0.19 ms, 0.08 ms with "
+                            "this).  This first "
+                            "tests whether the ray itself passes through the part's box, and skips the parts it "
+                            "misses: the same parts are hit, at the same places." );
+      }
+    }
+
+    // The level scripts' functions (script_lookup.cpp)
+    if (SK_FAR_Scripts_Found ())
+    {
+      if (ImGui::Checkbox ("Faster Script Lookups", &__FAR_FastScripts))
+      {
+        changed = true;
+
+        far_fast_scripts->store (__FAR_FastScripts);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "The game's level scripts (quest areas, enemy spawners, conditions) look for each "
+                            "function they ask from the start of a list of 869 of them, every frame.  This "
+                            "finds the same function at once in a table (at the Resistance Camp about 0.1 ms "
+                            "less of the game's update per frame)." );
+      }
+    }
+
+    // The entities' jobs with little to do (small_jobs.cpp)
+    if (SK_FAR_SmallJobs_Found ())
+    {
+      if (ImGui::Checkbox ("Small Jobs on One Thread", &__FAR_SmallJobs))
+      {
+        changed = true;
+
+        far_small_jobs->store (__FAR_SmallJobs);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "The game updates its characters and objects in about 30 steps a frame, and wakes 5 "
+                            "worker threads for each, even where there is less to do than waking them takes (about "
+                            "8 microseconds).  This measures each step both ways and runs the small ones on the one "
+                            "thread that would wait for them (at the Resistance Camp about 0.1 ms less of the "
+                            "game's update per frame)." );
+      }
+    }
+
+    // Enemies far from 2B and the camera, updated less often (entity_rate.cpp)
+    if (SK_FAR_EntityRate_Found ())
+    {
+      // Any other rate (FAR.ini, the console) counts as on
+      bool capped = __FAR_FarEnemyRate > 0;
+
+      if (ImGui::Checkbox ("Cap Far Enemy Updates to 30 FPS", &capped))
+      {
+        changed = true;
+
+        __FAR_FarEnemyRate = capped ? 30 : 0;
+
+        far_enemy_rate->store (__FAR_FarEnemyRate);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "The game updates every machine in the area every frame, however far away (in the "
+                            "City Ruins about 60 of them, 30 to 320 m from 2B: most of the update's time).  This "
+                            "updates those farther than 50 m from 2B, the NPCs and the camera, and out of view "
+                            "unless farther than 150 m, at most 30 times a second.  Each update gets the time "
+                            "since the last, as at that frame rate: as much as the game itself ever gives (2 "
+                            "frames).  In the City Ruins the machines' time went from 5.0 to 2.9 ms a frame.  "
+                            "Far machines may react a little later." );
+      }
+    }
+
+    // The game's questions to Steam each frame (steam_calls.cpp)
+    if (SK_FAR_SteamCalls_Found ())
+    {
+      if (ImGui::Checkbox ("Ask Steam in the Background", &__FAR_SteamInBackground))
+      {
+        changed = true;
+
+        far_steam_in_background->store (__FAR_SteamInBackground);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Each frame the game asks the Steam client for the time on Steam's servers (and "
+                            "whether you are logged on) and waits for the answer.  Every few seconds the Steam "
+                            "client keeps it waiting 3 to 11 ms: a stutter.  FAR asks Steam once, on a thread "
+                            "of its own, counts the seconds itself and asks again once an hour; the game gets "
+                            "FAR's answers right away." );
+      }
+    }
+
+    // Buffer uploads that are mostly zeros (uploads.cpp)
+    if (SK_FAR_BufferUploads_Installed ())
+    {
+      if (ImGui::Checkbox ("Smaller Buffer Uploads", &__FAR_SmallerUploads))
+      {
+        changed = true;
+
+        far_smaller_uploads->store (__FAR_SmallerUploads);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Every frame the game sends some buffers to the graphics card whole, though "
+                            "nearly all of them is zeros (3.2 MB for 12 KB of data at the title screen).  "
+                            "This sends only the data and has the graphics card write the zeros itself, "
+                            "for the same result (about 0.25 ms less of the GPU's time per frame)." );
+      }
+    }
+
+    // Buffer uploads of the bytes the buffer already has (repeat_uploads.cpp)
+    if (SK_FAR_RepeatUploads_Installed ())
+    {
+      if (ImGui::Checkbox ("Skip Repeated Uploads", &__FAR_SkipRepeatUploads))
+      {
+        changed = true;
+
+        far_skip_repeat_uploads->store (__FAR_SkipRepeatUploads);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Every frame the game sends each small buffer it marked as changed to the "
+                            "graphics card again, though about half of them hold the same bytes as last "
+                            "time.  This keeps a copy of what each buffer last got and skips the uploads "
+                            "that would send it the same bytes, for the same result (about 0.4 ms less "
+                            "of the render thread's time per frame in a quiet scene)." );
+      }
+    }
+
+    // The game's worker threads spin between jobs instead of sleeping (jobs.cpp)
+    if (SK_FAR_Jobs_Found ())
+    {
+      const bool enough = SK_FAR_Jobs_CpuThreads () >= SK_FAR_Jobs_MinThreads ();
+
+      ImGui::BeginDisabled (! enough);
+
+      bool awake = enough && __FAR_KeepWorkersAwake; // it does nothing with fewer
+
+      if (ImGui::Checkbox ("Keep Worker Threads Awake", &awake))
+      {
+        changed = true;
+
+        __FAR_KeepWorkersAwake = awake;
+        far_keep_workers_awake->store (__FAR_KeepWorkersAwake);
+      }
+
+      ImGui::EndDisabled ();
+
+      if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      {
+        SK_FAR_BeginTooltip ();
+        ImGui::TextUnformatted ( "About 50 times a frame the game splits work between 5 worker threads, and after "
+                                 "each piece the workers go to sleep: waking them again and waiting for them costs "
+                                 "about 7 microseconds each time, often more than the work.  This keeps the workers "
+                                 "(and the thread waiting for them) awake for up to 50 microseconds after each piece "
+                                 "instead, so the next one starts at once.\n\n"
+                                 "In a quiet scene at 3840x2160 with no frame rate limit: about 0.3 ms less of the "
+                                 "game's update per frame, 7 to 13 % more FPS, for about one more CPU core's worth "
+                                 "of time.  It gains nothing while the graphics card or a frame rate limit sets the "
+                                 "frame rate, yet still costs CPU time (about half a core at 60 FPS): turn it off to "
+                                 "save power then." );
+
+        if (! enough)
+        {
+          ImGui::Separator ();
+          ImGui::Text      ( "Needs %d or more CPU threads for the game; it may run on %d.",
+                               SK_FAR_Jobs_MinThreads (), SK_FAR_Jobs_CpuThreads () );
+        }
+
+        SK_FAR_EndTooltip ();
+      }
+    }
+
+    // Each change of the player's action state costs one whole frame (input.cpp)
+    if (game_state.is2021 ())
+    {
+      if (ImGui::Checkbox ("60 FPS Action Timing", &__FAR_StateTiming))
+      {
+        changed = true;
+
+        far_state_timing->store     (__FAR_StateTiming);
+        SK_FAR_FPSFixes_SetStateTiming (__FAR_StateTiming);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Each time the player's action changes (dodge, fall, landing, attacks...) the game "
+                            "spends one whole frame on it, so above 60 FPS action chains run a little ahead "
+                            "and dodges carry slightly farther.  This holds the player still for the rest of "
+                            "1/60 s after each change, as at 60 FPS." );
+      }
+    }
+
+    // Animations and movement that step a fixed amount every frame (input.cpp)
+    if (game_state.is2021 () && SK_FAR_FPSFixes_Available ())
+    {
+      if (ImGui::Checkbox ("Fix Frame-Counted Animations", &__FAR_FixRates))
+      {
+        changed = true;
+
+        far_fix_rates->store      (__FAR_FixRates);
+        SK_FAR_FPSFixes_Enable (__FAR_FixRates);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_BeginTooltip ();
+        ImGui::TextUnformatted ( "Some animations and movement step a fixed amount every frame, so above 60 FPS "
+                                 "they run faster.  This scales them by the frame time:" );
+        ImGui::Separator       ();
+        ImGui::TextUnformatted (SK_FAR_FPSFixes_Summary ().c_str ());
+        ImGui::TextUnformatted ("At 60 FPS they are unchanged.");
+        SK_FAR_EndTooltip ();
+      }
+    }
+
+#ifdef WORKING_FPS_UNCAP
+    // Menus run uncapped once their key repeat follows the time step (input.cpp)
+    if (remove_cap && game_state.is2021 () && SK_FAR_Input_MenuRepeatFixed ())
+    {
+      if (ImGui::Checkbox ("Failsafe: Cap Menus to 60 FPS", &__FAR_CapMenus))
+      {
+        changed = true;
+
+        far_cap_menus->store (__FAR_CapMenus);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "Menus run uncapped, with held keys repeating at the same speed at any framerate, "
+                            "but their animations still play faster above 60 FPS, so scrolling a held list "
+                            "is somewhat faster.  This brings back the 60 FPS limit in menus." );
+      }
+    }
+#endif
+
+    ImGui::TreePop ();
+  }
+
+  return changed;
 }
 
 bool

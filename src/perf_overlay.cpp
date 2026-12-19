@@ -555,7 +555,7 @@ namespace
     else     ImGui::TextUnformatted (name);
 
     if (tip != nullptr && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("%s", tip);
+      SK_FAR_SetTooltip ("%s", tip);
 
     char value [32];
     snprintf (value, sizeof (value), "%.2f", ms);
@@ -603,7 +603,7 @@ namespace
         dl->AddRectFilled (ImVec2 (x, p.y), ImVec2 (x1, p.y + h), colors [i]);
 
         if (ImGui::IsMouseHoveringRect (ImVec2 (x, p.y), ImVec2 (x1, p.y + h)))
-          ImGui::SetTooltip ("%s: %.2f ms", names [i], parts [i]);
+          SK_FAR_SetTooltip ("%s: %.2f ms", names [i], parts [i]);
 
         // Its name, if it fits
         const ImVec2 ts = ImGui::CalcTextSize (names [i]);
@@ -822,12 +822,12 @@ namespace
     ImGui::PopStyleColor   ();
 
     if (*bound != '\0' && ImGui::IsItemHovered ())
-      ImGui::SetTooltip ( "Here the CPU waited %.2f ms a frame, and the GPU %.2f ms (idle).\n\n"
+      SK_FAR_SetTooltip ( "Here the CPU waited %.2f ms a frame, and the GPU %.2f ms (idle).\n\n"
                           "CPU-bound: the GPU waits for the CPU's next frame.\n"
                           "GPU-bound: the render thread waits for the GPU before the present.\n"
                           "CPU- and GPU-bound: both are busy nearly all of the frame.\n"
                           "V-Sync, Frame rate limit, Waiting: both wait; the display or a limit sets the rate.\n\n"
-                          "The GPU's times include the time it waits for the CPU, so they add up to the\n"
+                          "The GPU's times include the time it waits for the CPU, so they add up to the "
                           "frame's time whatever sets it: they show what the GPU costs only when GPU-bound.",
                             v.cpu.wait, v.gpu [far_gpu_present] );
 

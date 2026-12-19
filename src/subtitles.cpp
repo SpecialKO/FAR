@@ -626,9 +626,9 @@ SK_FAR_Subtitles_DrawSettings (void)
   }
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("A see-through black box behind the subtitles, so they are easier to read:\n"
+    SK_FAR_SetTooltip ("A see-through black box behind the subtitles, so they are easier to read: "
                        "how much of the picture behind them it covers.\n\n"
-                       "Conversations and shops have a panel of their own, so they are left as they are.\n"
+                       "Conversations and shops have a panel of their own, so they are left as they are. "
                        "SubtitleBackgroundDialogue=true in FAR.ini puts the box behind their texts too.");
 
   ImGui::TreePop ();

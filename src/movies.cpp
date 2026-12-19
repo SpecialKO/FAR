@@ -4483,11 +4483,11 @@ SK_FAR_Movies_DrawSettings (void)
     apply (SK_UTF8ToWideChar (buf));
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("FAR's movie folder: relative to the game's folder, or a full path.\n\n"
-                       "Laid out as the game's data folder: movies go in its movie and movie_logo\n"
-                       "folders, named as the game's.  A movie there plays instead of the game's own,\n"
+    SK_FAR_SetTooltip ("FAR's movie folder: relative to the game's folder, or a full path.\n\n"
+                       "Laid out as the game's data folder: movies go in its movie and movie_logo "
+                       "folders, named as the game's.  A movie there plays instead of the game's own, "
                        "which stays where it is (and plays without FAR).\n\n"
-                       "Set to a folder near the right one (the movie folder itself, a copy of the\n"
+                       "Set to a folder near the right one (the movie folder itself, a copy of the "
                        "game's folder), FAR finds the right one and uses that.");
 
   ImGui::SameLine ();
@@ -4519,7 +4519,7 @@ SK_FAR_Movies_DrawSettings (void)
       ShellExecuteW (nullptr, L"explore", movie_check.full.c_str (), nullptr, nullptr, SW_SHOWNORMAL);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("%s", UTF8 (movie_check.full).c_str ());
+      SK_FAR_SetTooltip ("%s", UTF8 (movie_check.full).c_str ());
   }
 
   ImGui::SameLine     ();
@@ -4553,7 +4553,7 @@ SK_FAR_Movies_DrawSettings (void)
         }
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("Creates %s\\movie, for movies named as the game's (ev1400.usm...).",
+          SK_FAR_SetTooltip ("Creates %s\\movie, for movies named as the game's (ev1400.usm...).",
                                UTF8 (movie_check.set).c_str ());
       }
 
@@ -4623,9 +4623,9 @@ SK_FAR_Movies_DrawSettings (void)
   }
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("The GPU's video decoder decodes H.264 and VP9 movies, instead of the CPU's\n"
-                       "cores (a 4K movie at 60 FPS keeps several busy).  If the GPU cannot take a\n"
-                       "movie, the CPU decodes it.  The game's own movies (MPEG-1) are always\n"
+    SK_FAR_SetTooltip ("The GPU's video decoder decodes H.264 and VP9 movies, instead of the CPU's "
+                       "cores (a 4K movie at 60 FPS keeps several busy).  If the GPU cannot take a "
+                       "movie, the CPU decodes it.  The game's own movies (MPEG-1) are always "
                        "decoded by the game.\n\n"
                        "Applies from the next movie.");
 
@@ -4661,9 +4661,9 @@ SK_FAR_Movies_DrawSettings (void)
   }
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("NVIDIA's AI upscaling for video, on every movie: used when the game draws a\n"
+    SK_FAR_SetTooltip ("NVIDIA's AI upscaling for video, on every movie: used when the game draws a "
                        "movie larger than it is (its own 1600x900 movies, or a 1080p movie at 4K).\n\n"
-                       "Needs an RTX GPU, and \"RTX Video\" Super Resolution on in the NVIDIA App\n"
+                       "Needs an RTX GPU, and \"RTX Video\" Super Resolution on in the NVIDIA App "
                        "(its quality level is set there).");
 
   ImGui::SameLine ();
@@ -4675,9 +4675,9 @@ SK_FAR_Movies_DrawSettings (void)
   }
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("NVIDIA's SDR-to-HDR conversion for video, on every movie, while the game shows\n"
+    SK_FAR_SetTooltip ("NVIDIA's SDR-to-HDR conversion for video, on every movie, while the game shows "
                        "HDR: movies get real highlights instead of ending at the game's 200 nits white.\n\n"
-                       "Needs an RTX GPU, and \"RTX Video\" HDR on in the NVIDIA App (its peak\n"
+                       "Needs an RTX GPU, and \"RTX Video\" HDR on in the NVIDIA App (its peak "
                        "brightness and other settings are set there).");
 
   ImGui::EndDisabled ();

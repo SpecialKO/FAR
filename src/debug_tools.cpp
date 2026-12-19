@@ -3175,7 +3175,7 @@ DrawSettings (void)
     SetTracking (enabled);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Reads the game's entity table every frame: spawns, despawns, states and fast moves\n"
+    SK_FAR_SetTooltip ("Reads the game's entity table every frame: spawns, despawns, states and fast moves "
                        "go to logs\\far_entities.log.");
 
   ImGui::SameLine ();
@@ -3189,13 +3189,13 @@ DrawSettings (void)
   ImGui::InputTextWithHint ("Filter", "name, class or vtable RVA", tracker.filter, sizeof (tracker.filter));
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Matching entities get their watch fields read (and recorded).");
+    SK_FAR_SetTooltip ("Matching entities get their watch fields read (and recorded).");
 
   ImGui::SameLine ();
   ImGui::Checkbox ("Only Matching", &tracker.only_matching);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("List (and log fast moves for) only the entities matching the filter.");
+    SK_FAR_SetTooltip ("List (and log fast moves for) only the entities matching the filter.");
 
   ImGui::SetNextItemWidth (250.0f);
 
@@ -3203,7 +3203,7 @@ DrawSettings (void)
     SetWatchFields (tracker.fields);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Offsets (hex) into the object of each matching entity; types u8 i32 u32 f32 ptr.\n"
+    SK_FAR_SetTooltip ("Offsets (hex) into the object of each matching entity; types u8 i32 u32 f32 ptr.\n"
                        "Integer fields log every change (e.g. states).");
 
   ImGui::SetNextItemWidth (250.0f);
@@ -3216,7 +3216,7 @@ DrawSettings (void)
     SetRecording (recording);
 
   if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-    ImGui::SetTooltip ("Every frame, one row per matching entity: logs\\far_entity_track.csv.");
+    SK_FAR_SetTooltip ("Every frame, one row per matching entity: logs\\far_entity_track.csv.");
 
   ImGui::SameLine ();
 
@@ -3250,20 +3250,20 @@ DrawSettings (void)
   ImGui::Checkbox ("Log Game State", &tracker.log_game);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("GAME (pause / menu phase, loading), TIME (game time stopped, slowed or sped up for 3+ frames)\n"
+    SK_FAR_SetTooltip ("GAME (pause / menu phase, loading), TIME (game time stopped, slowed or sped up for 3+ frames) "
                        "and FLAG (script and debug flag bits) events.  Every event also notes the state it happened in.");
 
   ImGui::SameLine ();
   ImGui::Checkbox ("Log Script Handlers", &tracker.log_scripts);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("SCRIPT events: script event handlers starting and ending, triggers added and removed.");
+    SK_FAR_SetTooltip ("SCRIPT events: script event handlers starting and ending, triggers added and removed.");
 
   ImGui::SameLine ();
   ImGui::Checkbox ("Log Signals", &tracker.log_signals);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("SIGNAL events: every script signal, with the entity it was sent to.\n"
+    SK_FAR_SetTooltip ("SIGNAL events: every script signal, with the entity it was sent to.\n"
                        "Needs FAR's script signal fix to be installed (Frame-Rate fixes).");
 
   ImGui::Separator ();
@@ -3343,7 +3343,7 @@ DrawActorTable (void)
       ImGui::PopID ();
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Click: copy the object's address\nHandle %08X  info %llX",
+        SK_FAR_SetTooltip ("Click: copy the object's address\nHandle %08X  info %llX",
                              actor->handle, static_cast <unsigned long long> (actor->info));
 
       ImGui::TableNextColumn (); ImGui::TextUnformatted (actor->type);
@@ -3361,7 +3361,7 @@ DrawActorTable (void)
         ImGui::TextUnformatted (actor->source.c_str ());
 
         if (ImGui::IsItemHovered ())
-          ImGui::SetTooltip ("%s", actor->stack.c_str ());
+          SK_FAR_SetTooltip ("%s", actor->stack.c_str ());
       }
 
       for (int i = 11; i < columns; ++i)
@@ -3498,7 +3498,7 @@ DrawPauseControls (void)
     StepFrames (1);
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Let one 60 FPS frame of game time through, then hold again.");
+    SK_FAR_SetTooltip ("Let one 60 FPS frame of game time through, then hold again.");
 
   ImGui::SameLine ();
   ImGui::SetNextItemWidth (ImGui::GetFontSize () * 5.0f);
@@ -3516,7 +3516,7 @@ DrawPauseControls (void)
     timectl.freeze_scripts = freeze;
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("While paused, skip the scripts' per-frame tick too (their handlers and main fibers),\n"
+    SK_FAR_SetTooltip ("While paused, skip the scripts' per-frame tick too (their handlers and main fibers), "
                        "so nothing that polls every frame runs.  Stepping runs them for that frame.");
 
   ImGui::EndDisabled ();
@@ -3525,7 +3525,7 @@ DrawPauseControls (void)
   ImGui::TextDisabled ("%s", PauseStatus ().c_str ());
 
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Pause holds the game's time scale at 0.  Code that moves things a fixed amount per frame\n"
+    SK_FAR_SetTooltip ("Pause holds the game's time scale at 0.  Code that moves things a fixed amount per frame "
                        "keeps going while paused: whatever still moves is frame-rate dependent.");
 }
 
@@ -3820,7 +3820,7 @@ DrawSources (void)
       ImGui::PopID ();
 
       if (ImGui::IsItemHovered ())
-        ImGui::SetTooltip ("Click: copy the call stack\n%s", count->stack.c_str ());
+        SK_FAR_SetTooltip ("Click: copy the call stack\n%s", count->stack.c_str ());
     }
   }
 
@@ -4178,8 +4178,8 @@ DrawCompare (void)
       ArmCapture (which, kind, text, duration, stop == 0 ? -1 : stop, stop_text);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Starts the capture on the frame a script handler starts, a signal is sent, an entity spawns\n"
-                         "or loading ends (name: part of the script / signal / entity name or class).  Stops on the\n"
+      SK_FAR_SetTooltip ("Starts the capture on the frame a script handler starts, a signal is sent, an entity spawns "
+                         "or loading ends (name: part of the script / signal / entity name or class).  Stops on the "
                          "'until' event, or after the given seconds at most (0 = no limit), or by hand.\n"
                          "Console: FAR.Debug capture A on loaded until script <name> for 600");
 
@@ -7000,7 +7000,7 @@ DrawEnemies (void)
   ImGui::SameLine ();
   ImGui::Checkbox ("Model files", &s.show_models);
   if (ImGui::IsItemHovered ())
-    ImGui::SetTooltip ("Also list the em*.dat models that are not in the tool's list (bosses, parts, test models).\n"
+    SK_FAR_SetTooltip ("Also list the em*.dat models that are not in the tool's list (bosses, parts, test models). "
                        "They spawn without the setup their story scenes give them: some may not move or may crash the game.");
 
   if (ImGui::BeginTable ("##FAR_EnemyTable", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
@@ -9093,7 +9093,7 @@ DrawChapterMenu (void)
   if (! ImGui::BeginMenu ("Chapters", available))
   {
     if (! available && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip (chapters.confirm == nullptr ? "Chapter Select was not found in this build."
+      SK_FAR_SetTooltip (chapters.confirm == nullptr ? "Chapter Select was not found in this build."
                                                      : "The chapter list is not loaded yet.");
     return;
   }
@@ -9159,7 +9159,7 @@ DrawPhaseMenu (void)
   if (! ImGui::BeginMenu ("Phases", available))
   {
     if (! available && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ("The phase request was not found in this build.");
+      SK_FAR_SetTooltip ("The phase request was not found in this build.");
     return;
   }
 
@@ -9583,7 +9583,7 @@ DrawDebugFlags (void)
     ImGui::TextDisabled ("%s %d", f.group_name.c_str (), f.bit);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("FLAG TOOLS cell 0x%02X (row %d, column %d)", f.slot, f.slot / 16, f.slot % 16);
+      SK_FAR_SetTooltip ("FLAG TOOLS cell 0x%02X (row %d, column %d)", f.slot, f.slot / 16, f.slot % 16);
 
     ImGui::PopID ();
   }
@@ -9717,7 +9717,7 @@ DrawMenuBar (void)
         ShowPanel (i);
 
       if (panel.unavailable != nullptr && ! panel.available () && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip ("%s", panel.unavailable);
+        SK_FAR_SetTooltip ("%s", panel.unavailable);
     }
 
     ImGui::Separator ();
@@ -9731,7 +9731,7 @@ DrawMenuBar (void)
     }
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("Pop panels out into windows of their own, to see several at once.\n"
+      SK_FAR_SetTooltip ("Pop panels out into windows of their own, to see several at once. "
                          "Closing such a window puts the panel back into the FAR Debug window.");
 
     ImGui::Separator ();
@@ -9740,8 +9740,8 @@ DrawMenuBar (void)
       menu_dbg.overlay = on;
 
     if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ( menu_dbg.hooked_hits
-        ? "Draws every box the menus tested the mouse against in the last frame (green: under the cursor),\n"
+      SK_FAR_SetTooltip ( menu_dbg.hooked_hits
+        ? "Draws every box the menus tested the mouse against in the last frame (green: under the cursor), "
           "labelled with the code that asked, and the cursor as the menus see it.  Stays on with the control panel closed.\n"
           "Console: FAR.Debug hitboxes on|off, FAR.Debug hits (as text), FAR.Debug mouse / click."
         : "The menu hit test was not found in this build." );
@@ -9750,7 +9750,7 @@ DrawMenuBar (void)
     ImGui::MenuItem ("Keep Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
 
     if (ImGui::IsItemHovered ())
-      ImGui::SetTooltip ("The debug windows stay over the game but take no input until the control panel opens again.");
+      SK_FAR_SetTooltip ("The debug windows stay over the game but take no input until the control panel opens again.");
 
     ImGui::Separator ();
 
@@ -9897,7 +9897,7 @@ DrawPanelList (void)
     ImGui::EndDisabled ();
 
     if (! available && panel.unavailable != nullptr && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      ImGui::SetTooltip ("%s", panel.unavailable);
+      SK_FAR_SetTooltip ("%s", panel.unavailable);
 
     if (available && ImGui::BeginPopupContextItem ())
     {
@@ -10096,36 +10096,66 @@ bool SK_FAR_DebugTools_ReplayActive  (void)     { return ReplayActive  ();     }
 bool SK_FAR_DebugTools_ReplayKeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 
 
+// The Debug Tools section: the tools themselves where the game version has them, and the sections of
+//   settings few need to change (Frame Rate: game.cpp, Gameplay Fixes: input.cpp); true if one changed
 bool
 SK_FAR_DebugTools_ControlPanel (void)
 {
-  if (! tracker.found)
-    return false;
-
   if (! SK_FAR_AdvancedHeader ("Debug Tools"))
     return false;
 
+  bool changed = false;
+
   ImGui::TreePush ("");
 
-  if (ImGui::Button (ui.tools ? "Close Debug Tools" : "Open Debug Tools"))
-    ui.tools = ! ui.tools;
-
-  ImGui::SameLine ();
-
+  if (game_state.patchable)
   {
-    std::scoped_lock lock (tracker.lock);
+    // What each frame's CPU and GPU time goes to, live (perf_overlay.cpp)
+    if (ImGui::Checkbox ("Show Performance Overlay", &__FAR_PerfOverlay))
+    {
+      changed = true;
 
-    if (tracker.enabled)
-      ImGui::Text ("Tracking %zu entities", tracker.actors.size ());
-    else
-      ImGui::TextDisabled ("Entity tracking is off");
+      far_perf_overlay->store (__FAR_PerfOverlay);
+    }
+
+    if (ImGui::IsItemHovered ())
+    {
+      SK_FAR_SetTooltip ( "A window with what each frame's time goes to, live: the CPU's (the render thread's "
+                          "frame by phase: the game logic, the update, the draw calls, the present) and the "
+                          "GPU's (by group: shadows, the scene, volumetric lighting...), with the "
+                          "costliest GPU passes and a history of the last frames.  With the control panel "
+                          "open, the mouse on a frame in the history shows it and a click holds it; the "
+                          "worst frame of the last 5 seconds is marked.\n\n"
+                          "While it is shown every frame is timed, which costs about 0.1 ms a frame (2-3 %% "
+                          "of 210 FPS at 3840x2160)." );
+    }
   }
 
-  SK_FAR_DrawCullingStatus ();
+  if (tracker.found)
+  {
+    if (ImGui::Button (ui.tools ? "Close Debug Tools" : "Open Debug Tools"))
+      ui.tools = ! ui.tools;
+
+    ImGui::SameLine ();
+
+    {
+      std::scoped_lock lock (tracker.lock);
+
+      if (tracker.enabled)
+        ImGui::Text ("Tracking %zu entities", tracker.actors.size ());
+      else
+        ImGui::TextDisabled ("Entity tracking is off");
+    }
+
+    SK_FAR_DrawCullingStatus ();
+  }
+
+  changed |= SK_FAR_FrameRate_DrawSettings ();
+  changed |= SK_FAR_Input_FixesControlPanel ();
 
   ImGui::TreePop ();
 
-  return false;
+  return changed;
 }
 
 // Every frame (SK's plug-in window hook), whether or not the control panel is open
