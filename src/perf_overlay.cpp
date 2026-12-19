@@ -1087,6 +1087,12 @@ SK_FAR_PerfOverlay_Draw (bool control_panel_open)
 
   ImGui::End ();
 
+  // Closed with its X: saved, as the control panel's checkbox does
   if (! open)
+  {
     __FAR_PerfOverlay = false;
+
+    far_perf_overlay->store (false);
+    far_prefs->write        (far_prefs_file);
+  }
 }
