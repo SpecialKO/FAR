@@ -33,7 +33,7 @@
 //  * The mouse cursor appears in the middle of the window when menus show it
 //  * A software mouse cursor: the game's own dart, drawn by Special K's overlay
 //  * Optionally a custom mouse cursor (.cur / .ani) in place of the Windows arrow
-//  * Raw-input style mouse camera (no clamp, no deadzone, no smoothing
+//  * Direct mouse camera (no clamp, no deadzone, no smoothing
 //      artifacts on fast flicks) with a sensitivity slider
 //  * Mouse 3, 4 and 5 can be bound in the game's own key bindings menu
 //
@@ -77,7 +77,7 @@ struct alignas (16) cave_data_s
   volatile uint8_t no_double_tap;  // Disable double-tap dodge
   volatile uint8_t sd_held;        // Self-Destruct key held            (unused: see site_suicide)
   volatile uint8_t sd_prev;        // Self-Destruct key held last frame (unused: see site_suicide)
-  volatile uint8_t camera_fix;     // Raw-input mouse camera
+  volatile uint8_t camera_fix;     // Direct Mouse Camera
   volatile uint8_t mouse_moved;    // Mouse moved this frame (set by input, consumed by camera)
   volatile uint8_t mouse_bind;     // Mouse 3/4/5 bindable in the game's key bindings
   volatile uint8_t menu_repeat;    // Menu key repeat follows the game's time step
@@ -3661,7 +3661,7 @@ LoadSettings (void)
     settings.ini.cursor_file->store (settings.cursor_file);
 
   settings.cursor_file = settings.ini.cursor_file->get_value ();
-  settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Raw-Input Mouse Camera",     settings.camera_fix);
+  settings.ini.camera_fix          = Bool  (L"FixMouseCamera",          L"Direct Mouse Camera",        settings.camera_fix);
   // MouseSensitivity was on the old scale: carry it over once
   if (far_prefs->contains_section (NIER_INPUT_SECTION))
   {
@@ -4797,7 +4797,7 @@ SK_FAR_Input_ControlPanel (void)
 
     // Mouse camera
     ImGui::BeginDisabled (! has_camera);
-    if (ImGui::Checkbox ("Raw-Input Mouse Camera", &settings.camera_fix))
+    if (ImGui::Checkbox ("Direct Mouse Camera", &settings.camera_fix))
     {
       changed = true;
       settings.ini.camera_fix->store (settings.camera_fix);
