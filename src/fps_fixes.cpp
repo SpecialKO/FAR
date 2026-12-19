@@ -1513,6 +1513,29 @@ BuildRateFramesStoreXmm (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// mov dword [rbx+disp32],<float> (10 bytes at 'site') -> stores the float / step: the same kind
+//   of count, set from a constant.  xmm0 must be dead at the site; keeps the rest and the flags.
+uint8_t*
+BuildRateFramesStoreRbx (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xC7 && site [1] == 0x83);
+
+  auto* frames = reinterpret_cast <float *> (e.p);
+  memcpy (frames, site + 6, sizeof (float));
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_movss, 0, frames);
+  SseRip  (e, sse_divss, 0, &rate->step);
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x83,
+             site [2], site [3], site [4], site [5] });           // movss [rbx+disp32],xmm0
+  e.jmp   (site + 10);
+
+  return stub;
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Script frame waits
 //
@@ -3385,6 +3408,14 @@ InstallRateFixes (void)
     auto s68   = FindAll ("Slow motion delay [+68]",      "F3 0F 11 7B 70 F3 0F 11 73 68 EB",                             5);
     auto set38 = FindAll ("Slow motion length [+38] set", "66 0F 6E C2 0F 57 C9 0F 5B C0 0F 2F C1 76 10 66 0F 6E 41 38", 0);
 
+    // A perfect dodge slows the player and the enemies 5 frames after it ([+68]), and the player's
+    //   own count of 8 frames, set just before (player +16958h, exe+4a3390, down by 1.0 per frame
+    //     at exe+524569), then gives the player back their speed ([+F0] = 1).  The manager clears
+    //       [+F0] while nothing is slowed, so the 8 must end after the 5: with the 5 converted
+    //         alone, above 96 FPS the player stayed at 10% and the enemies at 1% of their speed
+    //           (the manager's scale counts twice for them then), for all 3 s.
+    auto pl    = FindAll ("Slow motion, player's delay",  "C7 83 ?? ?? ?? ?? 01 00 00 00 48 8D 0D ?? ?? ?? ?? C7 83 ?? ?? ?? ?? 00 00 00 41 E8", 17);
+
     // Actor hit-stops: each actor's time node (exe+14BAD0: scale, frames r8d, delay r9d) is
     //   counted down by one per frame (exe+14C090: delay +28, then frames +24), and enemies
     //     can queue one behind a delay of their own (exe+62EA10: +6178, counted down per frame
@@ -3394,7 +3425,7 @@ InstallRateFixes (void)
     auto node  = FindAll ("Entity hit-stop length (time node)", "F3 0F 11 48 14 44 89 40 24 44 89 48 28 C3",                         0);
     auto queue = FindAll ("Entity hit-stop delay (enemy)",      "F3 0F 11 B1 ?? ?? 00 00 44 89 89 ?? ?? 00 00 89 99 ?? ?? 00 00 48 8B 5C 24 40", 8);
 
-    bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38 });
+    bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38, &pl });
 
     uint8_t* delay = ok ? BuildRateFramesStoreXmm (e, s68 [0]) : nullptr;
 
@@ -3408,6 +3439,7 @@ InstallRateFixes (void)
       jumps.push_back ({ s38   [0], BuildRateFramesReg (e, s38 [0], 5, 8, 7), 8 }); // movss [rbx+34h],xmm6 | mov [rbx+38h],edi
       jumps.push_back ({ s40   [0], BuildRateFramesReg (e, s40 [0], 5, 9, 8), 9 }); // movss [rcx+3Ch],xmm1 | mov [rcx+40h],r8d
       jumps.push_back ({ s68   [0], delay,                                     5 }); // movss [rbx+68h],xmm6
+      jumps.push_back ({ pl    [0], BuildRateFramesStoreRbx (e, pl [0]),      10 }); // mov dword [rbx+16958h],8.0
       jumps.push_back ({ set38 [0], BuildRateFramesEdx (e, set38 [0], 0, 7),   7 }); // edx | movd xmm0,edx | xorps xmm1,xmm1
 
       for (auto* n : node)
