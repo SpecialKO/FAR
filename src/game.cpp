@@ -741,6 +741,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_FAR_FPSFixes_PressBufferTick ();
   SK_FAR_FPSFixes_StateTimingTick ();
+  SK_FAR_FPSFixes_UITick ();
 
   if (far_osd_disclaimer->get_value ())
     SK_DrawExternalOSD ( "FAR", "  Press Ctrl + Shift + O         to toggle In-Game OSD\n"

@@ -89,7 +89,8 @@ struct alignas (16) rate_data_s
            step_min,        // Never divide by zero, or step a whole second at once
            step_max;
   volatile uint8_t enabled; // Set by game.cpp (FAR.FrameRate/FixAnimations)
-  uint8_t  pad [3];
+  volatile uint8_t ui_tick; // This frame starts a 60 FPS frame (UI time): always 1 at 60 FPS and below, or while off
+  uint8_t  pad [2];
   float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
   float    x60;             // UI frame time (seconds) -> step
   float    frame_eps,       // Whole 60 FPS frames of a timer: less than this over is no frame
@@ -198,7 +199,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_marquee   { "Settings text scrolling (long values)" },
              rate_marqueepp { "Settings text scrolling (back and forth, delays)" },
              rate_uifade    { "UI fades (menus, HUD, dialogs)" },
-             rate_uitimers  { "UI timers (weapon menus, novel window)" };
+             rate_uitimers  { "UI timers (weapon menus, novel window)" },
+             rate_textskip  { "Text skip while the button is held" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -541,6 +543,36 @@ EmitRateUiStep (emitter_s& e, int t)
   SseRip  (e, sse_maxss, t, &rate->step_min);
   SseRip  (e, sse_minss, t, &rate->step_max);
   e.bind8 (off);
+}
+
+// Code that only runs on frames that start a 60 FPS frame (ui_tick): 'len' bytes at 'site', which
+//   set the flags or are followed by code that does.  On other frames it goes on at 'skip'.
+uint8_t*
+BuildRateUiTickGate (emitter_s& e, uint8_t* site, size_t len, uint8_t* skip)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&rate->ui_tick);
+  e.jcc    (cc_e, skip);
+  CopyCode (e, site, len);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// cmp [rbx+350h],edi | je short (8 bytes at 'site'): the jump is only taken on those frames
+uint8_t*
+BuildRateUiTickTest (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.cmp_byte0 (&rate->ui_tick);
+  e.jcc    (cc_e, site + 8);
+  CopyCode (e, site, 6);                                          // cmp [rbx+350h],edi
+  e.jcc    (cc_e, site + 8 + static_cast <int8_t> (site [7]));
+  e.jmp    (site + 8);
+
+  return stub;
 }
 
 // Settings text that scrolls back and forth: 27 bytes at 'site',
@@ -3249,6 +3281,7 @@ InstallRateFixes (void)
   rate->step_min = 0.01f;
   rate->step_max = 4.0f;
   rate->enabled  = rate_wanted ? 1 : 0;
+  rate->ui_tick  = 1;
 
   emitter_s e;
             e.p = mem + 64;
@@ -5566,6 +5599,59 @@ InstallRateFixes (void)
     finish (rate_uitimers, ok);
   }
 
+  // Text skip: while the button is held, the text windows move on again and again.  They count the
+  //   frames it has been down (+350) up to a limit: 15, then 5 (+370) in the fullscreen text
+  //     (cUINovelWindow), 10 in the two others.  The frame after that moves the text on, the next one
+  //       shows the whole new line.  Above 60 FPS a short press went through several lines: measured
+  //         at 717 FPS in the fullscreen text, 5 of them in 43 ms, where 60 FPS has one.
+  //  * The count and both tests now only run on frames that start a 60 FPS frame, so the repeat
+  //      takes as long as at 60 FPS.  Presses themselves are seen on any frame, as before.
+  //  * exe+983BCD / 984260 (fullscreen text), 98E1F0 / 98E751 and 9B30FC / 9B36DB (the others) and
+  //      892A20 (the test shared by all) in the 2026 Steam build.  One match each in every build.
+  {
+    // mov ecx,[rdi+370h] | mov eax,[rdi+350h] | cmp eax,ecx | jge | inc eax | mov | cmp | jne
+    auto novel_typing  = FindAll ("Fullscreen text skip, typing",
+      "8B 8F 70 03 00 00 8B 87 50 03 00 00 3B C1 7D ?? FF C0 89 87 50 03 00 00 3B C1 75", 0);
+    auto novel_waiting = FindAll ("Fullscreen text skip, waiting",
+      "8B 87 50 03 00 00 3B 87 70 03 00 00 0F 8D ?? ?? ?? ?? FF C0 89 87 50 03 00 00", 0);
+
+    // mov eax,[rdi+350h] | cmp eax,0Ah | jge | inc eax | mov | ...
+    auto text_typing   = FindAll ("Text skip, typing",
+      "8B 87 50 03 00 00 83 F8 0A 7D ?? FF C0 89 87 50 03 00 00 83 F8 0A 75", 0);
+    auto text_waiting  = FindAll ("Text skip, waiting",
+      "8B 87 50 03 00 00 83 F8 0A 7D ?? FF C0 89 87 50 03 00 00 EB", 0);
+    auto text2_typing  = FindAll ("Text skip, typing (second window)",
+      "8B 83 50 03 00 00 83 F8 0A 7D ?? FF C0 89 83 50 03 00 00 83 F8 0A 0F 85", 0);
+    auto text2_waiting = FindAll ("Text skip, waiting (second window)",
+      "8B 83 50 03 00 00 83 F8 0A 0F 8D ?? ?? ?? ?? FF C0 89 83 50 03 00 00 E9", 0);
+
+    auto held          = FindAll ("Text skip, held long enough",
+      "39 BB 50 03 00 00 74 ?? F7 05", 0);
+
+    const bool ok = ui_frame_time != nullptr &&
+      all ({ &novel_typing, &novel_waiting, &text_typing, &text_waiting, &text2_typing, &text2_waiting, &held });
+
+    if (ok)
+    {
+      // Each goes where its own jump goes while the count is not full (typing) or no longer runs (waiting)
+      auto gate = [&](uint8_t* p, uint8_t* skip) { jumps.push_back ({ p, BuildRateUiTickGate (e, p, 6, skip), 6 }); };
+
+      auto short_at = [](uint8_t* jcc) { return jcc + 2 + static_cast <int8_t> (jcc [1]); };
+      auto near_at  = [](uint8_t* jcc) { return DecodeRipTarget (jcc, 2, 6); };
+
+      gate (novel_typing  [0], short_at (novel_typing  [0] + 26));
+      gate (novel_waiting [0], near_at  (novel_waiting [0] + 12));
+      gate (text_typing   [0], short_at (text_typing   [0] + 22));
+      gate (text_waiting  [0], short_at (text_waiting  [0] +  9));
+      gate (text2_typing  [0], near_at  (text2_typing  [0] + 22));
+      gate (text2_waiting [0], near_at  (text2_waiting [0] +  9));
+
+      jumps.push_back ({ held [0], BuildRateUiTickTest (e, held [0]), 8 });
+    }
+
+    finish (rate_textskip, ok);
+  }
+
   SK_ReleaseAssert (e.p < mem + rate_mem_size);
 
   FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
@@ -5761,7 +5847,7 @@ SK_FAR_FPSFixes_Summary (void)
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
-                        &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers } )
+                        &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers, &rate_textskip } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
@@ -5797,6 +5883,36 @@ SK_FAR_FPSFixes_PressBufferTick (void)
   const float part = input_frame_part + InputCountdownStep ();
 
   input_frame_part = part - std::floor (part);
+}
+
+// Does the next frame start a 60 FPS frame?  In UI time, as text also runs while the world stands still.
+void
+SK_FAR_FPSFixes_UITick (void)
+{
+  if (rate == nullptr)
+    return;
+
+  static float part = 0.0f;
+
+  const float step = (rate->enabled && ui_frame_time != nullptr) ?
+    *reinterpret_cast <const float *> (ui_frame_time) * rate->x60 : 1.0f;
+
+  // The game's own code at 60 FPS and below (a frame's step jitters around 1)
+  if (! (step < rate->step_whole))
+  {
+    part          = 0.0f;
+    rate->ui_tick = 1;
+    return;
+  }
+
+  part += std::max (step, 0.0f);
+
+  const bool tick = part >= 1.0f - rate->frame_eps;
+
+  if (tick)
+    part = std::max (part - 1.0f, 0.0f);
+
+  rate->ui_tick = tick ? 1 : 0;
 }
 
 void
