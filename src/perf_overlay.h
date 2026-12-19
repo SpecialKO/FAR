@@ -62,7 +62,7 @@ enum far_gpu_group_e : uint8_t
   far_gpu_lights,  // light culling, reflection cubes
   far_gpu_shadows, // the sun's shadow cascades
   far_gpu_mask,    // the sun's shadow mask
-  far_gpu_shafts,  // sun shafts and fog
+  far_gpu_shafts,  // volumetric lighting: sunlit haze, sun shafts, spot lights' beams
   far_gpu_ao,      // ambient occlusion
   far_gpu_skin,    // skin blur
   far_gpu_scene,   // the scene's models (opaque pass)

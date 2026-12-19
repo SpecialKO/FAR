@@ -87,7 +87,7 @@ namespace
 
   const char* const gpu_names [far_gpu_groups] = {
     "Present & waiting", "Depth prepass", "Lights & reflections", "Sun shadows", "Shadow mask",
-    "Sun shafts & fog", "Ambient occlusion", "Skin blur", "Scene (models)", "Water",
+    "Volumetric lighting", "Ambient occlusion", "Skin blur", "Scene (models)", "Water",
     "Effects & particles", "Motion blur", "Bloom & exposure", "Post-processing", "Tone map & output",
     "HUD & menus", "Other"
   };
@@ -99,7 +99,9 @@ namespace
     "Light culling (tiles) and picking the reflection cubes (FAR's Faster Reflection Cubes).",
     "The sun's shadow cascades (FAR's shadow resolution and cascades).",
     "Which pixels the sun's shadows cover.",
-    "Sun shafts and fog (FAR's Steady Sun Shafts).",
+    "Light scattered in the air: the haze of sunlit scenes, sun shafts (god rays) and spot lights' beams "
+      "(FAR's Volumetric Lighting Quality and Steady Volumetric Lighting).  It costs time even where no "
+      "shafts can be seen.",
     "Ambient occlusion (FAR's Full-Resolution AO).",
     "Skin's subsurface blur (FAR's Faster Skin Blur).",
     "The scene's models: the world, characters, plants.",

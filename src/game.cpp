@@ -3966,10 +3966,11 @@ SK_FAR_PlugInCfg (void)
           int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
                             (__FAR_ShaftSteps >= 2) ? 1 : 0;
 
-          if ( ImGui::Combo ( "Sun Shaft Quality", &shaft_steps, "Game Default\0"
-                                                                 "2x Steps\0"
-                                                                 "4x Steps\0"
-                                                                 "8x Steps\0\0", 4 ) )
+          // (The INI and the console keep the names these two had first, after the sun shafts)
+          if ( ImGui::Combo ( "Volumetric Lighting Quality", &shaft_steps, "Game Default\0"
+                                                                           "2x Steps\0"
+                                                                           "4x Steps\0"
+                                                                           "8x Steps\0\0", 4 ) )
           {
             changed = true;
 
@@ -3979,11 +3980,13 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The game ray marches its sun shafts in only 4 to 12 steps per shadow cascade,\n"
-                               "which makes them blocky. More steps give smoother, more detailed shafts at\n"
-                               "some GPU cost; the brightness stays the same.");
+            ImGui::SetTooltip ("The sunlight scattered in the air: the haze of sunlit scenes and the sun shafts\n"
+                               "(god rays) in it, so it costs GPU time even where no shafts can be seen.\n\n"
+                               "The game ray marches it in only 4 to 12 steps per shadow cascade, which makes\n"
+                               "the shafts blocky. More steps give smoother, more detailed shafts at some GPU\n"
+                               "cost; the brightness stays the same.");
 
-          if (ImGui::Checkbox ("Steady Sun Shafts", &__FAR_ShaftSteady))
+          if (ImGui::Checkbox ("Steady Volumetric Lighting", &__FAR_ShaftSteady))
           {
             changed = true;
 
@@ -3991,15 +3994,16 @@ SK_FAR_PlugInCfg (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ("The sun shafts test a coarse copy of the sun's shadows, all or nothing at each\n"
-                               "step (in the distance a texel every 2 m or so), and switch to a far coarser\n"
-                               "cascade at a set distance: their edges flicker, and that line sweeps along them\n"
-                               "as the camera moves. Tests the shadows themselves, blends neighbouring texels\n"
-                               "and fades from one cascade into the next (with Sharpest Sun Shadow Cascades,\n"
-                               "the finest one at each point, as the shadows do), so the shafts move smoothly\n"
-                               "and light through foliage is less blocked. Costs up to about 1.5 ms per frame\n"
-                               "at 3840x2160 with 8x Sun Shaft Quality, where the sky fills the view (each 2x2\n"
-                               "pixels share one march, except across edges); less with fewer steps.");
+            ImGui::SetTooltip ("The game's sun shafts (god rays) test a coarse copy of the sun's shadows, all\n"
+                               "or nothing at each step (in the distance a texel every 2 m or so), and switch\n"
+                               "to a far coarser cascade at a set distance: their edges flicker, and that line\n"
+                               "sweeps along them as the camera moves. Tests the shadows themselves, blends\n"
+                               "neighbouring texels and fades from one cascade into the next (with Sharpest\n"
+                               "Sun Shadow Cascades, the finest one at each point, as the shadows do), so the\n"
+                               "shafts move smoothly and light through foliage is less blocked.\n\n"
+                               "Costs up to about 1.5 ms per frame at 3840x2160 with 8x Volumetric Lighting\n"
+                               "Quality, where the sky fills the view (each 2x2 pixels share one march, except\n"
+                               "across edges); less with fewer steps.");
         }
 
         // Left out while FAR's tiled pass picks the cubes: Ultra costs about what Off does there
@@ -4171,7 +4175,7 @@ SK_FAR_PlugInCfg (void)
       {
         ImGui::SetTooltip ( "A window with what each frame's time goes to, live: the CPU's (the render thread's "
                             "frame by phase: the game logic, the update, the draw calls, the present) and the "
-                            "GPU's (by group: shadows, the scene, sun shafts, post-processing...), with the "
+                            "GPU's (by group: shadows, the scene, volumetric lighting...), with the "
                             "costliest GPU passes and a history of the last frames.  With the control panel "
                             "open, the mouse on a frame in the history shows it and a click holds it; the "
                             "worst frame of the last 5 seconds is marked.\n\n"

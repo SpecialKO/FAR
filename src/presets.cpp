@@ -45,8 +45,8 @@ SK_FAR_ShowAdvancedSettings (void)
 // The shadow, lighting and detail settings of each Graphics preset; Default is the game's own.
 //   Each preset first sets every Graphics setting to FAR's default (far_graphics_defaults), then
 //     these: the fixes no preset lists (Fix Bloom Flicker, Smooth Bloom, Steady Shadows While the
-//       Camera Zooms, Steady Sun Shafts) come back on, and global illumination back to the game's
-//         highest
+//       Camera Zooms, Steady Volumetric Lighting) come back on, and global illumination back to
+//         the game's highest
 struct SK_FAR_GraphicsPreset
 {
   const char* name;
@@ -59,7 +59,7 @@ struct SK_FAR_GraphicsPreset
                               //   with shadow_auto only until the view has been measured)
   bool        shadow_auto;    // Sharp Sun Shadows Up To: As Far as the View Reaches
   bool        shadow_tight;   // Fit Each Cascade's Square to What Is in View (with shadow_auto)
-  int         shaft_steps;    // Sun Shaft Quality: 1, 2, 4, 8
+  int         shaft_steps;    // Volumetric Lighting Quality: 1, 2, 4, 8
   int         lod_dist;       // Detail Distance, %
   bool        shadow_sharpen; // Sharper Shadows with Higher Resolution
   bool        shadow_fit;     // Fix Distant Shadows Cut Off at an Angle
@@ -452,7 +452,7 @@ SK_FAR_DrawPresets (void)
                            "The shadow, lighting and detail settings together.  Default is the game's own;\n"
                            "the others raise them step by step.  Advanced Settings shows each of them.\n\n"
                            "Each one first sets every graphics setting back to FAR's default, so fixes turned\n"
-                           "off (Fix Bloom Flicker, Smooth Bloom, Steady Sun Shafts...) come back on.\n\n"
+                           "off (Fix Bloom Flicker, Smooth Bloom, Steady Volumetric Lighting...) come back on.\n\n"
                            "Sun Shadow Resolution takes effect when the game is restarted." );
 
     if (pick >= 0)
