@@ -1,0 +1,3 @@
+# Text files are stored with LF, whatever the Git settings of whoever commits.  On Windows they are
+#   checked out with CRLF.
+* text=auto
