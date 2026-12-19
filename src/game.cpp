@@ -4748,13 +4748,14 @@ SK_FAR_FrameRate_DrawSettings (void)
       {
         SK_FAR_SetTooltip ( "The game updates every machine in the area every frame, however far away (in the "
                             "City Ruins about 60 of them, 30 to 320 m from 2B: most of the update's time).  This "
-                            "updates those farther than 50 m from 2B, the NPCs and the camera, and out of view "
+                            "updates those farther than 100 m from 2B, the NPCs and the camera, and out of view "
                             "unless farther than 150 m, at most 30 times a second.  Each update gets the time "
                             "since the last, as at that frame rate: as much as the game itself ever gives (2 "
-                            "frames).  In the City Ruins the machines' time went from 5.0 to 2.9 ms a frame.  "
-                            "Far machines may react a little later.\n\n"
-                            "Only for regular machines: bosses are always updated every frame, and so is everything "
-                            "else while a boss is there or a cutscene plays." );
+                            "frames).\n\n"
+                            "Only for ordinary machines that mind their own business.  One that has noticed "
+                            "someone, fights or was given an order by a script is updated every frame, and so is "
+                            "every machine while a boss is there, a cutscene plays, 2B flies a flight unit, or the "
+                            "game takes the controls or the camera away." );
       }
     }
 

@@ -4669,6 +4669,13 @@ SK_FAR_Game_Player (void)
   return input != nullptr ? static_cast <uint8_t *> (input) - PlayerFromInput : nullptr;
 }
 
+// The player had input updates, but none for half a second: the game took the control away
+bool
+SK_FAR_Game_InputTaken (void)
+{
+  return player_input.load () != nullptr && GetTickCount64 () - player_input_tick.load () > 500;
+}
+
 uint8_t*
 SK_FAR_Input_FindPattern (const char* name, const char* pattern)
 {
