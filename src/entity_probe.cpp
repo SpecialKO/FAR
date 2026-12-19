@@ -326,8 +326,18 @@ namespace
     const uint8_t*   vt = *reinterpret_cast <uint8_t* const *>  (obj);
     const method_pfn fn = *reinterpret_cast <const method_pfn *> (vt + slot);
 
-    if (rate_on && SK_FAR_EntityRate_Skip (obj, slot))
+    float extra = 0.0f; // time a far enemy has not run yet, which FAR's frame-rate fixes make up for
+
+    if (rate_on && SK_FAR_EntityRate_Skip (obj, slot, extra))
       return;
+
+    struct extra_s
+    {
+      bool on;
+
+       extra_s (float frames) : on (frames > 0.0f) { if (on) SK_FAR_FPSFixes_SetExtraStep (frames); }
+      ~extra_s (void)                              { if (on) SK_FAR_FPSFixes_SetExtraStep (0.0f);   }
+    } made_up (extra);
 
     if (! recording.load (std::memory_order_relaxed))
     {

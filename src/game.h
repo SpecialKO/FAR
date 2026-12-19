@@ -383,6 +383,8 @@ using SK_FAR_SignalSink_pfn = void (*)(const uint8_t* list);
 
 // Frame-rate fixes (fps_fixes.cpp)
 void        SK_FAR_FPSFixes_Install            (uint8_t* frametime_site, uint8_t* ui_frame_time); // By input.cpp: the camera turn's frame time call, the UI frame time
+float       SK_FAR_FPSFixes_WorldStep          (void);        // This frame's step (60 FPS frames) as the fixes read it
+void        SK_FAR_FPSFixes_SetExtraStep       (float frames); // This thread's next calls make up for that much more; 0: no more
 bool        SK_FAR_FPSFixes_Available          (void);        // Frame-rate fixes for animations that count frames
 void        SK_FAR_FPSFixes_Enable             (bool enable);
 std::string SK_FAR_FPSFixes_Summary            (void);        // One line per fix, + installed / - not found
@@ -415,6 +417,8 @@ void        SK_FAR_DebugTools_WantEnemyNames (void);                  // Makes t
 std::string SK_FAR_DebugTools_EnemyName   (const char* type);
 
 // The event timeline, a debugging aid (event_timeline.cpp)
+bool        SK_FAR_Game_FindCutscenes      (void);                                 // Finds the game's cutscene slots
+int         SK_FAR_Game_CutscenePlaying    (void);                                 // The number of the in-game cutscene that plays (ev<hex>), or 0
 void        SK_FAR_EventTimeline_Set       (bool on, bool always);
 bool        SK_FAR_EventTimeline_Recording (void);
 void        SK_FAR_EventTimeline_EndFrame  (void);                                 // SK_FAR_EndFrameEx, on the render thread
@@ -1314,7 +1318,7 @@ bool        SK_FAR_EntityPasses_Found   (void); // entity_probe.cpp: the update'
 
 // entity_rate.cpp: Far Enemy Updates (FAR.FarEnemyRate; FAR.Debug farrate)
 bool        SK_FAR_EntityRate_Found    (void);
-bool        SK_FAR_EntityRate_Skip     (const uint8_t* obj, uint32_t slot); // entity_probe.cpp's stubs: skip this call
+bool        SK_FAR_EntityRate_Skip     (const uint8_t* obj, uint32_t slot, float& extra); // entity_probe.cpp's stubs: skip this call, or what it makes up for
 bool        SK_FAR_EntityRate_Wants    (void);                              // keep the entity passes patched
 void        SK_FAR_EntityRate_EndFrame (void);
 std::string SK_FAR_EntityRate_Command  (const std::string& a, const std::string& b, const std::string& c);

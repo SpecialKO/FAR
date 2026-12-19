@@ -958,6 +958,36 @@ namespace
     std::erase_if (tl.waits,  [](const auto& w) { return tl.now - w.second.last > 60.0; });
   }
 
+  // The cutscenes' slots
+  struct event_s
+  {
+    uint32_t flags;                      // 1 in use, 2 wanted, 4 asked to start, 80000000h being replaced
+    int32_t  folder, number, sub;
+    int32_t  param, state, step, delay;
+    uint64_t files, player;
+    uint8_t  rest [0x60 - 0x30];
+  };
+
+  static_assert (sizeof (event_s) == 0x60);
+
+  uintptr_t
+  FindEventSlots (void)
+  {
+    // Their update: ... | lea r15,[slots] | mov eax,r14d | mov rcx,r15 | test byte [rcx],1
+    static uint8_t* const events = SK_FAR_Input_FindPattern ( "Event slots",
+      "41 56 41 57 48 83 EC 28 45 33 F6 4C 8D 3D ?? ?? ?? ?? 41 8B C6 49 8B CF F6 01 01" );
+
+    if (events == nullptr)
+      return 0;
+
+    int32_t disp = 0;
+    memcpy (&disp, events + 14, 4);
+
+    return reinterpret_cast <uintptr_t> (events + 18 + disp);
+  }
+
+  std::atomic <uintptr_t> cutscene_slots { 0 };
+
   ////////////////////////////////////////////////////////////////////////////
   // Each tick: what the game's lists hold
   ////////////////////////////////////////////////////////////////////////////
@@ -979,17 +1009,13 @@ namespace
     uint8_t* phase = SK_FAR_Input_FindPattern ( "Current phase",
       "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 5C 24 30 3D A0 0F 00 00 ?? 1C" );
 
-    // The event slots' update: ... | lea r15,[slots] | mov eax,r14d | mov rcx,r15 | test byte [rcx],1
-    uint8_t* events = SK_FAR_Input_FindPattern ( "Event slots",
-      "41 56 41 57 48 83 EC 28 45 33 F6 4C 8D 3D ?? ?? ?? ?? 41 8B C6 49 8B CF F6 01 01" );
-
     // sub rsp,28h | movsxd r8,[count] | mov rax,[slots] | test r8,r8 | jle | mov r9d,[...] | add rax,48h |
     //   cmp dword [rax-38h],0
     uint8_t* movies = SK_FAR_Input_FindPattern ( "Movie slots",
       "48 83 EC 28 4C 63 05 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 4D 85 C0 7E 41 44 8B 0D ?? ?? ?? ?? 48 83 C0 48 83 78 C8 00" );
 
     if (phase  != nullptr) tl.phase       = rel (phase,       3, 7);
-    if (events != nullptr) tl.event_slots = rel (events + 11, 3, 7);
+    tl.event_slots = FindEventSlots ();
     if (movies != nullptr) tl.movie_slots = rel (movies + 11, 3, 7);
 
     SK_FAR_DebugTools_EntityTable (tl.entity_table, tl.entity_count);
@@ -1144,17 +1170,6 @@ namespace
   TickCutscenes (void)
   {
     // The events' slots
-    struct event_s
-    {
-      uint32_t flags;                      // 1 in use, 2 wanted, 4 asked to start, 80000000h being replaced
-      int32_t  folder, number, sub;
-      int32_t  param, state, step, delay;
-      uint64_t files, player;
-      uint8_t  rest [0x60 - 0x30];
-    };
-
-    static_assert (sizeof (event_s) == 0x60);
-
     event_s events [8] = { };
 
     if (tl.event_slots != 0 && PeekBytes (tl.event_slots, events, sizeof (events)))
@@ -2478,6 +2493,29 @@ namespace
     tl.window = to;
   }
 } // namespace
+
+// The cutscenes' slots, for others (entity_rate.cpp)
+bool
+SK_FAR_Game_FindCutscenes (void)
+{
+  cutscene_slots = FindEventSlots ();
+
+  return cutscene_slots != 0;
+}
+
+int
+SK_FAR_Game_CutscenePlaying (void)
+{
+  const auto* slots = reinterpret_cast <const volatile event_s *> (cutscene_slots.load (std::memory_order_relaxed));
+
+  for (int i = 0; slots != nullptr && i < 8; ++i)
+  {
+    if ((slots [i].flags & 1) != 0 && (slots [i].state == 3 || slots [i].state == 4))
+      return slots [i].number != 0 ? slots [i].number : -1;
+  }
+
+  return 0;
+}
 
 // The settings (game.cpp loads and stores them)
 void

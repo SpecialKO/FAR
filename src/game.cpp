@@ -4732,7 +4732,9 @@ SK_FAR_FrameRate_DrawSettings (void)
                             "unless farther than 150 m, at most 30 times a second.  Each update gets the time "
                             "since the last, as at that frame rate: as much as the game itself ever gives (2 "
                             "frames).  In the City Ruins the machines' time went from 5.0 to 2.9 ms a frame.  "
-                            "Far machines may react a little later." );
+                            "Far machines may react a little later.\n\n"
+                            "Only for regular machines: bosses are always updated every frame, and so is everything "
+                            "else while a boss is there or a cutscene plays." );
       }
     }
 

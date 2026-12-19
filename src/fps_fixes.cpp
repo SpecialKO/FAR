@@ -43,6 +43,8 @@
 
 #include <SpecialK/stdafx.h>
 
+#include <bit>
+
 #include "game.h"
 
 #ifndef __SK_SUBSYSTEM__
@@ -102,6 +104,23 @@ constexpr size_t rate_mem_size = 65536; // Rate data and stubs (one allocation g
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
 bool         rate_wanted  = true;    // Set by game.cpp
+
+// Each thread's own step: rate->step and its two fixed-point forms live in two of the thread's TLS
+//   slots.  Every thread's is the same, but for one that runs a far enemy's update, which comes 30
+//     times a second with all the time since the last (Far Enemy Updates, entity_rate.cpp): the second
+//       slot's high half holds that extra time, which the step then has on top.  Without the slots
+//         the fields in rate_data_s are used, by all threads, and there is no extra time.
+struct
+{
+  bool     on     = false;
+  DWORD    slot   [2] = { };         // the slots' numbers
+  int32_t  block  = 0;               // gs offset of the pointer to the slots: the thread's block itself (+30h)
+                                     //   for the first 64, else the array made when a thread first sets one (+1780h)
+  int32_t  step   = 0;               // Offsets from there: the step (float), then x 256
+  int32_t  chance = 0;               //                     x 65536, then the extra time (float)
+} rate_tls;
+
+const float  rate_extra   = 0.0f;    // Stands for the extra time in RateOp
 int          rate_groups  = 0,       // Groups installed ...
              rate_total   = 0;       // ... out of
 
@@ -229,15 +248,51 @@ FindCallsTo (const char* name, const char* pattern, ptrdiff_t call, const uint8_
   return found;
 }
 
-// sse op xmm, dword ptr [rip+target]  (prefix F3 = scalar single, op e.g. 59h = mulss)
+// Where a field of the step is in the thread's TLS slots (rate_tls), or -1
+int32_t
+RateTlsOffset (const volatile void* field)
+{
+  return ! rate_tls.on               ? -1                  :
+         field == &rate->step        ? rate_tls.step       :
+         field == &rate->step256     ? rate_tls.step   + 4 :
+         field == &rate->step_q16    ? rate_tls.chance     :
+         field == &rate_extra        ? rate_tls.chance + 4 : -1;
+}
+
+// <op> reg,[field], for an op without an immediate: rip-relative, or for a field of the step in the
+//   thread's own slot, whose block's address goes through rcx, or rax for register 1.  These are kept.
+void
+RateOp (emitter_s& e, std::initializer_list <uint8_t> op, int reg, const volatile void* field)
+{
+  const int32_t at = RateTlsOffset (field);
+  const uint8_t r  = static_cast <uint8_t> ((reg & 7) << 3);
+
+  if (at < 0)
+  {
+    e.bytes (op);
+    e.bytes ({ static_cast <uint8_t> (0x05 | r) });
+    e.rip   (field);
+    return;
+  }
+
+  const uint8_t via = (reg & 7) == 1 ? 0 : 1;
+
+  e.bytes ({ static_cast <uint8_t> (0x50 | via) });               // push rcx
+  e.bytes ({ 0x65, 0x48, 0x8B,
+             static_cast <uint8_t> (0x04 | (via << 3)), 0x25 });  // mov  rcx,gs:[block]
+  e.i32   (rate_tls.block);
+  e.bytes (op);                                                   // <op> reg,[rcx+field]
+  e.bytes ({ static_cast <uint8_t> (0x80 | r | via) });
+  e.i32   (at);
+  e.bytes ({ static_cast <uint8_t> (0x58 | via) });               // pop  rcx
+}
+
+// sse op xmm, dword ptr [target]  (prefix F3 = scalar single, op e.g. 59h = mulss)
 void
 SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t prefix = 0xF3)
 {
-  e.bytes ({ prefix });
-  if (xmm >= 8)
-    e.bytes ({ 0x44 });
-  e.bytes ({ 0x0F, op, static_cast <uint8_t> (0x05 | ((xmm & 7) << 3)) });
-  e.rip   (target);
+  if (xmm >= 8) RateOp (e, { prefix, 0x44, 0x0F, op }, xmm, target);
+  else          RateOp (e, { prefix,       0x0F, op }, xmm, target);
 }
 
 constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
@@ -251,14 +306,99 @@ CopyCode (emitter_s& e, const uint8_t* src, size_t len)
   e.p += len;
 }
 
+// Takes the two TLS slots (rate_tls), once for every copy of FAR in the game: kept in named memory
+//   that is never closed, as the old copies' stubs may still run when a new copy starts.  The name's
+//     1 is what the slots hold.
+void
+FindRateSlots (void)
+{
+  struct slots_s { volatile LONG taken; DWORD step, chance; };
+
+  wchar_t name [64] = { };
+  swprintf_s (name, L"Local\\FAR.RateStep.1.%lu", GetCurrentProcessId ());
+
+  HANDLE map =
+    CreateFileMappingW (INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof (slots_s), name);
+
+  auto* slots =
+    map != nullptr ? static_cast <slots_s *> (MapViewOfFile (map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof (slots_s))) : nullptr;
+
+  if (slots == nullptr)
+    return;
+
+  if (slots->taken == 0)
+  {
+    slots->step   = TlsAlloc ();
+    slots->chance = TlsAlloc ();
+
+    // One in the thread's own block and the other not: two that are not
+    while (slots->step < 64 && slots->chance >= 64 && slots->chance != TLS_OUT_OF_INDEXES)
+    {
+      TlsFree (slots->step);
+      slots->step   = slots->chance;
+      slots->chance = TlsAlloc ();
+    }
+
+    slots->taken = 1;
+  }
+
+  const DWORD a = slots->step, b = slots->chance;
+
+  // The first 64 slots are in the thread's own block (TEB +1480h), 1,024 more in an array of its own
+  if (a < 64 + 1024 && b < 64 + 1024 && (a < 64) == (b < 64))
+  {
+    const bool own = a < 64;
+
+    rate_tls.slot [0] = a;
+    rate_tls.slot [1] = b;
+    rate_tls.block    = own ? 0x30 : 0x1780;
+    rate_tls.step     = static_cast <int32_t> (own ? 0x1480 + a * 8 : (a - 64) * 8);
+    rate_tls.chance   = static_cast <int32_t> (own ? 0x1480 + b * 8 : (b - 64) * 8);
+    rate_tls.on       = true;
+  }
+
+  SK_LOGi0 ( L"Frame-rate fixes: %ls step for each thread (TLS slots %ld and %ld)",
+               rate_tls.on ? L"a" : L"no", static_cast <long> (a), static_cast <long> (b) );
+}
+
+// In rate_step_fn, rax free: if this thread has no array for the slots past 64 yet, TlsSetValue makes
+//   it (zeroed).  Keeps every other register.
+void
+EmitRateSlots (emitter_s& e)
+{
+  if (! rate_tls.on || rate_tls.block != 0x1780)
+    return;
+
+  e.bytes ({ 0x65, 0x48, 0x8B, 0x04, 0x25 }); e.i32 (0x1780);     // mov  rax,gs:[1780h]
+  e.bytes ({ 0x48, 0x85, 0xC0 });                                 // test rax,rax
+  auto have = e.jcc32 (cc_ne);
+  e.bytes ({ 0x55, 0x48, 0x89, 0xE5 });                           // push rbp | mov rbp,rsp
+  e.bytes ({ 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53 }); // push rdx,r8,r9,r10,r11
+  e.bytes ({ 0x48, 0x83, 0xE4, 0xF0 });                           // and  rsp,-10h
+  e.bytes ({ 0x48, 0x83, 0xC4, 0x80 });                           // add  rsp,-80h
+  for (uint8_t i = 0; i < 6; ++i)                                 // movups [rsp+20h+i*10h],xmmi
+    e.bytes ({ 0x0F, 0x11, static_cast <uint8_t> (0x44 | (i << 3)), 0x24, static_cast <uint8_t> (0x20 + i * 0x10) });
+  e.bytes ({ 0xB9 }); e.i32 (static_cast <int32_t> (rate_tls.slot [0])); // mov ecx,slot
+  e.bytes ({ 0x31, 0xD2 });                                       // xor  edx,edx
+  const void* set = reinterpret_cast <const void *> (&TlsSetValue);
+  e.bytes ({ 0x48, 0xB8 }); memcpy (e.p, &set, 8); e.p += 8;      // mov  rax,TlsSetValue
+  e.bytes ({ 0xFF, 0xD0 });                                       // call rax
+  for (uint8_t i = 0; i < 6; ++i)
+    e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (0x44 | (i << 3)), 0x24, static_cast <uint8_t> (0x20 + i * 0x10) });
+  e.bytes ({ 0x48, 0x8D, 0x65, 0xD8 });                           // lea  rsp,[rbp-28h]
+  e.bytes ({ 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x5D }); // pop r11,r10,r9,r8,rdx,rbp
+  e.bind32 (have);
+}
+
 // The shared routine: rate->step = enabled ? clamp (frame time factor) : 1.0, and its
-//   fixed-point forms.  Every thread that runs a stub writes the same values each frame.
+//   fixed-point forms, into the thread's slots (rate_tls), with a far enemy's extra time.
 uint8_t*
 BuildRateStep (emitter_s& e, uint8_t* timer, uint8_t* getter)
 {
   uint8_t* fn = e.p;
 
   e.bytes ({ 0x9C, 0x50, 0x51 });                                 // pushfq | push rax | push rcx
+  EmitRateSlots (e);
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
   e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
   SseRip  (e, sse_movss, 0, &rate->one);                          // xmm0 = 1.0
@@ -268,15 +408,17 @@ BuildRateStep (emitter_s& e, uint8_t* timer, uint8_t* getter)
   e.call  (getter);                                               // xmm0 = frame time factor (leaf: rax, xmm0)
   SseRip  (e, sse_maxss, 0, &rate->step_min);
   SseRip  (e, sse_minss, 0, &rate->step_max);
+  if (rate_tls.on)
+    SseRip (e, sse_addss, 0, &rate_extra);
   e.bind8 (off);
   SseRip  (e, sse_store, 0, &rate->step);
   SseRip  (e, sse_mulss, 0, &rate->x256);
   e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
-  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step256);
+  RateOp  (e, { 0x89 }, 0, &rate->step256);                       // mov [step256],eax
   SseRip  (e, sse_movss, 0, &rate->step);
   SseRip  (e, sse_mulss, 0, &rate->x65536);
   e.bytes ({ 0xF3, 0x0F, 0x2D, 0xC0 });                           // cvtss2si eax,xmm0
-  e.bytes ({ 0x89, 0x05 }); e.rip (&rate->step_q16);
+  RateOp  (e, { 0x89 }, 0, &rate->step_q16);                      // mov [step_q16],eax
   e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.bytes ({ 0x59, 0x58, 0x9D, 0xC3 });                           // pop rcx | pop rax | popfq | ret
@@ -503,7 +645,7 @@ BuildRateDecayDouble (emitter_s& e, uint8_t* site)
   uint8_t* stub = e.p;
 
   e.call  (rate_step_fn);
-  e.bytes ({ 0xF3, 0x0F, 0x5A, 0x0D }); e.rip (&rate->step);     // cvtss2sd xmm1,[step]
+  RateOp  (e, { 0xF3, 0x0F, 0x5A }, 1, &rate->step);             // cvtss2sd xmm1,[step]
   e.bytes ({ 0xF2, 0x0F, 0x59, 0x0D }); e.rip (&consts [0]);     // mulsd    xmm1,[k - 1]
   e.bytes ({ 0xF2, 0x0F, 0x58, 0x0D }); e.rip (&consts [1]);     // addsd    xmm1,[1.0]
   e.bytes ({ 0xF2, 0x0F, 0x5F, 0x0D }); e.rip (&consts [2]);     // maxsd    xmm1,[0.0]
@@ -711,7 +853,7 @@ EmitRateGate (emitter_s& e)
   e.bytes ({ 0x05, 0x5F, 0xF3, 0x6E, 0x3C });                     // add eax,1013904223
   e.bytes ({ 0x89, 0x05 }); e.rip (&rate->lcg);                   // mov [lcg],eax
   e.bytes ({ 0xC1, 0xE8, 0x10 });                                 // shr eax,16
-  e.bytes ({ 0x3B, 0x05 }); e.rip (&rate->step_q16);              // cmp eax,[step_q16]
+  RateOp  (e, { 0x3B }, 0, &rate->step_q16);                      // cmp eax,[step_q16]
 }
 
 // cvttss2si eax,xmm0 | test eax,eax (then jne): a per-frame roll that passes when eax = 0.
@@ -771,10 +913,10 @@ BuildRateFramesCeil (emitter_s& e, uint8_t* site)
 
   e.call  (rate_step_fn);
   e.bytes ({ 0x52 });                                             // push rdx
-  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  RateOp  (e, { 0x8B }, 0, &rate->step256);                       // mov eax,[step256]
   e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
   e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
-  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  RateOp  (e, { 0xF7 }, 6, &rate->step256);                       // div dword [step256]
   e.bytes ({ 0x5A });                                             // pop rdx
   e.bytes ({ 0x89, 0x43, 0x44 });                                 // mov [rbx+44h],eax
   e.jmp   (site + 7);
@@ -799,10 +941,10 @@ BuildRateFramesCeilRbx (emitter_s& e, uint8_t* site)
 
   e.call  (rate_step_fn);
   e.bytes ({ 0x50, 0x52 });                                       // push rax | push rdx
-  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  RateOp  (e, { 0x8B }, 0, &rate->step256);                       // mov eax,[step256]
   e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
   e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
-  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  RateOp  (e, { 0xF7 }, 6, &rate->step256);                       // div dword [step256]
   e.bytes ({ 0x89, site [1] }); e.i32 (disp);                     // mov [reg+disp],eax
   e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
   e.jmp   (site + 10);
@@ -822,10 +964,10 @@ BuildRateFramesCeilRip (emitter_s& e, uint8_t* site)
 
   e.call  (rate_step_fn);
   e.bytes ({ 0x50, 0x52 });                                       // push rax | push rdx
-  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  RateOp  (e, { 0x8B }, 0, &rate->step256);                       // mov eax,[step256]
   e.bytes ({ 0x05 }); e.i32 (frames * 256 - 1);                   // add eax,frames*256-1
   e.bytes ({ 0x31, 0xD2 });                                       // xor edx,edx
-  e.bytes ({ 0xF7, 0x35 }); e.rip (&rate->step256);               // div dword [step256]
+  RateOp  (e, { 0xF7 }, 6, &rate->step256);                       // div dword [step256]
   e.bytes ({ 0x89, 0x05 }); e.rip (target);                       // mov [target],eax
   e.bytes ({ 0x5A, 0x58 });                                       // pop rdx | pop rax
   e.jmp   (site + 10);
@@ -918,7 +1060,7 @@ BuildRateSubMem (emitter_s& e, uint8_t* site, size_t dec_len, size_t total)
 
   e.call  (rate_step_fn);
   e.bytes ({ 0x50 });                                             // push rax
-  e.bytes ({ 0x8B, 0x05 }); e.rip (&rate->step256);               // mov eax,[step256]
+  RateOp  (e, { 0x8B }, 0, &rate->step256);                       // mov eax,[step256]
   e.bytes ({ 0x29, static_cast <uint8_t> (site [1] & 0xC7) });    // sub [mem],eax
   CopyCode (e, site + 2, dec_len - 2);
   e.bytes ({ 0x58 });                                             // pop rax
@@ -937,7 +1079,7 @@ BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
   uint8_t* stub = e.p;
 
   e.call   (rate_step_fn);
-  e.bytes  ({ 0x2B, 0x05 }); e.rip (&rate->step256);              // sub eax,[step256]
+  RateOp   (e, { 0x2B }, 0, &rate->step256);                      // sub eax,[step256]
   CopyCode (e, site + 2, total - 2);
   e.jmp    (site + total);
 
@@ -1123,9 +1265,10 @@ BuildRateChase (emitter_s& e, bool inverse = false, bool ui = false)
   e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC8 });                           // subss xmm1,xmm0
   e.bytes ({ 0xF3, 0x0F, 0x11, 0x0C, 0x24 });                     // movss [rsp],xmm1      (1 - t)
   if (inverse) {
-    e.bytes ({ 0xD9, 0xE8, 0xD8, 0x35 }); e.rip (step);           // fld1 | fdiv [step]
+    e.bytes ({ 0xD9, 0xE8 });                                     // fld1
+    RateOp  (e, { 0xD8 }, 6, step);                               // fdiv [step]
   } else {
-    e.bytes ({ 0xD9, 0x05 }); e.rip (step);                       // fld [step]
+    RateOp  (e, { 0xD9 }, 0, step);                               // fld [step]
   }
   e.bytes ({ 0xD9, 0x04, 0x24 });                                 // fld [rsp]
   e.bytes ({ 0xD9, 0xF1 });                                       // fyl2x                 x = step log2 (1 - t)
@@ -2916,6 +3059,8 @@ InstallRateFixes (void)
 
   emitter_s e;
             e.p = mem + 64;
+
+  FindRateSlots ();
 
   rate_step_fn = BuildRateStep (e, timer, getter);
 
@@ -5255,6 +5400,22 @@ SK_FAR_FPSFixes_Install (uint8_t* frametime, uint8_t* ui_time)
   InstallRateFixes ();
 
   installed = true;
+}
+
+// This frame's step as the fixes read it (rate->step with the fixes on)
+float
+SK_FAR_FPSFixes_WorldStep (void)
+{
+  return std::clamp (FrameStepNow (), 0.01f, 4.0f);
+}
+
+// What this thread runs next also makes up for this many 60 FPS frames (entity_rate.cpp); 0: no more
+void
+SK_FAR_FPSFixes_SetExtraStep (float frames)
+{
+  // The slot's low half is only read right after it is written
+  if (rate_tls.on)
+    TlsSetValue (rate_tls.slot [1], reinterpret_cast <void *> (static_cast <uintptr_t> (std::bit_cast <uint32_t> (frames)) << 32));
 }
 
 bool

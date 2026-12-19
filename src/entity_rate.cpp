@@ -41,6 +41,19 @@
 //               An enemy near again gets the time it kept at once.  A timer two tracked objects share is
 //                 left alone.
 //
+//   The game sets a timer's step anew whenever it changes one of its scales (exe+14ba20), and enemies
+//     do so in their own update each frame (exe+6faba0: hit-stop, slow motion): a step changed only here
+//       would be back to one frame's before the enemy used it, and a far enemy would run at half its
+//         speed at 60 FPS and at 7% at 430.  So the start of that function goes to a stub that looks the
+//           timer up in a table of the frame's kept times: step = step x (0 waits, 1 runs) + the time kept.
+//             What reads the world's step instead (FAR's frame-rate fixes) gets the kept time from a
+//               value of the thread's own, set around each of the enemy's calls (entity_probe.cpp).
+//
+//   Only regular enemies: a boss (the game's own list of those with a health bar, exe+8700d0, or a model
+//     of the series em4000 to em6400 and em8000 to em8802) always runs every frame.  While one is there,
+//       or a cutscene plays, so do all the others: such fights are scripted, with enemies far away
+//         taking part.
+//
 //   The entity passes (entity_probe.cpp's stubs, at the calls of each job) skip a waiting enemy's
 //     [+50h], [+38h] and [+40h], the passes the game itself skips for an entity it has put to rest
 //       ([+680h]); [+60h] and [+58h] still run, with the step of 0.  Everything else that reads the
@@ -55,8 +68,8 @@
 //
 //   FAR.FarEnemyRate ([FAR.FrameRate] FarEnemyUpdateRate): updates a second, 0 = every frame (the
 //     game's), 10 to 60; the control panel's checkbox sets 30 (FAR's default) or 0.
-//       FAR.Debug farrate [<hz>|off|reset [<near m> [<in view m>]]]: the rate for this session (as
-//         FAR.FarEnemyRate), the distances; none: the counts.
+//       FAR.Debug farrate [<hz>|off|reset|all [<near m> [<in view m>]]]: the rate for this session (as
+//         FAR.FarEnemyRate), the distances; all: bosses too, as a test, and back; none: the counts.
 //
 //   The decisions are made on the thread that runs the timer update, before the update's passes; the
 //     passes read them from one of three tables, the newest one published.  The jump's 4-byte offset
@@ -94,6 +107,13 @@ namespace
   // The timer walk's start (rcx: the timer manager)
   constexpr const char* walk_pattern = "40 53 48 83 EC 10 4C 8B C1 45 33 D2 0F 1F 40 00 4D 8B 48 40";
 
+  // The function that sets a timer's step anew: mov rdx,[rcx] | test rdx,rdx | je (its end), then
+  //   the rest, which keeps the timer in rdx and uses rax, rcx, xmm0 and xmm1 (no calls)
+  constexpr const char* anew_pattern = "48 8B 11 48 85 D2 74 4D 48 8B 0D ?? ?? ?? ?? 48 85 C9 74 41 48 63 42 08";
+
+  // Does an enemy (its object ID) get the boss's health bar?  No calls
+  constexpr const char* boss_pattern = "33 D2 81 F9 00 52 02 00 0F 87 ?? ?? ?? ?? 0F 84 ?? ?? ?? ?? 81 F9 74 10 02 00";
+
   // The entity's offsets (cObj): position, timer holder, object ID (type in the high half)
   constexpr ptrdiff_t obj_pos    = 0x50;
   constexpr ptrdiff_t obj_timer  = 0x610;
@@ -104,6 +124,7 @@ namespace
   constexpr ptrdiff_t timer_step = 0x1C;
 
   using walk_pfn = void (*) (void* mgr);
+  using boss_pfn = int  (*) (uint32_t objid);
 
   struct
   {
@@ -115,6 +136,11 @@ namespace
     int32_t  far_rel   = 0;
     walk_pfn walk      = nullptr;
     uint8_t* code      = nullptr;
+    uint8_t* anew      = nullptr; // the function that sets a timer's step anew
+    LONG64   anew_game = 0;       // its first 8 bytes: the game's, and FAR's jump
+    LONG64   anew_far  = 0;
+    void* volatile* kept = nullptr; // the stub's table (kept_s), in its code's page
+    boss_pfn boss      = nullptr;
   } site;
 
   // Settings (the render thread and the console's thread write, the timer update's reads)
@@ -122,6 +148,7 @@ namespace
   std::atomic <float> near_m    { 50.0f };  // nearer to a player or the camera: every frame
   std::atomic <float> view_m    { 150.0f }; // in the camera's view and nearer: every frame
   constexpr float     view_cos  = 0.342f;   // the view: within 70 degrees of where the camera looks
+  std::atomic <bool>  everyone  { false };  // FAR.Debug farrate all: bosses too, and in cutscenes (a test)
 
   // The tracked objects: enemies and players (their positions), by the timer update's thread only;
   //   the passes write seen
@@ -132,11 +159,14 @@ namespace
     uint32_t          objid  = 0;
     volatile uint32_t seen   = 0;     // the decision's number in the table the passes last found it in
     float             acc    = 0.0f;  // the time it has not run yet (60 FPS frames)
+    float             world  = 0.0f;  // the same in the world's time, for FAR's frame-rate fixes
+    float             extra  = 0.0f;  // the world's time it makes up for this frame
     float             wait   = 0.0f;  // how much to gather before it runs
     bool              player = false;
     bool              slow   = false; // far, at the rate
     bool              skip   = false; // waits this frame
     bool              used   = false;
+    bool              regular = true; // may wait (no boss)
   };
 
   constexpr uint32_t ent_cap = 2048;
@@ -150,7 +180,8 @@ namespace
     const void* obj;
     uint16_t    idx;
     uint8_t     skip;
-    uint8_t     pad [5];
+    uint8_t     pad;
+    float       extra;  // the world's time its calls make up for, besides the frame's
   };
 
   constexpr uint32_t slot_cap = 4096;
@@ -173,6 +204,73 @@ namespace
 
     return static_cast <uint32_t> (x >> 52); // 12 bits: slot_cap
   }
+
+  // This frame's kept times by timer, for the stub at the function that sets a step anew: open
+  //   addressing without a wrap, the last entry always empty.  step = step x runs + extra
+  struct kept_s
+  {
+    const void* timer;
+    float       extra;
+    float       runs;   // 0: waits
+  };
+
+  constexpr uint32_t kept_cap   = 1024; // 10 bits of the hash
+  constexpr uint32_t kept_spare = 32;
+
+  static_assert (sizeof (kept_s) == 16);
+
+  kept_s   kept_tables [3][kept_cap + kept_spare + 1];
+  uint32_t kept_next = 0;
+
+  // As the stub: imul eax,edx,9E3779B1h | shr eax,22
+  uint32_t
+  KeptHash (const void* timer)
+  {
+    return (static_cast <uint32_t> (reinterpret_cast <uintptr_t> (timer)) * 0x9E3779B1u) >> 22;
+  }
+
+  // The timer's entry, or a new one; nullptr: full there
+  kept_s*
+  KeptEntry (kept_s* table, const void* timer)
+  {
+    for (kept_s *k = table + KeptHash (timer), *end = table + kept_cap + kept_spare; k < end; ++k)
+    {
+      if (k->timer == nullptr || k->timer == timer)
+      {
+        *k = { timer, 0.0f, 1.0f };
+        return k;
+      }
+    }
+
+    return nullptr;
+  }
+
+  // Which enemies never wait: a boss, and while one is there no enemy does
+  enum class kind_e { regular, special, boss };
+
+  kind_e
+  Kind (uint32_t objid)
+  {
+    if ((objid >> 16) != 2)
+      return kind_e::regular;
+
+    // em4000 to em6400 and em8000 to em8802: the story's bosses and their parts, also those without the
+    //   health bar (the Kaiju of the Flooded City, em4010).  em7000 and em9000 on: not known to be
+    //     in fights only, so they run every frame without a say in the others'
+    const uint32_t model = objid & 0xFFFF;
+
+    if ((model >= 0x4000 && model < 0x7000) || (model >= 0x8000 && model < 0x9000))
+      return kind_e::boss;
+
+    if (site.boss != nullptr && site.boss (objid) != 0)
+      return kind_e::boss;
+
+    return model >= 0x7000 && model < 0xA000 ? kind_e::special : kind_e::regular;
+  }
+
+  // Why no enemy waits (0: they do), as of the last decision: a boss's object ID, or a cutscene's number
+  std::atomic <uint32_t> held_boss  { 0 };
+  std::atomic <int>      held_scene { 0 };
 
   // An object's own fraction in [0, 1): where in the rate's period it first runs
   float
@@ -219,6 +317,7 @@ namespace
     uint64_t changed   = 0; // objects whose ID or timer changed
     uint64_t players   = 0;
     uint64_t no_camera = 0;
+    uint64_t held      = 0; // decisions with a boss or a cutscene
     uint64_t calls40   = 0; // [+40h] calls between decisions, as of the last reset
   } stats;
 
@@ -296,6 +395,9 @@ namespace
     static std::vector <std::pair <const void*, uint32_t>> timers;
     timers.clear ();
 
+    uint32_t   boss = 0;
+    const bool all  = everyone.load (std::memory_order_relaxed);
+
     for (uint32_t k = 0; k < ent_cap; ++k)
     {
       ent_s& e = ents [k];
@@ -321,11 +423,20 @@ namespace
         e.timer  = timer;
         e.player = (id >> 16) == 1;
         e.acc    = 0.0f;
+        e.world  = 0.0f;
         e.slow   = false;
         ++stats.changed;
       }
 
-      e.skip = false;
+      e.skip  = false;
+      e.extra = 0.0f;
+
+      const kind_e kind = all ? kind_e::regular : Kind (id);
+
+      e.regular = kind == kind_e::regular;
+
+      if (kind == kind_e::boss)
+        boss = id;
 
       if (e.player && np_pos < 8)
       {
@@ -352,7 +463,24 @@ namespace
       }
     }
 
+    // A boss is there, or a cutscene plays: every enemy runs every frame
+    const int  scene = all ? 0 : SK_FAR_Game_CutscenePlaying ();
+    const bool held  = boss != 0 || scene != 0;
+
+    held_boss.store  (boss,  std::memory_order_relaxed);
+    held_scene.store (scene, std::memory_order_relaxed);
+
+    if (held)
+      ++stats.held;
+
     const float target = hz > 0 ? 60.0f / static_cast <float> (hz) : 0.0f;
+    const float world  = SK_FAR_FPSFixes_WorldStep ();
+
+    kept_s* kept = kept_tables [kept_next];
+    kept_next    = (kept_next + 1) % 3;
+
+    memset (kept, 0, sizeof (kept_tables [0]));
+
     const float nm     = near_m.load (std::memory_order_relaxed);
     const float vm     = view_m.load (std::memory_order_relaxed);
 
@@ -367,7 +495,7 @@ namespace
 
       const int32_t refs = *reinterpret_cast <const int32_t *> (e.timer + timer_refs);
 
-      bool far_away = hz > 0 && refs > 0 && ! shared [k] && (e.objid >> 16) == 2;
+      bool far_away = hz > 0 && ! held && refs > 0 && ! shared [k] && (e.objid >> 16) == 2 && e.regular;
 
       if (shared [k])
         ++stats.shared;
@@ -415,13 +543,20 @@ namespace
 
       ++stats.tracked;
 
-      if (! far_away)
+      kept_s* own = far_away || e.acc > 0.0f ? KeptEntry (kept, t) : nullptr;
+
+      if (! far_away || own == nullptr)
       {
         // Near again (or off): the time it kept, now
         if (e.acc > 0.0f)
         {
-          step  += e.acc;
-          e.acc  = 0.0f;
+          if (own != nullptr)
+            own->extra = e.acc;
+
+          step   += e.acc;
+          e.extra = e.world;
+          e.acc   = 0.0f;
+          e.world = 0.0f;
         }
 
         e.slow = false;
@@ -433,9 +568,10 @@ namespace
       // Just far: its first run comes at its own point of the period
       if (! e.slow)
       {
-        e.slow = true;
-        e.acc  = 0.0f;
-        e.wait = target * Frac (e.obj);
+        e.slow  = true;
+        e.acc   = 0.0f;
+        e.world = 0.0f;
+        e.wait  = target * Frac (e.obj);
       }
 
       // The rate may have changed: never more than its step
@@ -446,9 +582,13 @@ namespace
       // Runs now if waiting one more frame (of this frame's step) would gather more than it waits for
       if (total + step > e.wait)
       {
-        step   = total;
-        e.acc  = 0.0f;
-        e.wait = target;
+        own->extra = e.acc;
+        e.extra    = e.world;
+
+        step    = total;
+        e.acc   = 0.0f;
+        e.world = 0.0f;
+        e.wait  = target;
 
         ++stats.runs;
         stats.given     += total;
@@ -457,9 +597,12 @@ namespace
 
       else
       {
-        step   = 0.0f;
-        e.acc  = total;
-        e.skip = true;
+        own->runs = 0.0f;
+
+        step     = 0.0f;
+        e.acc    = total;
+        e.world += world;
+        e.skip   = true;
 
         ++stats.waiting;
       }
@@ -483,15 +626,18 @@ namespace
       {
         if (t.slots [h].obj == nullptr)
         {
-          t.slots [h].obj  = e.obj;
-          t.slots [h].idx  = static_cast <uint16_t> (k);
-          t.slots [h].skip = e.skip ? 1 : 0;
+          t.slots [h].obj   = e.obj;
+          t.slots [h].idx   = static_cast <uint16_t> (k);
+          t.slots [h].skip  = e.skip ? 1 : 0;
+          t.slots [h].extra = e.extra;
           break;
         }
       }
     }
 
     live.store (&t, std::memory_order_release);
+
+    InterlockedExchangePointer (site.kept, kept);
 
     ++stats.decisions;
 
@@ -503,6 +649,9 @@ namespace
   void
   TimerUpdate (void* mgr)
   {
+    // The last frame's times are over
+    InterlockedExchangePointer (site.kept, nullptr);
+
     site.walk (mgr);
 
     const int hz = rate_hz.load (std::memory_order_relaxed);
@@ -522,6 +671,7 @@ namespace
     {
       failed.store (true);
       live.store   (nullptr);
+      InterlockedExchangePointer (site.kept, nullptr);
       drained = true;
     }
   }
@@ -539,8 +689,17 @@ namespace
 
     patch_site_s jump { "timer update's end", jump_pattern, jump_offset };
     patch_site_s walk { "timer walk",         walk_pattern, 0 };
+    patch_site_s anew { "timer's step anew",  anew_pattern, 0 };
+    patch_site_s boss { "boss health bar",    boss_pattern, 0 };
 
-    if (! (FindSite (jump) && FindSite (walk)))
+    if (! (FindSite (jump) && FindSite (walk) && FindSite (anew)))
+      return false;
+
+    if (FindSite (boss))
+      site.boss = reinterpret_cast <boss_pfn> (boss.addr);
+
+    // Its first three instructions are replaced in one store
+    if ((reinterpret_cast <uintptr_t> (anew.addr) & 7) != 0)
       return false;
 
     site.jump = jump.addr;
@@ -573,6 +732,48 @@ namespace
     memcpy (e.p, &fn, 8);
     e.p += 8;
 
+    // The stub at the function that sets a step anew (rcx: the timer's holder; rax, rcx, rdx, xmm0 and
+    //   xmm1 are its own): what the function does, then step = step x runs + extra, if the timer has an entry
+    site.anew = anew.addr;
+    site.kept = reinterpret_cast <void* volatile *> (site.code + 0x800);
+
+    uint8_t* stub = e.p = site.code + 0x40;
+
+    e.bytes ({ 0x48, 0x8B, 0x11 });                               // mov  rdx,[rcx]
+    e.bytes ({ 0x48, 0x85, 0xD2 });                               // test rdx,rdx
+    auto none  = e.jcc8 (cc_e);
+    e.call  (site.anew + 8);                                      // the rest of the function
+    e.bytes ({ 0x48, 0x8B, 0x0D }); e.rip (site.kept);            // mov  rcx,[kept]
+    e.bytes ({ 0x48, 0x85, 0xC9 });                               // test rcx,rcx
+    auto off   = e.jcc8 (cc_e);
+    e.bytes ({ 0x69, 0xC2, 0xB1, 0x79, 0x37, 0x9E });             // imul eax,edx,9E3779B1h
+    e.bytes ({ 0xC1, 0xE8, 22 });                                 // shr  eax,22
+    e.bytes ({ 0xC1, 0xE0, 4 });                                  // shl  eax,4
+    e.bytes ({ 0x48, 0x01, 0xC8 });                               // add  rax,rcx
+    uint8_t* next = e.p;
+    e.bytes ({ 0x48, 0x39, 0x10 });                               // cmp  [rax],rdx
+    auto found = e.jcc8 (cc_e);
+    e.bytes ({ 0x48, 0x83, 0x38, 0x00 });                         // cmp  qword [rax],0
+    auto empty = e.jcc8 (cc_e);
+    e.bytes ({ 0x48, 0x83, 0xC0, 0x10 });                         // add  rax,10h
+    e.bytes ({ 0xEB, static_cast <uint8_t> (next - (e.p + 2)) }); // jmp  next
+    e.bind8 (found);
+    e.bytes ({ 0xF3, 0x0F, 0x10, 0x42, timer_step });             // movss xmm0,[rdx+1Ch]
+    e.bytes ({ 0xF3, 0x0F, 0x59, 0x40, offsetof (kept_s, runs)  }); // mulss xmm0,[rax+0Ch]
+    e.bytes ({ 0xF3, 0x0F, 0x58, 0x40, offsetof (kept_s, extra) }); // addss xmm0,[rax+8]
+    e.bytes ({ 0xF3, 0x0F, 0x11, 0x42, timer_step });             // movss [rdx+1Ch],xmm0
+    e.bind8 (none);
+    e.bind8 (off);
+    e.bind8 (empty);
+    e.bytes ({ 0xC3 });                                           // ret
+
+    const auto stub_rel = static_cast <int32_t> (reinterpret_cast <intptr_t> (stub) - reinterpret_cast <intptr_t> (site.anew + 5));
+
+    memcpy (&site.anew_game, site.anew, 8);
+    site.anew_far = site.anew_game;
+    reinterpret_cast <uint8_t *> (&site.anew_far) [0] = 0xE9;     // jmp stub, 3 bytes never run
+    memcpy (reinterpret_cast <uint8_t *> (&site.anew_far) + 1, &stub_rel, 4);
+
     FlushInstructionCache (GetCurrentProcess (), site.code, 4096);
 
     site.far_rel = static_cast <int32_t> (reinterpret_cast <intptr_t> (site.code) - reinterpret_cast <intptr_t> (site.jump + 5));
@@ -589,6 +790,18 @@ namespace
     if (on == site.installed)
       return;
 
+    InterlockedExchangePointer (site.kept, nullptr);
+
+    DWORD old = 0;
+
+    if (! VirtualProtect (site.anew, 8, PAGE_EXECUTE_READWRITE, &old))
+      return;
+
+    InterlockedExchange64 (reinterpret_cast <volatile LONG64 *> (site.anew), on ? site.anew_far : site.anew_game);
+
+    VirtualProtect        (site.anew, 8, old, &old);
+    FlushInstructionCache (GetCurrentProcess (), site.anew, 8);
+
     StoreDisp (site.jump + 1, on ? site.far_rel : site.game_rel);
 
     site.installed = on;
@@ -604,9 +817,10 @@ SK_FAR_EntityRate_Found (void)
   return Find () && SK_FAR_EntityPasses_Found ();
 }
 
-// entity_probe.cpp's stubs, for each entity call while the passes are patched: true to skip it
+// entity_probe.cpp's stubs, for each entity call while the passes are patched: true to skip it, else
+//   extra: the time it makes up for (left as it is: none)
 bool
-SK_FAR_EntityRate_Skip (const uint8_t* obj, uint32_t slot)
+SK_FAR_EntityRate_Skip (const uint8_t* obj, uint32_t slot, float& extra)
 {
   const table_s* t = live.load (std::memory_order_acquire);
 
@@ -624,10 +838,16 @@ SK_FAR_EntityRate_Skip (const uint8_t* obj, uint32_t slot)
     {
       ents [s.idx].seen = t->seq;
 
-      if (s.skip != 0 && (slot == 0x50 || slot == 0x38 || slot == 0x40))
+      // The passes a waiting enemy skips, and one that runs makes up for
+      if (slot == 0x50 || slot == 0x38 || slot == 0x40)
       {
-        Counts ().skipped++;
-        return true;
+        if (s.skip != 0)
+        {
+          Counts ().skipped++;
+          return true;
+        }
+
+        extra = s.extra;
       }
 
       return false;
@@ -669,6 +889,23 @@ SK_FAR_EntityRate_EndFrame (void)
 
   rate_hz.store (hz);
 
+  // Which boss or cutscene holds it, once each time
+  static uint32_t last_boss  = 0;
+  static int      last_scene = 0;
+
+  const uint32_t boss  = site.installed ? held_boss.load  () : 0;
+  const int      scene = site.installed ? held_scene.load () : 0;
+
+  if (boss != last_boss || (scene != 0) != (last_scene != 0))
+  {
+    last_boss  = boss;
+    last_scene = scene;
+
+    if (boss  != 0) SK_LOGi0 (L"Far Enemy Updates: every frame while the boss em%04x is there", boss & 0xFFFF);
+    if (scene != 0) SK_LOGi0 (L"Far Enemy Updates: every frame while a cutscene plays (ev%04x)", scene & 0xFFFF);
+    if (boss == 0 && scene == 0) SK_LOGi0 (L"Far Enemy Updates: no boss or cutscene now");
+  }
+
   const bool want = hz > 0 && ! failed.load ();
 
   if (want && ! site.installed)
@@ -677,6 +914,9 @@ SK_FAR_EntityRate_EndFrame (void)
     {
       if (! SK_FAR_Game_FindCamera ())
         SK_LOGi0 (L"Far Enemy Updates: no camera, only the players' distances");
+
+      if (! SK_FAR_Game_FindCutscenes ())
+        SK_LOGi0 (L"Far Enemy Updates: the cutscenes' slots were not found, only bosses hold it");
 
       drained = false;
       Install (true);
@@ -707,7 +947,7 @@ SK_FAR_EntityRate_Shutdown (void)
   live.store (nullptr);
 }
 
-// FAR.Debug farrate [<hz>|off [<near m> [<in view m>]]]
+// FAR.Debug farrate [<hz>|off|reset|all [<near m> [<in view m>]]]
 std::string
 SK_FAR_EntityRate_Command (const std::string& a, const std::string& b, const std::string& c)
 {
@@ -715,6 +955,9 @@ SK_FAR_EntityRate_Command (const std::string& a, const std::string& b, const std
   {
     if (a == "off")
       __FAR_FarEnemyRate = 0;
+
+    else if (a == "all")
+      everyone = ! everyone.load ();
 
     else if (a == "reset")
     {
@@ -752,14 +995,21 @@ SK_FAR_EntityRate_Command (const std::string& a, const std::string& b, const std
 
   const double d = static_cast <double> (std::max <uint64_t> (1, stats.decisions));
 
-  return std::format ( "Far Enemy Updates: {}{} (near {:.0f} m, in view {:.0f} m), the jump {}; {} decisions: per decision {:.1f} enemies "
+  const uint32_t boss  = held_boss.load  ();
+  const int      scene = held_scene.load ();
+
+  const std::string held = boss  != 0 ? std::format (", held: the boss em{:04x} is there", boss & 0xFFFF)
+                         : scene != 0 ? std::format (", held: a cutscene plays (ev{:04x})", scene & 0xFFFF) : std::string ();
+
+  return std::format ( "Far Enemy Updates: {}{}{} (near {:.0f} m, in view {:.0f} m), the jump {}; {} decisions ({} held): per decision {:.1f} enemies "
                        "with a timer, {:.1f} far, {:.1f} waiting, {:.1f} runs (step given {:.2f} frames on average, {:.2f} the most), "
                        "{:.1f} [+40h] calls, {:.1f} calls skipped; {} left alone (shared timer), {} dropped, {} changed, "
                        "players seen {:.2f} per decision, no camera {} times{}",
                          __FAR_FarEnemyRate > 0 ? std::format ("{} a second", __FAR_FarEnemyRate) : std::string ("every frame"),
                          failed.load () ? " (stopped: an exception)" : "",
+                         everyone.load () ? ", bosses too (a test)" : site.installed ? held : std::string (),
                          near_m.load (), view_m.load (), site.installed ? "installed" : "not installed",
-                         stats.decisions, stats.tracked / d, stats.slow / d, stats.waiting / d, stats.runs / d,
+                         stats.decisions, stats.held, stats.tracked / d, stats.slow / d, stats.waiting / d, stats.runs / d,
                          stats.runs != 0 ? stats.given / static_cast <double> (stats.runs) : 0.0, stats.given_max,
                          calls40 / d, skipped / d, stats.shared, stats.dropped, stats.changed,
                          stats.players / d, stats.no_camera,
