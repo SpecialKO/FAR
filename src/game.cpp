@@ -893,7 +893,8 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
     SK_FAR_SetShadowSharp ();
 
     if (game_state.pShadowFarCopy != nullptr && game_state.shadow_sharp_stage < 2 &&
-        (__FAR_ShadowFars [0] > 0.0f || __FAR_ShadowFars [2] > 0.0f))
+        (__FAR_ShadowFars [0] > 0.0f || __FAR_ShadowFars [2] > 0.0f ||
+         game_state.shadow_far_stage != 0)) // (Sun Shadow Distance: it keeps the game's last)
     {
       SK_FAR_InstallShadowSharp ();
     }
@@ -3827,6 +3828,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.GIWorkgroups", SK_CreateVar (SK_IVariable::Int,     &__FAR_GlobalIllumWorkGroupSize));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomFix",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomFix));
     SK_GetCommandProcessor ()->AddVariable ("FAR.BloomSmooth",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_BloomSmooth));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftGameReach", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftGameReach));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSteady",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSteady));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastSkyShafts", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSkyShafts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShaftSums",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShaftSums));

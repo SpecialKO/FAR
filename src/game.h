@@ -630,6 +630,8 @@ struct far_shadow_splits_s {
   float          third     = 0.0f; //   (the 3rd is never closer than the game's)
   float          last      = 1.0f; // The last cascade's, times the game's
   volatile BYTE* pSettings = nullptr;
+  volatile float game_last = 0.0f; // The last cascade's without that factor: the game's code stores it, and the
+                                   //   copy of the distances after it takes it (SK_FAR_InstallShadowSharp)
 };
 
 struct far_cam_state_s
@@ -811,6 +813,7 @@ extern sk::ParameterBool*                     far_shadow_steady;
 extern bool                                   __FAR_ShadowSteady;
 extern sk::ParameterInt*                      far_shadow_dist;
 extern int                                    __FAR_ShadowDistance;
+extern bool                                   __FAR_ShaftGameReach;       // the volumetric light ends where it would without it
 extern float                                  __FAR_ShadowDistanceScale;
 extern sk::ParameterInt*                      far_shadow_sharp;
 extern int                                    __FAR_ShadowSharpDistance;
@@ -1029,6 +1032,9 @@ void SK_FAR_SetShadowSplits (void);
 void SK_FAR_SetShadowSharp (void);
 void SK_FAR_InstallShadowSharp (void);
 void SK_FAR_HoldShadowSizes (void);
+
+// How far the last sun shadow cascade would reach without Sun Shadow Distance (0: as far as it does)
+float SK_FAR_GameShadowReach (void);
 
 // Which sun shadow cascade each pixel reads (__FAR_ShadowCascades)
 enum {

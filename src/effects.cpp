@@ -1189,6 +1189,12 @@ SK_FAR_DrawSkinBlur ( ID3D11DeviceContext *pDevCtx, bool indexed,
 //                  the full test does not found none (and with FAR.SkyShaftDebug 1, many).
 //                    FAR.FastSkyShafts, FAR.SkyShaftLog, FAR.SkyShaftDebug 1 (every step lit)
 //                      and 2 (no check per step).
+//
+//  Sun Shadow Distance: the game marches to the last cascade's end, or the area's own range (300 m
+//    in the desert) if that is further, and every step adds light. With the last cascade at 3x its
+//      distance (200 to 600 m there), that was twice the way: a larger, stronger glow around the
+//        sun, in the light's colour (orange to red in places), and haze over everything. So the
+//          march ends where it would with the game's own distance, at cb9. FAR.ShaftGameReach.
 static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
 static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
 
@@ -1240,6 +1246,10 @@ struct far_sun_shafts_s {
   bool                                  sums_tex_failed = false;
   UINT                                  tiles_w        = 0;
   UINT                                  tiles_h        = 0;
+
+  // Where the march ends with a longer Sun Shadow Distance (cb9; FAR.ShaftGameReach)
+  SK_ComPtr <ID3D11Buffer>              reach_cb;
+  float                                 reach          = -1.0f;
 } static far_sun_shafts;
 
 // The CRC32C Special K gave the shader bound to the pixel shader stage, 0 if none
@@ -1428,6 +1438,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "cbuffer ShadowView_Buffer      : register (b10) { float4 ShadowView [23]; }                 \n"
     "cbuffer HPixel_Buffer          : register (b12) { float4 g_TargetUvParam; }                 \n"
     "cbuffer CamParam_HPixel_Buffer : register (b13) { float4 g_CameraParam; }                   \n"
+    "cbuffer FAR_Reach              : register (b9)  { float4 g_Reach; }                         \n"
     "                                                                                            \n"
     "SamplerState g_Z_TexSampler        : register (s6);                                         \n"
     "SamplerState g_Shadow_TexSampler   : register (s11);                                        \n"
@@ -1591,6 +1602,11 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                              + g_CameraParam.x;            \n"
     "  const uint   count = (uint)LightColor [0].w;                                              \n"
     "                                                                                            \n"
+    "  // With a longer Sun Shadow Distance (g_Reach.x: the last cascade's end without it), the  \n"
+    "  //   light ends where the game would end it: there, or at the area's own range if further \n"
+    "  const float  stop  = (g_Reach.x > 0.0) ? max (g_Reach.x, 1.0 / LightDirView_Range15.w)    \n"
+    "                                         : 1e30;                                            \n"
+    "                                                                                            \n"
     "  const float2 ray = float2 ((uv.x * 2.0 - 1.0) / Scene [4].x,                              \n"
     "                             (1.0 - uv.y * 2.0) / Scene [5].y);                             \n"
     "  const int2   px  = (int2)(uv * g_TargetUvParam.zw);                                       \n"
@@ -1660,7 +1676,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "                                                                                            \n"
     "  // The march's first and last distance                                                    \n"
     "  const float d0 = Near_Far_Stepnum [0].x;                                                  \n"
-    "  const float d1 = Near_Far_Stepnum [max (count, 1) - 1].y;                                 \n"
+    "  const float d1 = min (Near_Far_Stepnum [max (count, 1) - 1].y, stop);                     \n"
     "                                                                                            \n"
     "  // Where each cascade weighs 1 (no cascade after it is read there): its square, shrunk to where\n"
     "  //   the square does not fade out (a hair more), or up to the distance where it starts fading\n"
@@ -1789,7 +1805,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "  [loop]                                                                                    \n"
     "  for (uint c = 0; c < count; ++c)                                                          \n"
     "  {                                                                                         \n"
-    "    const float  limit = min (depth, Near_Far_Stepnum [c].y) - 0.1;                         \n"
+    "    const float  limit = min (depth, min (Near_Far_Stepnum [c].y, stop)) - 0.1;             \n"
     "    float        sum   = 0.0;                                                               \n"
     "                                                                                            \n"
     "#if TEST                                                                                    \n"
@@ -1996,6 +2012,7 @@ SK_FAR_GetShaftShadowSampler (ID3D11Device* pDev)
   return state.cmp.p;
 }
 
+bool __FAR_ShaftGameReach = true; // FAR.ShaftGameReach: the light ends where it would without Sun Shadow Distance
 bool __FAR_FastSkyShafts = true; // Fast Sky Shafts (FAR.FastSkyShafts): no shadow tests where nothing can shadow the ray
 int  __FAR_SkyShaftLog   = 0;    // FAR.SkyShaftLog: log the nearest casters of the next n frames
 bool __FAR_ShaftSums      = true; // Particle Sums (FAR.ShaftSums): the march reads its particle terms from a table
@@ -2552,6 +2569,40 @@ SK_FAR_ShaftParticleSums (ID3D11DeviceContext* pDevCtx, ID3D11Device* pDev, int 
   return state.sums_srv.p;
 }
 
+// Where the march ends (cb9 of FAR's shader), nullptr to leave that to the cascades
+static ID3D11Buffer*
+SK_FAR_GetShaftReach (ID3D11Device* pDev)
+{
+  auto& state = far_sun_shafts;
+
+  const float reach = __FAR_ShaftGameReach ? SK_FAR_GameShadowReach () : 0.0f;
+
+  if (reach <= 0.0f)
+    return nullptr;
+
+  // It changes with the area and the setting only
+  if (state.reach_cb.p == nullptr || state.reach != reach)
+  {
+    const float data [4] = { reach };
+
+    D3D11_BUFFER_DESC desc = { };
+    desc.ByteWidth         = sizeof (data);
+    desc.Usage             = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags         = D3D11_BIND_CONSTANT_BUFFER;
+
+    const D3D11_SUBRESOURCE_DATA init = { data, 0, 0 };
+
+    state.reach_cb.Release ();
+
+    if (FAILED (pDev->CreateBuffer (&desc, &init, &state.reach_cb.p)))
+      return nullptr;
+
+    state.reach = reach;
+  }
+
+  return state.reach_cb.p;
+}
+
 // Called at a full-screen draw; true if it was the sun shafts and drawn here
 bool
 SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
@@ -2664,9 +2715,18 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
     pDevCtx->PSSetShaderResources (16, 1, &pSums);
   }
 
+  // Where the march ends with a longer Sun Shadow Distance, or nothing there (reads as 0)
+  ID3D11Buffer*            pReach = SK_FAR_GetShaftReach (pDev.p);
+  SK_ComPtr <ID3D11Buffer> pGameCB9;
+
+  pDevCtx->PSGetConstantBuffers (9, 1, &pGameCB9.p);
+  pDevCtx->PSSetConstantBuffers (9, 1, &pReach);
+
   pDevCtx->PSSetShader  (pOurPS, nullptr, 0);
   _D3D11_Draw_Original  (pDevCtx, VertexCount, StartVertexLocation);
   pDevCtx->PSSetShader  (pPS.p,  nullptr, 0);
+
+  pDevCtx->PSSetConstantBuffers (9, 1, &pGameCB9.p);
 
   if (steady)
   {

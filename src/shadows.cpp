@@ -47,6 +47,10 @@
 //              at 3x, or 15, 59, 234, 900 m in the fields, each step 3.2-3.9x. At 1x the
 //                game's distances are kept.
 //
+//  The volumetric lighting marches to the last cascade's end too, and a longer march adds up more
+//    light: a larger, stronger glow around the sun and more haze over everything. So the game's own
+//      last distance is kept as well, and FAR's march ends where it would have (effects.cpp).
+//
 //  A 2-byte jmp over the code goes in first (written atomically), then, a frame later when no
 //    thread can still be in the middle of it, the 14-byte jump to the copy, then a nop in place
 //      of the 2-byte jmp. Called from SK_FAR_EndFrameEx until it is done (stage 2).
@@ -96,6 +100,10 @@ SK_FAR_InstallShadowDistance (void)
 
   static BYTE* pCopy = nullptr;
 
+  // As the code below has them
+  static_assert (offsetof (far_shadow_splits_s, pSettings) == 0x10 &&
+                 offsetof (far_shadow_splits_s, game_last) == 0x18);
+
   if (game_state.shadow_far_stage == 0)
   {
     auto target = [&](size_t disp_offset, size_t end_offset) -> uint64_t
@@ -141,6 +149,7 @@ SK_FAR_InstallShadowDistance (void)
     // xmm0, xmm1 and xmm2 are all overwritten after the code before being read, and rax is
     emit ({ 0x48, 0xB8 }); emit64 (pSplits);       // mov    rax,&__FAR_ShadowSplits
     emit ({ 0x48, 0x89, 0x48, 0x10 });             // mov    [rax+10h],rcx    (pSettings)
+    emit ({ 0xF3, 0x0F, 0x11, 0x48, 0x18 });       // movss  [rax+18h],xmm1   (game_last)
     emit ({ 0xF3, 0x0F, 0x59, 0x48, 0x0C });       // mulss  xmm1,[rax+0Ch]   (last)
     emit ({ 0xF3, 0x0F, 0x59, 0x50, 0x08 });       // mulss  xmm2,[rax+8]     (third)
     emit ({ 0xF3, 0x0F, 0x5F, 0xC2 });             // maxss  xmm0,xmm2
@@ -363,9 +372,11 @@ SK_FAR_InstallShadowCasters (void)
 //  The game sets the distances on one of four paths, then copies them for the frame with
 //    movups xmm1,[1st's far] | movups [rsi+174h],xmm1 (14 bytes). FAR jumps from there to code
 //      that first keeps the game's (far_shadow_game), writes those of __FAR_ShadowFars that are
-//        set over them, then has each cascade end at least 1% past the one before. It is
-//          installed like the others: a 2-byte jmp over both moves first (the frame keeps last
-//            frame's distances), then a frame later the 14-byte jump, its first two bytes last.
+//        set over them, then has each cascade end at least 1% past the one before. It also takes
+//          the game's last distance as Sun Shadow Distance's code kept it, if the game went through
+//            that this time (far_shadow_game_last). It is installed like the others: a 2-byte jmp
+//              over both moves first (the frame keeps last frame's distances), then a frame later
+//                the 14-byte jump, its first two bytes last.
 //
 //  Two cascades must never end at the same distance: for the one between, the game counts
 //    (far - near) / step-length sun shaft steps, 0, and the steps' length is then 0 / 0, a NaN.
@@ -376,6 +387,9 @@ SK_FAR_InstallShadowCasters (void)
 
 // The game's distances this frame, before FAR's: written by the code above (the game's thread)
 static volatile float far_shadow_game [4] = { };
+
+// The last one without Sun Shadow Distance's factor (0: the game took a path without it)
+static volatile float far_shadow_game_last = 0.0f;
 
 // Each cascade ends at least this far past the one before (the code above)
 static const    float far_shadow_apart    = 1.01f;
@@ -525,6 +539,16 @@ SK_FAR_SetShadowSharp (void)
     __FAR_ShadowFars [i] = fars [i];
 }
 
+// How far the last cascade would reach without Sun Shadow Distance (0: as far as it does)
+float
+SK_FAR_GameShadowReach (void)
+{
+  const float game = far_shadow_game_last,
+              last = far_shadow_game [3];
+
+  return (game_state.shadow_sharp_stage == 2 && game > 0.0f && game < last) ? game : 0.0f;
+}
+
 void
 SK_FAR_InstallShadowSharp (void)
 {
@@ -540,6 +564,8 @@ SK_FAR_InstallShadowSharp (void)
     const uint64_t pFARs  = reinterpret_cast <uint64_t> (&__FAR_ShadowFars [0]);
     const uint64_t pGame  = reinterpret_cast <uint64_t> (&far_shadow_game [0]);
     const uint64_t pApart = reinterpret_cast <uint64_t> (&far_shadow_apart);
+    const uint64_t pKept  = reinterpret_cast <uint64_t> (&__FAR_ShadowSplits.game_last);
+    const uint64_t pLast  = reinterpret_cast <uint64_t> (&far_shadow_game_last);
     const uint64_t pBack  = reinterpret_cast <uint64_t> (pCode + code_len);
 
     pCopy =
@@ -558,6 +584,12 @@ SK_FAR_InstallShadowSharp (void)
 
     // rax, xmm0 and xmm2 are overwritten after the code before being read (a call follows);
     //   xmm1 ends as the game's code leaves it, and no flags change
+    emit ({ 0x48, 0xB8 }); emit64 (pKept);         // mov    rax,&__FAR_ShadowSplits.game_last
+    emit ({ 0xF3, 0x0F, 0x10, 0x00 });             // movss  xmm0,[rax]
+    emit ({ 0x0F, 0x57, 0xD2 });                   // xorps  xmm2,xmm2
+    emit ({ 0xF3, 0x0F, 0x11, 0x10 });             // movss  [rax],xmm2       (taken)
+    emit ({ 0x48, 0xB8 }); emit64 (pLast);         // mov    rax,&far_shadow_game_last
+    emit ({ 0xF3, 0x0F, 0x11, 0x00 });             // movss  [rax],xmm0
     emit ({ 0x48, 0xB8 }); emit64 (pFARs);         // mov    rax,&__FAR_ShadowFars
     emit ({ 0x0F, 0x10, 0x00 });                   // movups xmm0,[rax]       (FAR's, 0: the game's)
     emit ({ 0x48, 0xB8 }); emit64 (pFar);          // mov    rax,1st's far
