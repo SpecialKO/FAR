@@ -10305,8 +10305,9 @@ bool SK_FAR_DebugTools_ReplayActive  (void)     { return ReplayActive  ();     }
 bool SK_FAR_DebugTools_ReplayKeyHeld (int vKey) { return ReplayKeyHeld (vKey); }
 
 
-// The Debug Tools section: the tools themselves where the game version has them, and the sections of
-//   settings few need to change (Frame Rate: game.cpp, Gameplay Fixes: input.cpp); true if one changed
+// The Debug Tools section: the overlays, the tools themselves where the game version has them, and the
+//   sections of settings few need to change (Frame Rate: game.cpp, Gameplay Fixes: input.cpp); true if
+//     one changed
 bool
 SK_FAR_DebugTools_ControlPanel (void)
 {
@@ -10362,6 +10363,52 @@ SK_FAR_DebugTools_ControlPanel (void)
                           "It records from when it is turned on and keeps the last 10 minutes.  With the control "
                           "panel open, drag it to look back, turn the mouse wheel over it to zoom, and click an "
                           "event to mark its start and end in every lane." );
+    }
+  }
+
+  // What each pixel reads, as colours over the screen (shadows.cpp, reflections.cpp); not saved
+  if (! game_state.is2017 ())
+  {
+    ImGui::Checkbox ("Show Shadow Cascades", &__FAR_ShadowCascadeOverlay);
+
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("Colours the screen by the shadow cascade each pixel reads: red, green, blue "
+                         "and yellow for the 1st to the 4th (the nearest to the farthest), mixed where one fades "
+                         "into the next, darker in shadow, as Sun Shadow Cascades picks them. Not saved.");
+
+    ImGui::Checkbox ("Show Reflection Cubes", &__FAR_ReflectionCubeOverlay);
+
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("Colours the screen by the reflection cube each pixel reads, the cube the game "
+                         "picks for each pixel from the level's box-shaped volumes (what Global Illumination "
+                         "Quality trims): mixed where two blend, darker outside every volume, white lines "
+                         "where the cube changes. The legend lists the cubes and how much of the screen each "
+                         "lights. Not saved.");
+
+    if (__FAR_ReflectionCubeOverlay || __FAR_ReflectionCubeSolo >= 0)
+    {
+      ImGui::TreePush ("");
+
+      if (__FAR_ReflectionCubeOverlay)
+      {
+        ImGui::RadioButton ("Cube Each Pixel Reads",   &__FAR_ReflectionCubeView, 0);
+        ImGui::SameLine    ();
+        ImGui::RadioButton ("Volumes Each Tile Tests", &__FAR_ReflectionCubeView, 1);
+
+        if (ImGui::IsItemHovered ())
+          SK_FAR_SetTooltip ("Colours each 32 x 18 pixel tile by the volumes FAR's tiled pass (Faster "
+                             "Reflection Cubes) tests there; the game's pass tests every slot. White marks a pixel "
+                             "where the game's pass and FAR's differ (FAR.ReflectionCubeView). Not saved.");
+      }
+
+      ImGui::SliderInt ( "Every Pixel Reads Cube", &__FAR_ReflectionCubeSolo, -1, 127,
+                           __FAR_ReflectionCubeSolo < 0 ? "The game's choice" : "%d" );
+
+      if (ImGui::IsItemHovered ())
+        SK_FAR_SetTooltip ("Every pixel reads this one cube instead of the ones the game picks for it, "
+                           "to see what the choice changes on screen (FAR.ReflectionCubeSolo). Not saved.");
+
+      ImGui::TreePop ();
     }
   }
 

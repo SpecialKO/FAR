@@ -4246,45 +4246,6 @@ SK_FAR_PlugInCfg (void)
           }
         }
 
-        // Debug: the reflection cubes each pixel reads (reflections.cpp); not saved
-        if (! game_state.is2017 ())
-        {
-          ImGui::Checkbox ("Show Reflection Cubes", &__FAR_ReflectionCubeOverlay);
-
-          if (ImGui::IsItemHovered ())
-            SK_FAR_SetTooltip ("Debug: colours the screen by the reflection cube each pixel reads, the cube the game "
-                               "picks for each pixel from the level's box-shaped volumes (what Global Illumination "
-                               "Quality trims): mixed where two blend, darker outside every volume, white lines "
-                               "where the cube changes. The legend lists the cubes and how much of the screen each "
-                               "lights. Not saved.");
-
-          if (__FAR_ReflectionCubeOverlay || __FAR_ReflectionCubeSolo >= 0)
-          {
-            ImGui::TreePush ("");
-
-            if (__FAR_ReflectionCubeOverlay)
-            {
-              ImGui::RadioButton ("Cube Each Pixel Reads",   &__FAR_ReflectionCubeView, 0);
-              ImGui::SameLine    ();
-              ImGui::RadioButton ("Volumes Each Tile Tests", &__FAR_ReflectionCubeView, 1);
-
-              if (ImGui::IsItemHovered ())
-                SK_FAR_SetTooltip ("Debug: colours each 32 x 18 pixel tile by the volumes FAR's tiled pass (Faster "
-                                   "Reflection Cubes) tests there; the game's pass tests every slot. White marks a pixel "
-                                   "where the game's pass and FAR's differ (FAR.ReflectionCubeView). Not saved.");
-            }
-
-            ImGui::SliderInt ( "Every Pixel Reads Cube", &__FAR_ReflectionCubeSolo, -1, 127,
-                                 __FAR_ReflectionCubeSolo < 0 ? "The game's choice" : "%d" );
-
-            if (ImGui::IsItemHovered ())
-              SK_FAR_SetTooltip ("Debug: every pixel reads this one cube instead of the ones the game picks for it, "
-                                 "to see what the choice changes on screen (FAR.ReflectionCubeSolo). Not saved.");
-
-            ImGui::TreePop ();
-          }
-        }
-
         ImGui::TreePop ();
       }
 

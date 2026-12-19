@@ -3285,13 +3285,6 @@ SK_FAR_Shadows_DrawSettings (void)
         ImGui::EndDisabled ();
       }
 
-      ImGui::Checkbox ("Show Shadow Cascades", &__FAR_ShadowCascadeOverlay);
-
-      if (ImGui::IsItemHovered ())
-        SK_FAR_SetTooltip ("Debug: colours the screen by the shadow cascade each pixel reads: red, green, blue "
-                           "and yellow for the 1st to the 4th (the nearest to the farthest), mixed where one fades "
-                           "into the next, darker in shadow, as Sun Shadow Cascades picks them. Not saved.");
-
       if (game_state.pShadowFarSplit != nullptr)
       {
         int dist = (__FAR_ShadowDistance >= 300) ? 4 : (__FAR_ShadowDistance >= 250) ? 3 :

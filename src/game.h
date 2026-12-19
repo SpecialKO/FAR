@@ -402,7 +402,7 @@ bool        SK_FAR_DebugTools_ReplayKeyHeld    (int vKey);    // ... and this vi
 // Actor tracker, a debugging aid (debug_tools.cpp)
 void SK_FAR_DebugTools_Init         (void);
 void SK_FAR_DebugTools_Tick         (void); // Once per frame
-bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools", Frame Rate, Gameplay Fixes
+bool SK_FAR_DebugTools_ControlPanel (void); // The overlays, "Open Debug Tools", Frame Rate, Gameplay Fixes
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
