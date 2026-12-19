@@ -42,10 +42,25 @@
 //     Signals    the signals scripts are sent (each can be read for one frame), and their senders
 //     Flags      the script flags and the debug flag groups behind them
 //     Enemies    from the entity table: groups of a class that came together, their health, deaths
+//     Issues     what FAR finds suspicious by itself, above all what the frame rate can do, see below
 //     FAR        FAR's own doings that matter here: a live reload, a signal kept for a busy script
 //
 //   10 minutes are kept, also over a live reload of FAR and after the game exits, in
 //     logs\far_event_timeline.tsv (text, one event a line).
+//
+//   The issues.  The game was made for 60 FPS, and a signal, for one, is there for one frame: for
+//     1/60 s there, for half of that at 120 FPS.
+//
+//     * A signal that a script did not see, but would have within 1/60 s.  FAR's fixes catch those
+//         (fps_fixes.cpp): they show as such, and as missed only while the fixes are off.
+//     * A script that waits for a signal that came just before it began to wait, and that no script
+//         took: it may wait forever.
+//     * A flag that was on for less than 1/60 s.
+//     * What takes another time than at 60 FPS: each script handler, cutscene and movie is timed, in
+//         seconds and in frames, and the last runs at 60 FPS and at other rates are kept in
+//           FAR_Timings.tsv.  As many frames but not as many seconds: something in it counts frames.
+//             What takes a different time each time (the player's doing, mostly) tells nothing, and
+//               neither does what was never seen at 60 FPS.
 //
 
 #include <SpecialK/stdafx.h>
@@ -58,6 +73,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cfloat>
 #include <cmath>
 #include <format>
@@ -77,8 +93,10 @@ namespace
   constexpr double kept_seconds = 600.0;
   constexpr size_t kept_items   = 12000;
   constexpr int    max_rows     = 8;
+  constexpr size_t kept_runs    = 8;             // of each script and cutscene, at 60 FPS and at others
+  constexpr double frame_60     = 1.0 / 60.0;
 
-  enum lane_e : int { lane_game, lane_story, lane_cutscene, lane_script, lane_signal, lane_flag, lane_enemy, lane_far, lane_count };
+  enum lane_e : int { lane_game, lane_story, lane_cutscene, lane_script, lane_signal, lane_flag, lane_enemy, lane_issue, lane_far, lane_count };
 
   struct lane_s
   {
@@ -109,6 +127,13 @@ namespace
     { "Enemies",   6, IM_COL32 (0x00, 0xa8, 0x88, 255),
       "Enemies (and other characters of the game's Em classes), one bar for those of a class that came "
       "together.  The fill is their health, the red lines are deaths." },
+    { "Issues",    3, IM_COL32 (0x98, 0x87, 0xef, 255),
+      "What may have gone wrong, above all because the game does not run at 60 FPS.\n\n"
+      "Red (!): goes wrong.  Amber (!): may go wrong, or only looks like it.  Without a mark: FAR's fixes took "
+      "care of it.\n\n"
+      "FAR looks for signals that scripts missed, scripts that wait for what has already happened, flags that "
+      "were on for less than 1/60 s, and scripts and cutscenes that take another time than they do at 60 FPS.  "
+      "For the last it must have seen them at 60 FPS first, with the timeline on." },
     { "FAR",       1, IM_COL32 (0xef, 0xef, 0xef, 255),
       "What FAR did: a live reload, a signal it kept for a busy script." }
   };
@@ -146,6 +171,13 @@ namespace
 
     std::vector <sample_s> level;   // enemies: their health, 0 to 1
     std::vector <double>   deaths;
+
+    // What is timed (scripts, cutscenes, movies)
+    std::string what;               // its name in the list of times, "": it is not
+    double      ran    = 0.0;       // seconds, without pauses
+    uint32_t    frames = 0;
+    bool        whole  = true;      // seen from its start to its end
+    bool        late   = false;     // said to run for too long
   };
 
   using item_ptr = std::shared_ptr <item_s>;
@@ -180,7 +212,7 @@ namespace
   struct slot_s
   {
     uint32_t handle  = 0;
-    int16_t  tries   = 0;      // frames since it came, until it is known
+    int16_t  tries   = 0;      // looks since it came, until it is known
     bool     settled = true;
   };
 
@@ -200,6 +232,40 @@ namespace
     uint64_t value = 0;
     double   t     = 0.0;
   };
+
+  // A script looked for a signal
+  struct wait_in_s
+  {
+    uintptr_t         cond   = 0;
+    uint32_t          event  = 0, sender = 0;
+    double            t      = 0.0;
+    float             since  = 0.0f;
+    bool              first  = false;
+    SK_FAR_WaitResult result = SK_FAR_WaitResult::Waiting;
+  };
+
+  // A signal from a sender: when it last came (its frame's end), and when a script last took it
+  struct said_s
+  {
+    double first = -1.0, last = -1.0;  // (it can be there for many frames)
+    double taken = -1.0;
+  };
+
+  // A script that waits for a signal
+  struct wait_s
+  {
+    uint32_t event  = 0, sender = 0;
+    double   began  = 0.0, last = 0.0;
+    double   before = -1.0;            // the signal came then, just before it began to wait
+    double   waited = 0.0;
+    double   frame  = 0.0;             // a frame's length when it began to wait
+    bool     looked = false;           // in this tick
+    item_ptr issue;
+  };
+
+  struct run_s { float secs, frames; };
+
+  struct times_s { std::vector <run_s> at60, other; };
 
   struct
   {
@@ -231,6 +297,8 @@ namespace
     std::vector        <entity_s>              table;
     std::vector        <slot_s>                slots;
     uint32_t                                   slots_used = 0;
+    double                                     looked     = 0.0;   // through them
+    uint32_t                                   looks      = 0;
     std::unordered_map <uint32_t, enemy_s>     enemies;
     std::vector        <group_s>               groups;
     std::unordered_map <uintptr_t, script_s>   scripts;
@@ -240,6 +308,20 @@ namespace
     int      speed = 0, speed_new = 0, speed_hold = 0;
     double   last_tick = 0.0;
     int      enemies_alive = 0;
+
+    // The issues
+    double   game_secs = 0.0, real_secs = 0.0;   // this frame's, 0 while the game is paused or loads
+    float    step      = 1.0f;                   // ... in 60 FPS frames
+    bool     loading   = false;
+    uint32_t issues    = 0;
+    std::string                                place;   // the story's part
+    std::unordered_map <uint64_t,  said_s>     said;    // by event and sender
+    std::unordered_map <uintptr_t, wait_s>     waits;   // by the script's condition object
+    uint64_t wait_looks = 0;                            // of scripts for a signal, since it was turned on
+    double   flag_on   [0x38][32] = { };                // since when, 0: it was on before
+    uint8_t  flag_told [0x38][32] = { };
+    std::unordered_map <std::string, times_s>  times;   // by place and name
+    bool     times_read = false, times_new = false;
 
     // The view
     float    window   = 30.0f;   // seconds
@@ -260,6 +342,7 @@ namespace
   {
     std::mutex                lock;
     std::vector <signal_in_s> queue;
+    std::vector <wait_in_s>   waits;
   } signals_in;
 
   // The same clock in every copy of FAR
@@ -539,6 +622,292 @@ namespace
     return *last;
   }
 
+  // What may have gone wrong; the same again within a second is one item
+  item_ptr
+  Issue (const std::string& name, std::string detail, SK_FAR_IssueLevel level, double t)
+  {
+    item_s& i = Burst (lane_issue, TextKey (name), name, t);
+
+    i.detail = std::move (detail);
+    i.status = level == SK_FAR_IssueLevel::Certain  ? status_critical :
+               level == SK_FAR_IssueLevel::Possible ? status_warning  : status_none;
+
+    if (i.count == 1 && i.status != status_none)
+      ++tl.issues;
+
+    return tl.bursts [Key (lane_issue, TextKey (name))];
+  }
+
+  ////////////////////////////////////////////////////////////////////////////
+  // How long things take, against 60 FPS
+  ////////////////////////////////////////////////////////////////////////////
+  struct typical_s
+  {
+    size_t runs   = 0;
+    float  secs   = 0.0f, frames = 0.0f;  // the middle one's
+    bool   steady = false;                // two or more, and (nearly) all the same
+  };
+
+  typical_s
+  Typical (std::vector <run_s> runs)
+  {
+    typical_s t;
+
+    t.runs = runs.size ();
+
+    if (runs.empty ())
+      return t;
+
+    std::sort (runs.begin (), runs.end (), [](const run_s& a, const run_s& b) { return a.secs < b.secs; });
+
+    const run_s& mid  = runs [(runs.size () - 1) / 2];
+    const auto   near_ = std::count_if (runs.begin (), runs.end (), [&](const run_s& r)
+                         { return std::abs (r.secs - mid.secs) <= std::max (0.045f, mid.secs * 0.03f); });
+
+    t.secs   = mid.secs;
+    t.frames = mid.frames;
+    t.steady = runs.size () >= 2 && static_cast <size_t> (near_) * 3 >= runs.size () * 2;
+
+    return t;
+  }
+
+  // 1: at 60 FPS, 2: at another rate, 0: too close to 60 to tell them apart
+  int
+  RateOf (const run_s& r)
+  {
+    const float fps = r.secs > 0.0f ? r.frames / r.secs : 0.0f;
+
+    return fps >= 54.0f && fps <= 66.0f ? 1 : fps >= 75.0f || (fps > 0.0f && fps <= 48.0f) ? 2 : 0;
+  }
+
+  // A run at another rate next to those at 60 FPS.  False: as it should be, or nothing can be said.
+  bool
+  Differs (const typical_s& base, const run_s& x, std::string& how, std::string& why)
+  {
+    if (base.runs == 0 || base.secs < 0.4f || (base.runs > 1 && ! base.steady))
+      return false;
+
+    const float off = x.secs - base.secs;
+
+    if (std::abs (off) <= std::max (0.05f, base.secs * 0.05f))
+      return false;
+
+    const float fps     = x.frames / x.secs;
+    const float counted = base.frames / fps;    // how long it takes if all of it counts frames
+    const bool  frames  = std::abs (x.frames - base.frames) <= std::max (2.0f, base.frames * 0.02f);
+
+    why = std::format ( "{} at {:.0f} FPS, {} at 60 FPS\n{:.0f} frames and {:.0f} frames\n\n", Seconds (x.secs), fps, Seconds (base.secs),
+                          x.frames, base.frames );
+
+    if (frames)
+    {
+      how  = base.steady ? "counts frames" : "may count frames";
+      why += base.steady
+           ? std::format ("As many frames, but not as long: something in it counts frames instead of time.  (It took the same time "
+                          "in {} runs at 60 FPS.)", base.runs)
+           : std::string ("As many frames, but not as long: something in it may count frames instead of time.  It can be chance: it "
+                          "was seen only once at 60 FPS.  Another run there tells.");
+      return true;
+    }
+
+    // With one run there nobody knows if it always takes the same time
+    if (! base.steady)
+      return false;
+
+    const float share = off / (counted - base.secs);
+
+    if (share > 0.0f && share < 1.0f)
+    {
+      how  = std::format ("{:.0f} % {} than at 60 FPS", std::abs (off) / base.secs * 100.0f, off < 0.0f ? "shorter" : "longer");
+      why += std::format ("It took the same time in {} runs at 60 FPS.  This fits something in it that counts frames instead of time, "
+                          "for about {:.0f} % of it.", base.runs, share * 100.0f);
+      return true;
+    }
+
+    if (base.runs < 3)
+      return false;
+
+    how  = std::format ("{:.0f} % {} than at 60 FPS", std::abs (off) / base.secs * 100.0f, off < 0.0f ? "shorter" : "longer");
+    why += std::format ("It took the same time in {} runs at 60 FPS.  Counting frames does not explain the difference.", base.runs);
+
+    return true;
+  }
+
+  // Something that is timed goes on in this frame
+  void
+  Time (item_s& i, const std::string& what, double secs)
+  {
+    if (i.what.empty ())
+      i.what = what;
+
+    if (secs <= 0.0)
+      return;
+
+    i.ran += secs;
+    i.frames++;
+
+    // Far longer than it ever took at 60 FPS: it may wait for what does not come
+    if (i.late || (! i.whole) || i.early || i.ran < 5.0 || (i.frames % 30) != 0)
+      return;
+
+    auto it = tl.times.find (i.what);
+
+    if (it == tl.times.end ())
+      return;
+
+    const typical_s base = Typical (it->second.at60);
+
+    if (base.steady && i.ran > base.secs * 2.0 + 5.0)
+    {
+      i.late   = true;
+      i.status = status_warning;
+
+      Issue ( i.name + " does not end", std::format ( "It runs for {} already, and took {} in {} runs at 60 FPS: it may wait for "
+                                                      "something that does not come.", Seconds (i.ran), Seconds (base.secs), base.runs ),
+              SK_FAR_IssueLevel::Possible, tl.now );
+    }
+  }
+
+  // ... and ended
+  void
+  TimeEnd (item_s& i)
+  {
+    if (i.what.empty () || i.frames == 0 || i.ran <= 0.0)
+      return;
+
+    const run_s run = { static_cast <float> (i.ran), static_cast <float> (i.frames) };
+
+    i.detail += std::format ("\nIt ran for {} ({} frames, {:.0f} FPS)", Seconds (i.ran), i.frames, run.frames / run.secs);
+
+    if ((! i.whole) || i.early || run.secs < 0.4f)
+      return;
+
+    const int rate = RateOf (run);
+
+    if (rate == 0)
+      return;
+
+    times_s& t = tl.times [i.what];
+
+    auto& runs = rate == 1 ? t.at60 : t.other;
+
+    runs.push_back (run);
+
+    if (runs.size () > kept_runs)
+      runs.erase (runs.begin ());
+
+    tl.times_new = true;
+
+    std::string how, why;
+
+    const typical_s base = Typical (t.at60);
+
+    if (rate == 2)
+    {
+      if (Differs (base, run, how, why))
+      {
+        i.status  = std::max <uint8_t> (i.status, status_warning);
+        i.detail += "\n" + i.name + " " + how;
+
+        Issue (i.name + " " + how, why, SK_FAR_IssueLevel::Possible, tl.now);
+      }
+    }
+
+    // Seen at another rate before 60 FPS: the comparison comes now, once
+    else if (t.at60.size () <= 2 && ! t.other.empty () && Differs (base, t.other.back (), how, why))
+      Issue (i.name + " " + how, why + "\n\nThis run at 60 FPS is only what FAR compared the earlier one with.", SK_FAR_IssueLevel::Possible, tl.now);
+  }
+
+  std::wstring
+  TimesFileName (void)
+  {
+    return std::wstring (SK_GetConfigPath ()) + L"FAR_Timings.tsv";
+  }
+
+  bool
+  SaveTimes (void)
+  {
+    if (! std::exchange (tl.times_new, false))
+      return true;
+
+    std::string out = "# FAR: how long the game's scripts and cutscenes take, for the event timeline (seconds:frames of the last runs)\r\n"
+                      "# what\tat 60 FPS\tat other frame rates\r\n";
+
+    auto list = [&](const std::vector <run_s>& runs)
+    {
+      for ( size_t i = 0 ; i < runs.size () ; ++i )
+        out += std::format ("{}{:.3f}:{:.0f}", i == 0 ? "" : " ", runs [i].secs, runs [i].frames);
+    };
+
+    for ( const auto& [what, t] : tl.times )
+    {
+      out += what + "\t";  list (t.at60);
+      out += "\t";         list (t.other);
+      out += "\r\n";
+    }
+
+    FILE* f = _wfsopen (TimesFileName ().c_str (), L"wb", _SH_DENYWR);
+
+    if (f == nullptr)
+      return false;
+
+    const bool ok = fwrite (out.data (), 1, out.size (), f) == out.size ();
+
+    fclose (f);
+
+    return ok;
+  }
+
+  void
+  ReadTimes (void)
+  {
+    if (std::exchange (tl.times_read, true))
+      return;
+
+    FILE* f = _wfsopen (TimesFileName ().c_str (), L"rb", _SH_DENYNO);
+
+    if (f == nullptr)
+      return;
+
+    char line [1024];
+
+    while (fgets (line, sizeof (line), f) != nullptr && tl.times.size () < 20000)
+    {
+      if (line [0] == '#')
+        continue;
+
+      char* at60  = strchr (line, '\t');
+      char* other = at60 != nullptr ? strchr (at60 + 1, '\t') : nullptr;
+
+      if (other == nullptr || at60 == line)
+        continue;
+
+      *at60++  = '\0';
+      *other++ = '\0';
+
+      auto read = [](const char* p, std::vector <run_s>& runs)
+      {
+        run_s r    = { };
+        int   used = 0;
+
+        while (runs.size () < kept_runs && sscanf_s (p, " %f:%f%n", &r.secs, &r.frames, &used) == 2)
+        {
+          if (r.secs > 0.0f && r.frames > 0.0f)
+            runs.push_back (r);
+
+          p += used;
+        }
+      };
+
+      times_s& t = tl.times [line];
+
+      read (at60,  t.at60);
+      read (other, t.other);
+    }
+
+    fclose (f);
+  }
+
   // Bars the last tick did not find are over; old items go
   void
   CloseAndPrune (void)
@@ -552,8 +921,14 @@ namespace
         return false;
 
       o.second->t1 = tl.now;
+
+      TimeEnd (*o.second);
       return true;
     });
+
+    // (While it loads nobody sees the file being written)
+    if (tl.loading && tl.times_new)
+      SaveTimes ();
 
     if (tl.now - tl.pruned < 1.0 && tl.items.size () <= kept_items)
       return;
@@ -579,6 +954,8 @@ namespace
     });
 
     std::erase_if (tl.bursts, [](const auto& b) { return b.second == nullptr || tl.now - b.second->t1 > 2.0; });
+    std::erase_if (tl.said,   [](const auto& s) { return tl.now - std::max (s.second.last, s.second.taken) > 10.0; });
+    std::erase_if (tl.waits,  [](const auto& w) { return tl.now - w.second.last > 60.0; });
   }
 
   ////////////////////////////////////////////////////////////////////////////
@@ -628,6 +1005,9 @@ namespace
     const auto&  g  = SK_FAR_Game_Globals ();
     const double dt = tl.last_tick > 0.0 ? tl.now - tl.last_tick : 0.0;
 
+    tl.game_secs = 0.0;
+    tl.real_secs = 0.0;
+
     if (! g.ready)
       return;
 
@@ -637,6 +1017,8 @@ namespace
     if (g.not_loading != nullptr) Peek (reinterpret_cast <uintptr_t> (g.not_loading), not_loading);
 
     const bool loading = not_loading == 0;
+
+    tl.loading = loading;
 
     if (loading)
       Span (lane_game, 1, "Loading");
@@ -656,6 +1038,15 @@ namespace
     {
       const float scale = static_cast <float> (step / (dt * 60.0));
       const int   speed = step <= 0.0f ? 1 : scale < 0.8f ? 2 : 0;
+
+      if (step > 0.0f)
+        tl.step = step;
+
+      if (phase <= 1 && ! loading)
+      {
+        tl.real_secs = dt;
+        tl.game_secs = std::max (step, 0.0f) * frame_60;
+      }
 
       if (speed != tl.speed)
       {
@@ -706,6 +1097,21 @@ namespace
             item.name   = name + (item.count > 1 ? " on/off, now " : " ") + now;
             item.detail = std::format ("Flag {}\n{}: {}", full, TimeOfDay (tl.now), now) +
                             (item.detail.empty () ? "" : item.detail.substr (std::min (item.detail.find ('\n'), item.detail.size ())).substr (0, 600));
+
+            // On for less than a frame at 60 FPS (said 3 times for each flag).  Not as a menu opens or the
+            //   game loads: some are on for one frame then, and nothing of the game's own runs.
+            const int    bit   = std::countr_zero (mask);
+            const bool   on    = (flags [i] & mask) != 0;
+            const double since = std::exchange (tl.flag_on [i][bit], on ? tl.now : 0.0);
+
+            if ((! on) && since > 0.0 && tl.now - since < frame_60 * 0.9 && tl.step < 0.9f && tl.real_secs > 0.0 && tl.flag_told [i][bit] < 3)
+            {
+              tl.flag_told [i][bit]++;
+
+              Issue ( std::format ("{} on for {} only", name, Seconds (tl.now - since)),
+                      std::format ("Flag {}\n\nAt 60 FPS it is on for at least 1/60 s (17 ms).  What looks at it every frame sees it anyway; "
+                                   "what looks less often may not.", full), SK_FAR_IssueLevel::Possible, tl.now );
+            }
           }
         }
 
@@ -728,6 +1134,8 @@ namespace
 
     const std::string name =
       part [0] != '\0' ? std::format ("{:04X}  {}", phase, part) : std::format ("{:04X}", phase);
+
+    tl.place = part [0] != '\0' ? std::string (part) : name;
 
     Span (lane_story, TextKey (name), name);
   }
@@ -779,10 +1187,16 @@ namespace
         if ((e.state == 3 || e.state == 4) && item.mid < 0.0)
           item.mid = tl.now;
 
+        if (e.state == 3)
+          Time (item, "cutscene|" + name, tl.real_secs);
+
         if (e.state == 6 && item.status != status_critical)
         {
           item.status = status_critical;
           item.name  += "  FAILED";
+
+          Issue ( name + " failed", "The game gave this cutscene up (its state is 6).  That is not necessarily the frame rate's doing.",
+                  SK_FAR_IssueLevel::Certain, tl.now );
         }
 
         Describe ( item, std::format ("Cutscene, slot {}, state {}, flags {:X}", i, e.state, e.flags), e.state | ((e.flags & 4) << 8),
@@ -822,11 +1236,26 @@ namespace
       if (shown >= 0 && item.mid < 0.0)
         item.mid = tl.now;
 
+      if (shown >= 0)
+        Time (item, "movie|" + name, tl.real_secs);
+
       Describe ( item, shown >= 0 ? std::format ("Movie, slot {}, state {}, picture {}", i, state, shown)
                                   : std::format ("Movie, slot {}, state {}, no picture shown yet", i, state),
                  static_cast <int> (state) | (shown >= 0 ? 0x100 : 0),
                  std::format ("state {}{}", state, shown >= 0 ? ", shows its pictures" : "").c_str () );
     }
+  }
+
+  constexpr uint64_t
+  SignalKey (uint32_t event, uint32_t sender)
+  {
+    return (static_cast <uint64_t> (event) << 32) | sender;
+  }
+
+  std::string
+  SignalName (uint32_t event, uint32_t sender)
+  {
+    return SK_FAR_DebugTools_HashName (event) + (sender != 0 ? " from " + SK_FAR_DebugTools_HashName (sender) : std::string ());
   }
 
   void
@@ -865,8 +1294,9 @@ namespace
     // Handlers that came and went, by script
     struct change_s { uintptr_t manager; int count; std::string names; std::string first; };
 
-    std::vector <change_s> came, went;
-    bool                   learned = false;
+    std::vector <change_s>                      came, went;
+    std::vector <std::pair <uintptr_t, item_ptr>> cut;        // handlers that went while they ran, by script
+    bool                                        learned = false;
 
     auto note = [](std::vector <change_s>& to, uintptr_t manager, const char* name)
     {
@@ -925,8 +1355,14 @@ namespace
         item_s& item = Span (lane_script, t.trigger * 16 + (s.run & 15), t.name);
 
         if (item.detail.empty ())
+        {
           item.detail = std::format ( "A script's event handler, while it runs\nStarted by: {}{}", SK_FAR_DebugTools_HashName (t.event),
                                         t.sender != 0 ? " from " + SK_FAR_DebugTools_HashName (t.sender) : std::string () );
+
+          tl.said [SignalKey (t.event, t.sender)].taken = tl.now;
+        }
+
+        Time (item, item.what.empty () ? tl.place + "|" + t.name : item.what, tl.game_secs);
       }
 
       s.busy  = t.busy;
@@ -940,8 +1376,25 @@ namespace
         return false;
 
       note (went, s.second.manager, s.second.name);
+
+      if (s.second.busy)
+      {
+        if (auto o = tl.open.find (Key (lane_script, s.first * 16 + (s.second.run & 15))); o != tl.open.end ())
+          cut.emplace_back (s.second.manager, o->second);
+      }
+
       return true;
     });
+
+    // One that is for one time goes as it ends.  With the whole script it did not end, it was stopped.
+    for ( const auto& [manager, item] : cut )
+    {
+      const bool there = std::any_of (tl.scripts.begin (), tl.scripts.end (), [&](const auto& s) { return s.second.manager == manager; });
+      const auto same  = std::find_if (went.begin (), went.end (), [&](const change_s& c) { return c.manager == manager; });
+
+      if (! there && same != went.end () && same->count > 1 && item != nullptr)
+        item->whole = false;
+    }
 
     auto tell = [](const std::vector <change_s>& changes, bool plus)
     {
@@ -997,6 +1450,13 @@ namespace
       item.event = s.hash;
 
       changed.push_back (&item);
+
+      said_s& said = tl.said [SignalKey (s.hash, sender)];
+
+      if (s.t - said.last > 0.1)
+        said.first = s.t;
+
+      said.last = s.t;
     }
 
     std::sort (changed.begin (), changed.end ());
@@ -1004,6 +1464,113 @@ namespace
 
     for ( item_s* item : changed )
       NameSignal (*item);
+  }
+
+  // Scripts that wait for a signal (wait_signal and the like look for it every frame)
+  void
+  TickWaits (void)
+  {
+    std::vector <wait_in_s> queue;
+
+    {
+      std::scoped_lock lock (signals_in.lock);
+      queue.swap (signals_in.waits);
+    }
+
+    const bool fast = tl.step < 0.9f;   // above 60 FPS
+
+    tl.wait_looks += queue.size ();
+
+    for ( const auto& in : queue )
+    {
+      wait_s&        w    = tl.waits [in.cond];
+      const uint64_t what = SignalKey (in.event, in.sender);
+
+      // (The game uses the memory again)
+      if (in.first || w.event != in.event || w.sender != in.sender)
+      {
+        w        = { };
+        w.event  = in.event;
+        w.sender = in.sender;
+        w.began  = in.first ? in.t - in.since : in.t;
+        w.frame  = tl.step * frame_60;
+
+        // It came just before, and no script took it
+        if (auto s = tl.said.find (what); in.first && s != tl.said.end ())
+        {
+          const said_s& said = s->second;
+
+          if (said.last > 0.0 && said.last <= w.began && w.began - said.last < 2.0 && said.taken < said.first - 0.1)
+            w.before = said.last;
+        }
+      }
+
+      w.last   = in.t;
+      w.looked = true;
+
+      if (in.result == SK_FAR_WaitResult::Waiting)
+        continue;
+
+      const std::string name = SignalName (in.event, in.sender);
+
+      if (in.result != SK_FAR_WaitResult::Got)
+      {
+        const bool        caught = in.result == SK_FAR_WaitResult::Caught;
+        const std::string text   =
+          std::format ("A script waits for this signal, and did not look for {:.0f} ms, in which it came and went.  ", in.since * 1000.0f);
+
+        // At 60 FPS the signal is there for longer than that
+        if (in.since < frame_60 && fast)
+          Issue ( std::format ("{} {} by a script", name, caught ? "nearly missed" : "missed"),
+                  text + "At 60 FPS the signal would still have been there." +
+                  (caught ? "\n\nFAR looked back and gave it to the script, so nothing is lost."
+                          : "\n\nFAR's fix for this is off (Fix Frame-Counted Animations)."),
+                  caught ? SK_FAR_IssueLevel::Handled : SK_FAR_IssueLevel::Certain, in.t );
+
+        else
+          Mark ( lane_far, std::format ("{}: {}", caught ? "Signal caught" : "Signal lost", name),
+                 text + "Not the frame rate's doing: the game alone loses it at 60 FPS too." );
+      }
+
+      if (w.issue != nullptr)
+        w.issue->detail += std::format ("\n\n{}: the signal came (again) after {}, and the script goes on.", TimeOfDay (in.t), Seconds (in.t - w.began));
+
+      if (in.result == SK_FAR_WaitResult::Missed)
+        continue;
+
+      tl.said [what].taken = in.t;
+      tl.waits.erase (in.cond);
+    }
+
+    // Those that wait for what was there just before, and still do
+    for ( auto& [cond, w] : tl.waits )
+    {
+      if (! std::exchange (w.looked, false))
+        continue;
+
+      w.waited += tl.real_secs;
+
+      if (w.before < 0.0 || w.issue != nullptr)
+        continue;
+
+      // At 60 FPS it is there for 1/60 s: would the script have been in time?
+      const double late = w.began - w.before;
+      const bool   rate = late + w.frame < frame_60 && w.frame < frame_60 * 0.9;
+
+      if (w.waited < (rate ? 2.0 : 5.0))
+        continue;
+
+      std::string text = std::format ( "A script has waited for this signal since {}.  It came {} before that, and no script took it: "
+                                       "unless it comes again, the script waits forever.\n\n", TimeOfDay (w.began), Seconds (late) );
+
+      text += rate                        ? "At 60 FPS the signal would still have been there: this is the frame rate's doing." :
+              w.frame < frame_60 * 0.9    ? "At 60 FPS the signal would have been gone too, if both came at the same times there.  Whether "
+                                            "they do is what to look for: what comes before each of them, and does it count frames?" :
+                                            "The game ran at 60 FPS or less, so a high frame rate is not the cause.";
+
+      w.issue = Issue ( std::format ("Waits for {}, {} too late", SignalName (w.event, w.sender), Seconds (late)), text,
+                        rate ? SK_FAR_IssueLevel::Certain : SK_FAR_IssueLevel::Possible, tl.now );
+    }
   }
 
   // Copies the table's slots until n that are in use were among them; returns how many it copied
@@ -1028,11 +1595,18 @@ namespace
     return i;
   }
 
-  // Entities that came since the last tick: which are enemies (known a frame later: the game may still be
-  //   making one, and its class is then its base's)
+  // Entities that came since the last time: which are enemies (known one time later: the game may still be
+  //   making one, and its class is then its base's).  60 times a second is enough: the table can hold
+  //     thousands.
   void
   FindEnemies (void)
   {
+    if (tl.now - tl.looked < frame_60 * 0.9)
+      return;
+
+    tl.looked = tl.now;
+    tl.looks++;
+
     uintptr_t table = 0;
     uint32_t  count [2] = { };  // slots, and how many are in use
 
@@ -1045,7 +1619,7 @@ namespace
     tl.slots.resize (slots);
 
     // The first of them hold all there are, mostly; behind those only now and then
-    const uint32_t found = slots == 0 ? 0 : CopyEntities (table, tl.table.data (), slots, (tl.tick % 64) == 0 ? slots : count [1]);
+    const uint32_t found = slots == 0 ? 0 : CopyEntities (table, tl.table.data (), slots, (tl.looks % 64) == 0 ? slots : count [1]);
 
     for ( uint32_t i = found ; i < slots && i < tl.slots_used ; ++i )
       tl.slots [i] = { };
@@ -1422,6 +1996,7 @@ namespace
       item->waits  = (flags & 4) != 0;
       item->status = static_cast <uint8_t> (std::min ((flags >> 4) & 3, 2));
       item->row    = static_cast <uint8_t> (std::clamp (atoi (col [12].c_str ()), 0, lanes [lane].rows - 1));
+      item->whole  = false;
 
       std::replace (item->detail.begin (), item->detail.end (), '|', '\n');
 
@@ -1466,8 +2041,24 @@ namespace
 
     tl.slots_used = 0;
 
-    tl.flags_ok  = false;
-    tl.speed     = 0;
+    tl.said.clear  ();
+    tl.waits.clear ();
+    memset (tl.flag_on,   0, sizeof (tl.flag_on));
+    memset (tl.flag_told, 0, sizeof (tl.flag_told));
+
+    {
+      std::scoped_lock lock (signals_in.lock);
+
+      signals_in.queue.clear ();
+      signals_in.waits.clear ();
+    }
+
+    ReadTimes ();
+
+    tl.issues     = 0;
+    tl.wait_looks = 0;
+    tl.flags_ok   = false;
+    tl.speed      = 0;
     tl.last_tick = 0.0;
     tl.tick      = 0;
     tl.first     = true;
@@ -1542,6 +2133,19 @@ namespace
     if (! i.detail.empty ())
       text += "\n\n" + i.detail;
 
+    // What is known of the time it takes
+    if (auto it = tl.times.find (i.what); ! i.what.empty () && it != tl.times.end ())
+    {
+      const typical_s base = Typical (it->second.at60);
+
+      if (base.runs == 1)
+        text += std::format ("\nAt 60 FPS it took {} (one run)", Seconds (base.secs));
+
+      else if (base.runs > 1)
+        text += base.steady ? std::format ("\nAt 60 FPS it takes {} ({} runs)", Seconds (base.secs), base.runs)
+                            : std::format ("\nAt 60 FPS it takes a different time each time ({} runs)", base.runs);
+    }
+
     return text;
   }
 
@@ -1564,8 +2168,9 @@ namespace
                                     Seconds (tl.now - (i->mid >= 0.0 ? i->mid : i->t0)) );
     }
 
-    return std::format ( "{}   |   {}   |   Cutscene: {}   |   Scripts: {} of {} handlers running   |   Enemies: {}",
-                           story, game, cutscene.empty () ? "none" : cutscene, tl.running, tl.handlers, tl.enemies_alive );
+    return std::format ( "{}   |   {}   |   Cutscene: {}   |   Scripts: {} of {} handlers running   |   Enemies: {}   |   Issues: {}",
+                           story, game, cutscene.empty () ? "none" : cutscene, tl.running, tl.handlers, tl.enemies_alive,
+                           tl.issues == 0 ? "none" : std::to_string (tl.issues) );
   }
 
   float
@@ -1913,6 +2518,52 @@ SK_FAR_EventTimeline_Note (const char* name, const char* detail)
   Add (lane_far, name, detail, Clock (), true);
 }
 
+// More on the last of those with that name
+void
+SK_FAR_EventTimeline_NoteMore (const char* name, const char* more)
+{
+  if (! SK_FAR_EventTimeline_Recording ())
+    return;
+
+  std::scoped_lock lock (tl.lock);
+
+  for ( size_t k = tl.items.size (), n = 0 ; k > 0 && n < 4000 ; --k, ++n )
+  {
+    item_s& i = *tl.items [k - 1];
+
+    if (i.lane == lane_far && i.name == name)
+    {
+      i.detail += std::string ("\n\n") + more;
+      break;
+    }
+  }
+}
+
+// Something that may have gone wrong (any thread)
+void
+SK_FAR_EventTimeline_Issue (const char* name, const char* detail, SK_FAR_IssueLevel level)
+{
+  if (! SK_FAR_EventTimeline_Recording ())
+    return;
+
+  std::scoped_lock lock (tl.lock);
+
+  Issue (name, detail, level, Clock ());
+}
+
+// A script looked for the signal it waits for (the script thread)
+void
+SK_FAR_EventTimeline_Wait (uintptr_t cond, uint32_t event, uint32_t sender, bool first, float since, SK_FAR_WaitResult result)
+{
+  if (! SK_FAR_EventTimeline_Recording ())
+    return;
+
+  std::scoped_lock lock (signals_in.lock);
+
+  if (signals_in.waits.size () < 4096)
+    signals_in.waits.push_back ({ cond, event, sender, Clock (), since, first, result });
+}
+
 // At the end of each frame (SK_FAR_EndFrameEx, on the render thread)
 void
 SK_FAR_EventTimeline_EndFrame (void)
@@ -1944,6 +2595,7 @@ SK_FAR_EventTimeline_EndFrame (void)
   TickCutscenes ();
   TickScripts   ();
   TickSignals   ();
+  TickWaits     ();
   TickEnemies   ();
   CloseAndPrune ();
 
@@ -1963,6 +2615,8 @@ SK_FAR_EventTimeline_Shutdown (void)
 
   if (tl.applied.exchange (false))
     Save ();
+
+  SaveTimes ();
 }
 
 // FAR.Debug timeline ...
@@ -1972,7 +2626,75 @@ SK_FAR_EventTimeline_Command (const std::string& what, const std::string& arg)
   std::scoped_lock lock (tl.lock);
 
   if (what == "save")
-    return Save () ? "Saved to logs\\far_event_timeline.tsv" : "The file could not be written";
+    return Save () && SaveTimes () ? "Saved to logs\\far_event_timeline.tsv and FAR_Timings.tsv" : "The file could not be written";
+
+  // What the lane Issues holds, with the details
+  if (what == "issues")
+  {
+    std::string out;
+
+    for ( const auto& i : tl.items )
+    {
+      if (i->lane == lane_issue && out.size () < 24000)
+        out += std::format ("{} {}\n    {}\n", TimeOfDay (i->t0), ItemLabel (*i), OneLine (i->detail));
+    }
+
+    return out.empty () ? "No issues" : out;
+  }
+
+  // The signals scripts wait for now
+  if (what == "waits")
+  {
+    std::string out;
+
+    for ( const auto& [cond, w] : tl.waits )
+    {
+      if (tl.now - w.last < 1.0)
+        out += std::format ("{}  for {}{}\n", SignalName (w.event, w.sender), Seconds (tl.now - w.began),
+                              w.before >= 0.0 ? std::format (" (it came {} before)", Seconds (w.began - w.before)) : std::string ());
+    }
+
+    return out + std::format ( "{}Scripts looked for signals they wait for {} times since the timeline was turned on",
+                                 out.empty () ? "No script waits for a signal now.  " : "", tl.wait_looks );
+  }
+
+  // How long scripts and cutscenes take (those with a text in their names)
+  if (what == "times")
+  {
+    std::string out;
+    size_t      known = 0, both = 0;
+
+    for ( const auto& [name, t] : tl.times )
+    {
+      known += t.at60.empty ()                        ? 0 : 1;
+      both  += t.at60.empty () || t.other.empty ()    ? 0 : 1;
+
+      if (name.find (arg) == std::string::npos || out.size () > 24000)
+        continue;
+
+      out += name;
+
+      for ( const auto* runs : { &t.at60, &t.other } )
+      {
+        out += runs == &t.at60 ? "\n    60 FPS:" : "\n    others:";
+
+        for ( const run_s& r : *runs )
+          out += std::format (" {:.2f} s/{:.0f}", r.secs, r.frames);
+      }
+
+      out += "\n";
+    }
+
+    return std::format ("{} scripts and cutscenes: {} seen at 60 FPS, {} also at others\n{}", tl.times.size (), known, both, out);
+  }
+
+  if (what == "forget")
+  {
+    tl.times.clear ();
+    tl.times_new = true;
+
+    return SaveTimes () ? "The times are forgotten" : "FAR_Timings.tsv could not be written";
+  }
 
   if (what == "clear")
   {
@@ -2008,7 +2730,7 @@ SK_FAR_EventTimeline_Command (const std::string& what, const std::string& arg)
     const double s = atof (what.c_str ());
 
     if (s < 5.0 || s > kept_seconds)
-      return "timeline [on|off|save|clear|list [<n>]|<seconds shown>]";
+      return "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds shown>]";
 
     tl.window = static_cast <float> (s);
   }

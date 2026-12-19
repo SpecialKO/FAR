@@ -1842,9 +1842,16 @@ struct
   uint64_t             read_seq    = 1;       // Of the current read list
 
   // Script condition -> read_seq it has seen up to (when it was made, then its
-  //   last check).  Conditions are mruby data; the memory is reused, so making
-  //     one always resets its entry.
-  std::unordered_map <uintptr_t, uint64_t>
+  //   last check), and when that was.  Conditions are mruby data; the memory is
+  //     reused, so making one always resets its entry.
+  struct seen_s
+  {
+    uint64_t seq     = 0;
+    int64_t  qpc     = 0;
+    bool     checked = false;
+  };
+
+  std::unordered_map <uintptr_t, seen_s>
                        seen;
   bool                 ready       = false;
 } signals;
@@ -1854,12 +1861,33 @@ uint8_t*& SignalReadList  (void) { return *reinterpret_cast <uint8_t **> (signal
 
 void TriggerLatchScan (uint8_t* list, uint64_t seq); // Script event triggers, below
 
+int64_t
+QpcNow (void)
+{
+  LARGE_INTEGER t;
+  QueryPerformanceCounter (&t);
+
+  return t.QuadPart;
+}
+
+float
+QpcSince (int64_t then)
+{
+  static const double period = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency (&f);
+    return 1.0 / static_cast <double> (f.QuadPart);
+  } ();
+
+  return static_cast <float> (static_cast <double> (QpcNow () - then) * period);
+}
+
 void
 SignalPruneSeen (uint64_t now)
 {
   if (signals.seen.size () > 4096)
   {
-    std::erase_if (signals.seen, [now](const auto& kv) { return kv.second + 600 < now; });
+    std::erase_if (signals.seen, [now](const auto& kv) { return kv.second.seq + 600 < now; });
   }
 }
 
@@ -1873,8 +1901,8 @@ SignalListRotate (uint8_t* list)
   if (auto sink = signal_sink.load (); sink != nullptr && list != nullptr)
     sink (list);
 
-  if ( (! signals.ready) || rate == nullptr || (! rate->enabled) ||
-       list != SignalWriteList () )
+  // (The history is kept with the fixes off too: the event timeline tells what the scripts missed)
+  if ((! signals.ready) || rate == nullptr || list != SignalWriteList ())
   {
     signals.clear (list);
 
@@ -1913,7 +1941,7 @@ SignalCondAlloc_Detour (void* mrb, size_t size)
 
     EnterCriticalSection (cs);
 
-    signals.seen [reinterpret_cast <uintptr_t> (dst)] = signals.read_seq;
+    signals.seen [reinterpret_cast <uintptr_t> (dst)] = { signals.read_seq, QpcNow (), false };
     SignalPruneSeen (signals.read_seq);
 
     LeaveCriticalSection (cs);
@@ -1928,13 +1956,20 @@ SignalCheck_Detour (uint8_t* cond)
 {
   bool hit = signals.check (cond);
 
-  if ( cond == nullptr || (! signals.ready) || rate == nullptr || (! rate->enabled) )
+  if (cond == nullptr || (! signals.ready) || rate == nullptr)
     return hit;
 
-  const uint32_t kind = *reinterpret_cast <uint32_t *> (cond);
+  const bool     fix   = rate->enabled != 0,
+                 watch = SK_FAR_EventTimeline_Recording ();
+  const uint32_t kind  = *reinterpret_cast <uint32_t *> (cond);
 
-  if (kind != 1 && kind != 3) // Signal and signal-once conditions
+  if (! (fix || watch) || (kind != 1 && kind != 3)) // Signal and signal-once conditions
     return hit;
+
+  bool  earlier = false, // Found in an earlier list: the game alone would have missed it
+        known   = false,
+        first   = false;
+  float since   = 0.0f;  // ... its last check, or since it was made
 
   auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
 
@@ -1944,9 +1979,10 @@ SignalCheck_Detour (uint8_t* cond)
   auto           seen = signals.seen.find (reinterpret_cast <uintptr_t> (cond));
 
   // Lists read after the one it saw last; nothing for a condition not made by a script
-  if (! hit && seen != signals.seen.end () && seen->second < now)
+  //   (with the fixes off only to tell the timeline, and not for signal-once: that test uses the signal up)
+  if (! hit && seen != signals.seen.end () && seen->second.seq < now && (fix || kind == 1))
   {
-    const uint64_t from = seen->second;
+    const uint64_t from = seen->second.seq;
     uint8_t*       read = SignalReadList ();
 
     for (auto& h : signals.ring)
@@ -1955,20 +1991,33 @@ SignalCheck_Detour (uint8_t* cond)
         continue;
 
       SignalReadList () = h.list;
-      hit               = signals.check (cond);
+      earlier           = signals.check (cond);
       SignalReadList () = read;
 
-      if (hit)
+      if (earlier)
         break;
     }
   }
 
   if (seen != signals.seen.end ())
-    seen->second = now;
+  {
+    known        = true;
+    first        = ! seen->second.checked;
+    since        = watch ? QpcSince (seen->second.qpc) : 0.0f;
+    seen->second = { now, watch ? QpcNow () : 0, true };
+  }
 
   LeaveCriticalSection (cs);
 
-  return hit;
+  // { kind, the sender's key (its hash at +10h), the event's hash at +18h, ... }, as in a trigger
+  if (watch && known)
+    SK_FAR_EventTimeline_Wait ( reinterpret_cast <uintptr_t> (cond), *reinterpret_cast <uint32_t *> (cond + 0x18),
+                                *reinterpret_cast <uint32_t *> (cond + 0x10), first, since,
+                                hit     ? SK_FAR_WaitResult::Got                                            :
+                                earlier ? (fix ? SK_FAR_WaitResult::Caught : SK_FAR_WaitResult::Missed) :
+                                          SK_FAR_WaitResult::Waiting );
+
+  return hit || (earlier && fix);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1999,6 +2048,11 @@ struct trigger_state_s
   uint64_t fiber       = 0;     // Handler fiber (+190h) at the last scan
   uint64_t kept_ms     = 0;     // When a signal was kept (0 = none)
   bool     present     = false; // Its signal was in the last scanned list
+
+  // A signal it did not take (kept or, with the fixes off, lost), until it could have
+  int64_t  missed_qpc  = 0;     // When (0 = none)
+  uint64_t missed_seq  = 0;
+  bool     missed_busy = false; // ... because its handler was still running
 };
 
 struct
@@ -2077,12 +2131,56 @@ TriggerTestList (uint8_t* t, uint8_t* list)
   return hit;
 }
 
+// This frame's time in 60 FPS frames, also with the fixes off (rate->step is 1 then)
+float
+FrameStepNow (void)
+{
+  const auto& g = SK_FAR_Game_Globals ();
+
+  return g.timer != nullptr && g.timer_get != nullptr ? g.timer_get (g.timer) : 1.0f;
+}
+
+// A trigger that did not take its signal could take one again now: was it only the frame rate?
+//   A signal is there for one frame, at 60 FPS for 1/60 s.  What was over sooner than that after
+//     the signal came would mostly have been over in the same frame there.
+void
+TriggerCouldAgain (const uint8_t* t, trigger_state_s& s, bool fix)
+{
+  constexpr float frame_60 = 1.0f / 60.0f;
+
+  const float       gap  = QpcSince (std::exchange (s.missed_qpc, 0));
+  const std::string name = TriggerName (t),
+                    what = std::format ( "{} {:.0f} ms after the signal came", s.missed_busy
+                                           ? "Its handler was still running, and ended" : "The script did not look at its signals, and did again",
+                                           gap * 1000.0f );
+
+  if (gap < frame_60 && FrameStepNow () < 0.9f)
+    SK_FAR_EventTimeline_Issue ( std::format ("{} {} its signal", name, fix ? "nearly missed" : "missed").c_str (),
+                                 std::format ( "{}: less than one frame at 60 FPS, where it would most likely have taken the signal.  {}", what,
+                                                 fix ? "FAR kept the signal for it, so nothing is lost"
+                                                     : "FAR's fix for this is off (Fix Frame-Counted Animations)" ).c_str (),
+                                 fix ? SK_FAR_IssueLevel::Handled : SK_FAR_IssueLevel::Certain );
+
+  else
+    SK_FAR_EventTimeline_NoteMore ( std::format ("{}: {}", fix ? "Signal kept" : "Signal lost", name).c_str (),
+                                    std::format ( "{}: not the frame rate's doing, the game alone loses it at 60 FPS too", what ).c_str () );
+}
+
 // From SignalListRotate (store locked): 'list' was the read list of frame 'seq'
 void
 TriggerLatchScan (uint8_t* list, uint64_t seq)
 {
   if ((! triggers.ready) || triggers.managers == nullptr)
     return;
+
+  // With the fixes off, only to tell the timeline what was lost
+  const bool fix = rate->enabled != 0;
+
+  if (! (fix || SK_FAR_EventTimeline_Recording ()))
+  {
+    triggers.state.clear ();
+    return;
+  }
 
   const uint64_t now_ms = GetTickCount64 ();
   int            guard  = 0;
@@ -2121,6 +2219,9 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
         s.kept_ms = 0;
       }
 
+      if (s.missed_qpc != 0 && (s.missed_busy ? fiber != s.fiber : s.checked_seq > s.missed_seq))
+        TriggerCouldAgain (t, s, fix);
+
       s.fiber = fiber;
 
       if (s.kept_ms != 0 && now_ms - s.kept_ms > 30000)
@@ -2147,13 +2248,21 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
 
       if (rising && known && s.checked_seq != seq && s.kept_ms == 0)
       {
-        s.kept_ms = now_ms | 1;
+        if (fix)
+        {
+          s.kept_ms = now_ms | 1;
 
-        SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
-                     busy ? L"its handler is still running" : L"not tested that frame" );
-        SK_FAR_EventTimeline_Note (std::format ("Signal kept: {}", TriggerName (t)).c_str (),
-                                   busy ? "The signal came while the script's event handler was still running: the game alone would have lost it"
-                                        : "The script did not look at its signals in that frame: the game alone would have lost it");
+          SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
+                       busy ? L"its handler is still running" : L"not tested that frame" );
+        }
+
+        s.missed_qpc  = QpcNow ();
+        s.missed_seq  = seq;
+        s.missed_busy = busy;
+
+        SK_FAR_EventTimeline_Note (std::format ("{}: {}", fix ? "Signal kept" : "Signal lost", TriggerName (t)).c_str (),
+                                   busy ? "The signal came while the script's event handler was still running: the game alone loses it"
+                                        : "The script did not look at its signals in that frame: the game alone loses it");
       }
     }
   }
@@ -2168,7 +2277,7 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
 {
   bool hit = triggers.test (store, key, cond);
 
-  if ( (! triggers.ready) || rate == nullptr || (! rate->enabled) || cond == nullptr )
+  if ((! triggers.ready) || rate == nullptr || cond == nullptr || ! (rate->enabled || SK_FAR_EventTimeline_Recording ()))
     return hit;
 
   auto* cs = reinterpret_cast <CRITICAL_SECTION *> (signals.store);
@@ -2181,7 +2290,7 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
   {
     it->second.checked_seq = signals.read_seq;
 
-    if ((! hit) && it->second.kept_ms != 0)
+    if ((! hit) && it->second.kept_ms != 0 && rate->enabled)
       hit = true;
   }
 

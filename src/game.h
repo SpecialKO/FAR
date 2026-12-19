@@ -421,6 +421,16 @@ void        SK_FAR_EventTimeline_EndFrame  (void);                              
 void        SK_FAR_EventTimeline_Draw      (bool control_panel_open);
 void        SK_FAR_EventTimeline_Signal    (uint32_t hash, uint64_t value);        // A signal scripts can read this frame
 void        SK_FAR_EventTimeline_Note      (const char* name, const char* detail); // Something FAR did
+void        SK_FAR_EventTimeline_NoteMore  (const char* name, const char* more);   // Adds to the last note of that name
+
+// What may have gone wrong, above all because of the frame rate
+enum class SK_FAR_IssueLevel : uint8_t { Handled, Possible, Certain };  // Handled: FAR's fixes took care of it
+enum class SK_FAR_WaitResult : uint8_t { Waiting, Got, Caught, Missed }; // Caught: only because FAR looked back
+
+void        SK_FAR_EventTimeline_Issue     (const char* name, const char* detail, SK_FAR_IssueLevel level);
+// A script looked for a signal it waits for; 'since' its last look, or since it began to wait (its first look)
+void        SK_FAR_EventTimeline_Wait      (uintptr_t cond, uint32_t event, uint32_t sender, bool first, float since,
+                                            SK_FAR_WaitResult result);
 void        SK_FAR_EventTimeline_Shutdown  (void);                                 // Unloading: writes its file
 std::string SK_FAR_EventTimeline_Command   (const std::string& what, const std::string& arg); // FAR.Debug timeline
 void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (culling.cpp)

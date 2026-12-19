@@ -10356,6 +10356,9 @@ SK_FAR_DebugTools_ControlPanel (void)
                           "cutscenes and movies, scripts, signals, enemies and their deaths, menus, loading, "
                           "slow time and long frames.  It helps to find out why something went wrong, such as a "
                           "cutscene that did not play or a script that waits forever.\n\n"
+                          "It also points out what may have gone wrong because of the frame rate: signals a script "
+                          "missed, and scripts and cutscenes that take another time than at 60 FPS (once it has seen "
+                          "them at 60 FPS too).\n\n"
                           "It records from when it is turned on and keeps the last 10 minutes.  With the control "
                           "panel open, drag it to look back, turn the mouse wheel over it to zoom, and click an "
                           "event to mark its start and end in every lane." );
@@ -13018,7 +13021,7 @@ constexpr const char* debug_help =
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
-  "timeline [on|off|save|clear|list [<n>]|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; seconds: how much it shows) | "
+  "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
@@ -13447,7 +13450,7 @@ public:
         result = SK_FAR_HDRUI_Status (take ());
       }
 
-      // timeline [on|off|save|clear|list [<n>]|<seconds>]: Show Event Timeline (on and off: this session only)
+      // timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>]: Show Event Timeline (on and off: this session only)
       else if (cmd == "timeline")
       {
         const std::string what = take ();
