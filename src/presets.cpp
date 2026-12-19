@@ -228,6 +228,7 @@ struct SK_FAR_FrameRateOptions
   bool fast_pause   = ! game_state.is2017 ();
   bool fast_cubes   = ! game_state.is2017 ();
   bool fast_skin    = ! game_state.is2017 ();
+  bool sun_shadows  = SK_FAR_SunShadows_Found ();
   bool reuse        = ! game_state.is2017 ();
   bool spread       = SK_FAR_AreaLoading_Found ();
   bool area_sort    = SK_FAR_AreaSort_Found ();
@@ -249,9 +250,9 @@ struct SK_FAR_FrameRateOptions
 //     off (60 FPS) or on (Unlocked); the rest stay at FAR's defaults in both: Faster Loading
 //       Screens (it works at 60 FPS too), Ask Steam in the Background, Faster Area Sorting, Faster
 //         Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Script Lookups, Faster
-//           Skin Blur, Keep Worker Threads Awake, Reuse Identical Buffers, Small Jobs on One Thread,
-//             Smaller Buffer Uploads, Skip Repeated Uploads, Spread Out Area Loading and Cap Far Enemy
-//               Updates to 30 FPS on, Failsafe: Cap Menus to 60 FPS off
+//           Skin Blur, Faster Sun Shadows, Keep Worker Threads Awake, Reuse Identical Buffers, Small
+//             Jobs on One Thread, Smaller Buffer Uploads, Skip Repeated Uploads, Spread Out Area Loading
+//               and Cap Far Enemy Updates to 30 FPS on, Failsafe: Cap Menus to 60 FPS off
 static int
 SK_FAR_GetFrameRatePreset (void)
 {
@@ -266,6 +267,7 @@ SK_FAR_GetFrameRatePreset (void)
     ((! has.fast_pause)   || __FAR_FastPauseMenu       == d.fast_pause_menu)       &&
     ((! has.fast_cubes)   || __FAR_FastReflectionCubes == d.fast_reflection_cubes) &&
     ((! has.fast_skin)    || __FAR_FastSkinBlur        == d.fast_skin_blur)        &&
+    ((! has.sun_shadows)  || __FAR_FastSunShadows      == d.fast_sun_shadows)      &&
     ((! has.reuse)        || __FAR_ReuseBuffers        == d.reuse_buffers)         &&
     ((! has.spread)       || __FAR_SpreadAreaLoading   == d.spread_area_loading)   &&
     ((! has.area_sort)    || __FAR_FastAreaSort        == d.fast_area_sort)        &&
@@ -312,6 +314,12 @@ SK_FAR_SetFrameRatePreset (bool unlocked)
   {
     __FAR_FastSkinBlur = d.fast_skin_blur;
     far_fast_skin_blur->store (__FAR_FastSkinBlur);
+  }
+
+  if (has.sun_shadows)
+  {
+    __FAR_FastSunShadows = d.fast_sun_shadows;
+    far_fast_sun_shadows->store (__FAR_FastSunShadows);
   }
 
   if (has.reuse)
@@ -503,8 +511,8 @@ SK_FAR_DrawPresets (void)
                            "Both first set every frame rate option back to FAR's default: Faster Loading Screens, "
                            "Ask Steam in the Background, Cap Far Enemy Updates to 30 FPS, Faster Area Sorting, "
                            "Faster Collision Rays, Faster Pause Menu, Faster Reflection Cubes, Faster Script "
-                           "Lookups, Faster Skin Blur, Keep Worker Threads Awake, Reuse Identical Buffers, "
-                           "Small Jobs on One Thread, Smaller Buffer Uploads, "
+                           "Lookups, Faster Skin Blur, Faster Sun Shadows, Keep Worker Threads Awake, Reuse "
+                           "Identical Buffers, Small Jobs on One Thread, Smaller Buffer Uploads, "
                            "Skip Repeated Uploads and Spread Out Area Loading on, and Failsafe: Cap Menus to 60 FPS off." );
 
     if (pick >= 0)

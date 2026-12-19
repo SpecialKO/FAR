@@ -13072,6 +13072,7 @@ constexpr const char* debug_help =
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
+  "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
@@ -13513,6 +13514,17 @@ public:
       else if (cmd == "smalljobs")
       {
         result = SK_FAR_SmallJobs_Status (take () == "reset");
+      }
+
+      // sunshadows [check <frames>]: Faster Sun Shadows' skipped draws, and whether they would have drawn
+      else if (cmd == "sunshadows")
+      {
+        int check = 0;
+
+        if (take () == "check")
+          check = std::max (1, atoi (take ().c_str ()));
+
+        result = SK_FAR_SunShadows_Status (check);
       }
 
       // hdrui [watch|stop]: UI Brightness, and which shaders drew the UI in HDR

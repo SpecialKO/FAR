@@ -325,6 +325,7 @@ namespace far_d3d11
 
       case SK_D3D11_EVENT_RS_SET_VIEWPORTS: {
         auto* a = reinterpret_cast <SK_D3D11_RSSetViewportsArgs *> (hdr);
+        SK_FAR_SunShadows_Context (a->pDevCtx);
         SK_FAR_RSSetViewports (a->pDevCtx, a->NumViewports, a->pViewports);
       } break;
 

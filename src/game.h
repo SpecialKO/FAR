@@ -754,6 +754,7 @@ extern sk::ParameterBool*                     far_event_timeline;
 extern sk::ParameterBool*                     far_event_timeline_always;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_fast_skin_blur;
+extern sk::ParameterBool*                     far_fast_sun_shadows;
 extern sk::ParameterBool*                     far_reuse_buffers;
 extern sk::ParameterBool*                     far_spread_area_loading;
 extern sk::ParameterBool*                     far_fast_area_sort;
@@ -795,6 +796,7 @@ extern bool                                   __FAR_DetailedAreas;          // t
 extern bool                                   __FAR_FastRays;               // rays skip the mesh parts they miss
 extern bool                                   __FAR_FastScripts;            // the scripts' functions come from a hash table
 extern bool                                   __FAR_SmallJobs;              // the entities' small jobs run on one thread
+extern bool                                   __FAR_FastSunShadows;         // objects outside a sun shadow cascade's square aren't drawn into it
 extern int                                    __FAR_FarEnemyRate;           // far enemies' updates a second (0: every frame)
 extern bool                                   __FAR_SteamInBackground;      // FAR's thread asks Steam, the game gets its answers
 extern int                                    __FAR_SkinBlurLog;            // log its rectangle for n frames
@@ -971,6 +973,12 @@ bool        SK_FAR_SmallJobs_Found      (void);
 void        SK_FAR_SmallJobs_EndFrame   (void);
 std::string SK_FAR_SmallJobs_Status     (bool reset); // FAR.Debug smalljobs [reset]
 
+// shadow_culling.cpp: Faster Sun Shadows (2021+ code)
+bool        SK_FAR_SunShadows_Found     (void);
+void        SK_FAR_SunShadows_EndFrame  (void);
+void        SK_FAR_SunShadows_Context   (ID3D11DeviceContext* pDevCtx); // for the check
+std::string SK_FAR_SunShadows_Status    (int check_frames); // FAR.Debug sunshadows [check <frames>]
+
 // steam_calls.cpp: Ask Steam in the Background (2026 Steam code)
 bool        SK_FAR_SteamCalls_Found     (void);
 void        SK_FAR_SteamCalls_EndFrame  (void);
@@ -1092,6 +1100,7 @@ struct SK_FAR_FrameRateDefaults
   bool fast_pause_menu       = true;  // Faster Pause Menu
   bool fast_reflection_cubes = true;  // Faster Reflection Cubes
   bool fast_skin_blur        = true;  // Faster Skin Blur
+  bool fast_sun_shadows      = true;  // Faster Sun Shadows
   bool reuse_buffers         = true;  // Reuse Identical Buffers
   bool spread_area_loading   = true;  // Spread Out Area Loading
   bool fast_area_sort        = true;  // Faster Area Sorting

@@ -52,6 +52,7 @@ void            SK_FAR_DetailedAreas_Shutdown (void); // the cells further away 
 void            SK_FAR_Rays_Shutdown        (void); // the rays' box test back to the game's (collision_rays.cpp)
 void            SK_FAR_Scripts_Shutdown     (void); // the scripts' lookup back to the game's (script_lookup.cpp)
 void            SK_FAR_SmallJobs_Shutdown   (void); // the entity levels' jobs back to the game's (small_jobs.cpp)
+void            SK_FAR_SunShadows_Shutdown  (void); // the sun shadows' queue back to the game's (shadow_culling.cpp)
 void            SK_FAR_SteamCalls_Shutdown (void); // the game asks Steam itself again, FAR's thread stops (steam_calls.cpp)
 void            SK_FAR_DisplayList_Shutdown (void); // display changes no longer watched (game_fixes.cpp)
 extern HRESULT STDMETHODCALLTYPE
@@ -107,6 +108,7 @@ namespace
     SK_FAR_Rays_Shutdown ();
     SK_FAR_Scripts_Shutdown ();
     SK_FAR_SmallJobs_Shutdown ();
+    SK_FAR_SunShadows_Shutdown ();
     SK_FAR_SteamCalls_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
 

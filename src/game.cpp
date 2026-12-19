@@ -120,6 +120,7 @@ sk::ParameterBool*    far_skip_repeat_uploads       = nullptr;
 sk::ParameterBool*    far_keep_workers_awake        = nullptr;
 sk::ParameterBool*    far_fast_reflection_cubes     = nullptr;
 sk::ParameterBool*    far_fast_skin_blur            = nullptr;
+sk::ParameterBool*    far_fast_sun_shadows          = nullptr;
 sk::ParameterBool*    far_reuse_buffers             = nullptr;
 sk::ParameterBool*    far_spread_area_loading       = nullptr;
 sk::ParameterBool*    far_fast_area_sort            = nullptr;
@@ -712,6 +713,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Rays_EndFrame ();
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
+  SK_FAR_SunShadows_EndFrame ();
   SK_FAR_HDRUI_EndFrame ();
   SK_FAR_Subtitles_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
@@ -2748,6 +2750,20 @@ SK_FAR_InitPlugin (void)
       far_fast_skin_blur->store (__FAR_FastSkinBlur = far_framerate_defaults.fast_skin_blur);
     }
 
+    far_fast_sun_shadows =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Objects outside a sun shadow cascade's square are not drawn into it") );
+
+    far_fast_sun_shadows->register_to_ini ( far_prefs,
+                                              L"FAR.FrameRate",
+                                                L"FasterSunShadows" );
+
+    if (! far_fast_sun_shadows->load (__FAR_FastSunShadows))
+    {
+      far_fast_sun_shadows->store (__FAR_FastSunShadows = far_framerate_defaults.fast_sun_shadows);
+    }
+
     far_reuse_buffers =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3862,6 +3878,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FastSunShadows",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSunShadows));
     SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",
@@ -4548,6 +4565,26 @@ SK_FAR_FrameRate_DrawSettings (void)
                             "in the rectangle around the skin that the blur can reach (at 3840x2160 about "
                             "0.15 ms less GPU time).  The skin looks the same, but for faint traces of earlier "
                             "frames that the game leaves in its blur buffers and blurs on." );
+      }
+    }
+
+    // The sun shadows' casters (shadow_culling.cpp)
+    if (SK_FAR_SunShadows_Found ())
+    {
+      if (ImGui::Checkbox ("Faster Sun Shadows", &__FAR_FastSunShadows))
+      {
+        changed = true;
+
+        far_fast_sun_shadows->store (__FAR_FastSunShadows);
+      }
+
+      if (ImGui::IsItemHovered ())
+      {
+        SK_FAR_SetTooltip ( "The sun's shadows are drawn in four maps, from a small one around the camera to one "
+                            "that covers the whole view, and with Shadow Cascades at Sharpest every object is "
+                            "drawn into all of them.  This skips an object in the maps it lies outside of, where "
+                            "nothing of it would be drawn: the shadows stay exactly the same (in the City Ruins "
+                            "half of the 3,400 draws, about 0.25 ms per frame)." );
       }
     }
 
