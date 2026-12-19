@@ -2016,8 +2016,17 @@ constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
                     TriggerKey        = 0x08,
                     TriggerCond       = 0x18,
                     TriggerOwner      = 0x38,    // Name (char*) at +28h
-                    TriggerFiber      = 0x190,
+                    TriggerFiber      = 0x190,   // Its handler's fiber, a script value: +0 pointer, +8 type
                     TriggerSenders    = 0x1A0;   // Optional list: data +8h, count +10h, 18h each
+
+// The handler's fiber, 0 without one.  The game empties the slot by its type (and the low half of the
+//   value): the upper half then holds whatever was there.
+uint64_t
+TriggerHandler (const uint8_t* t)
+{
+  return *reinterpret_cast <const uint32_t *> (t + TriggerFiber + 8) != 0
+       ? *reinterpret_cast <const uint64_t *> (t + TriggerFiber) : 0;
+}
 
 const char*
 TriggerName (const uint8_t* t)
@@ -2094,8 +2103,8 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
 
       auto&          s     = triggers.state [reinterpret_cast <uintptr_t> (t)];
       const bool     known = s.seen_seq != 0;
-      const uint64_t fiber = *reinterpret_cast <uint64_t *> (t + TriggerFiber);
-      const bool     busy  = fiber != 0 || *reinterpret_cast <uint32_t *> (t + TriggerFiber + 8) != 0;
+      const uint64_t fiber = TriggerHandler (t);
+      const bool     busy  = fiber != 0;
 
       s.seen_seq = seq;
 
@@ -5226,6 +5235,27 @@ SK_FAR_FPSFixes_SetSignalSink (SK_FAR_SignalSink_pfn sink)
   return signals.ready;
 }
 
+// A fiber's call depth, 0 once it has returned (mrb_context ci == cibase, at RFiber+18h -> +20h / +28h),
+//   -1 if that cannot be read
+static int
+ScriptFiberDepth (uint64_t fiber)
+{
+  __try
+  {
+    auto* cxt    = *reinterpret_cast <uint8_t **> (fiber + 0x18);
+    auto  ci     = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x20) : 0;
+    auto  cibase = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x28) : 0;
+
+    if (ci >= cibase && cibase != 0 && (ci - cibase) % 0x50 == 0 && (ci - cibase) < 0x50 * 4096)
+      return static_cast <int> ((ci - cibase) / 0x50);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+
+  return -1;
+}
+
 size_t
 SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
 {
@@ -5259,26 +5289,16 @@ SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
         s.manager = m;
         s.kind    = *reinterpret_cast <uint32_t *> (t);
         s.done    = t [TriggerDone] != 0;
-        s.fiber   = *reinterpret_cast <uint64_t *> (t + TriggerFiber);
-        s.busy    = s.fiber != 0 || *reinterpret_cast <uint32_t *> (t + TriggerFiber + 8) != 0;
+        s.fiber   = TriggerHandler (t);
+        s.busy    = s.fiber != 0;
 
         // The slot (an mrb_value) keeps the handler's fiber after it returns, so a set
         //   slot does not mean running.  A fiber whose call stack is back at its base
-        //     (mrb_context ci == cibase, at RFiber+18h -> +20h / +28h) has finished.
-        s.depth = -1;
+        //     has finished.
+        s.depth = s.fiber != 0 ? ScriptFiberDepth (s.fiber) : -1;
 
-        if (s.fiber != 0)
-        {
-          auto* cxt    = *reinterpret_cast <uint8_t **> (s.fiber + 0x18);
-          auto  ci     = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x20) : 0;
-          auto  cibase = cxt != nullptr ? *reinterpret_cast <uintptr_t *> (cxt + 0x28) : 0;
-
-          if (ci >= cibase && cibase != 0 && (ci - cibase) % 0x50 == 0 && (ci - cibase) < 0x50 * 4096)
-          {
-            s.depth = static_cast <int> ((ci - cibase) / 0x50);
-            s.busy  = s.depth > 0;
-          }
-        }
+        if (s.depth >= 0)
+          s.busy = s.depth > 0;
 
         strncpy_s (s.name, TriggerName (t), _TRUNCATE);
       }
