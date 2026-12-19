@@ -12749,7 +12749,8 @@ constexpr const char* debug_help =
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
-  "gputime [<frames>] (the GPU's time for each draw and dispatch, logs\\far_gputime.csv) | "
+  "gputime [<frames>] [passes] (the GPU's time for each draw and dispatch, or each pass, logs\\far_gputime.csv) | "
+  "gputime skipvs <vs crc> [<quarter 0-3>] / gputime skipvs off (the timed frames skip the game's instanced draws with that vertex shader, in one quarter of the target only if given: what they cost) | "
   "frameprobe [<frames>] [hash] (where the CPU's time of each frame goes: uploads, game logic, update, jobs, the game's creations and spawns; hash: the data of large creations too; logs\\far_frameprobe.txt/.csv) | "
   "buffers [reset] (Reuse Identical Buffers: kept, reused, created) | "
   "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
@@ -13065,7 +13066,14 @@ public:
         if (n == "passes")
           std::swap (n, passes);
 
-        result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()), passes == "passes");
+        if (n == "skipvs")
+        {
+          extern std::string SK_FAR_GPUTime_SkipVS (const std::string& crc, const std::string& quarter);
+          result = SK_FAR_GPUTime_SkipVS (passes, take ());
+        }
+
+        else
+          result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()), passes == "passes");
       }
 
       // jobprobe [<frames>]

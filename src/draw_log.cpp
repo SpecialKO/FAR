@@ -238,7 +238,7 @@ SK_FAR_DrawLog_SRVs (ID3D11ShaderResourceView* const* pSRVs)
 {
   std::string out;
 
-  for ( UINT i = 0 ; i < 8 ; ++i )
+  for ( UINT i = 0 ; i < 24 ; ++i )
   {
     if (pSRVs [i] == nullptr)
       continue;
@@ -279,7 +279,7 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
 
   SK_ComPtr <ID3D11VertexShader>       pVS;
   SK_ComPtr <ID3D11PixelShader>        pPS;
-  SK_ComPtr <ID3D11ShaderResourceView> pSRVs [8];
+  SK_ComPtr <ID3D11ShaderResourceView> pSRVs [24];
   SK_ComPtr <ID3D11RenderTargetView>   pRTV;
   SK_ComPtr <ID3D11DepthStencilView>   pDSV;
   SK_ComPtr <ID3D11BlendState>         pBlend;
@@ -292,7 +292,7 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
 
   pDevCtx->VSGetShader            (&pVS.p, nullptr, nullptr);
   pDevCtx->PSGetShader            (&pPS.p, nullptr, nullptr);
-  pDevCtx->PSGetShaderResources   (0, 8, &pSRVs [0].p);
+  pDevCtx->PSGetShaderResources   (0, 24, &pSRVs [0].p);
   pDevCtx->OMGetRenderTargets     (1, &pRTV.p, &pDSV.p);
 
   // How many render targets it writes, and the second one's format
@@ -309,8 +309,8 @@ SK_FAR_LogDraw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count, UINT
   pDevCtx->OMGetBlendState        (&pBlend.p, factor, &mask);
   pDevCtx->IAGetPrimitiveTopology (&topology);
 
-  ID3D11ShaderResourceView* srvs [8];
-  for ( int i = 0 ; i < 8 ; ++i ) srvs [i] = pSRVs [i].p;
+  ID3D11ShaderResourceView* srvs [24];
+  for ( int i = 0 ; i < 24 ; ++i ) srvs [i] = pSRVs [i].p;
 
   UINT srv_w, srv_h, rtv_w, rtv_h;
   ID3D11Resource* srv_res = SK_FAR_DrawLog_ViewTex (srvs [0], srv_w, srv_h);
@@ -382,17 +382,17 @@ SK_FAR_LogDispatch (ID3D11DeviceContext* pDevCtx, UINT x, UINT y, UINT z)
     return;
 
   SK_ComPtr <ID3D11ComputeShader>       pCS;
-  SK_ComPtr <ID3D11ShaderResourceView>  pSRVs [8];
+  SK_ComPtr <ID3D11ShaderResourceView>  pSRVs [24];
   SK_ComPtr <ID3D11UnorderedAccessView> pUAV;
   SK_ComPtr <ID3D11Buffer>              pCB;
 
   pDevCtx->CSGetShader               (&pCS.p, nullptr, nullptr);
-  pDevCtx->CSGetShaderResources      (0, 8, &pSRVs [0].p);
+  pDevCtx->CSGetShaderResources      (0, 24, &pSRVs [0].p);
   pDevCtx->CSGetUnorderedAccessViews (0, 1, &pUAV.p);
   pDevCtx->CSGetConstantBuffers      (12, 1, &pCB.p);
 
-  ID3D11ShaderResourceView* srvs [8];
-  for ( int i = 0 ; i < 8 ; ++i ) srvs [i] = pSRVs [i].p;
+  ID3D11ShaderResourceView* srvs [24];
+  for ( int i = 0 ; i < 24 ; ++i ) srvs [i] = pSRVs [i].p;
 
   UINT srv_w, srv_h, uav_w, uav_h;
   ID3D11Resource* srv_res = SK_FAR_DrawLog_ViewTex (srvs [0], srv_w, srv_h);
@@ -486,6 +486,22 @@ static std::unique_ptr <far_gputime_frame_s>              far_gputime_cur;      
 static std::deque <std::unique_ptr <far_gputime_frame_s>> far_gputime_waiting;     // timed, results not read yet
 static std::vector <SK_ComPtr <ID3D11Query>>              far_gputime_spare;       // timestamp queries to use again
 static bool                                               far_gputime_passes = false; // times only marks and dispatches
+static uint32_t                                           far_gputime_skip_vs = 0;    // instanced draws with this vertex shader are skipped while timing
+static int                                                far_gputime_skip_vp = -1;   // only in this quarter of the target (right half +1, bottom half +2), -1: anywhere
+
+// gputime skipvs <crc> [<quarter>] / skipvs off: the timed frames skip the game's instanced draws with
+//   that vertex shader, only in that quarter of the target if given (a shadow cascade of the atlas), to
+//     measure what they cost, by the time with and without them
+std::string
+SK_FAR_GPUTime_SkipVS (const std::string& crc, const std::string& quarter)
+{
+  far_gputime_skip_vs = (crc.empty () || crc == "off") ? 0 : strtoul (crc.c_str (), nullptr, 16);
+  far_gputime_skip_vp = quarter.empty () ? -1 : atoi (quarter.c_str ());
+
+  return far_gputime_skip_vs == 0 ? std::string ("Timed frames skip no draws")
+                                  : std::format ("Timed frames skip instanced draws with vertex shader {:08x}",
+                                                   far_gputime_skip_vs);
+}
 
 std::string
 SK_FAR_StartGPUTime (int frames, bool passes)
@@ -847,6 +863,27 @@ namespace far_gputime_calls
     if (! SK_FAR_GPUTime_Record (This, kind, count, pRes))
       return false;
 
+    // Instanced and indirect draws: their shaders and viewport too, as the draws Special K reports
+    if (slot == 20 || slot == 21 || slot == 38 || slot == 39 || slot == 40)
+    {
+      SK_ComPtr <ID3D11VertexShader> pVS;
+      SK_ComPtr <ID3D11PixelShader>  pPS;
+
+      This->VSGetShader (&pVS.p, nullptr, nullptr);
+      This->PSGetShader (&pPS.p, nullptr, nullptr);
+
+      UINT           num_vp = 1;
+      D3D11_VIEWPORT vp     = { };
+      This->RSGetViewports (&num_vp, &vp);
+
+      auto& row = far_gputime_cur->draws.back ();
+
+      row.vs   = SK_FAR_ShaderCrc (pVS.p);
+      row.ps   = SK_FAR_ShaderCrc (pPS.p);
+      row.vp_w = vp.Width;
+      row.vp_h = vp.Height;
+    }
+
     InterlockedIncrement (&timed_calls [slot]);
     far_gputime_cur->open = true;
 
@@ -964,6 +1001,23 @@ namespace far_gputime_calls
   DrawIndexedInstanced (ID3D11DeviceContext* This, UINT IndexCountPerInstance, UINT InstanceCount,
                         UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
   {
+    // (gputime skipvs)
+    if (far_gputime_skip_vs != 0 && This == far_gputime_ctx.p)
+    {
+      SK_ComPtr <ID3D11VertexShader> pVS;
+      This->VSGetShader (&pVS.p, nullptr, nullptr);
+
+      UINT           num_vp = 1;
+      D3D11_VIEWPORT vp     = { };
+      This->RSGetViewports (&num_vp, &vp);
+
+      const int quarter = (vp.TopLeftX > 0.0f ? 1 : 0) + (vp.TopLeftY > 0.0f ? 2 : 0);
+
+      if ( SK_FAR_ShaderCrc (pVS.p) == far_gputime_skip_vs &&
+           (far_gputime_skip_vp < 0 || far_gputime_skip_vp == quarter) )
+        return;
+    }
+
     const bool timed = start_call (20, This, "DrawIndexedInstanced", IndexCountPerInstance * InstanceCount, nullptr);
     original <decltype (&DrawIndexedInstanced)> (20) (This, IndexCountPerInstance, InstanceCount,
                                                         StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
