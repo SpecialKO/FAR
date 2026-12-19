@@ -1328,7 +1328,9 @@ UpdateScripts (void)
 void
 SignalSink (const uint8_t* list)
 {
-  if (! tracker.enabled)
+  const bool timeline = SK_FAR_EventTimeline_Recording ();
+
+  if (! (tracker.enabled || timeline))
     return;
 
   const uintptr_t l = reinterpret_cast <uintptr_t> (list);
@@ -1351,14 +1353,20 @@ SignalSink (const uint8_t* list)
     Read (e + 0x08, sig.value);
     Read (e + 0x10, sig.hash);
 
-    signal_queue.queue.push_back (sig);
+    if (timeline)
+      SK_FAR_EventTimeline_Signal (sig.hash, sig.value);
+
+    if (tracker.enabled)
+      signal_queue.queue.push_back (sig);
   }
 }
 
 // Names the game hashed (CRC32), learned by the hash function hook
 struct name_table_s
 {
-  static constexpr size_t size = 16384; // power of two
+  // Power of two.  Loading a save hashes every step of every quest (q071_95_DONE): tens of thousands.
+  static constexpr size_t size   = 131072;
+  static constexpr int    probes = 16;
 
   struct entry_s
   {
@@ -1374,6 +1382,39 @@ struct name_table_s
 using NameHash_pfn = uint32_t (*)(const char* str, size_t len);
       NameHash_pfn NameHash_Original = nullptr;
 
+// A new name; false if the hash has one, or there is no room
+bool
+LearnName (uint32_t hash, const char* str, size_t len)
+{
+  bool added = false;
+
+  AcquireSRWLockExclusive (&names.lock);
+
+  size_t slot = hash & (name_table_s::size - 1);
+
+  for (int probe = 0; probe < name_table_s::probes; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  {
+    auto& entry = names.table [slot];
+
+    if (entry.hash == hash)
+      break;
+
+    if (entry.hash == 0)
+    {
+      memcpy (entry.name, str, len);
+      entry.name [len] = '\0';
+      entry.hash       = hash; // last: readers check the hash first
+      names.count++;
+      added = true;
+      break;
+    }
+  }
+
+  ReleaseSRWLockExclusive (&names.lock);
+
+  return added;
+}
+
 // Game threads, often: remember a printable name the first time it is hashed
 uint32_t
 NameHash_Detour (const char* str, size_t len)
@@ -1381,13 +1422,13 @@ NameHash_Detour (const char* str, size_t len)
   const uint32_t hash =
     NameHash_Original (str, len);
 
-  if ((! tracker.enabled) || str == nullptr || len == 0 || len >= sizeof (name_table_s::entry_s::name) || hash == 0)
+  if ((! (tracker.enabled || SK_FAR_EventTimeline_Recording ())) || str == nullptr || len == 0 || len >= sizeof (name_table_s::entry_s::name) || hash == 0)
     return hash;
 
   size_t slot = hash & (name_table_s::size - 1);
 
   // Known (racy read, fine: a miss only costs a locked look)
-  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  for (int probe = 0; probe < name_table_s::probes; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
   {
     const uint32_t h = names.table [slot].hash;
 
@@ -1401,30 +1442,100 @@ NameHash_Detour (const char* str, size_t len)
       return hash;
   }
 
-  AcquireSRWLockExclusive (&names.lock);
-
-  slot = hash & (name_table_s::size - 1);
-
-  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
-  {
-    auto& entry = names.table [slot];
-
-    if (entry.hash == hash)
-      break;
-
-    if (entry.hash == 0)
-    {
-      memcpy (entry.name, str, len);
-      entry.name [len] = '\0';
-      entry.hash       = hash; // last: readers check the hash first
-      names.count++;
-      break;
-    }
-  }
-
-  ReleaseSRWLockExclusive (&names.lock);
+  LearnName (hash, str, len);
 
   return hash;
+}
+
+uint32_t
+NameCRC (const char* str, size_t len)
+{
+  static const auto table = []
+  {
+    std::array <uint32_t, 256> t = { };
+
+    for (uint32_t i = 0; i < 256; ++i)
+    {
+      uint32_t c = i;
+
+      for (int bit = 0; bit < 8; ++bit)
+        c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+
+      t [i] = c;
+    }
+
+    return t;
+  } ();
+
+  uint32_t crc = ~0u;
+
+  for (size_t i = 0; i < len; ++i)
+    crc = table [(crc ^ static_cast <uint8_t> (str [i])) & 0xFF] ^ (crc >> 8);
+
+  return ~crc;
+}
+
+// Names the hook did not see: the texts in the game's program that look like one (the hashes of @SAVE or
+//   SUBPHASE_START are constants in its code), and the events its scripts wait for.  Sorted by hash, made
+//   once (some 20 ms).
+const std::vector <std::pair <uint32_t, const char*>>&
+ProgramNames (void)
+{
+  static const auto list = []
+  {
+    static const char* const events [] = {
+      "ACTIVE", "AREA_WAIT", "BATTLE", "CLEANUP", "CREATED", "CREATING", "DEFAULT", "DELAY", "DISABLED", "DONE", "ELSE",
+      "ELSE_SENDING", "ENABLED", "END", "FAILURE", "FIND_PL", "HIT", "HITOUT", "INACTIVE", "INSIDE", "LAYOUT_DONE", "LEAVE",
+      "LOADED", "LOADING", "MEET_CONDITION", "MEMORY_SAVE", "ON_BATTLE", "ON_CHECK", "ON_DISABLE", "ON_ENABLE", "ON_EXECUTE",
+      "ON_GROUND", "ON_HACKING_CLEAR", "ON_HACKING_FAILED", "ON_RESET", "ON_TALK", "OUTSIDE", "PLAY", "PLAYING", "READY",
+      "REQUESTED", "ROUTE_MOVE", "ROUTE_REACH", "RUN", "SENDING", "STARTUP", "STATE", "STOP", "THEN", "TICK", "WAIT",
+      "WAIT_PLAY" };
+
+    std::vector <std::pair <uint32_t, const char*>> out;
+
+    for (const char* name : events)
+      out.emplace_back (NameCRC (name, strlen (name)), name);
+
+    const auto  base = reinterpret_cast <const uint8_t *> (GetModuleHandleW (nullptr));
+    const auto* nt   = reinterpret_cast <const IMAGE_NT_HEADERS64 *> (base + reinterpret_cast <const IMAGE_DOS_HEADER *> (base)->e_lfanew);
+    const auto* sec  = IMAGE_FIRST_SECTION (nt);
+
+    auto letter = [](uint8_t c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '@'; };
+
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+    {
+      if (memcmp (sec [i].Name, ".rdata", 7) != 0)
+        continue;
+
+      const uint8_t* at  = base + sec [i].VirtualAddress;
+      const uint8_t* end = at   + sec [i].Misc.VirtualSize;
+
+      while (at < end)
+      {
+        const uint8_t* from = at;
+
+        while (at < end && letter (*at))
+          ++at;
+
+        if (at < end && *at == 0 && at - from >= 3 && at - from < 44 && (from [0] == '@' || from [0] > '9'))
+          out.emplace_back (NameCRC (reinterpret_cast <const char *> (from), at - from), reinterpret_cast <const char *> (from));
+
+        // To the next text: they begin after a zero
+        while (at < end && *at != 0)
+          ++at;
+
+        ++at;
+      }
+    }
+
+    std::stable_sort (out.begin (), out.end (), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    SK_LOGi0 (L"Names: %zu in the game's program", out.size ());
+
+    return out;
+  } ();
+
+  return list;
 }
 
 // The name behind a hash, or #hash
@@ -1437,7 +1548,7 @@ HashName (uint32_t hash)
 
   std::string name;
 
-  for (int probe = 0; probe < 8; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
+  for (int probe = 0; probe < name_table_s::probes; ++probe, slot = (slot + 1) & (name_table_s::size - 1))
   {
     const auto& entry = names.table [slot];
 
@@ -1446,6 +1557,16 @@ HashName (uint32_t hash)
   }
 
   ReleaseSRWLockShared (&names.lock);
+
+  if (name.empty ())
+  {
+    const auto& list = ProgramNames ();
+
+    auto it = std::lower_bound (list.begin (), list.end (), hash, [](const auto& a, uint32_t h) { return a.first < h; });
+
+    if (it != list.end () && it->first == hash)
+      name = it->second;
+  }
 
   return name.empty () ? std::format ("#{:08X}", hash) : name;
 }
@@ -2954,6 +3075,55 @@ bool
 SK_FAR_DebugTools_TimeHeld (void)
 {
   return timectl.held.load ();
+}
+
+// For the event timeline (event_timeline.cpp): the game's table of entities ({ handle, info } slots of
+//   10h bytes) and its number of slots, both behind a pointer or a static; false in a release without it
+bool
+SK_FAR_DebugTools_EntityTable (uintptr_t& table, uintptr_t& slots)
+{
+  if (! tracker.found)
+    return false;
+
+  table = reinterpret_cast <uintptr_t> (tracker.table);
+  slots = reinterpret_cast <uintptr_t> (tracker.capacity);
+
+  return true;
+}
+
+std::string
+SK_FAR_DebugTools_HashName (uint32_t hash)
+{
+  return HashName (hash);
+}
+
+bool
+SK_FAR_DebugTools_AddName (uint32_t hash, const char* name)
+{
+  const size_t len = strlen (name);
+
+  return hash != 0 && len > 0 && len < sizeof (name_table_s::entry_s::name) && LearnName (hash, name, len);
+}
+
+// A bit of the 38h words of flags from 80h before debug group 0
+std::string
+SK_FAR_DebugTools_FlagName (int word, uint32_t mask)
+{
+  return FlagName (word, mask);
+}
+
+// The game's time step, in 60 FPS frames
+bool
+SK_FAR_DebugTools_TimeStep (float& step)
+{
+  const auto& g = SK_FAR_Game_Globals ();
+
+  if (g.timer_get == nullptr)
+    return false;
+
+  step = TimeStep (g);
+
+  return true;
 }
 
 // Once per frame, from the end of the frame
@@ -5749,6 +5919,7 @@ struct enemy_spawn_s
   void*                phase_mgr= nullptr;
 
   std::atomic <bool>   list_wanted = false;
+  std::atomic <bool>   names_wanted = false; // the same, once the game has the list's file (the event timeline)
   std::atomic <bool>   despawn     = false;
   std::atomic <bool>   list_built  = false;
 
@@ -6699,6 +6870,14 @@ EnemySpawnFrame (void)
   if (s.list_wanted.exchange (false))
     BuildEnemyList ();
 
+  if (s.names_wanted && s.found && (s.list_built || EnemyListFile () != nullptr))
+  {
+    s.names_wanted = false;
+
+    if (! s.list_built)
+      BuildEnemyList ();
+  }
+
   if (! s.found)
     return;
 
@@ -6786,6 +6965,36 @@ FindEnemyEntry (int id)   // s.lock held
 
   return nullptr;
 }
+
+} // namespace
+
+// The enemy list, with their names: made on the game's thread, once the game has its file.  It reads the
+//   game's archives: up to half a second if Windows has not read them lately.
+void
+SK_FAR_DebugTools_WantEnemyNames (void)
+{
+  if (FindEnemySpawner () && ! enemy_spawn.list_built)
+    enemy_spawn.names_wanted = true;
+}
+
+// What the game's debug texts call a class (Em1100), "" before the enemy list is made
+std::string
+SK_FAR_DebugTools_EnemyName (const char* type)
+{
+  auto& s = enemy_spawn;
+
+  if ((! s.list_built) || strncmp (type, "Em", 2) != 0)
+    return { };
+
+  std::scoped_lock lock (s.lock);
+
+  const enemy_entry_s* e = FindEnemyEntry (static_cast <int> (strtol (type + 2, nullptr, 16)));
+
+  return e != nullptr ? e->name : std::string ();
+}
+
+namespace
+{
 
 std::string
 EnemyLabel (const enemy_entry_s& e)
@@ -10133,6 +10342,28 @@ SK_FAR_DebugTools_ControlPanel (void)
 
   if (tracker.found)
   {
+    // What the game did when (event_timeline.cpp)
+    if (ImGui::Checkbox ("Show Event Timeline", &__FAR_EventTimeline))
+    {
+      changed = true;
+
+      far_event_timeline->store (__FAR_EventTimeline);
+    }
+
+    if (ImGui::IsItemHovered ())
+    {
+      SK_FAR_SetTooltip ( "A strip over the bottom of the screen with what the game did when: story phases, "
+                          "cutscenes and movies, scripts, signals, enemies and their deaths, menus, loading, "
+                          "slow time and long frames.  It helps to find out why something went wrong, such as a "
+                          "cutscene that did not play or a script that waits forever.\n\n"
+                          "It records from when it is turned on and keeps the last 10 minutes.  With the control "
+                          "panel open, drag it to look back, turn the mouse wheel over it to zoom, and click an "
+                          "event to mark its start and end in every lane." );
+    }
+  }
+
+  if (tracker.found)
+  {
     if (ImGui::Button (ui.tools ? "Close Debug Tools" : "Open Debug Tools"))
       ui.tools = ! ui.tools;
 
@@ -12787,6 +13018,7 @@ constexpr const char* debug_help =
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
+  "timeline [on|off|save|clear|list [<n>]|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; seconds: how much it shows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
@@ -13213,6 +13445,21 @@ public:
       else if (cmd == "hdrui")
       {
         result = SK_FAR_HDRUI_Status (take ());
+      }
+
+      // timeline [on|off|save|clear|list [<n>]|<seconds>]: Show Event Timeline (on and off: this session only)
+      else if (cmd == "timeline")
+      {
+        const std::string what = take ();
+
+        if (what == "on" || what == "off")
+        {
+          __FAR_EventTimeline = what == "on";
+          result              = "Event timeline " + what;
+        }
+
+        else
+          result = SK_FAR_EventTimeline_Command (what, take ());
       }
 
       // subtitles [watch|stop|all]: Subtitle Background, and the UI's texts

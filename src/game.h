@@ -366,6 +366,9 @@ struct SK_FAR_ScriptTrigger
 {
   uintptr_t trigger  = 0;
   int       manager  = 0;     // Index in the script manager list
+  uintptr_t script   = 0;     // The manager
+  uint32_t  event    = 0;     // The signal it waits for, a name's hash
+  uint32_t  sender   = 0;     // From whom (a hash too; the first one, if it waits for several)
   uint32_t  kind     = 0;
   bool      done     = false;
   bool      busy     = false; // Handler running (its fiber has not returned)
@@ -403,6 +406,23 @@ bool SK_FAR_DebugTools_ControlPanel (void); // "Open Debug Tools", Frame Rate, G
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
+bool        SK_FAR_DebugTools_EntityTable (uintptr_t& table, uintptr_t& slots); // For event_timeline.cpp
+bool        SK_FAR_DebugTools_TimeStep    (float& step);
+std::string SK_FAR_DebugTools_HashName    (uint32_t hash);            // A signal's name, or #hash
+bool        SK_FAR_DebugTools_AddName     (uint32_t hash, const char* name); // false: it has one
+std::string SK_FAR_DebugTools_FlagName    (int word, uint32_t mask);
+void        SK_FAR_DebugTools_WantEnemyNames (void);                  // Makes the enemy list, if there is none yet
+std::string SK_FAR_DebugTools_EnemyName   (const char* type);
+
+// The event timeline, a debugging aid (event_timeline.cpp)
+void        SK_FAR_EventTimeline_Set       (bool on, bool always);
+bool        SK_FAR_EventTimeline_Recording (void);
+void        SK_FAR_EventTimeline_EndFrame  (void);                                 // SK_FAR_EndFrameEx, on the render thread
+void        SK_FAR_EventTimeline_Draw      (bool control_panel_open);
+void        SK_FAR_EventTimeline_Signal    (uint32_t hash, uint64_t value);        // A signal scripts can read this frame
+void        SK_FAR_EventTimeline_Note      (const char* name, const char* detail); // Something FAR did
+void        SK_FAR_EventTimeline_Shutdown  (void);                                 // Unloading: writes its file
+std::string SK_FAR_EventTimeline_Command   (const std::string& what, const std::string& arg); // FAR.Debug timeline
 void SK_FAR_DrawCullingStatus (void); // Manual culling's state, while it is disabled (culling.cpp)
 bool SK_FAR_ShowAdvancedSettings (void); // The control panel shows every setting (this session only)
 bool SK_FAR_AdvancedHeader (const char* label, int flags = 0); // A section shown only then (its own colour)
@@ -684,6 +704,8 @@ extern bool                                   __FAR_SmallerUploads;
 extern bool                                   __FAR_SkipRepeatUploads;
 extern bool                                   __FAR_KeepWorkersAwake;
 extern bool                                   __FAR_PerfOverlay;
+extern bool                                   __FAR_EventTimeline;
+extern bool                                   __FAR_EventTimelineAlways;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
@@ -716,6 +738,8 @@ extern sk::ParameterBool*                     far_smaller_uploads;
 extern sk::ParameterBool*                     far_skip_repeat_uploads;
 extern sk::ParameterBool*                     far_keep_workers_awake;
 extern sk::ParameterBool*                     far_perf_overlay;
+extern sk::ParameterBool*                     far_event_timeline;
+extern sk::ParameterBool*                     far_event_timeline_always;
 extern sk::ParameterBool*                     far_fast_reflection_cubes;
 extern sk::ParameterBool*                     far_fast_skin_blur;
 extern sk::ParameterBool*                     far_reuse_buffers;

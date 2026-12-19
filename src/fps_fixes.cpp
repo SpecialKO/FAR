@@ -2112,7 +2112,11 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
       if (known && fiber != 0 && fiber != s.fiber)
       {
         if (s.kept_ms != 0)
+        {
           SK_LOGi0 (L"Script event %hs: handler started (kept signal)", TriggerName (t));
+          SK_FAR_EventTimeline_Note (std::format ("Kept signal used: {}", TriggerName (t)).c_str (),
+                                     "The script's event handler started by a signal that FAR had kept for it");
+        }
 
         s.kept_ms = 0;
       }
@@ -2122,6 +2126,8 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
       if (s.kept_ms != 0 && now_ms - s.kept_ms > 30000)
       {
         SK_LOGi0 (L"Script event %hs: kept signal expired", TriggerName (t));
+        SK_FAR_EventTimeline_Note (std::format ("Kept signal expired: {}", TriggerName (t)).c_str (),
+                                   "FAR kept a signal for this script's event handler for 30 seconds, and the script never took it");
         s.kept_ms = 0;
       }
 
@@ -2145,6 +2151,9 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
 
         SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
                      busy ? L"its handler is still running" : L"not tested that frame" );
+        SK_FAR_EventTimeline_Note (std::format ("Signal kept: {}", TriggerName (t)).c_str (),
+                                   busy ? "The signal came while the script's event handler was still running: the game alone would have lost it"
+                                        : "The script did not look at its signals in that frame: the game alone would have lost it");
       }
     }
   }
@@ -5287,10 +5296,22 @@ SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
 
         s.trigger = reinterpret_cast <uintptr_t> (t);
         s.manager = m;
+        s.script  = reinterpret_cast <uintptr_t> (mgr);
         s.kind    = *reinterpret_cast <uint32_t *> (t);
         s.done    = t [TriggerDone] != 0;
         s.fiber   = TriggerHandler (t);
         s.busy    = s.fiber != 0;
+        s.event   = *reinterpret_cast <uint32_t *> (t + TriggerCond);
+        s.sender  = *reinterpret_cast <uint32_t *> (t + TriggerKey + 8);
+
+        // A list of senders: { vtable, hash, ... } of 18h bytes each
+        if (auto* senders = *reinterpret_cast <uint8_t **> (t + TriggerSenders); senders != nullptr)
+        {
+          auto* first = *reinterpret_cast <uint8_t **> (senders + 0x08);
+
+          s.sender = first != nullptr && *reinterpret_cast <size_t *> (senders + 0x10) != 0
+                   ? *reinterpret_cast <uint32_t *> (first + 8) : 0;
+        }
 
         // The slot (an mrb_value) keeps the handler's fiber after it returns, so a set
         //   slot does not mean running.  A fiber whose call stack is back at its base

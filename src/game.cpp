@@ -143,6 +143,8 @@ sk::ParameterBool*    far_subtitle_bg_dialogue      = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_perf_overlay              = nullptr;
+sk::ParameterBool*    far_event_timeline            = nullptr;
+sk::ParameterBool*    far_event_timeline_always     = nullptr;
 sk::ParameterBool*    far_accepted_license          = nullptr;
 sk::ParameterStringW* far_hudless_binding           = nullptr;
 sk::ParameterStringW* far_center_lock               = nullptr;
@@ -716,6 +718,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_TitleChoices_EndFrame ();
 
   SK_FAR_DebugTools_Tick ();
+  SK_FAR_EventTimeline_EndFrame ();
 
   extern void SK_FAR_Culling_Tick (void);
               SK_FAR_Culling_Tick ();
@@ -2549,6 +2552,7 @@ SK_FAR_InitPlugin (void)
     SK_FAR_Culling_DrawMarker (control_panel_open);
     SK_FAR_DrawShadowCascadeOverlayImGui ();
     SK_FAR_DrawReflectionCubeOverlayImGui ();
+    SK_FAR_EventTimeline_Draw (control_panel_open);
     SK_FAR_PerfOverlay_Draw   (control_panel_open);
   });
 
@@ -3082,6 +3086,34 @@ SK_FAR_InitPlugin (void)
       far_perf_overlay->store (perf_overlay = false);
 
     SK_FAR_PerfOverlay_Set (perf_overlay);
+
+
+    far_event_timeline =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (L"Show the event timeline"));
+
+    far_event_timeline->register_to_ini ( far_prefs,
+                                            L"FAR.OSD",
+                                              L"EventTimeline" );
+
+    far_event_timeline_always =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (L"Show it while the control panel is closed too"));
+
+    far_event_timeline_always->register_to_ini ( far_prefs,
+                                                   L"FAR.OSD",
+                                                     L"EventTimelineWhilePlaying" );
+
+    bool event_timeline        = false,
+         event_timeline_always = true;
+
+    if (! far_event_timeline->load (event_timeline))
+      far_event_timeline->store (event_timeline = false);
+
+    if (! far_event_timeline_always->load (event_timeline_always))
+      far_event_timeline_always->store (event_timeline_always = true);
+
+    SK_FAR_EventTimeline_Set (event_timeline, event_timeline_always);
 
 
     far_accepted_license =
@@ -3823,6 +3855,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.KeepWorkersAwake", SK_CreateVar (SK_IVariable::Boolean, &__FAR_KeepWorkersAwake));
     SK_GetCommandProcessor ()->AddVariable ("FAR.PerfOverlay",      SK_CreateVar (SK_IVariable::Boolean, &__FAR_PerfOverlay));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.EventTimeline",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_EventTimeline));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SpotShaftGuard", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SpotShaftGuard));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowCascades", SK_CreateVar (SK_IVariable::Int, &__FAR_ShadowCascades));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ShadowSteady",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_ShadowSteady));
