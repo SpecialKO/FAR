@@ -3243,6 +3243,7 @@ void far_game_state_s::findAddresses2021 (void)
 
     pMenu          = pMenuObj != nullptr ? reinterpret_cast <DWORD *> (pMenuObj + 0x1E4) : nullptr;
     pTimeScale     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0x68) : nullptr;
+    pFrameStep     = pTimer != nullptr ? reinterpret_cast <float *> (pTimer + 0xB0) : nullptr;
     pLoading       = reinterpret_cast <DWORD *> (pLoad);
     pNotLoading    = reinterpret_cast <DWORD *> (pNotLoad);
     pShortcuts     = reinterpret_cast <DWORD *> (pShort);

@@ -2629,18 +2629,29 @@ FrameTime_Detour (uint8_t* timer, int measure, float fixed)
 //  exe+7609B0 (2021+ code, one caller, exe+2F445D) returns the play time in 1/60 s as a float:
 //    hours (u16) x 216000 + the frames of the current hour.  It goes to exe+1780FD0 / FE0, and the
 //      wind and sway constants are that times a speed.  A float counts single frames only up to
-//        2^24 (77.7 h): past that the clock moves in steps of 2 frames (sway at 30 Hz), past 155 h
-//          4 frames, 311 h 8 frames...  Long saves get stuttering grass and trees (checked live
-//            with the hours set to 100 and 300).
+//        2^24 (77.7 h): past that the clock moves in steps of 2 frames (sway at 30 Hz).  And the
+//          play time stops at 99:59:59: each update (exe+763385) adds the frame step (the game
+//            timer's +B0h) to the frames, and once the hours would pass 99 it puts them back to 99
+//              and the frames to 215999.9375 (exe+7633CD), every frame from then on.  The clock
+//                stands still, and the grass and trees with it (a 99:59:59 save, checked live).
 //
 //  This returns a clock of its own instead: it starts at 0 and adds what the play time adds each
-//    frame, so it runs exactly as the original (stops when play time stops) but stays small.  It
-//      only ever counts up: objects keep the clock as a start time (obj+8A8: exe+74D8BA, 74E200,
-//        759386) and measure from it.  Jumps of the play time (loading a save) are not followed.
+//    frame, so it runs as the original (stops when play time stops) but stays small.  Held at
+//      99:59:59, the play time no longer says whether it ran: the update also counts itself, + 1
+//        each time (exe+1029D50, a float; the clock's caller reads it too, which is where FAR
+//          finds it), and for each update the clock adds the frame step, what the update adds to a
+//            play time that is not held.  The count stops at 2^24 updates after the game starts
+//              (26 h at 180 FPS); past that, at 99:59:59, the clock adds the step at each call.
+//                It only ever counts up: objects keep the clock as a start time (obj+8A8: exe+74D8BA,
+//                  74E200, 759386) and measure from it.  Jumps of the play time (loading a save)
+//                    are not followed.
 //
 //  The play time keeps running under FAR's debug pause (it holds the time scale, which the play
 //    time does not follow), and so would the grass; while the pause holds game time the clock
 //      returned holds too, and runs on from there afterwards (it runs during a frame step).
+//
+//  Long saves have the problem at any frame rate, so the clock runs whether or not Fix
+//    Frame-Counted Animations is on (the 60 FPS preset turns that off), and is not in its list.
 //////////////////////////////////////////////////////////////////////////////
 using MaterialClock_pfn = float (__fastcall *)(void);
 MaterialClock_pfn MaterialClock_Original = nullptr;
@@ -2649,7 +2660,9 @@ struct material_clock_s
 {
   const uint16_t* hours   = nullptr;
   const float*    frames  = nullptr;
+  const float*    updates = nullptr; // the play time's updates (from the clock's caller), or nullptr
   double          last    = 0.0;
+  float           last_n  = 0.0f;    // *updates, at the last call
   double          clock   = 0.0;
   bool            started = false;
   float           out     = 0.0f;  // last returned
@@ -2665,7 +2678,7 @@ MaterialClock_Detour (void)
   // FAR.Debug pause: held as game time is
   const bool held = SK_FAR_DebugTools_TimeHeld () && c.has_out;
 
-  if (rate == nullptr || (! rate->enabled) || (! rate_matclock.installed))
+  if (! rate_matclock.installed)
   {
     c.started = false;
 
@@ -2678,10 +2691,26 @@ MaterialClock_Detour (void)
   }
 
   const double now = static_cast <double> (*c.hours) * 216000.0 + static_cast <double> (*c.frames);
+  const float  n   = c.updates != nullptr ? *c.updates : 0.0f;
 
   if (c.started && ! held)
   {
-    const double delta = now - c.last;
+    double delta = now - c.last;
+
+    // Held at 99:59:59: the frame step for each update since the last call
+    const bool capped = *c.hours >= 99 && *c.frames >= 215999.0f;
+
+    if (capped && delta == 0.0 && c.updates != nullptr && game_state.pFrameStep != nullptr)
+    {
+      const float step = *game_state.pFrameStep;
+
+      if (n > c.last_n)
+        delta = static_cast <double> (n - c.last_n) * step;
+
+      // The count no longer moves (a float, at 2^24): every call is an update
+      else if (n >= 16777216.0f)
+        delta = step;
+    }
 
     // Up to a minute per frame; anything else is a load or a new game
     if (delta > 0.0 && delta < 3600.0)
@@ -2689,6 +2718,7 @@ MaterialClock_Detour (void)
   }
 
   c.last    = now;
+  c.last_n  = n;
   c.started = true;
   c.out     = static_cast <float> (c.clock);
   c.has_out = true;
@@ -4591,6 +4621,18 @@ InstallRateFixes (void)
       material_clock.hours  = reinterpret_cast <const uint16_t *> (at +  7 + *reinterpret_cast <int32_t *> (at +  3));
       material_clock.frames = reinterpret_cast <const float    *> (at + 36 + *reinterpret_cast <int32_t *> (at + 32));
 
+      // Its one caller reads the play time's update count first, for the shaders (Steam's 2021
+      //   and 2026 builds, the Store's): movss xmm6,[count] | call clock | movss [...],xmm6
+      auto caller = FindAll ("Material clock's caller",
+        "F3 0F 10 35 ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 0F 11 35 ?? ?? ?? ?? 0F 28 74 24 20 F3 0F 11 05", 0);
+
+      if (caller.size () == 1 && caller [0] + 13 + *reinterpret_cast <int32_t *> (caller [0] + 9) == at)
+        material_clock.updates =
+          reinterpret_cast <const float *> (caller [0] + 8 + *reinterpret_cast <int32_t *> (caller [0] + 4));
+
+      if (material_clock.updates == nullptr)
+        SK_LOGi0 (L"Material clock: no update count; it stops at 99:59:59 as the game's");
+
       ok = MH_OK == SK_CreateFuncHook ( L"NieR:Automata Material Clock", at, MaterialClock_Detour,
                                           static_cast_p2p <void> (&MaterialClock_Original) );
       if (ok)
@@ -5079,7 +5121,7 @@ SK_FAR_FPSFixes_Summary (void)
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_matclock, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";

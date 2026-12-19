@@ -441,6 +441,7 @@ struct far_game_state_s
 
   // 2021+ code only; nullptr if the address could not be verified
   float* pTimeScale     = nullptr;
+  float* pFrameStep     = nullptr; // the same timer's +B0h: this frame's step, in 60 FPS frames
   DWORD* pCursorVisible = nullptr;
   DWORD* pWorldActive   = nullptr; // 2021+ code only
   DWORD* pNotLoading    = nullptr; // 2021+ code only: 0 from the start of a load until the game runs again
