@@ -99,6 +99,7 @@
     <ClCompile Include="src\shadows.cpp" />
     <ClCompile Include="src\effects.cpp" />
     <ClCompile Include="src\hdr.cpp" />
+    <ClCompile Include="src\hdr_ui.cpp" />
     <ClCompile Include="src\culling.cpp" />
     <ClCompile Include="src\presets.cpp" />
     <ClCompile Include="src\game_fixes.cpp" />

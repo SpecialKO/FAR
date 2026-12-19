@@ -314,6 +314,7 @@ bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time st
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
 float SK_FAR_HDRGameWhiteNits      (void); // The game's white in nits while it outputs HDR10, else 0 (hdr.cpp)
+float SK_FAR_HDRUIWhiteNits        (void); // The same for its UI's white, as UI Brightness has it (hdr_ui.cpp)
 bool SK_FAR_Input_FastLoadScreensAvailable (void);       // Loading screen animations can be sped up
 void SK_FAR_Input_SetFastLoadScreens       (bool enable); // ... and are, while loading
 uint8_t*    SK_FAR_Input_FindPattern        (const char* name, const char* pattern); // Unique match in the exe's code, or nullptr
@@ -794,6 +795,8 @@ extern sk::ParameterInt*                      far_hdr_peak;
 extern sk::ParameterInt*                      far_hdr_pending;
 extern int                                    __FAR_HDRPending;
 extern int                                    __FAR_HDRPeak;
+extern sk::ParameterInt*                      far_hdr_ui_brightness;
+extern int                                    __FAR_HDRUIBrightness;
 extern sk::ParameterInt*                      far_lod_dist;
 extern int                                    __FAR_LODDistance;
 extern volatile float*                        __FAR_LODDistanceScale;
@@ -854,6 +857,10 @@ struct SK_FAR_CodeScan
 static constexpr int FAR_HDR_GAME_PEAK    = 200;  // At or under it: the game's output
 static constexpr int FAR_HDR_PEAK_DISPLAY = -1;   // Follow the display's peak
 static constexpr int FAR_HDR_PEAK_MAX     = 4000;
+
+// HDR UI brightness (hdr_ui.cpp)
+static constexpr int FAR_HDR_UI_GAME      = 200;  // The game's
+static constexpr int FAR_HDR_UI_MIN       = 10;
 
 using SK_FAR_LoadAndPlay_pfn = void (__fastcall *)(int slot);
 
@@ -1142,6 +1149,10 @@ SK_FAR_DrawWater (ID3D11DeviceContext *pDevCtx,
                   UINT StartIndexLocation,
                   INT BaseVertexLocation );
 uint32_t SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader>& pPS);
+bool     SK_FAR_GetTex2DDesc  (ID3D11Resource* pRes, D3D11_TEXTURE2D_DESC* pDesc);
+
+// The bytecode Special K kept of a shader as the game created it (empty: none, or not that CRC32C)
+std::vector <uint8_t> SK_FAR_GetShaderBytecode (ID3D11PixelShader* pPS, uint32_t crc);
 
 // game.cpp: the paused world behind the pause menu
 bool SK_FAR_MenuWorld_Skip       (ID3D11DeviceContext* pDevCtx, int kind, UINT count); // kind: 0 Draw, 1 DrawIndexed, 2 Dispatch
@@ -1159,6 +1170,14 @@ SK_FAR_DrawHDRToneMap (ID3D11DeviceContext *pDevCtx,
                        UINT VertexCount,
                        UINT StartVertexLocation );
 int SK_FAR_GetHDRPeak (void);
+
+// hdr_ui.cpp: the brightness of the game's UI in HDR
+bool        SK_FAR_HDRUI_Draw     (ID3D11DeviceContext *pDevCtx, bool indexed, UINT count, UINT start, INT base,
+                                   SK_FAR_PixelShaderScope& scope); // true: drawn here
+void        SK_FAR_HDRUI_ToneMap  (ID3D11DeviceContext *pDevCtx);    // The tone mapper is about to draw
+bool        SK_FAR_HDRUI_Active   (void);
+void        SK_FAR_HDRUI_EndFrame (void);
+std::string SK_FAR_HDRUI_Status   (const std::string& what);         // FAR.Debug hdrui
 
 // draw_log.cpp
 void

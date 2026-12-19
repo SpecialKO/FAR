@@ -247,7 +247,7 @@ SK_FAR_DrawHDRToneMap ( ID3D11DeviceContext *pDevCtx,
   const int peak = SK_FAR_GetHDRPeak ();
 
   // Only while the game outputs HDR10, which the HDR image is meant for
-  if (peak == 0 || state.ps_failed || state.encode_frame + 2 < SK_GetFramesDrawn ())
+  if ((peak == 0 && (! SK_FAR_HDRUI_Active ())) || state.encode_frame + 2 < SK_GetFramesDrawn ())
     return false;
 
   SK_ComPtr <ID3D11PixelShader> pPS;
@@ -267,6 +267,11 @@ SK_FAR_DrawHDRToneMap ( ID3D11DeviceContext *pDevCtx,
     if (pPS.p != state.game_ps.p)
       return false;
   }
+
+  SK_FAR_HDRUI_ToneMap (pDevCtx); // The UI follows (hdr_ui.cpp)
+
+  if (peak == 0 || state.ps_failed)
+    return false;
 
   if (state.ps.p == nullptr || state.ps_peak != peak)
   {
@@ -549,6 +554,47 @@ SK_FAR_HDR_DrawSettings (void)
           ImGui::SetTooltip ("Follow the display's peak brightness, %d nits now: Special K's HDR\n"
                              "calibration, or else what the display reports.",
                                static_cast <int> (std::lround (SK_GetCurrentRenderBackend ().display_gamut.maxLocalY)));
+      }
+
+      // The UI's white (hdr_ui.cpp), up to the peak; the game's own output shows none above its 200 nits
+      const int ui_max = std::max (FAR_HDR_UI_GAME, SK_FAR_GetHDRPeak ());
+
+      if (ImGui::SliderInt ( "UI Brightness", &__FAR_HDRUIBrightness, 50, std::min (500, ui_max),
+                               __FAR_HDRUIBrightness == FAR_HDR_UI_GAME ? "%d nits (Game Default)"
+                                                                        : "%d nits" ))
+      {
+        // Ctrl+Click can type in any value
+        __FAR_HDRUIBrightness = std::clamp (__FAR_HDRUIBrightness, FAR_HDR_UI_MIN, ui_max);
+      }
+
+      if (ImGui::IsItemDeactivatedAfterEdit ())
+      {
+        changed = true;
+
+        far_hdr_ui_brightness->store (__FAR_HDRUIBrightness);
+      }
+
+      if (ImGui::IsItemHovered ())
+        ImGui::SetTooltip ("How bright the game's menus, HUD and subtitles are: the brightness of their\n"
+                           "white. The game's is 200 nits. The world keeps its brightness.\n\n"
+                           "Goes up to the peak brightness above, so with the game's default peak the\n"
+                           "UI can only be made darker. Ctrl+Click to type in a value.");
+
+      if (__FAR_HDRUIBrightness != FAR_HDR_UI_GAME)
+      {
+        ImGui::SameLine ();
+
+        if (ImGui::Button ("Use Game's"))
+        {
+          changed = true;
+
+          __FAR_HDRUIBrightness = FAR_HDR_UI_GAME;
+
+          far_hdr_ui_brightness->store (__FAR_HDRUIBrightness);
+        }
+
+        if (ImGui::IsItemHovered ())
+          ImGui::SetTooltip ("The game's own UI brightness, 200 nits.");
       }
 
       ImGui::EndDisabled ();

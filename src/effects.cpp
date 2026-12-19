@@ -2732,6 +2732,49 @@ SK_FAR_ReadShaderBytecode ( uintptr_t desc, const void* pShader, uint32_t crc,
   }
 }
 
+// Its size, of the same record
+static size_t
+SK_FAR_ReadShaderBytecodeSize (uintptr_t desc, const void* pShader, uint32_t crc)
+{
+  __try
+  {
+    const auto* pDesc = reinterpret_cast <const far_sk_shader_desc_s *> (desc);
+
+    return pDesc->crc32c == crc && static_cast <const void *> (pDesc->pShader) == pShader ? pDesc->bytecode.size ()
+                                                                                          : 0;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return 0;
+  }
+}
+
+std::vector <uint8_t>
+SK_FAR_GetShaderBytecode (ID3D11PixelShader* pPS, uint32_t crc)
+{
+  uintptr_t desc = 0;
+  UINT      size = sizeof (desc);
+
+  if ( FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderDesc, &size, &desc)) ||
+       size != sizeof (desc) || desc == 0 )
+    return { };
+
+  const size_t length =
+    SK_FAR_ReadShaderBytecodeSize (desc, pPS, crc);
+
+  if (length < 32 || length > 1024 * 1024)
+    return { };
+
+  std::vector <uint8_t> code (length);
+
+  if ( (! SK_FAR_ReadShaderBytecode (desc, pPS, crc, code.data (), code.size ())) ||
+       SK_FAR_Crc32c (code.data (), code.size ()) != crc )
+    return { };
+
+  return code;
+}
+
 static ID3D11PixelShader*
 SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
 {

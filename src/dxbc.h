@@ -310,3 +310,136 @@ SK_FAR_PatchSpotShaftShader (std::vector <uint8_t>& blob)
 
   return SK_FAR_DXBC_EditProgram (blob, edits, std::size (edits), 6, 11);
 }
+
+// The game's UI in HDR (2021+ code): its pixel shaders' "_hdr" versions write their colour twice,
+//   as it is for the SDR image (o0), and for the HDR image (o1) made linear from sRGB:
+//
+//     c <= 0.03928 ? c * (1 / 12.92) : pow ((c + 0.055) * (1 / 1.055), 2.4)
+//
+//   FAR's copies read the two factors from a constant buffer (in a slot none of the game's pixel
+//     shaders uses): with k / 12.92 in [0].x and pow (k, 1 / 2.4) / 1.055 in [0].y, o1 is k times
+//       as bright.  o0 is multiplied by [1], for the SDR image.  All else is the game's.
+static constexpr uint32_t FAR_HDR_UI_CB_SLOT = 11;
+
+inline bool
+SK_FAR_PatchHDRUIShader (std::vector <uint8_t>& blob)
+{
+  auto u32 = [&](size_t off) { uint32_t v; memcpy (&v, blob.data () + off, 4); return v; };
+
+  if (blob.size () < 32 || memcmp (blob.data (), "DXBC", 4) != 0 || u32 (24) != blob.size ())
+    return false;
+
+  const uint32_t chunks = u32 (28);
+
+  if (chunks > 64 || 32 + 4 * chunks > blob.size ())
+    return false;
+
+  std::vector <uint32_t> prog;
+
+  for ( uint32_t i = 0 ; i < chunks ; ++i )
+  {
+    const size_t off = u32 (32 + 4 * i);
+
+    if (off + 8 > blob.size () || off + 8 + u32 (off + 4) > blob.size ())
+      return false;
+
+    if (memcmp (blob.data () + off, "SHEX", 4) == 0)
+    {
+      prog.resize (u32 (off + 4) / 4);
+      memcpy (prog.data (), blob.data () + off + 8, prog.size () * 4);
+    }
+  }
+
+  if (prog.size () < 2 || prog [1] != prog.size ())
+    return false;
+
+  // l(f, f, f, 0) in any order: a factor of three components
+  auto is_factor = [&](size_t at, float f)
+  {
+    int n = 0;
+
+    for ( int c = 0 ; c < 4 ; ++c )
+    {
+      float v;
+      memcpy (&v, &prog [at + c], 4);
+
+      if      (std::fabs (v - f) < 0.00001f) ++n;
+      else if (v != 0.0f)                    return false;
+    }
+
+    return n == 3;
+  };
+
+  static constexpr uint32_t dcl_cb [] = { 0x04000059, 0x00208E46, FAR_HDR_UI_CB_SLOT, 2 }; // dcl_constantbuffer cb11[2]
+
+  // The program's instructions that change, in its order (the order differs between the shaders)
+  struct change_s { size_t at, len; uint32_t code [8]; } changes [3] = { };
+
+  size_t count  = 0,
+         dcl_at = 0;
+  bool   done [3] = { };
+
+  for ( size_t i = 2 ; i < prog.size () ; )
+  {
+    const uint32_t op  = prog [i] & 0x7FF;
+    const size_t   len = (op == 0x35) ? (i + 1 < prog.size () ? prog [i + 1] : 0) // custom data
+                                      : ((prog [i] >> 24) & 0x7F);
+
+    if (len == 0 || i + len > prog.size ())
+      return false;
+
+    // The declaration goes after dcl_globalFlags
+    if (op == 0x6A && dcl_at == 0)
+      dcl_at = i + len;
+
+    if (op == 0x59 && prog [i + 2] == FAR_HDR_UI_CB_SLOT)
+      return false;
+
+    // mul rN, rN, l(...)
+    if (op == 0x38 && len == 10 && prog [i + 5] == 0x00004002)
+    {
+      const int which = is_factor (i + 6, 1.0f / 12.92f) ? 0 :
+                        is_factor (i + 6, 1.0f / 1.055f) ? 1 : -1;
+
+      if (which != -1)
+      {
+        if (done [which])
+          return false; // Not the one conversion
+
+        done [which] = true;
+
+        auto& change = changes [count++];
+
+        change = { i, len, { (prog [i] & 0x80FFFFFF) | (8 << 24), prog [i + 1], prog [i + 2], prog [i + 3], prog [i + 4],
+                             which == 0 ? 0x00208006u : 0x00208556u, FAR_HDR_UI_CB_SLOT, 0 } }; // cb11[0].xxxx, .yyyy
+      }
+    }
+
+    // mov o0.xyz(w), rN: becomes mul o0.xyz(w), rN, cb11[1].xyzw
+    if ( op == 0x36 && len == 5 && (prog [i + 1] == 0x001020F2 || prog [i + 1] == 0x00102072) && prog [i + 2] == 0 )
+    {
+      if (done [2])
+        return false;
+
+      done [2] = true;
+
+      auto& change = changes [count++];
+
+      change = { i, len, { 0x08000038, prog [i + 1], prog [i + 2], prog [i + 3], prog [i + 4],
+                           0x00208E46, FAR_HDR_UI_CB_SLOT, 1 } };
+    }
+
+    i += len;
+  }
+
+  if (dcl_at == 0 || count != 3 || changes [0].at < dcl_at)
+    return false;
+
+  const SK_FAR_ShaderEdit edits [] = {
+    { dcl_at,         prog.data (),                  0,              dcl_cb,           std::size (dcl_cb) },
+    { changes [0].at, prog.data () + changes [0].at, changes [0].len, changes [0].code, 8 },
+    { changes [1].at, prog.data () + changes [1].at, changes [1].len, changes [1].code, 8 },
+    { changes [2].at, prog.data () + changes [2].at, changes [2].len, changes [2].code, 8 } };
+
+  return SK_FAR_DXBC_EditProgram (blob, edits, std::size (edits), 0, 0);
+}

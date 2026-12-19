@@ -12756,6 +12756,7 @@ constexpr const char* debug_help =
   "arealoading [reset|check [<n>]] (Spread Out Area Loading: the frames' time, the area layouts' time a frame; Faster Area Sorting: inserts, time, objects passed; check: the next n inserts against the game's own counts) | "
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
+  "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
@@ -13175,6 +13176,12 @@ public:
       else if (cmd == "smalljobs")
       {
         result = SK_FAR_SmallJobs_Status (take () == "reset");
+      }
+
+      // hdrui [watch|stop]: UI Brightness, and which shaders drew the UI in HDR
+      else if (cmd == "hdrui")
+      {
+        result = SK_FAR_HDRUI_Status (take ());
       }
 
       // steam [reset|ask]: Ask Steam in the Background's asks and answers

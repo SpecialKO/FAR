@@ -272,6 +272,7 @@ int            __FAR_HDRPending              = -1;
 //     0 (or up to 200, its white): the game's own output.
 //    -1: the display's peak, as Special K knows it (its HDR calibration, or else the display's own).
 int                   __FAR_HDRPeak                 = -1;
+sk::ParameterInt*     far_hdr_ui_brightness         = nullptr;   // __FAR_HDRUIBrightness (hdr_ui.cpp)
 
 sk::ParameterInt*     far_lod_dist                  = nullptr;
 
@@ -704,6 +705,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Rays_EndFrame ();
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
+  SK_FAR_HDRUI_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_EntityRate_EndFrame ();
@@ -2243,6 +2245,9 @@ SK_FAR_DrawIndexed (
   // The bloom composite may read FAR's upscaled bloom until this returns
   SK_FAR_BloomCompositeScope bloom_composite;
 
+  // The UI draws with FAR's copy of its shader, for its brightness in HDR, until this returns
+  SK_FAR_PixelShaderScope hdr_ui;
+
   if (SK_FAR_DrawLog_Active ())
     SK_FAR_LogDraw (This, "DrawIndexed", IndexCount, StartIndexLocation, BaseVertexLocation);
 
@@ -2272,6 +2277,9 @@ SK_FAR_DrawIndexed (
 
   else if (IndexCount == 54 && __FAR_SmoothUIGrid)
   {
+    if (SK_FAR_HDRUI_Draw (This, true, IndexCount, StartIndexLocation, BaseVertexLocation, hdr_ui))
+      return;
+
     if (SK_FAR_DrawSmoothUIGrid (This, IndexCount, StartIndexLocation, BaseVertexLocation))
       return;
   }
@@ -2288,6 +2296,9 @@ SK_FAR_DrawIndexed (
       return;
 
     if (__FAR_WaterFix && SK_FAR_DrawWater (This, IndexCount, StartIndexLocation, BaseVertexLocation))
+      return;
+
+    if (SK_FAR_HDRUI_Draw (This, true, IndexCount, StartIndexLocation, BaseVertexLocation, hdr_ui))
       return;
 
     // The spot lights' shafts draw with FAR's copy of their shader until this returns
@@ -2373,11 +2384,17 @@ SK_FAR_Draw (
       return;
   }
 
-  if ((! cull) && VertexCount == 4 && __FAR_HDRPeak != 0 && (! game_state.is2017 ()))
+  if ((! cull) && VertexCount == 4 && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawHDRToneMap (This, VertexCount, StartVertexLocation))
       return;
   }
+
+  // The UI draws with FAR's copy of its shader, for its brightness in HDR, until this returns
+  SK_FAR_PixelShaderScope hdr_ui;
+
+  if ((! cull) && SK_FAR_HDRUI_Draw (This, false, VertexCount, StartVertexLocation, 0, hdr_ui))
+    return;
 
   // The spot lights' shafts draw with FAR's copy of their shader until this returns
   SK_FAR_PixelShaderScope spot_shafts;
@@ -3455,6 +3472,27 @@ SK_FAR_InitPlugin (void)
       __FAR_HDRPeak = 0;
 
 
+    far_hdr_ui_brightness =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"HDR UI Brightness (Nits, 200 = Game's)"));
+
+    far_hdr_ui_brightness->register_to_ini ( far_prefs,
+                                               L"FAR.HDR",
+                                                 L"UIBrightness" );
+
+    if (! static_cast <sk::iParameter *> (far_hdr_ui_brightness)->load ())
+    {
+      far_hdr_ui_brightness->store (FAR_HDR_UI_GAME);
+    }
+
+    __FAR_HDRUIBrightness = far_hdr_ui_brightness->get_value ();
+
+    if (__FAR_HDRUIBrightness < FAR_HDR_UI_MIN || __FAR_HDRUIBrightness > FAR_HDR_PEAK_MAX)
+    {
+      __FAR_HDRUIBrightness = FAR_HDR_UI_GAME;
+      far_hdr_ui_brightness->store (__FAR_HDRUIBrightness);
+    }
+
     far_lod_dist =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Distance Detailed Models Are Kept To (Percent)"));
@@ -3738,6 +3776,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastRays",          SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastRays));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));

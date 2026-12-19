@@ -2539,7 +2539,7 @@ DrawSoftCursor (bool control_panel_open)
   ImDrawList* draw = ImGui::GetForegroundDrawList ();
 
   // Its own HDR brightness (ignored in SDR), back to the overlay's after it
-  const float game_white = settings.soft_cursor_match ? SK_FAR_HDRGameWhiteNits () : 0.0f;
+  const float game_white = settings.soft_cursor_match ? SK_FAR_HDRUIWhiteNits () : 0.0f;
   const float nits       = game_white > 0.0f ? game_white : std::clamp (settings.soft_cursor_nits, 80.0f, 10000.0f);
 
   draw->AddCallback (SK_ImGui_HDRNitsCallback, SK_ImGui_HDRNitsData (nits));
@@ -4973,10 +4973,11 @@ SK_FAR_Input_ControlPanel (void)
           }
 
           if (ImGui::IsItemHovered ())
-            ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the game's white "
-                                "(200 nits, as its menus).  Otherwise the brightness below is used." );
+            ImGui::SetTooltip ( "While the game itself outputs HDR, the dart's white is the white of the game's menus "
+                                "(UI Brightness in the HDR section, 200 nits by default).  Otherwise the brightness "
+                                "below is used." );
 
-          const float game_white = SK_FAR_HDRGameWhiteNits ();
+          const float game_white = SK_FAR_HDRUIWhiteNits ();
 
           if (settings.soft_cursor_match && game_white > 0.0f)
           {
