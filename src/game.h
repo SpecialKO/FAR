@@ -693,6 +693,8 @@ extern bool                                   __FAR_SkipLogos;
 extern bool                                   __FAR_NoIdleMovie;
 extern bool                                   __FAR_AutoLoad;
 extern int                                    __FAR_TitleBackground;
+extern int                                    __FAR_SubtitleBackground;     // percent, 0: none (subtitles.cpp)
+extern bool                                   __FAR_SubtitleBackgroundDialogue;
 extern iSK_INI*                               far_prefs;
 extern wchar_t                                far_prefs_file [MAX_PATH + 2];
 extern sk::ParameterInt*                      far_gi_workgroups;
@@ -733,6 +735,8 @@ extern sk::ParameterBool*                     far_skip_logos;
 extern sk::ParameterBool*                     far_no_idle_movie;
 extern sk::ParameterBool*                     far_auto_load;
 extern sk::ParameterInt*                      far_title_background;
+extern sk::ParameterInt*                      far_subtitle_background;
+extern sk::ParameterBool*                     far_subtitle_bg_dialogue;
 extern sk::ParameterBool*                     far_rtss_warned;
 extern sk::ParameterBool*                     far_osd_disclaimer;
 extern sk::ParameterBool*                     far_accepted_license;
@@ -1178,6 +1182,12 @@ void        SK_FAR_HDRUI_ToneMap  (ID3D11DeviceContext *pDevCtx);    // The tone
 bool        SK_FAR_HDRUI_Active   (void);
 void        SK_FAR_HDRUI_EndFrame (void);
 std::string SK_FAR_HDRUI_Status   (const std::string& what);         // FAR.Debug hdrui
+
+// subtitles.cpp: Subtitle Background
+bool        SK_FAR_Subtitles_Found        (void);
+void        SK_FAR_Subtitles_EndFrame     (void);
+bool        SK_FAR_Subtitles_DrawSettings (void);
+std::string SK_FAR_Subtitles_Status       (const std::string& what); // FAR.Debug subtitles
 
 // draw_log.cpp
 void

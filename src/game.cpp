@@ -138,6 +138,8 @@ sk::ParameterBool*    far_skip_logos                = nullptr;
 sk::ParameterBool*    far_no_idle_movie             = nullptr;
 sk::ParameterBool*    far_auto_load                 = nullptr;
 sk::ParameterInt*     far_title_background          = nullptr;
+sk::ParameterInt*     far_subtitle_background       = nullptr;   // __FAR_SubtitleBackground (subtitles.cpp)
+sk::ParameterBool*    far_subtitle_bg_dialogue      = nullptr;
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_perf_overlay              = nullptr;
@@ -706,6 +708,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
   SK_FAR_HDRUI_EndFrame ();
+  SK_FAR_Subtitles_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_EntityRate_EndFrame ();
@@ -3213,6 +3216,39 @@ SK_FAR_InitPlugin (void)
     __FAR_SmoothUIGrid = far_ui_smooth_grid->get_value ();
 
 
+    far_subtitle_background =
+      dynamic_cast <sk::ParameterInt *>
+        (far_factory->create_parameter <int> (L"Subtitle Background's Opacity (Percent, 0 = None)"));
+
+    far_subtitle_background->register_to_ini ( far_prefs,
+                                                 L"FAR.UI",
+                                                   L"SubtitleBackground" );
+
+    if (! static_cast <sk::iParameter *> (far_subtitle_background)->load ())
+    {
+      far_subtitle_background->store (50);
+    }
+
+    __FAR_SubtitleBackground = std::clamp (far_subtitle_background->get_value (), 0, 100);
+
+
+    // No control of its own in the panel: only here and as a console variable
+    far_subtitle_bg_dialogue =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Subtitle Background Behind Conversations and Shops Too"));
+
+    far_subtitle_bg_dialogue->register_to_ini ( far_prefs,
+                                                  L"FAR.UI",
+                                                    L"SubtitleBackgroundDialogue" );
+
+    if (! static_cast <sk::iParameter *> (far_subtitle_bg_dialogue)->load ())
+    {
+      far_subtitle_bg_dialogue->store (false);
+    }
+
+    __FAR_SubtitleBackgroundDialogue = far_subtitle_bg_dialogue->get_value ();
+
+
     far_ao_fullres =
       dynamic_cast <sk::ParameterBool *>
         (far_factory->create_parameter <bool> (L"Full-Resolution Ambient Occlusion"));
@@ -3777,6 +3813,9 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));
     SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",
+                                                                     SK_CreateVar (SK_IVariable::Boolean, &__FAR_SubtitleBackgroundDialogue));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
@@ -4226,6 +4265,7 @@ SK_FAR_PlugInCfg (void)
     }
 
     changed |= SK_FAR_HDR_DrawSettings ();
+    changed |= SK_FAR_Subtitles_DrawSettings ();
 
     // FAR's movie folder, H.264 decoding and RTX Video (movies.cpp)
     extern bool SK_FAR_Movies_DrawSettings (void);

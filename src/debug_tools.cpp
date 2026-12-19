@@ -12757,6 +12757,7 @@ constexpr const char* debug_help =
   "rays [reset|check [<n>]] (Faster Collision Rays: mesh parts whose box overlapped a ray's, and those the ray missed; check: the next n skipped parts with the game's own test) | "
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
+  "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
@@ -13182,6 +13183,12 @@ public:
       else if (cmd == "hdrui")
       {
         result = SK_FAR_HDRUI_Status (take ());
+      }
+
+      // subtitles [watch|stop|all]: Subtitle Background, and the UI's texts
+      else if (cmd == "subtitles")
+      {
+        result = SK_FAR_Subtitles_Status (take ());
       }
 
       // steam [reset|ask]: Ask Steam in the Background's asks and answers
