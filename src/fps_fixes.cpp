@@ -149,6 +149,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_em4laser  { "Em4000 laser wait and sweep" },
              rate_empcore   { "Em4000 EMP core turn, spin and bone ease" },
              rate_corestream{ "Em4000 core rapid stream (one shot per 1/30 s)" },
+             rate_podburst  { "Pod burst (16 shots, one per frame)" },
+             rate_podgun    { "Pod gun reload (one frame more than its time)" },
+             rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
              rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
              rate_adampull  { "Em5000 (Adam) pull toward a point (state 3F0)" },
@@ -1306,6 +1309,55 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// movss [rbx+disp],xmm0 (8 bytes): a countdown of xmm0 60 FPS frames (T) reloaded by a shot, whose
+//   next one always comes a whole frame after the countdown is at 0 or below: ceil (T) + 1 frames.
+//     That frame is shorter above 60 FPS, where this adds the rest of it, rounds T up as 60 FPS does
+//       and takes off what the last countdown ran past 0, or else a hair (frame_eps), so that whole
+//         frames end where they should.  Keeps every register and the flags.
+uint8_t*
+BuildRateReloadLate (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x11 && site [3] == 0x83);
+
+  int32_t disp;
+  memcpy (&disp, site + 4, 4);
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C });                                             // pushfq
+  e.bytes ({ 0x50 });                                             // push rax
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  SseRip  (e, sse_movss, 1, &rate->step);
+  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
+  auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
+  e.bytes ({ 0xF3, 0x0F, 0x2C, 0xC0 });                           // cvttss2si eax,xmm0
+  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x2A, 0xC8 });                           // cvtsi2ss xmm1,eax
+  e.bytes ({ 0x0F, 0x2F, 0xC8 });                                 // comiss xmm1,xmm0
+  auto whole = e.jcc8 (cc_ae);
+  SseRip  (e, sse_addss, 1, &rate->one);
+  e.bind8 (whole);
+  e.bytes ({ 0x0F, 0x28, 0xC1 });                                 // movaps xmm0,xmm1      ceil (T)
+  SseRip  (e, sse_addss, 0, &rate->one);
+  SseRip  (e, sse_subss, 0, &rate->step);                         //                     + 1 - step
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x8B }); e.i32 (disp);             // movss xmm1,[rbx+disp]
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0       (with what is left)
+  SseRip  (e, sse_subss, 0, &rate->frame_eps);
+  e.bytes ({ 0xF3, 0x0F, 0x5D, 0xC1 });                           // minss xmm0,xmm1
+  e.bind8 (at60);
+  CopyCode (e, site, 8);                                          // movss [rbx+disp],xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x58, 0x9D });                                       // pop rax | popfq
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
 // Replaces calls of the game's int (step + 0.99): 1 per frame at any rate above 60 FPS, so
 //   a countdown of n frames was over in n frames.  Returns the whole frames that have
 //     passed since this call site's last call instead, carrying the rest over.  The game
@@ -1450,6 +1502,31 @@ BuildRateChaseRipMul (emitter_s& e, uint8_t* chase, uint8_t* site)
   e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
+
+  return stub;
+}
+
+// mulss xmmN,xmmK | <the rest of len bytes>  (N and K 1-7): the same with the share in xmmK, which
+//   the code after still needs as it is.  Keeps xmm0, xmmK and the flags.
+uint8_t*
+BuildRateChaseRegMul (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len)
+{
+  SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x59 &&
+                    (site [3] & 0xC0) == 0xC0 && (site [3] & 0x38) != 0 && (site [3] & 7) != 0);
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
+  e.bytes ({ 0x0F, 0x28,
+             static_cast <uint8_t> (0xC0 | (site [3] & 7)) });    // movaps xmm0,xmmK
+  e.call  (chase);
+  e.bytes ({ 0xF3, 0x0F, 0x59,
+             static_cast <uint8_t> (site [3] & 0xF8) });          // mulss xmmN,xmm0
+  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  CopyCode (e, site + 4, len - 4);
+  e.jmp   (site + len);
 
   return stub;
 }
@@ -3804,6 +3881,51 @@ InstallRateFixes (void)
     finish (rate_corestream, ok);
   }
 
+  // The Pod's burst (exe+6FBC10, from its update): +4210 is set to 16, and while it counts down by 1
+  //   every frame, a shot is fired.  Measured in the Goliath Tank fight: 16 shots in 0.27 s at 60 FPS
+  //     and in 0.13 s at 120.
+  {
+    auto shot = FindAll ("Pod burst", "8B 81 10 42 00 00 48 8B F9 85 C0 0F 8E", 0);
+
+    const bool ok = all ({ &shot });
+
+    if (ok) // mov eax,[rcx+4210h] | mov rdi,rcx, then test eax,eax | jle end
+      jumps.push_back ({ shot [0], BuildRateUiTickGate (e, shot [0], 9, DecodeRipTarget (shot [0] + 11, 2, 6)), 9 });
+
+    finish (rate_podburst, ok);
+  }
+
+  // The Pod's gun (exe+628A00): each shot sets the countdown +17D0 to 6 (more while it has been fired
+  //   for long), and the next one comes a frame after that is over.  Measured: a shot every 0.1167 s
+  //     at 60 FPS (7 frames) and every 0.1083 s at 120 (13), so more shots the higher the frame rate.
+  {
+    auto reload = FindAll ("Pod gun reload", "F3 0F 59 C6 F3 0F 11 83 D0 17 00 00 85 FF 75 06 FF 8B D4 17 00 00", 4);
+
+    const bool ok = all ({ &reload });
+
+    if (ok)
+      jumps.push_back ({ reload [0], BuildRateReloadLate (e, reload [0]), 8 }); // movss [rbx+17D0h],xmm0
+
+    finish (rate_podgun, ok);
+  }
+
+  // Em0110 (Goliath Tank), attacks (exe+5AA260): +C90, how far its turning animation is blended in,
+  //   goes 10% of the way to its target every frame (the share in xmm6, which is also the turn's own).
+  {
+    auto blend = FindAll ("Goliath Tank turning blend", "F3 0F 59 D6 F3 0F 58 D1 F3 0F 11 97 90 0C 00 00 FF 90 58 02 00 00", 0, 9);
+
+    const bool ok = all ({ &blend });
+
+    if (ok)
+    {
+      uint8_t* chase = BuildRateChase (e);
+
+      for (auto* s : blend) jumps.push_back ({ s, BuildRateChaseRegMul (e, chase, s, 8), 8 }); // mulss xmm2,xmm6 | addss xmm2,xmm1
+    }
+
+    finish (rate_tankturn, ok);
+  }
+
   // Em2000 (the machine that burrows through sand and rock; em2002 parts), following a path
   //   (exe+6B0DA0): its head moves +2CAC0 x +C84 x exe+4939E0 () x +2CDA0 a frame, and +C84 and
   //     exe+4939E0 are both its time step, so the step was taken twice and it moved half as far
@@ -5843,7 +5965,8 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
+                        &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
