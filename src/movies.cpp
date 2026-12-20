@@ -154,7 +154,8 @@ int                movie_memory_auto = 0;   // 0 = from the movies' size, else t
 //              slice hold its processed copy, and its size.
 //
 //  The game draws a movie frame as one quad with its own pixel shader (Y, U and
-//    V in three A8 textures, BT.601, into its SDR and linear HDR images).  FAR's
+//    V in three A8 textures, BT.601, into its SDR and linear HDR images, or the
+//      first alone while it outputs SDR, with other shaders).  FAR's
 //      replacement reads the tag from the Y texture on the GPU: with a valid tag
 //        it draws the processed copy, else (MPEG-1 movies, or a stale ring) the
 //          game's own conversion.  So which frame the game shows never matters
@@ -219,7 +220,8 @@ std::shared_ptr <rtx_ring_s>  rtx_current;      // the ring of the movie that op
 std::atomic <bool>            rtx_draw_failed { false };  // FAR's movie shader cannot be used
 std::atomic <UINT>            rtx_target_w    { 0 },
                               rtx_target_h    { 0 };      // the size the game draws movies at
-std::atomic <UINT>            rtx_target_gen  { 0 };      // changes with it (and with the settings)
+std::atomic <UINT>            rtx_target_gen  { 0 };      // changes with it (and with the settings and the output)
+std::atomic <bool>            rtx_target_sdr  { false };  // the last movie draw was for SDR output (its shader tells)
 
 // The picture size of the last frame decoded for the game to convert itself (MPV's, and FAR's
 //   H.264 frames without a processed copy): w | h << 16.  For RTX Video at the draw.
@@ -247,6 +249,13 @@ GetStatus (const std::wstring& which)
 {
   std::scoped_lock lock (status_lock);
   return which;
+}
+
+// Whether the game outputs HDR10, for RTX Video HDR
+bool
+MovieOutputIsHDR (void)
+{
+  return (! rtx_target_sdr.load ()) && SK_FAR_HDRGameWhiteNits () > 0.0f;
 }
 
 // A video processor for RTX Video: which of the two the driver offers (has_sr, has_hdr, as
@@ -881,7 +890,7 @@ private:
 
     if (out_w == 0 || out_h == 0) { out_w = f.disp_w; out_h = f.disp_h; }
 
-    const bool hdr = __FAR_RTXVideoHDR && SK_FAR_HDRGameWhiteNits () > 0.0f;
+    const bool hdr = __FAR_RTXVideoHDR && MovieOutputIsHDR ();
     const bool sr  = __FAR_RTXVideoSR  && (out_w > f.disp_w || out_h > f.disp_h);
 
     static int logged = -1;  // what was last logged, to log changes only
@@ -3547,8 +3556,10 @@ SK_FAR_Movies_MemoryScale (void)
 namespace
 {
 
-constexpr uint32_t FAR_MOVIE_PS_CRC       = 0x0b106445; // the game's (Y, U, V in t0-t2)
-constexpr uint32_t FAR_MOVIE_BLEND_PS_CRC = 0x180ac381; // its blend of two frames, at a new one (and t3-t5)
+// The game's shaders for HDR output and for SDR output, which are the same but for the HDR
+//   image (o1) that the SDR ones don't write
+constexpr uint32_t FAR_MOVIE_PS_CRC       [2] = { 0x0b106445, 0x3c6944d2 }; // a frame (Y, U, V in t0-t2)
+constexpr uint32_t FAR_MOVIE_BLEND_PS_CRC [2] = { 0x180ac381, 0xb01f8642 }; // its blend of two, at a new one (and t3-t5)
 
 // The game's conversion (BT.601, studio range, then its gamma) for frames without a
 //   processed copy; with one, the copy: as SDR (super resolution) into both images, or
@@ -3772,8 +3783,9 @@ struct rtx_own_s
 
 struct rtx_game_s
 {
-  SK_ComPtr <ID3D11PixelShader>        game_ps, game_blend_ps, ps, blend_ps;
+  SK_ComPtr <ID3D11PixelShader>        game_ps [2], game_blend_ps [2], ps, blend_ps; // the game's: HDR, SDR
   bool                                 failed = false;
+  bool                                 hdr    = false;  // the game's output was HDR10 at the last draw
   SK_ComPtr <ID3D11Buffer>             cb;
   UINT                                 cb_id  = ~0u, cb_hdr = ~0u;
 
@@ -3862,7 +3874,7 @@ ProcessGameFrame (ID3D11Device* pDev, ID3D11DeviceContext* pDevCtx, bool blend, 
 
   // A new picture size, size drawn at, or settings, or the game's output turned HDR10 (FAR sees
   //   that at the frame's end: after a reload, a movie's first draw comes before it)
-  const bool hdr_out = SK_FAR_HDRGameWhiteNits () > 0.0f;
+  const bool hdr_out = MovieOutputIsHDR ();
 
   if (o.picture != picture || o.out_w != out_w || o.out_h != out_h || o.gen != rtx_target_gen.load () ||
       (hdr_out && ! o.hdr_out))
@@ -4115,13 +4127,16 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
   if (pPS.p == nullptr)
     return false;
 
-  // The game's movie shader, or its blend of two frames
-  bool blend = false;
+  // The game's movie shader, or its blend of two frames; for HDR output, or for SDR
+  bool blend = false,
+       sdr   = false;
 
-  if (pPS.p == st.game_blend_ps.p)
-    blend = true;
+  if      (pPS.p == st.game_ps       [0].p) { }
+  else if (pPS.p == st.game_ps       [1].p) sdr = true;
+  else if (pPS.p == st.game_blend_ps [0].p) blend = true;
+  else if (pPS.p == st.game_blend_ps [1].p) blend = sdr = true;
 
-  else if (pPS.p != st.game_ps.p)
+  else
   {
     uint32_t crc  = 0;
     UINT     size = sizeof (crc);
@@ -4129,10 +4144,22 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
     if (FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) || size != sizeof (crc))
       return false;
 
-    if      (crc == FAR_MOVIE_PS_CRC       && st.game_ps.p       == nullptr) st.game_ps       = pPS;
-    else if (crc == FAR_MOVIE_BLEND_PS_CRC && st.game_blend_ps.p == nullptr) st.game_blend_ps = pPS, blend = true;
-    else
+    blend = (crc == FAR_MOVIE_BLEND_PS_CRC [0] || crc == FAR_MOVIE_BLEND_PS_CRC [1]);
+    sdr   = (crc == FAR_MOVIE_PS_CRC       [1] || crc == FAR_MOVIE_BLEND_PS_CRC [1]);
+
+    if (! (blend || sdr || crc == FAR_MOVIE_PS_CRC [0]))
       return false;
+
+    (blend ? st.game_blend_ps : st.game_ps) [sdr ? 1 : 0] = pPS;
+  }
+
+  // The output they are drawn for, when it changes: SDR by the shader, HDR10 once it is seen
+  rtx_target_sdr.store (sdr);
+
+  if (sdr ? st.hdr : ((! st.hdr) && MovieOutputIsHDR ()))
+  {
+    st.hdr = ! sdr;
+    rtx_target_gen.fetch_add (1);
   }
 
   // The size movies are drawn at
@@ -4320,8 +4347,12 @@ SK_FAR_Movies_ReleaseGameObjects (void)
   rtx_game.ps.Release            ();
   rtx_game.blend_ps.Release      ();
   rtx_game.cb.Release            ();
-  rtx_game.game_ps.Release       ();
-  rtx_game.game_blend_ps.Release ();
+
+  for (int i = 0; i < 2; ++i)
+  {
+    rtx_game.game_ps       [i].Release ();
+    rtx_game.game_blend_ps [i].Release ();
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
