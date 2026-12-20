@@ -199,6 +199,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_signals   { "Script signals (history)" },
              rate_triggers  { "Script event triggers (kept signals)" },
              rate_sceneends { "Script scene ends (the next scene's start)" },
+             rate_routeends { "Route ends (where characters on a set path stop)" },
              rate_inputbuf  { "Button press buffers (20 frames)" },
              rate_rootblend { "Root motion blend-in weight" },
              rate_dodgeend  { "Dodge end countdown" },
@@ -326,6 +327,7 @@ SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t 
 constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
                   sse_subss = 0x5C, sse_minss = 0x5D, sse_divss = 0x5E, sse_maxss = 0x5F;
 constexpr uint8_t cc_ae     = 0x3;
+constexpr uint8_t cc_s      = 0x8, cc_l = 0xC;
 
 void
 CopyCode (emitter_s& e, const uint8_t* src, size_t len)
@@ -1531,6 +1533,78 @@ BuildRateChaseRipMul (emitter_s& e, uint8_t* chase, uint8_t* site)
   e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
+
+  return stub;
+}
+
+// A character has reached a point of its route (entered in place of what notes that, 'len' bytes at
+//   'site'): if it is the last one it keeps walking, as if it had not been reached yet, for the time
+//     its last two steps at 60 FPS are longer than two of this frame rate's, see "Route ends" in
+//       InstallRateFixes.  That time is in +BF4, which the game does not use.  'npc': the point and the
+//         route are in the NPC's state, else in the enemy itself.  Every volatile register is free here.
+uint8_t*
+BuildRateRouteEnd (emitter_s& e, uint8_t* site, size_t len, const uint8_t* points, bool npc)
+{
+  SK_ReleaseAssert (site [-6] == 0x0F && (site [-5] == 0x83 || site [-5] == 0x84));
+
+  const uint8_t* walk_on = DecodeRipTarget (site - 6, 2, 6);      // where "not reached yet" goes
+
+  // 2 - 2 steps, less what a frame at 60 FPS may be short of a whole one (as step_whole)
+  const uint8_t* data = e.p;
+  const float    two  = 1.9f;
+  memcpy (e.p, &two, 4); e.p += 4;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (&rate->step_whole);      // comiss xmm0,[step_whole]
+  auto at60 = e.jcc32 (cc_ae);                                    // (60 FPS, or the setting off)
+  if (npc) e.bytes ({ 0x48, 0x8D, 0x4B, 0x68 });                  // lea rcx,[rbx+68h]
+  else     e.bytes ({ 0x48, 0x89, 0xD9 });                        // mov rcx,rbx
+  e.call  (points);                                               // eax = how many points it has
+  if (npc)
+  {
+    e.bytes ({ 0x8B, 0x4B, 0x44 });                               // mov ecx,[rbx+44h]       this point
+    e.bytes ({ 0x83, 0x7B, 0x60, 0x00 });                         // cmp dword [rbx+60h],0   backwards?
+  }
+  else
+  {
+    e.bytes ({ 0x8B, 0x8F, 0xF0, 0x0B, 0x00, 0x00 });             // mov ecx,[rdi+BF0h]
+    e.bytes ({ 0x83, 0xBF, 0x10, 0x0C, 0x00, 0x00, 0x00 });       // cmp dword [rdi+C10h],0
+  }
+  e.bytes ({ 0xBA }); e.i32 (1);                                  // mov edx,1
+  e.bytes ({ 0x41, 0xB8 }); e.i32 (-1);                           // mov r8d,-1
+  e.bytes ({ 0x41, 0x0F, 0x45, 0xD0 });                           // cmovne edx,r8d
+  e.bytes ({ 0x01, 0xD1 });                                       // add ecx,edx             the next one
+  auto before = e.jcc8 (cc_s);
+  e.bytes ({ 0x39, 0xC1 });                                       // cmp ecx,eax
+  auto more = e.jcc32 (cc_l);
+  e.bind8 (before);
+  e.bytes ({ 0xF3, 0x0F, 0x10, 0x87, 0xF4, 0x0B, 0x00, 0x00 });   // movss xmm0,[rdi+BF4h]
+  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0xC1 });                                 // comiss xmm0,xmm1
+  auto none = e.jcc8 (cc_b);                                      // (never a time: start at 0)
+  e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (&rate->step_max);        // comiss xmm0,[step_max]
+  auto time = e.jcc8 (cc_b);
+  e.bind8 (none);
+  e.bytes ({ 0x0F, 0x57, 0xC0 });                                 // xorps xmm0,xmm0
+  e.bind8 (time);
+  SseRip  (e, sse_movss, 1, &rate->step);
+  SseRip  (e, sse_movss, 2, data);
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xD1 });                           // subss xmm2,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xD1 });                           // subss xmm2,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0xC2 });                                 // comiss xmm0,xmm2
+  auto stop = e.jcc8 (cc_ae);
+  e.bytes ({ 0xF3, 0x0F, 0x58, 0xC1 });                           // addss xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x87, 0xF4, 0x0B, 0x00, 0x00 });   // movss [rdi+BF4h],xmm0
+  e.jmp   (walk_on);
+  e.bind8 (stop);
+  e.bytes ({ 0x83, 0xA7, 0xF4, 0x0B, 0x00, 0x00, 0x00 });         // and dword [rdi+BF4h],0
+  e.bind32 (at60);
+  e.bind32 (more);
+  CopyCode (e, site, len);
+  e.jmp   (site + len);
 
   return stub;
 }
@@ -5789,6 +5863,34 @@ InstallRateFixes (void)
     finish (rate_sceneends, ok);
   }
 
+  // Route ends: a character on a set path has reached its last point from 1.5 m away, and walks on for
+  //   the two frames it takes to stop.  That is 7 cm at 60 FPS, half at 120, so it stops short.  The
+  //     priest in the Abandoned Factory who calls the lift ends up 2 to 5 cm inside the spot that does
+  //       it at 60 FPS, and always outside above about 115: the lift never comes (a player's soft-lock).
+  //         Enemies, the priest with them, have this in their own update, NPCs the same in a state
+  //           (RequestRouteStateNPC).
+  //   Where the priest stopped, the spot's edge at -423.166 (2026-12-20): 60 FPS -423.141, 120 FPS
+  //     -423.175, 190 FPS -423.188.  With this: 60 FPS -423.149, 120 FPS -423.140, 190 FPS -423.139.
+  //       NPCs were only tested as code.
+  {
+    auto npc = FindAll ("Route end (NPC)",
+      "0F 83 ?? ?? ?? ?? 44 89 73 40 44 8B 43 44 BA EA 96 B4 1A 48 8B CF E8 ?? ?? ?? ?? BD FF FF FF FF 83 7B 60 00 "
+      "41 0F 44 ED 03 6B 44 48 8D 4B 68 E8", 6);
+    auto enemy = FindAll ("Route end (enemy)",
+      "0F 84 ?? ?? ?? ?? 44 89 BF EC 0B 00 00 44 8B 87 F0 0B 00 00 BA EA 96 B4 1A 48 8B CF E8 ?? ?? ?? ?? "
+      "83 BF 10 0C 00 00 00 41 0F 44 F4 03 B7 F0 0B 00 00 48 8B CB E8", 6);
+
+    const bool ok = all ({ &npc, &enemy });
+
+    if (ok)
+    {
+      jumps.push_back ({ npc   [0], BuildRateRouteEnd (e, npc   [0], 8, DecodeRipTarget (npc   [0] + 41, 1, 5), true),  8 });
+      jumps.push_back ({ enemy [0], BuildRateRouteEnd (e, enemy [0], 7, DecodeRipTarget (enemy [0] + 47, 1, 5), false), 7 });
+    }
+
+    finish (rate_routeends, ok);
+  }
+
   // Menu list widgets (Items list and others): a scroll or highlight step runs while a
   //   progress value goes up by 1.0 per frame to its length (5 for the list scroll).  At 60
   //     FPS that is 83 ms, longer than the 50 ms key repeat, so held keys scrolled slower
@@ -6387,7 +6489,7 @@ SK_FAR_FPSFixes_Summary (void)
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
-                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
+                        &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_routeends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers, &rate_textskip } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
