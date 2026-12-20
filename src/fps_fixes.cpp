@@ -2621,15 +2621,21 @@ SignalCheck_Detour (uint8_t* cond)
 //         fiber (+190h) is not running and it is not done (+4).  The test looks at
 //           the current read list only, so a signal that is readable for its one
 //             frame while the handler is still busy, or while the scripts are not
-//               updated, is lost, and the script waits forever for it (Ending E:
-//                 no "Do you give up?" prompt after a death).
+//               updated, is lost.  At 60 FPS that frame is 1/60 s; above it is less,
+//                 and a signal is lost that the script would have been in time for.
 //
 //   * Kept signals: as each frame's read list rotates out (SignalListRotate), every
 //       enabled trigger the game did not test in that frame is tested against it.
 //         A signal that newly appeared (it was not there the frame before, so a
 //           signal held over many frames does not run the handler twice) is kept
-//             until the trigger is idle again; the game's test then reports it and
-//               the handler starts as it would have.  Kept signals expire after 30 s.
+//             for as long as it is there at 60 FPS, one frame of 1/60 s; if the trigger
+//               is idle again by then, the game's test reports it and the handler
+//                 starts as it would have.
+//
+//   * No longer than that: scripts count on the game losing what comes later.  The Pod's
+//       talk on arriving in the Copied City switches its area off only once it is over;
+//         crossing that area's edge again meanwhile is a second signal, and kept for longer
+//           (FAR once did, for 30 s) it ran the whole talk again.
 //////////////////////////////////////////////////////////////////////////////
 using TriggerSignalTest_pfn = bool  (*)(uint8_t* store, uint8_t* key, uint8_t* cond);
 
@@ -2638,7 +2644,8 @@ struct trigger_state_s
   uint64_t seen_seq    = 0;     // Last scan that found the trigger
   uint64_t checked_seq = 0;     // Last frame the game tested its signal
   uint64_t fiber       = 0;     // Handler fiber (+190h) at the last scan
-  uint64_t kept_ms     = 0;     // When a signal was kept (0 = none)
+  bool     kept        = false; // A signal is kept for it
+  float    kept_age    = 0.0f;  // ... for this long, in frames of 60 FPS, with the one it came in
   bool     present     = false; // Its signal was in the last scanned list
 
   // A signal it did not take (kept or, with the fixes off, lost), until it could have
@@ -2655,6 +2662,10 @@ struct
                         state;
   bool                  ready    = false;
 } triggers;
+
+// How long a signal is kept, in frames of 60 FPS: a bit less than one, so at 60 FPS the game loses
+//   what it always did
+constexpr float     kept_life         = 0.95f;
 
 constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
                     ScriptMgrTriggers = 0x20,    // Trigger object* array, count at +28h
@@ -2754,7 +2765,7 @@ TriggerCouldAgain (const uint8_t* t, trigger_state_s& s, bool fix)
                                  fix ? SK_FAR_IssueLevel::Handled : SK_FAR_IssueLevel::Certain );
 
   else
-    SK_FAR_EventTimeline_NoteMore ( std::format ("{}: {}", fix ? "Signal kept" : "Signal lost", name).c_str (),
+    SK_FAR_EventTimeline_NoteMore ( std::format ("Signal missed: {}", name).c_str (),
                                     std::format ( "{}: not the frame rate's doing, the game alone loses it at 60 FPS too", what ).c_str () );
 }
 
@@ -2774,8 +2785,8 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
     return;
   }
 
-  const uint64_t now_ms = GetTickCount64 ();
-  int            guard  = 0;
+  const float step  = FrameStepNow ();
+  int         guard = 0;
 
   for ( uint8_t* mgr = *triggers.managers;
                  mgr != nullptr && guard < 64;
@@ -2801,14 +2812,14 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
       // A new handler fiber: the handler started (and used any kept signal)
       if (known && fiber != 0 && fiber != s.fiber)
       {
-        if (s.kept_ms != 0)
+        if (s.kept)
         {
           SK_LOGi0 (L"Script event %hs: handler started (kept signal)", TriggerName (t));
           SK_FAR_EventTimeline_Note (std::format ("Kept signal used: {}", TriggerName (t)).c_str (),
                                      "The script's event handler started by a signal that FAR had kept for it");
         }
 
-        s.kept_ms = 0;
+        s.kept = false;
       }
 
       if (s.missed_qpc != 0 && (s.missed_busy ? fiber != s.fiber : s.checked_seq > s.missed_seq))
@@ -2816,13 +2827,9 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
 
       s.fiber = fiber;
 
-      if (s.kept_ms != 0 && now_ms - s.kept_ms > 30000)
-      {
-        SK_LOGi0 (L"Script event %hs: kept signal expired", TriggerName (t));
-        SK_FAR_EventTimeline_Note (std::format ("Kept signal expired: {}", TriggerName (t)).c_str (),
-                                   "FAR kept a signal for this script's event handler for 30 seconds, and the script never took it");
-        s.kept_ms = 0;
-      }
+      // Gone at 60 FPS too by now
+      if (s.kept && (s.kept_age += step) >= kept_life)
+        s.kept = false;
 
       // Signal triggers only, as in the game's test
       if ( *reinterpret_cast <uint32_t *> (t)               == 0 ||
@@ -2838,23 +2845,23 @@ TriggerLatchScan (uint8_t* list, uint64_t seq)
 
       s.present = present;
 
-      if (rising && known && s.checked_seq != seq && s.kept_ms == 0)
+      if (rising && known && s.checked_seq != seq && ! s.kept)
       {
-        if (fix)
-        {
-          s.kept_ms = now_ms | 1;
+        s.kept     = fix && step < kept_life;
+        s.kept_age = step;
 
-          SK_LOGi0 ( L"Script event %hs: signal kept (%ls)", TriggerName (t),
-                       busy ? L"its handler is still running" : L"not tested that frame" );
-        }
+        if (fix)
+          SK_LOGi0 ( L"Script event %hs: signal missed (%ls)%ls", TriggerName (t),
+                       busy   ? L"its handler is still running" : L"not tested that frame",
+                       s.kept ? L", kept for the rest of 1/60 s" : L"" );
 
         s.missed_qpc  = QpcNow ();
         s.missed_seq  = seq;
         s.missed_busy = busy;
 
-        SK_FAR_EventTimeline_Note (std::format ("{}: {}", fix ? "Signal kept" : "Signal lost", TriggerName (t)).c_str (),
-                                   busy ? "The signal came while the script's event handler was still running: the game alone loses it"
-                                        : "The script did not look at its signals in that frame: the game alone loses it");
+        SK_FAR_EventTimeline_Note (std::format ("Signal missed: {}", TriggerName (t)).c_str (),
+                                   busy ? "The signal came while the script's event handler was still running: the game loses it"
+                                        : "The script did not look at its signals in that frame: the game loses it");
       }
     }
   }
@@ -2882,7 +2889,7 @@ TriggerSignalTest_Detour (uint8_t* store, uint8_t* key, uint8_t* cond)
   {
     it->second.checked_seq = signals.read_seq;
 
-    if ((! hit) && it->second.kept_ms != 0 && rate->enabled)
+    if ((! hit) && it->second.kept && rate->enabled)
       hit = true;
   }
 
