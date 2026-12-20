@@ -128,6 +128,9 @@ bool __FAR_VP9Movies    = true;
 bool __FAR_H264Hardware = true;  // decode on the GPU, if it can
 bool __FAR_RTXVideoSR   = true;  // NVIDIA RTX Video Super Resolution, on GPU-decoded movies
 bool __FAR_RTXVideoHDR  = true;  // NVIDIA RTX Video HDR, while the game outputs HDR10
+bool __FAR_MovieHDR     = true;  // FAR's own SDR to HDR, on any GPU, where RTX Video HDR is not used
+bool __FAR_MovieDeband  = true;  // Takes the bands out of smooth areas
+int  __FAR_MovieHDRNits = 600;   // its brightest white
 
 namespace
 {
@@ -137,6 +140,9 @@ sk::ParameterBool* far_vp9_movies    = nullptr;
 sk::ParameterBool* far_h264_hardware = nullptr;
 sk::ParameterBool* far_rtx_video_sr  = nullptr;
 sk::ParameterBool* far_rtx_video_hdr = nullptr;
+sk::ParameterBool* far_movie_hdr      = nullptr;
+sk::ParameterInt*  far_movie_hdr_nits = nullptr;
+sk::ParameterBool* far_movie_deband   = nullptr;
 sk::ParameterInt*  far_movie_memory  = nullptr;
 sk::ParameterStringW* far_movie_folder = nullptr;
 int                movie_memory_auto = 0;   // 0 = from the movies' size, else the scale
@@ -160,6 +166,24 @@ int                movie_memory_auto = 0;   // 0 = from the movies' size, else t
 //        it draws the processed copy, else (MPEG-1 movies, or a stale ring) the
 //          game's own conversion.  So which frame the game shows never matters
 //            to FAR, and a frame without its copy still shows as before.
+//
+// SDR to HDR, FAR's own, on any GPU: the same shader can brighten what it writes to
+//   the HDR image, which else ends at the game's 200 nits white.  Nothing changes up
+//     to half of that white; from there colours rise along a cubic curve, white to the
+//       set brightness (MovieHDRWhite).
+//
+//   * A colour counts by the middle of its luminance and its largest channel: by the
+//       first alone a fire would stay as it was, by the second a blue sky would glare.
+//
+//   * Movies are 8 bit: near white the curve makes about four steps of one, which would
+//       show as bands.  Noise of one step, only in what is added, hides them.
+//
+//   * Bright scenes are held back, so a white one does not glare: what a frame gains on
+//       average nears 50 nits and never passes it (a small highlight gets all of its
+//         brightness, an all white frame 250 nits).  A compute shader measures it at
+//           each draw, from the frame alone, so nothing lags behind a cut or a flash.
+//
+//   The SDR image stays the game's, and so do movies with RTX Video HDR, which goes first.
 //////////////////////////////////////////////////////////////////////////////
 const GUID FAR_NV_VSR_GUID     = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } };
 const GUID FAR_NV_TRUEHDR_GUID = { 0xfdd62bb4, 0x620b, 0x4fd7, { 0x9a, 0xb3, 0x1e, 0x59, 0xd0, 0xd5, 0x44, 0xb3 } };
@@ -3376,6 +3400,33 @@ SK_FAR_Movies_Init (void)
   if (! far_rtx_video_hdr->load (__FAR_RTXVideoHDR))
         far_rtx_video_hdr->store (__FAR_RTXVideoHDR = true);
 
+  far_movie_hdr =
+    dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (L"FAR's own SDR to HDR for movies, in HDR without RTX Video HDR"));
+
+  far_movie_hdr->register_to_ini (far_prefs, L"FAR.Movies", L"SDRToHDR");
+
+  if (! far_movie_hdr->load (__FAR_MovieHDR))
+        far_movie_hdr->store (__FAR_MovieHDR = true);
+
+  far_movie_deband =
+    dynamic_cast <sk::ParameterBool *> (far_factory->create_parameter <bool> (L"Takes the bands out of the movies' smooth areas"));
+
+  far_movie_deband->register_to_ini (far_prefs, L"FAR.Movies", L"ReduceBanding");
+
+  if (! far_movie_deband->load (__FAR_MovieDeband))
+        far_movie_deband->store (__FAR_MovieDeband = true);
+
+  far_movie_hdr_nits =
+    dynamic_cast <sk::ParameterInt *> (far_factory->create_parameter <int> (L"Its brightest white (Nits)"));
+
+  far_movie_hdr_nits->register_to_ini (far_prefs, L"FAR.Movies", L"SDRToHDRNits");
+
+  if (! static_cast <sk::iParameter *> (far_movie_hdr_nits)->load ())
+    far_movie_hdr_nits->store (__FAR_MovieHDRNits);
+
+  __FAR_MovieHDRNits =
+    std::clamp (far_movie_hdr_nits->get_value (), FAR_HDR_GAME_PEAK, FAR_HDR_PEAK_MAX);
+
   far_movie_memory =
     dynamic_cast <sk::ParameterInt *> (far_factory->create_parameter <int> (L"Movie memory scale (0 = from the movies' size)"));
 
@@ -3566,21 +3617,28 @@ constexpr uint32_t FAR_MOVIE_BLEND_PS_CRC [2] = { 0x180ac381, 0xb01f8642 }; // i
 //     as HDR10 into the linear HDR image (1.0 = the game's 200 nits white), the SDR
 //       image keeping the game's conversion.  With FAR_BLEND, as the game's blend: the
 //         first draw of each new frame shows it halfway between the one before (t3-t5)
-//           and it (t0-t2)
+//           and it (t0-t2).  With FAR_HOLD, the compute shader of the SDR to HDR (Hold)
 const char far_movie_hlsl [] = R"(
 cbuffer HwShaderBuffer : register (b1)  { float4x4 g_WorldMatrix; float4 g_MatrialColor; float4 g_Gamma; }
-cbuffer FARMovie       : register (b13) { uint4 far_ring; }  // x: id (own copies: their slices, t0's | t3's << 8),
-                                                             //   y: HDR10, z: own copies, w: their size
+cbuffer FARMovie       : register (b13)
+{
+  uint4  far_ring; // x: id (own copies: their slices, t0's | t3's << 8), y: HDR10, z: own copies,
+                   //   w: the picture's size in the game's textures (0: not known)
+  float4 far_hdr;  // SDR to HDR, x: the brightest white (1.0 = the game's: off), y: a number for the noise,
+                   //   z: Reduce Banding, w: its steps for o0 + 4 x o1's (Dither)
+}
 
 Texture2D      g_Texture0 : register (t0);  SamplerState g_Texture0Sampler : register (s0);
 Texture2D      g_Texture1 : register (t1);  SamplerState g_Texture1Sampler : register (s1);
 Texture2D      g_Texture2 : register (t2);  SamplerState g_Texture2Sampler : register (s2);
-#ifdef FAR_BLEND
+#if defined (FAR_BLEND) || defined (FAR_HOLD)
 Texture2D      g_Texture3 : register (t3);  SamplerState g_Texture3Sampler : register (s3);
 Texture2D      g_Texture4 : register (t4);  SamplerState g_Texture4Sampler : register (s4);
 Texture2D      g_Texture5 : register (t5);  SamplerState g_Texture5Sampler : register (s5);
 #endif
 Texture2DArray g_Frames   : register (t13);
+
+StructuredBuffer <float> g_Hold : register (t14); // SDR to HDR: how much of it this frame gets
 
 uint TagByte (Texture2D y, uint x) { return (uint) round (y.Load (int3 (x, 0, 0)).a * 255.0); }
 
@@ -3595,17 +3653,187 @@ float3 PQToNits (float3 e)
   return 10000.0 * pow (max (p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578);
 }
 
+// Even noise from 0 to 1 (interleaved gradient noise), in another pattern each frame and for each n
+float Noise (float2 pos, float n)
+{
+  return frac (52.9829189 * frac (dot (pos + 5.588238 * far_hdr.y + float2 (47.0, 17.0) * n, float2 (0.06711056, 0.00583715))));
+}
+
+// Reduce Banding, the movie's own steps: pairs of points on both sides of a pixel, up to REACH (of the
+//   picture's height) away in all directions.  Where both differ from it by hardly more than one of the
+//     movie's 255 steps, it is a smooth area, and they count for the pixel's colour; by 3 they are past
+//       an edge or in a detail.  A pair's middle keeps the slope of a gradient as it is.
+static const uint  PAIRS = 8;
+static const float REACH = 0.027;
+
+void Pair (uint i, float2 pos, float2 size, out float2 d)
+{
+  float s, c;
+  sincos (6.2831853 * Noise (pos, 0.0) + 2.3999632 * i, s, c);
+
+  d = float2 (c, s) * REACH * size.y * ((i + Noise (pos, 1.0)) / PAIRS) / size;
+}
+
+float Near (float most) { return saturate (2.0 - most * (255.0 / 1.6)); }
+
+float3 SmoothPlanes ( Texture2D ty, Texture2D tu, Texture2D tv, SamplerState sy, SamplerState su, SamplerState sv,
+                      float2 uv, float2 pos, float3 c )
+{
+  float2 size;
+  ty.GetDimensions (size.x, size.y);
+
+  float3 sum = c, weight = 1.0;
+
+  [unroll]
+  for (uint i = 0; i < PAIRS; ++i)
+  {
+    float2 d;
+    Pair (i, pos, size, d);
+
+    const float2 y = float2 (ty.SampleLevel (sy, uv + d, 0).a, ty.SampleLevel (sy, uv - d, 0).a);
+    const float  n = Near (max (abs (y.x - c.x), abs (y.y - c.x)));
+
+    sum.x    += n * 0.5 * (y.x + y.y);
+    weight.x += n;
+
+    // The colour, at half the picture's size: every other pair
+    if ((i & 1) == 0)
+    {
+      const float2 u = float2 (tu.SampleLevel (su, uv + d, 0).a, tu.SampleLevel (su, uv - d, 0).a),
+                   v = float2 (tv.SampleLevel (sv, uv + d, 0).a, tv.SampleLevel (sv, uv - d, 0).a);
+      const float2 m = max (abs (float2 (u.x, v.x) - c.yz), abs (float2 (u.y, v.y) - c.yz));
+      const float  k = min (n, Near (max (m.x, m.y)));
+
+      sum.yz    += k * 0.5 * float2 (u.x + u.y, v.x + v.y);
+      weight.yz += k;
+    }
+  }
+
+  return sum / weight;
+}
+
+// The same for RTX Video's copy of it
+float3 SmoothCopy (float3 at, float2 pos, float3 c)
+{
+  float3 size;
+  g_Frames.GetDimensions (size.x, size.y, size.z);
+
+  float4 sum = float4 (c, 1.0);
+
+  [unroll]
+  for (uint i = 0; i < PAIRS; ++i)
+  {
+    float2 d;
+    Pair (i, pos, size.xy, d);
+
+    const float3 a = g_Frames.SampleLevel (g_Texture0Sampler, float3 (at.xy + d, at.z), 0).rgb,
+                 b = g_Frames.SampleLevel (g_Texture0Sampler, float3 (at.xy - d, at.z), 0).rgb;
+    const float3 m = max (abs (a - c), abs (b - c));
+
+    sum += Near (max (m.r, max (m.g, m.b))) * float4 (0.5 * (a + b), 1.0);
+  }
+
+  return sum.rgb / sum.a;
+}
+
+// Reduce Banding, the steps of the image written to (steps): 1 R11G11B10_FLOAT, the game's, which keeps
+//   6 bits after a colour's first one (5 of the blue), 0.8 to 1.6 % of it (1.6 to 3.1 %); 2 and 3 8 and
+//     10 bits; 0 fine enough as it is.  Between two steps, the nearer one more often.  The exact step, so
+//       the GPU has nothing left to round
+float3 Dither (float3 c, float2 pos, uint steps)
+{
+  if (steps == 0 || steps > 3)
+    return c;
+
+  const float3 grid  = (steps == 1) ? asfloat (max (asuint (max (c, 0.0)) & 0x7F800000, 0x38800000)) / float3 (64.0, 64.0, 32.0)
+                                    : 1.0 / ((steps == 2) ? 255.0 : 1023.0);
+  const float3 noise = float3 (Noise (pos, 2.0), Noise (pos, 3.0), Noise (pos, 4.0)) +
+                       float3 (Noise (pos, 5.0), Noise (pos, 6.0), Noise (pos, 7.0)) - 0.5;
+
+  return max (floor (c / grid + noise), 0.0) * grid;
+}
+
+// SDR to HDR: where it starts (linear, 1.0 = white), and how far up from there a colour is, 0 to 1
+static const float HDR_KNEE = 0.5;
+
+float HDRPart (float n)
+{
+  const float t = saturate ((n - HDR_KNEE) / (1.0 - HDR_KNEE));
+  return t * t * t;
+}
+
+// How bright a colour counts for it
+float HDRNorm (float3 c)
+{
+  return 0.5 * (dot (c, float3 (0.2126, 0.7152, 0.0722)) + max (c.r, max (c.g, c.b)));
+}
+
+// How much brighter the movie's colour rgb gets (1.0 up to the knee)
+float Brighten (float3 rgb, float2 pos)
+{
+  if (far_hdr.x <= 1.0)
+    return 1.0;
+
+  // One step of the movie's 219; half with Reduce Banding, which leaves little of them
+  const float noise = (Noise (pos, 0.0) - 0.5) / (far_hdr.z > 0.0 ? 438.0 : 219.0);
+
+  const float n = HDRNorm (SRGBToLinear (pow (abs (rgb),         g_Gamma.x)));
+  const float d = HDRNorm (SRGBToLinear (pow (abs (rgb + noise), g_Gamma.x)));
+
+  return 1.0 + (far_hdr.x - 1.0) * g_Hold [0] * HDRPart (d) / max (n, HDR_KNEE);
+}
+
+#ifdef FAR_HOLD
+RWStructuredBuffer <float> o_Hold : register (u0);
+
+groupshared float g_Parts [32 * 18];
+
+// 128x72 points of the frame's Y (t0; of a blend, both frames', else t3 is t0 too)
+[numthreads (32, 18, 1)]
+void Hold (uint3 id : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+  uint2 size;
+  g_Texture0.GetDimensions (size.x, size.y);
+
+  if (far_ring.w != 0)
+    size = min (size, uint2 (far_ring.w & 0xFFFF, far_ring.w >> 16));
+
+  float part = 0.0;
+
+  for (uint i = 0; i < 16; ++i)
+  {
+    const uint2 cell = id.xy * 4 + uint2 (i % 4, i / 4);
+    const int3  p    = int3 ((cell * 2 + 1) * size / uint2 (256, 144), 0);
+    const float y    = 0.5 * (g_Texture0.Load (p).a + g_Texture3.Load (p).a);
+
+    part += HDRPart (SRGBToLinear (saturate (1.164 * (y - 0.0625))).x);
+  }
+
+  g_Parts [index] = part;
+
+  GroupMemoryBarrierWithGroupSync ();
+
+  if (index == 0)
+  {
+    float sum = 0.0;
+
+    for (uint n = 0; n < 32 * 18; ++n)
+      sum += g_Parts [n];
+
+    // What the frame would gain on average (1.0 = 200 nits), and what it gets: at most 0.25
+    const float gain = (far_hdr.x - 1.0) * sum / (128.0 * 72.0);
+
+    o_Hold [0] = 1.0 / sqrt (1.0 + (gain * gain) / (0.25 * 0.25));
+  }
+}
+#endif
+
 // One frame: the game's conversion (rgb) and, if it has one, FAR's processed copy (copy)
 bool Frame ( Texture2D ty, Texture2D tu, Texture2D tv, SamplerState sy, SamplerState su, SamplerState sv,
-             float2 uv, uint own_slice, out float3 rgb, out float3 copy )
+             float2 uv, float2 pos, uint own_slice, out float3 rgb, out float3 copy )
 {
-  const float y = ty.Sample (sy, uv).a - 0.0625;
-  const float u = tu.Sample (su, uv).a - 0.5;
-  const float v = tv.Sample (sv, uv).a - 0.5;
+  float3 planes = float3 (ty.Sample (sy, uv).a, tu.Sample (su, uv).a, tv.Sample (sv, uv).a);
 
-  rgb  = float3 (1.164 * y + 1.596 * v,
-                 1.164 * y - 0.813 * v - 0.392 * u,
-                 1.164 * y + 2.017 * u);
   copy = 0.0;
 
   // The tag: FA C7 id slot ~id ~slot w(16) h(16) 5A A5
@@ -3627,8 +3855,25 @@ bool Frame ( Texture2D ty, Texture2D tu, Texture2D tv, SamplerState sy, SamplerS
     const float2 size = own ? float2 (far_ring.w & 0xFFFF, far_ring.w >> 16)
                             : float2 (TagByte (ty, 6) + TagByte (ty, 7) * 256, TagByte (ty, 8) + TagByte (ty, 9) * 256);
 
-    copy = g_Frames.Sample (sy, float3 (uv * float2 (yw, yh) / max (size, 1.0), own ? own_slice : slot)).rgb;
+    const float3 at = float3 (uv * float2 (yw, yh) / max (size, 1.0), own ? own_slice : slot);
+
+    copy = g_Frames.Sample (sy, at).rgb;
+
+    [branch]
+    if (far_hdr.z > 0.0)
+      copy = SmoothCopy (at, pos, copy);
   }
+
+  else [branch] if (far_hdr.z > 0.0)
+    planes = SmoothPlanes (ty, tu, tv, sy, su, sv, uv, pos, planes);
+
+  const float y = planes.x - 0.0625;
+  const float u = planes.y - 0.5;
+  const float v = planes.z - 0.5;
+
+  rgb = float3 (1.164 * y + 1.596 * v,
+                1.164 * y - 0.813 * v - 0.392 * u,
+                1.164 * y + 2.017 * u);
 
   return tagged;
 }
@@ -3643,11 +3888,11 @@ void main ( float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float4 col : COLOR0
 
   float3 rgb, copy;
   bool   tagged = Frame ( g_Texture0, g_Texture1, g_Texture2, g_Texture0Sampler, g_Texture1Sampler, g_Texture2Sampler,
-                            uv, far_ring.x & 0xFF, rgb, copy );
+                            uv, pos.xy, far_ring.x & 0xFF, rgb, copy );
 #ifdef FAR_BLEND
   float3 rgb2, copy2;
   const bool tagged2 = Frame ( g_Texture3, g_Texture4, g_Texture5, g_Texture3Sampler, g_Texture4Sampler, g_Texture5Sampler,
-                                 uv, (far_ring.x >> 8) & 0xFF, rgb2, copy2 );
+                                 uv, pos.xy, (far_ring.x >> 8) & 0xFF, rgb2, copy2 );
 
   tagged = tagged && tagged2;
   rgb    = lerp (rgb,  rgb2,  0.5);
@@ -3675,7 +3920,15 @@ void main ( float4 pos : SV_POSITION, float2 uv : TEXCOORD0, float4 col : COLOR0
   const float3 g = pow (abs (rgb * col.rgb), g_Gamma.x);
 
   o0 = float4 (g, col.w);
-  o1 = float4 ((tagged && far_ring.y != 0) ? hdr : SRGBToLinear (g), col.w);
+  o1 = float4 ((tagged && far_ring.y != 0) ? hdr : SRGBToLinear (g) * Brighten (rgb, pos.xy), col.w);
+
+  if (far_hdr.z > 0.0)
+  {
+    const uint steps = (uint) far_hdr.w;
+
+    o0.rgb = Dither (o0.rgb, pos.xy, steps & 3);
+    o1.rgb = Dither (o1.rgb, pos.xy, steps >> 2);
+  }
 }
 )";
 
@@ -3781,13 +4034,45 @@ struct rtx_own_s
   }
 } rtx_own;
 
+// FAR's own SDR to HDR: the movies' brightest white over the game's, or 1 (off).  Only with FAR's
+//   HDR output (a peak brightness set): the game's own hardly shows more than its white.
+float
+MovieHDRWhite (void)
+{
+  const int   peak  = SK_FAR_GetHDRPeak       ();
+  const float white = SK_FAR_HDRGameWhiteNits ();
+
+  if (! (__FAR_MovieHDR && MovieOutputIsHDR ()) || peak <= FAR_HDR_GAME_PEAK || white <= 0.0f)
+    return 1.0f;
+
+  return std::max (1.0f, static_cast <float> (std::min (__FAR_MovieHDRNits, peak)) / white);
+}
+
+// What the last movie draw used, for the control panel
+enum class movie_hdr_e { none, far_own, rtx };
+std::atomic <movie_hdr_e> movie_hdr_used { movie_hdr_e::none };
+
+// FARMovie, as FAR's shaders have it
+struct movie_cb_s
+{
+  UINT  ring [4] = { ~0u, 0, 0, 0 };
+  float hdr  [4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+};
+
 struct rtx_game_s
 {
   SK_ComPtr <ID3D11PixelShader>        game_ps [2], game_blend_ps [2], ps, blend_ps; // the game's: HDR, SDR
   bool                                 failed = false;
   bool                                 hdr    = false;  // the game's output was HDR10 at the last draw
   SK_ComPtr <ID3D11Buffer>             cb;
-  UINT                                 cb_id  = ~0u, cb_hdr = ~0u;
+  movie_cb_s                           cb_now;          // what it holds
+  bool                                 cb_set = false;
+
+  // SDR to HDR: how much of it a frame gets (Hold)
+  SK_ComPtr <ID3D11ComputeShader>       hold_cs;
+  SK_ComPtr <ID3D11UnorderedAccessView> hold_uav;
+  SK_ComPtr <ID3D11ShaderResourceView>  hold_srv;
+  bool                                  hold_failed = false;
 
   std::shared_ptr <rtx_ring_s>         ring;     // opened on the game's device
   SK_ComPtr <ID3D11Device>             device;
@@ -4109,6 +4394,79 @@ ProcessGameFrame (ID3D11Device* pDev, ID3D11DeviceContext* pDevCtx, bool blend, 
   return true;
 }
 
+// SDR to HDR: the compute shader that tells how much of it a frame gets, made at its first use
+bool
+MakeHold (ID3D11Device* pDev)
+{
+  auto& st = rtx_game;
+
+  if (st.hold_failed || st.hold_cs.p != nullptr)
+    return ! st.hold_failed;
+
+  const D3D_SHADER_MACRO    macros [] = { { "FAR_HOLD", "1" }, { nullptr, nullptr } };
+  SK_ComPtr <ID3DBlob>      code, errors;
+  SK_ComPtr <ID3D11Buffer>  buf;
+
+  const D3D11_BUFFER_DESC bd = { sizeof (float), D3D11_USAGE_DEFAULT,
+                                   D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE, 0,
+                                     D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof (float) };
+
+  HRESULT hr = S_OK;
+
+  if ( FAILED (hr = SK_D3D_Compile (far_movie_hlsl, sizeof (far_movie_hlsl) - 1, "FAR_MovieHold", macros, nullptr,
+                                      "Hold", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code.p, &errors.p))             ||
+       FAILED (hr = pDev->CreateBuffer              (&bd, nullptr, &buf.p))                                                 ||
+       FAILED (hr = pDev->CreateUnorderedAccessView (buf.p, nullptr, &st.hold_uav.p))                                       ||
+       FAILED (hr = pDev->CreateShaderResourceView  (buf.p, nullptr, &st.hold_srv.p))                                       ||
+       FAILED (hr = pDev->CreateComputeShader       (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &st.hold_cs.p)) )
+  {
+    SK_LOGi0 ( L"Movies: no SDR to HDR, its compute shader failed (%x): %hs", hr,
+                 errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ()) : "" );
+
+    st.hold_failed = true;
+  }
+
+  return ! st.hold_failed;
+}
+
+// ... and it run for the frame about to be drawn (the compute stage's state kept), with FARMovie set
+void
+RunHold (ID3D11DeviceContext* pDevCtx, bool blend)
+{
+  auto& st = rtx_game;
+
+  SK_ComPtr <ID3D11ShaderResourceView>  y [2], old_srv [2];
+  SK_ComPtr <ID3D11ComputeShader>       old_cs;
+  SK_ComPtr <ID3D11Buffer>              old_cb;
+  SK_ComPtr <ID3D11UnorderedAccessView> old_uav;
+
+  pDevCtx->PSGetShaderResources (0, 1, &y [0].p);
+
+  if (blend)
+    pDevCtx->PSGetShaderResources (3, 1, &y [1].p);
+  else
+    y [1] = y [0];
+
+  pDevCtx->CSGetShader               (&old_cs.p, nullptr, nullptr);
+  pDevCtx->CSGetShaderResources      (0,  1, &old_srv [0].p);
+  pDevCtx->CSGetShaderResources      (3,  1, &old_srv [1].p);
+  pDevCtx->CSGetConstantBuffers      (13, 1, &old_cb.p);
+  pDevCtx->CSGetUnorderedAccessViews (0,  1, &old_uav.p);
+
+  pDevCtx->CSSetShader               (st.hold_cs.p, nullptr, 0);
+  pDevCtx->CSSetShaderResources      (0,  1, &y [0].p);
+  pDevCtx->CSSetShaderResources      (3,  1, &y [1].p);
+  pDevCtx->CSSetConstantBuffers      (13, 1, &st.cb.p);
+  pDevCtx->CSSetUnorderedAccessViews (0,  1, &st.hold_uav.p, nullptr);
+  pDevCtx->Dispatch                  (1, 1, 1);
+
+  pDevCtx->CSSetShader               (old_cs.p, nullptr, 0);
+  pDevCtx->CSSetShaderResources      (0,  1, &old_srv [0].p);
+  pDevCtx->CSSetShaderResources      (3,  1, &old_srv [1].p);
+  pDevCtx->CSSetConstantBuffers      (13, 1, &old_cb.p);
+  pDevCtx->CSSetUnorderedAccessViews (0,  1, &old_uav.p, nullptr);
+}
+
 } // namespace
 
 // At each 4-index DrawIndexed: true if it was the game's movie quad, drawn here
@@ -4118,7 +4476,9 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
 {
   auto& st = rtx_game;
 
-  if (st.failed || ! (__FAR_RTXVideoSR || __FAR_RTXVideoHDR))
+  const bool rtx = __FAR_RTXVideoSR || __FAR_RTXVideoHDR;
+
+  if (st.failed || ! (rtx || __FAR_MovieHDR || __FAR_MovieDeband))
     return false;
 
   SK_ComPtr <ID3D11PixelShader> pPS;
@@ -4182,6 +4542,15 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
     }
   }
 
+  // FAR's own SDR to HDR, for frames without RTX Video HDR
+  float hdr_white = MovieHDRWhite ();
+
+  if (! rtx && hdr_white <= 1.0f && ! __FAR_MovieDeband)
+  {
+    movie_hdr_used.store (movie_hdr_e::none);
+    return false;
+  }
+
   SK_ComPtr <ID3D11Device> pDev;
   pDevCtx->GetDevice (&pDev.p);
 
@@ -4189,7 +4558,7 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
   {
     SK_ComPtr <ID3DBlob> code, blend_code, errors;
 
-    D3D11_BUFFER_DESC      bd       = { 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER };
+    D3D11_BUFFER_DESC      bd       = { sizeof (movie_cb_s), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER };
     const D3D_SHADER_MACRO blends [] = { { "FAR_BLEND", "1" }, { nullptr, nullptr } };
 
     if ( FAILED (SK_D3D_Compile (far_movie_hlsl, sizeof (far_movie_hlsl) - 1, "FAR_Movie", nullptr, nullptr,
@@ -4206,7 +4575,99 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
       rtx_draw_failed.store (true);
       return false;
     }
+
+    st.cb_set = false;
   }
+
+  if (hdr_white > 1.0f && ! MakeHold (pDev.p))
+    hdr_white = 1.0f;
+
+  // The quad, drawn with FAR's shader: frames, the processed copies that info tells of (far_ring)
+  auto show = [&](ID3D11ShaderResourceView* frames, const UINT (&info) [4])
+  {
+    movie_cb_s cb;
+
+    memcpy (cb.ring, info, sizeof (cb.ring));
+
+    // RTX Video HDR goes first
+    const bool brighten = (hdr_white > 1.0f && cb.ring [1] == 0);
+
+    if (brighten)
+      cb.hdr [0] = hdr_white;
+
+    if (brighten || __FAR_MovieDeband)
+      cb.hdr [1] = static_cast <float> (SK_GetFramesDrawn () % 64);
+
+    if (__FAR_MovieDeband)
+    {
+      // The steps of the images written to (the shader's Dither)
+      SK_ComPtr <ID3D11RenderTargetView> rtv [2];
+      pDevCtx->OMGetRenderTargets (2, &rtv [0].p, nullptr);
+
+      UINT        steps       = 0;
+      DXGI_FORMAT formats [2] = { };
+
+      for (UINT i = 0; i < 2; ++i)
+      {
+        D3D11_RENDER_TARGET_VIEW_DESC rd = { };
+
+        if (rtv [i].p != nullptr)
+          rtv [i]->GetDesc (&rd);
+
+        formats [i] = rd.Format;
+
+        const UINT s = (rd.Format == DXGI_FORMAT_R11G11B10_FLOAT)    ? 1
+                     : (rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                        rd.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                        rd.Format == DXGI_FORMAT_B8G8R8X8_UNORM)     ? 2
+                     : (rd.Format == DXGI_FORMAT_R10G10B10A2_UNORM)  ? 3 : 0;
+
+        steps |= s << (i * 2);
+      }
+
+      // Once per change, for reports
+      static UINT logged_steps = ~0u;
+
+      if (std::exchange (logged_steps, steps) != steps)
+        SK_LOGi0 ( L"Movies: Reduce Banding dithers to the steps of formats %d and %d (%u, %u; 0: none needed)",
+                     formats [0], formats [1], steps & 3, steps >> 2 );
+
+      cb.hdr [2] = 1.0f;
+      cb.hdr [3] = static_cast <float> (steps);
+    }
+
+    if (! std::exchange (st.cb_set, true) || memcmp (&cb, &st.cb_now, sizeof (cb)) != 0)
+    {
+      st.cb_now = cb;
+      pDevCtx->UpdateSubresource (st.cb.p, 0, nullptr, &cb, 0, 0);
+    }
+
+    if (brighten)
+      RunHold (pDevCtx, blend);
+
+    movie_hdr_used.store ( brighten           ? movie_hdr_e::far_own
+                         : cb.ring [1] != 0 ? movie_hdr_e::rtx
+                                            : movie_hdr_e::none );
+
+    SK_ComPtr <ID3D11ShaderResourceView> old_srv [2];
+    SK_ComPtr <ID3D11Buffer>             old_cb;
+
+    pDevCtx->PSGetShaderResources (13, 2, &old_srv [0].p);
+    pDevCtx->PSGetConstantBuffers (13, 1, &old_cb.p);
+
+    ID3D11ShaderResourceView* srvs [2] = { frames, brighten ? st.hold_srv.p : nullptr };
+    ID3D11ShaderResourceView* keep [2] = { old_srv [0].p, old_srv [1].p };
+
+    pDevCtx->PSSetShader          (blend ? st.blend_ps.p : st.ps.p, nullptr, 0);
+    pDevCtx->PSSetShaderResources (13, 2, srvs);
+    pDevCtx->PSSetConstantBuffers (13, 1, &st.cb.p);
+
+    draw (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+
+    pDevCtx->PSSetShader          (pPS.p, nullptr, 0);
+    pDevCtx->PSSetShaderResources (13, 2, keep);
+    pDevCtx->PSSetConstantBuffers (13, 1, &old_cb.p);
+  };
 
   // The current ring, opened on the game's device
   std::shared_ptr <rtx_ring_s> ring;
@@ -4232,30 +4693,20 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
   {
     UINT shown = 0;
 
-    if (! ProcessGameFrame (pDev.p, pDevCtx, blend, shown))
+    if (rtx && ProcessGameFrame (pDev.p, pDevCtx, blend, shown))
+    {
+      show (rtx_own.srv.p, { shown, rtx_own.hdr ? 1u : 0u, 1, rtx_own.picture });
+      return true;
+    }
+
+    // Nor from RTX Video: the game's conversion, in FAR's shader for its SDR to HDR and Reduce Banding
+    if (hdr_white <= 1.0f && ! __FAR_MovieDeband)
+    {
+      movie_hdr_used.store (movie_hdr_e::none);
       return false;
+    }
 
-    const UINT data [4] = { shown, rtx_own.hdr ? 1u : 0u, 1, rtx_own.picture };
-    pDevCtx->UpdateSubresource (st.cb.p, 0, nullptr, data, 0, 0);
-
-    st.cb_id = ~0u;
-
-    SK_ComPtr <ID3D11ShaderResourceView> old_srv;
-    SK_ComPtr <ID3D11Buffer>             old_cb;
-
-    pDevCtx->PSGetShaderResources (13, 1, &old_srv.p);
-    pDevCtx->PSGetConstantBuffers (13, 1, &old_cb.p);
-
-    pDevCtx->PSSetShader          (blend ? st.blend_ps.p : st.ps.p, nullptr, 0);
-    pDevCtx->PSSetShaderResources (13, 1, &rtx_own.srv.p);
-    pDevCtx->PSSetConstantBuffers (13, 1, &st.cb.p);
-
-    draw (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
-
-    pDevCtx->PSSetShader          (pPS.p, nullptr, 0);
-    pDevCtx->PSSetShaderResources (13, 1, &old_srv.p);
-    pDevCtx->PSSetConstantBuffers (13, 1, &old_cb.p);
-
+    show (nullptr, { ~0u, 0, 0, game_picture.load () });
     return true;
   }
 
@@ -4307,30 +4758,7 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
   // FAR's frames up to the latest are done before the game reads them
   ctx4->Wait (st.fence.p, ring->signaled.load ());
 
-  if (st.cb_id != ring->id || st.cb_hdr != UINT (ring->hdr))
-  {
-    const UINT data [4] = { ring->id, ring->hdr ? 1u : 0u, 0, 0 };  // z: FAR's frames, tagged
-    pDevCtx->UpdateSubresource (st.cb.p, 0, nullptr, data, 0, 0);
-
-    st.cb_id  = ring->id;
-    st.cb_hdr = ring->hdr ? 1u : 0u;
-  }
-
-  SK_ComPtr <ID3D11ShaderResourceView> old_srv;
-  SK_ComPtr <ID3D11Buffer>             old_cb;
-
-  pDevCtx->PSGetShaderResources   (13, 1, &old_srv.p);
-  pDevCtx->PSGetConstantBuffers   (13, 1, &old_cb.p);
-
-  pDevCtx->PSSetShader            (blend ? st.blend_ps.p : st.ps.p, nullptr, 0);
-  pDevCtx->PSSetShaderResources   (13, 1, &st.srv.p);
-  pDevCtx->PSSetConstantBuffers   (13, 1, &st.cb.p);
-
-  draw (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
-
-  pDevCtx->PSSetShader            (pPS.p,    nullptr, 0);
-  pDevCtx->PSSetShaderResources   (13, 1, &old_srv.p);
-  pDevCtx->PSSetConstantBuffers   (13, 1, &old_cb.p);
+  show (st.srv.p, { ring->id, ring->hdr ? 1u : 0u, 0, 0 });  // z: FAR's frames, tagged
 
   return true;
 }
@@ -4347,6 +4775,9 @@ SK_FAR_Movies_ReleaseGameObjects (void)
   rtx_game.ps.Release            ();
   rtx_game.blend_ps.Release      ();
   rtx_game.cb.Release            ();
+  rtx_game.hold_cs.Release       ();
+  rtx_game.hold_uav.Release      ();
+  rtx_game.hold_srv.Release      ();
 
   for (int i = 0; i < 2; ++i)
   {
@@ -4471,24 +4902,26 @@ UTF8 (const std::wstring& w)
 
 } // namespace
 
-// The Movies section of FAR's control panel; true if a setting changed
+// The Movies settings, in the control panel's Movies section (place 0) and the Movie Player window
+//   (1, movie_player.cpp); true if one changed
 bool
-SK_FAR_Movies_DrawSettings (void)
+SK_FAR_Movies_DrawControls (int place)
 {
-  if (far_movie_folder == nullptr || ! ImGui::CollapsingHeader ("Movies"))
+  if (far_movie_folder == nullptr)
     return false;
 
   bool changed = false;
 
-  ImGui::TreePush ("");
-
   const ImVec4 warn (1.0f, 0.8f, 0.3f, 1.0f);
 
   //
-  // FAR's movie folder
+  // FAR's movie folder, and what is typed in each place
   //
-  static char buf [MAX_PATH * 3] = { };
-  static bool editing            = false;
+  static char bufs     [2][MAX_PATH * 3] = { };
+  static bool editings [2]               = { };
+
+  char (&buf) [MAX_PATH * 3] = bufs     [place != 0 ? 1 : 0];
+  bool& editing              = editings [place != 0 ? 1 : 0];
 
   if (! editing)
     strncpy_s (buf, UTF8 (far_movie_folder->get_value ()).c_str (), _TRUNCATE);
@@ -4725,6 +5158,89 @@ SK_FAR_Movies_DrawSettings (void)
 
   else if (const std::wstring status = GetStatus (rtx_status); ! status.empty ())
     ImGui::TextDisabled ("Last movie: %s", UTF8 (status).c_str ());
+
+  //
+  // Any GPU, SDR and HDR; a playing movie follows it at once
+  if (ImGui::Checkbox ("Reduce Banding", &__FAR_MovieDeband))
+  {
+    far_movie_deband->store (__FAR_MovieDeband);
+    changed = true;
+  }
+
+  if (ImGui::IsItemHovered ())
+    SK_FAR_SetTooltip ("Takes the visible steps out of smooth areas such as skies, fog and glows, on any GPU.\n\n"
+                       "The movies have few shades (8 bits) and the game's own images fewer still in bright areas. "
+                       "FAR smooths what differs by about one shade, leaves edges and details alone, and adds a fine "
+                       "noise no stronger than the game's own steps.");
+
+  // SDR to HDR, on any GPU (a playing movie follows both settings at once)
+  //
+  if (ImGui::Checkbox ("SDR to HDR", &__FAR_MovieHDR))
+  {
+    far_movie_hdr->store (__FAR_MovieHDR);
+    changed = true;
+  }
+
+  if (ImGui::IsItemHovered ())
+    SK_FAR_SetTooltip ("FAR's own SDR-to-HDR conversion, on every movie and any GPU, while the game shows "
+                       "HDR: the brightest parts of a movie rise above the game's 200 nits white, and the "
+                       "rest stays as it is.\n\n"
+                       "RTX Video HDR goes first: with that in use, this does nothing.");
+
+  ImGui::SameLine      ();
+  ImGui::BeginDisabled (! __FAR_MovieHDR);
+
+  const int hdr_peak = SK_FAR_GetHDRPeak ();
+  const int hdr_top  = std::clamp (hdr_peak, 300, 1000);
+        int hdr_nits = std::min (__FAR_MovieHDRNits, std::max (hdr_top, hdr_peak));
+
+  ImGui::SetNextItemWidth (ImGui::GetFontSize () * 14.0f);
+
+  // Ctrl+Click can type in any value
+  if (ImGui::SliderInt ("Brightest White", &hdr_nits, FAR_HDR_GAME_PEAK, hdr_top, "%d nits"))
+    __FAR_MovieHDRNits = std::clamp (hdr_nits, FAR_HDR_GAME_PEAK, FAR_HDR_PEAK_MAX);
+
+  if (ImGui::IsItemDeactivatedAfterEdit ())
+  {
+    far_movie_hdr_nits->store (__FAR_MovieHDRNits);
+    changed = true;
+  }
+
+  if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+    SK_FAR_SetTooltip ("How bright the white of a small highlight gets, up to Peak Brightness (200 nits is "
+                       "the game's own). Scenes with a lot of white get less of it, so they don't glare.\n\n"
+                       "Movies only have 8-bit colour: higher values make their compression easier to see.");
+
+  ImGui::EndDisabled ();
+
+  if (__FAR_MovieHDR)
+  {
+    if (SK_FAR_HDRGameWhiteNits () <= 0.0f)
+      ImGui::TextDisabled ("Not used: the game does not show HDR now.");
+
+    else if (hdr_peak <= FAR_HDR_GAME_PEAK)
+      ImGui::TextDisabled ("Not used: Peak Brightness is the game's, with no room above its white.");
+
+    else if (movie_hdr_used.load () == movie_hdr_e::rtx)
+      ImGui::TextDisabled ("Not used for the last movie: it had RTX Video HDR.");
+
+    else if (rtx_game.hold_failed)
+      ImGui::TextDisabled ("Not available (see the log).");
+  }
+
+  return changed;
+}
+
+// The Movies section of FAR's control panel; true if a setting changed
+bool
+SK_FAR_Movies_DrawSettings (void)
+{
+  if (far_movie_folder == nullptr || ! ImGui::CollapsingHeader ("Movies"))
+    return false;
+
+  ImGui::TreePush ("");
+
+  const bool changed = SK_FAR_Movies_DrawControls (0);
 
   ImGui::TreePop ();
 
