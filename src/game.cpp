@@ -732,6 +732,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
 
   SK_FAR_DebugTools_Tick ();
   SK_FAR_EventTimeline_EndFrame ();
+  SK_FAR_SceneRunner_EndFrame ();
 
   extern void SK_FAR_Culling_Tick (void);
               SK_FAR_Culling_Tick ();

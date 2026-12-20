@@ -90,7 +90,8 @@ struct alignas (16) rate_data_s
            step_max;
   volatile uint8_t enabled; // Set by game.cpp (FAR.FrameRate/FixAnimations)
   volatile uint8_t ui_tick; // This frame starts a 60 FPS frame (UI time): always 1 at 60 FPS and below, or while off
-  uint8_t  pad [2];
+  volatile uint8_t off_routeends; // Only this fix off, for the scene runner's own test (SK_FAR_FPSFixes_TestOff)
+  uint8_t  pad [1];
   float    stop_acc [3];    // Unspent frame time of each stopFrame countdown call site
   float    x60;             // UI frame time (seconds) -> step
   float    frame_eps,       // Whole 60 FPS frames of a timer: less than this over is no frame
@@ -1560,6 +1561,8 @@ BuildRateRouteEnd (emitter_s& e, uint8_t* site, size_t len, const uint8_t* point
   SseRip  (e, sse_movss, 0, &rate->step);
   e.bytes ({ 0x0F, 0x2F, 0x05 }); e.rip (&rate->step_whole);      // comiss xmm0,[step_whole]
   auto at60 = e.jcc32 (cc_ae);                                    // (60 FPS, or the setting off)
+  e.cmp_byte0 (&rate->off_routeends);
+  auto off  = e.jcc32 (cc_ne);
   if (npc) e.bytes ({ 0x48, 0x8D, 0x4B, 0x68 });                  // lea rcx,[rbx+68h]
   else     e.bytes ({ 0x48, 0x89, 0xD9 });                        // mov rcx,rbx
   e.call  (points);                                               // eax = how many points it has
@@ -1602,6 +1605,7 @@ BuildRateRouteEnd (emitter_s& e, uint8_t* site, size_t len, const uint8_t* point
   e.bind8 (stop);
   e.bytes ({ 0x83, 0xA7, 0xF4, 0x0B, 0x00, 0x00, 0x00 });         // and dword [rdi+BF4h],0
   e.bind32 (at60);
+  e.bind32 (off);
   e.bind32 (more);
   CopyCode (e, site, len);
   e.jmp   (site + len);
@@ -3030,13 +3034,15 @@ SceneClockEnded (const int32_t* scene)
   return true;
 }
 
+std::atomic <bool> scene_ends_off = false; // Only this fix off, see SK_FAR_FPSFixes_TestOff
+
 // Replaces the block's call for the length, whose only use is the test "time >= length - 2"
 int32_t
 SceneTotal_Detour (const int32_t* scene)
 {
   const int32_t total = scene_ends.total (scene);
 
-  if (rate == nullptr || (! rate->enabled) || total <= 0)
+  if (rate == nullptr || (! rate->enabled) || total <= 0 || scene_ends_off.load (std::memory_order_relaxed))
     return total;
 
   const float step = FrameStepNow ();
@@ -6110,7 +6116,8 @@ InstallRateFixes (void)
   //   * Every ordinary enemy is pulled 0.01 of the way to the player for half a second after some hits
   //       in the air, and 0.1 of the way to something for 10 frames when shocked.
   //   * The Pod program Gravity pulls bullets by a move per frame.
-  //   * Two states that only placed enemies get (+59C, setRtn 59 and 24), a fall and a pull.
+  //   * Two states that only placed enemies get (+59C, setRtn 59 and 24), a fall and a pull: the jump
+  //       of the Prologue's big machine out of the wall, 0.04 of the way forward per frame.
   //   * Em0101's tiers count 1/60 s per frame and ease by 0.005.  Em7000 drifts 0.05 of the way.
   //       Engels's turret spins up by 0.1, and it aims by half a degree.
   //   * Engels's and Em3000's guns wait 0.13 to 0.42 s between shots, and forget what the wait ran
@@ -6119,10 +6126,10 @@ InstallRateFixes (void)
   //       entries works on its own, and one that is not found is skipped.
   //
   //   The numbers are for 60 FPS; below, rate_kind_e says what becomes of each.  Compared in the
-  //     game at 60 and 120 FPS with spawned enemies put into these states (2026-12-20), except the
-  //       sway in shoot 'em up sections, the setRtn 24 pull, Engels's guns and aim, and the last
-  //         group: those were only tested as code.  Every pattern matches the listed number of times
-  //           in all 2021+ builds; NieRAutomataCompat.exe needs its own (the second one) for three.
+  //     game at 60 and 120 FPS with spawned enemies put into these states (2026-12-20), the setRtn 24
+  //       pull in the Prologue itself, except the sway in shoot 'em up sections, Engels's guns and aim,
+  //         and the last group: those were only tested as code.  Every pattern matches the listed number
+  //           of times in all 2021+ builds; NieRAutomataCompat.exe needs its own (the second one) for three.
   {
     static const struct
     {
@@ -6477,6 +6484,26 @@ SK_FAR_FPSFixes_Enable (bool enable)
 
   if (rate != nullptr)
     rate->enabled = enable ? 1 : 0;
+}
+
+// Two of the fixes for a soft-lock can go off on their own: a test of scenes that does not find those
+//   soft-locks then is not worth much (scene_runner.cpp).  "all": as with the setting off
+bool
+SK_FAR_FPSFixes_TestOff (const std::string& fix, bool off)
+{
+  if (fix == "sceneends")
+    scene_ends_off = off;
+
+  else if (fix == "routeends" && rate != nullptr)
+    rate->off_routeends = off ? 1 : 0;
+
+  else if (fix == "all" && rate != nullptr)
+    rate->enabled = rate_wanted && ! off ? 1 : 0;
+
+  else
+    return false;
+
+  return true;
 }
 
 std::string

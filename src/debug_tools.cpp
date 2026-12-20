@@ -4892,6 +4892,86 @@ StartPhase (int index)
   SK_LOGi0 (L"Phase requested: p%03x %hs (room %hs)", entry.phase, entry.label, entry.room);
 }
 
+// What the world remembers: the doors opened, the scripts that are done, the story's flags, the quests.
+//   A save has it as text ("version v0.0.2", "Scene", "Flags" ...), 7Ch into the save image.  Loading a
+//     save forgets the opened doors, then empties the memory and fills it again from that text (and
+//       writes it back into the image).  FAR does the same before a test starts a phase again: a jump
+//         alone keeps what the last try did, and the factory's lift door, for one, is then created
+//           open, with its invisible walls still up.  It has to be while another phase is loaded: the
+//             scripts write their state into the memory as they go.
+struct world_memory_s
+{
+  using Load_pfn   = bool (__fastcall *)(char* text);
+  using Forget_pfn = void (__fastcall *)(void);
+
+  bool               searched = false;
+  Load_pfn           load     = nullptr;
+  Forget_pfn         forget   = nullptr;
+  char*              text     = nullptr;
+
+  std::mutex         lock;
+  std::string        next;
+  std::atomic <bool> pending  = false;
+} world_memory;
+
+constexpr size_t world_text_size = 0x30000;
+
+bool
+FindWorldMemory (void)
+{
+  if (! world_memory.searched)
+  {
+    world_memory.searched = true;
+
+    auto rel = [](uint8_t* at, int disp, int next) { return at + next + *reinterpret_cast <int32_t *> (at + disp); };
+
+    // The end of the save loading, and where the Load menu asks for it
+    uint8_t* load = SK_FAR_Input_FindPattern ("World memory load",
+      "48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 44 8D 4E 01 4C 8D 05 ?? ?? ?? ?? 89 74 24 20 48 8D 0D ?? ?? ?? ?? E8");
+    uint8_t* ask  = SK_FAR_Input_FindPattern ("Opened doors forgotten",
+      "85 C0 74 ?? E8 ?? ?? ?? ?? 33 C0 C7 05 ?? ?? ?? ?? 04 00 00 00 89 05");
+
+    if (load != nullptr && ask != nullptr)
+    {
+      world_memory.text   = reinterpret_cast <char *>                     (rel (load, 3, 7));
+      world_memory.load   = reinterpret_cast <world_memory_s::Load_pfn>   (rel (load, 8, 12));
+      world_memory.forget = reinterpret_cast <world_memory_s::Forget_pfn> (rel (ask,  5, 9));
+    }
+  }
+
+  return world_memory.load != nullptr;
+}
+
+bool
+CallWorldLoad (const char* text, size_t len)
+{
+  __try
+  {
+    world_memory.forget ();
+
+    memcpy (world_memory.text,       text, len);
+    memset (world_memory.text + len, 0,    world_text_size - len);
+
+    return world_memory.load (world_memory.text);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// On the frame thread
+void
+RefillWorld (void)
+{
+  std::scoped_lock lock (world_memory.lock);
+
+  const bool ok = CallWorldLoad (world_memory.next.data (), world_memory.next.size ());
+
+  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs", world_memory.next.size (), ok ? "done" : "FAILED");
+}
+
 // The phase request is taken from the Start Menu's Debug Room code
 bool
 FindPhaseRequest (void)
@@ -4928,6 +5008,12 @@ RequestPhase (int index)
 
   return std::format ( "Phase p{:03x} {} (room {}) requested for the next frame",
                          phase_entries [index].phase, phase_entries [index].label, phase_entries [index].room );
+}
+
+const char*
+PhaseLabel (int index)
+{
+  return index >= 0 && index < static_cast <int> (std::size (phase_entries)) ? phase_entries [index].label : nullptr;
 }
 
 std::string
@@ -9247,6 +9333,9 @@ TimeStep_Detour (void* time)
   EnemySweepFrame ();
   DebugFlagsFrame ();
 
+  if (world_memory.pending.exchange (false))
+    RefillWorld ();
+
   if (const int index = phase_pending.exchange (-1); index >= 0)
     StartPhase (index);
 
@@ -13069,6 +13158,7 @@ constexpr const char* debug_help =
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
+  "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; the saves are put back) | scenes look | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
@@ -13676,6 +13766,10 @@ public:
           result = "phase list [pXXX] | phase <index> | phase <pXXX> [<label>]  (labels: phase list)";
       }
 
+      // scenes run <n> ... | scenes stop | scenes status
+      else if (cmd == "scenes")
+        result = SK_FAR_SceneRunner_Command (rest ());
+
       // test run <file> | test stop | test status
       else if (cmd == "test")
       {
@@ -13965,6 +14059,144 @@ SK_FAR_DebugTools_RegisterCommands (void)
 
 // FAR is unloading (exit, or a reload): close the files it writes.  They are opened deny-write,
 //   so a reloaded copy could not open them again while this copy still held them.
+// For the scene runner (scene_runner.cpp)
+bool
+SK_FAR_DebugTools_Robot (bool on)
+{
+  static bool ours = false;
+
+  if (on == ours)
+    return true;
+
+  if (on && autoplay.running.load ())
+    return false;
+
+  if (on)
+    AutoplayFind ();
+
+  autoplay.buttons = 0;
+  autoplay.lx = autoplay.ly = autoplay.rx = autoplay.ry = 0;
+
+  // (As a test script does: no script can start meanwhile)
+  autoplay.stop    = false;
+  autoplay.running = on;
+  autoplay.pad_on  = on;
+
+  if (on)
+    SK_XInput_VirtualPad = AutoplayPad;
+
+  ours = on;
+
+  return true;
+}
+
+void
+SK_FAR_DebugTools_RobotPad (uint32_t buttons, float x, float y, float turn)
+{
+  autoplay.buttons = buttons;
+  autoplay.lx      = AutoplayAxis (x);
+  autoplay.ly      = AutoplayAxis (y);
+  autoplay.rx      = AutoplayAxis (turn);
+}
+
+bool
+SK_FAR_DebugTools_RobotSees (float pos [3], float cam [3], float look [3])
+{
+  return AutoplayPlayerPos (pos [0], pos [1], pos [2]) && AutoplayCamera (cam, look);
+}
+
+// The game's own way to move the player (the scripts' Pl0000.setPosRotResetHap), from where its body
+//   was too, with the Pod and the partner: a new position alone goes as far as the next wall
+using WarpPlayer_pfn = void (*)(void* player, const float pos [4], const float rot [4], int, float);
+
+static WarpPlayer_pfn warp_player = nullptr;
+
+static bool
+WarpPlayer (void* player, const float* pos, const float* rot)
+{
+  __try
+  {
+    warp_player (player, pos, rot, 0, 0.0f);
+    return true;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void
+SK_FAR_DebugTools_PutPlayer (const float pos [3], float heading)
+{
+  static uint8_t* const site = SK_FAR_Input_FindPattern ( "Player warp",
+    "55 56 57 41 54 41 55 48 8D 68 A9 48 81 EC A0 00 00 00 81 B9 ?? ?? 00 00 D3 00 00 00" );
+
+  if (site != nullptr && site [-3] == 0x48 && site [-2] == 0x8B && site [-1] == 0xC4)
+    warp_player = reinterpret_cast <WarpPlayer_pfn> (site - 3);
+
+  memcpy (home.pos, pos, sizeof (float) * 3);
+
+  home.yaw = heading;
+  home.set = true;
+
+  if (warp_player == nullptr)
+  {
+    SK_FAR_Input_RunOnGameThread (HomeApply);
+    return;
+  }
+
+  SK_FAR_Input_RunOnGameThread ([]
+  {
+    alignas (16) const float to  [4] = { home.pos [0], home.pos [1], home.pos [2], 1.0f },
+                             rot [4] = { 0.0f, home.yaw, 0.0f, 1.0f };
+
+    if (void* player = SK_FAR_Game_Player (); player != nullptr)
+      WarpPlayer (player, to, rot);
+  });
+}
+
+// The story phase (file) of a scene in the list, -1 if there is none
+int
+SK_FAR_DebugTools_PhaseNumber (int index)
+{
+  return PhaseLabel (index) != nullptr ? phase_entries [index].phase : -1;
+}
+
+void
+SK_FAR_DebugTools_RefillWorld (const std::string& world)
+{
+  if (world.empty () || world.size () >= world_text_size || ! FindWorldMemory ())
+    return;
+
+  std::scoped_lock lock (world_memory.lock);
+
+  world_memory.next    = world;
+  world_memory.pending = true;
+}
+
+std::string
+SK_FAR_DebugTools_StartPhase (int index, std::string& label)
+{
+  if (PhaseLabel (index) == nullptr)
+    return std::format ("There is no scene {} (phase list)", index);
+
+  if (! FindPhaseRequest ())
+    return "The phase request was not found in this build";
+
+  label = PhaseLabel (index);
+  RequestPhase (index);
+
+  return { };
+}
+
+bool
+SK_FAR_DebugTools_Invulnerable (bool on)
+{
+  const auto& g   = SK_FAR_Game_Globals ();
+  const bool  was = g.flags != nullptr && (*(g.flags + 1) & 0x4000) != 0;
+
+  SetInvulnerable (on);
+
+  return was;
+}
+
 void
 SK_FAR_DebugTools_Shutdown (void)
 {

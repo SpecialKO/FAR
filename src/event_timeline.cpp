@@ -280,6 +280,9 @@ namespace
     double   cost_us  = 0.0;     // a tick, averaged
     double   pruned   = 0.0;
 
+    bool     forced   = false;   // the scene runner needs it
+    uint64_t moves    = 0;       // the story's, the cutscenes' and the scripts' beginnings and ends
+
     std::vector        <item_ptr>              items;   // by start
     std::unordered_map <uint64_t, item_ptr>    open;
     std::unordered_map <uint64_t, item_ptr>    bursts;  // the last of each signal
@@ -556,6 +559,9 @@ namespace
       tl.in_row [lane][item->row].push_back (item);
 
     tl.items.push_back (item);
+
+    if (lane == lane_story || lane == lane_cutscene || lane == lane_script)
+      ++tl.moves;
 
     return item;
   }
@@ -921,6 +927,9 @@ namespace
         return false;
 
       o.second->t1 = tl.now;
+
+      if (o.second->lane == lane_story || o.second->lane == lane_cutscene || o.second->lane == lane_script)
+        ++tl.moves;
 
       TimeEnd (*o.second);
       return true;
@@ -2607,17 +2616,17 @@ void
 SK_FAR_EventTimeline_EndFrame (void)
 {
   // (Set by the control panel and the console)
-  if (! (__FAR_EventTimeline || tl.applied))
+  if (! (__FAR_EventTimeline || tl.forced || tl.applied))
     return;
 
   std::scoped_lock lock (tl.lock);
 
-  if (__FAR_EventTimeline != tl.applied)
+  if (const bool wanted = __FAR_EventTimeline || tl.forced; wanted != tl.applied)
   {
-    if (__FAR_EventTimeline)
+    if (wanted)
       Start ();
 
-    tl.applied = __FAR_EventTimeline;
+    tl.applied = wanted;
 
     if (! tl.applied)
       return;
@@ -2643,6 +2652,89 @@ SK_FAR_EventTimeline_EndFrame (void)
   const double us = (Clock () - begin) * 1e6;
 
   tl.cost_us = tl.tick < 10 ? us : tl.cost_us + (us - tl.cost_us) * 0.02;
+}
+
+////////////////////////////////////////////////////////////////////////////
+// For the scene runner (the render thread)
+////////////////////////////////////////////////////////////////////////////
+void
+SK_FAR_EventTimeline_Force (bool on)
+{
+  tl.forced = on;
+}
+
+const char*
+SK_FAR_EventTimeline_Lane (int lane)
+{
+  return lane >= 0 && lane < lane_count ? lanes [lane].name : "";
+}
+
+SK_FAR_TimelineState
+SK_FAR_EventTimeline_State (void)
+{
+  std::scoped_lock lock (tl.lock);
+
+  SK_FAR_TimelineState s;
+
+  s.now     = tl.now;
+  s.place   = tl.place;
+  s.loading = tl.loading;
+  s.running = tl.running;
+  s.moves   = tl.moves;
+
+  if (tl.phase != 0)
+    Peek (tl.phase, s.phase);
+
+  return s;
+}
+
+std::vector <SK_FAR_TimelineEvent>
+SK_FAR_EventTimeline_Since (double t0)
+{
+  std::scoped_lock lock (tl.lock);
+
+  std::vector <SK_FAR_TimelineEvent> out;
+
+  for ( const auto& p : tl.items )
+  {
+    const item_s& i = *p;
+
+    if (i.t0 < t0)
+      continue;
+
+    SK_FAR_TimelineEvent e;
+
+    e.lane   = i.lane;
+    e.name   = i.name;
+    e.detail = i.detail;
+    e.t0     = i.t0;
+    e.t1     = i.t1;
+    e.ran    = i.ran;
+    e.frames = i.frames;
+    e.count  = i.count;
+    e.status = i.status;
+    e.mark   = i.mark;
+    e.played = i.mid >= 0.0;
+    e.whole  = i.whole && ! i.early;
+
+    out.push_back (std::move (e));
+  }
+
+  return out;
+}
+
+std::string
+SK_FAR_EventTimeline_Waits (void)
+{
+  std::scoped_lock lock (tl.lock);
+
+  std::string out;
+
+  for ( const auto& [cond, w] : tl.waits )
+    if (tl.now - w.last < 1.0)
+      out += std::format ("{}{} for {}", out.empty () ? "" : ", ", SignalName (w.event, w.sender), Seconds (tl.now - w.began));
+
+  return out;
 }
 
 // FAR is unloading (the game exits, or a reload)

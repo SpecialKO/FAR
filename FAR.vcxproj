@@ -114,6 +114,7 @@
     <ClCompile Include="src\entity_probe.cpp" />
     <ClCompile Include="src\perf_overlay.cpp" />
     <ClCompile Include="src\event_timeline.cpp" />
+    <ClCompile Include="src\scene_runner.cpp" />
     <ClCompile Include="src\entity_rate.cpp" />
     <ClCompile Include="src\repeat_uploads.cpp" />
     <ClCompile Include="src\buffer_reuse.cpp" />

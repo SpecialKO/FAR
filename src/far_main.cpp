@@ -37,6 +37,7 @@ extern bool     SK_FAR_Reloaded;
 extern bool     SK_FAR_LateLoad;
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game_fixes.cpp)
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
+void            SK_FAR_SceneRunner_Shutdown   (void); // Gives the pad, the limit and the fixes back (scene_runner.cpp)
 void            SK_FAR_EventTimeline_Shutdown (void); // Writes its events to a file, for the next copy of FAR too (event_timeline.cpp)
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
 void            SK_FAR_Shadows_Shutdown (void); // The game's code stops calling FAR's (shadows.cpp)
@@ -94,6 +95,7 @@ namespace
     // Patterns looked for since the last write (the control panel's tools, for one)
     SK_FAR_ScanCache_Save (L"exit");
 
+    SK_FAR_SceneRunner_Shutdown ();
     SK_FAR_EventTimeline_Shutdown ();
     SK_FAR_DebugTools_Shutdown ();
     SK_FAR_GPUTime_Shutdown    ();

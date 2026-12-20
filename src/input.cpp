@@ -4686,6 +4686,55 @@ SK_FAR_Game_InputTaken (void)
   return player_input.load () != nullptr && GetTickCount64 () - player_input_tick.load () > 500;
 }
 
+void
+SK_FAR_Input_HoldPartnerPrompt (bool off)
+{
+  if (has_partner)
+    WriteByte (site_partner.addr, (off || settings.no_partner_talk) ? 0x5C : 0x3C);
+}
+
+// What the player could do here with the action button (a prompt shows): the game's action manager has
+//   a list of them at +80h, their number at +90h, 18h bytes each.  Each begins with a pointer to: whose
+//     it is (an entity's handle), at +8 what it is, at +10h its place.  The partner's code, which offers
+//       its own, has the manager's address.
+int
+SK_FAR_Input_ActionPrompts (SK_FAR_ActionPrompt* out, int max)
+{
+  if (! has_partner)
+    return 0;
+
+  // (The patched byte is 6 bytes into the pattern, the address of the manager at its end)
+  int32_t disp = 0;
+  memcpy (&disp, site_partner.addr + 0x54, 4);
+
+  const uint8_t* manager = site_partner.addr + 0x58 + disp;
+
+  __try
+  {
+    const auto* list = *reinterpret_cast <const uint8_t * const *> (manager + 0x80);
+    const int   n    = std::clamp (*reinterpret_cast <const int32_t *> (manager + 0x90), 0, 32);
+    int         k    = 0;
+
+    for ( int i = 0 ; i < n && k < max ; ++i )
+    {
+      const auto* p = *reinterpret_cast <const uint8_t * const *> (list + i * 0x18);
+
+      if (p == nullptr)
+        continue;
+
+      out [k].owner = *reinterpret_cast <const uint32_t *> (p);
+      out [k].kind  = *reinterpret_cast <const uint32_t *> (p + 0x08);
+
+      memcpy (out [k].pos, p + 0x10, sizeof (float) * 3);
+
+      ++k;
+    }
+
+    return k;
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
 uint8_t*
 SK_FAR_Input_FindPattern (const char* name, const char* pattern)
 {

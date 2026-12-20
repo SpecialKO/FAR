@@ -439,6 +439,61 @@ void        SK_FAR_EventTimeline_Wait      (uintptr_t cond, uint32_t event, uint
                                             SK_FAR_WaitResult result);
 void        SK_FAR_EventTimeline_Shutdown  (void);                                 // Unloading: writes its file
 std::string SK_FAR_EventTimeline_Command   (const std::string& what, const std::string& arg); // FAR.Debug timeline
+
+// What the scene runner needs of the timeline
+struct SK_FAR_TimelineEvent
+{
+  int         lane   = 0;       // as SK_FAR_EventTimeline_Lane names it
+  std::string name, detail;
+  double      t0     = 0.0, t1 = -1.0; // seconds on the timeline's clock, -1: not over
+  double      ran    = 0.0;     // what it took without pauses, if it is timed
+  uint32_t    frames = 0;
+  uint32_t    count  = 1;
+  int         status = 0;       // 1 may go wrong, 2 goes wrong
+  bool        mark   = false, played = false, whole = true;
+};
+
+struct SK_FAR_TimelineState
+{
+  double      now     = 0.0;
+  uint32_t    phase   = 0;
+  std::string place;            // the story's part
+  bool        loading = false;
+  int         running = 0;      // script handlers
+  uint64_t    moves   = 0;      // goes up as the story, a cutscene or a script handler begins or ends
+};
+
+void                               SK_FAR_EventTimeline_Force   (bool on);   // Records, whatever the setting says
+const char*                        SK_FAR_EventTimeline_Lane    (int lane);
+SK_FAR_TimelineState               SK_FAR_EventTimeline_State   (void);
+std::vector <SK_FAR_TimelineEvent> SK_FAR_EventTimeline_Since   (double t0);
+std::string                        SK_FAR_EventTimeline_Waits   (void);      // The signals scripts wait for now
+
+// The scene runner, a debugging aid (scene_runner.cpp): plays story scenes by itself at several frame rates
+void        SK_FAR_SceneRunner_EndFrame (void);
+void        SK_FAR_SceneRunner_Shutdown (void);
+std::string SK_FAR_SceneRunner_Command  (const std::string& args); // FAR.Debug scenes
+
+// ... and what it uses of the debug tools
+bool        SK_FAR_DebugTools_Robot        (bool on);                         // The virtual gamepad; false: a test script has it
+void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks
+bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
+void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
+int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
+void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
+std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
+bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
+bool        SK_FAR_FPSFixes_TestOff        (const std::string& fix, bool off); // One fix off, to see if a test finds what it fixes
+void        SK_FAR_Input_HoldPartnerPrompt (bool off);                        // No prompt on 2B / 9S, whatever the setting says
+
+struct SK_FAR_ActionPrompt
+{
+  uint32_t owner   = 0;  // an entity's handle
+  uint32_t kind    = 0;  // 3Ch: someone to talk to, 3Eh: the partner
+  float    pos [3] = { };
+};
+
+int         SK_FAR_Input_ActionPrompts     (SK_FAR_ActionPrompt* out, int max); // What the action button does here: how many
 bool SK_FAR_ShowAdvancedSettings (void); // The control panel shows every setting (this session only)
 bool SK_FAR_AdvancedHeader (const char* label, int flags = 0); // A section shown only then (its own colour)
 std::wstring SK_FAR_DebugTools_SaveFolder (void); // The game's save folder, with a trailing backslash
