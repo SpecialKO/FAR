@@ -485,6 +485,14 @@ double      SK_FAR_FightLog_News     (void);                                    
 std::string SK_FAR_FightLog_Report   (void);
 bool        SK_FAR_FightLog_Write    (const std::wstring& path);
 
+// The movie player, a debugging aid (movie_player.cpp): plays any movie from the title screen
+struct      SK_FAR_CodeScan;
+void        SK_FAR_MoviePlayer_Find         (const SK_FAR_CodeScan& scan); // After SK_FAR_FindTitlePatches
+bool        SK_FAR_MoviePlayer_Available    (void);
+bool        SK_FAR_Movies_DrawControls      (int place);                   // movies.cpp: 0 control panel, 1 Movie Player
+void        SK_FAR_MoviePlayer_Window       (bool* open, int flags);       // debug tools' top bar: Tools > Movie Player
+std::string SK_FAR_MoviePlayer_Command      (const std::string& args);     // FAR.Debug movie
+
 // ... and what it uses of the debug tools
 bool        SK_FAR_DebugTools_Robot        (bool on);                         // The virtual gamepad; false: a test script has it
 void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn, float tilt = 0.0f); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks

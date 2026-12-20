@@ -3141,8 +3141,8 @@ SK_FAR_DebugTools_Tick (void)
 namespace
 {
 
-// The debug tools' panels: one window shows one at a time, picked from a list
-//   down its side; any panel can also be popped out into a window of its own.
+// The debug tools' panels: each a window of its own, opened from the menus of the bar
+//   across the top of the screen (DrawTopBar).
 enum panel_e : int
 {
   panel_settings, panel_actors, panel_events, panel_sources, panel_enemies,
@@ -3152,10 +3152,10 @@ enum panel_e : int
 
 struct ui_s
 {
-  bool tools        = false;  // the FAR Debug window (and any popped-out panels)
-  int  panel        = panel_actors;          // shown in the FAR Debug window
-  bool popped [panel_count] = { };           // in a window of its own instead
+  bool tools        = false;  // the debug tools' top bar and their windows
+  bool windows [panel_count] = { };          // each panel's window is open
   bool keep_visible = false;  // ... while the control panel is closed (no input)
+  bool movie_player = false;  // Tools > Movie Player, its own window (movie_player.cpp)
 
   bool show_kind [event_kind_e::count] = { true, true, true, true, true, true, true };
   char event_filter [128] = { };
@@ -3336,6 +3336,11 @@ ArmCapture (int i, int kind, const std::string& text, double duration,
   AddEvent ("Frame-rate " + TriggerText () + " armed");
 }
 
+// Track Entities: the Settings window's checkbox and the one on the top bar
+constexpr const char* track_entities_tip =
+  "Reads the game's entity table every frame: spawns, despawns, states and fast moves "
+  "go to logs\\far_entities.log.";
+
 void
 DrawSettings (void)
 {
@@ -3345,8 +3350,7 @@ DrawSettings (void)
     SetTracking (enabled);
 
   if (ImGui::IsItemHovered ())
-    SK_FAR_SetTooltip ("Reads the game's entity table every frame: spawns, despawns, states and fast moves "
-                       "go to logs\\far_entities.log.");
+    SK_FAR_SetTooltip ("%s", track_entities_tip);
 
   ImGui::SameLine ();
 
@@ -3446,7 +3450,7 @@ DrawActorTable (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
+    ImGui::TextDisabled ("Tracking is off: turn on Tracking > Track Entities.");
     return;
   }
 
@@ -3702,17 +3706,11 @@ DrawPauseControls (void)
 void
 DrawTimeline (void)
 {
-  if (ui.popped [panel_timeline]) // otherwise above, in the FAR Debug window
-  {
-    DrawPauseControls ();
-    ImGui::Separator  ();
-  }
-
   auto& history = tracker.history;
 
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off (Debug > Track Entities).");
+    ImGui::TextDisabled ("Tracking is off (Tracking > Track Entities).");
     return;
   }
 
@@ -4002,7 +4000,7 @@ DrawScripts (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
+    ImGui::TextDisabled ("Tracking is off: turn on Tracking > Track Entities.");
     return;
   }
 
@@ -4256,7 +4254,7 @@ DrawCompare (void)
 {
   if (! tracker.enabled)
   {
-    ImGui::TextDisabled ("Tracking is off: turn on Track Entities (Settings).");
+    ImGui::TextDisabled ("Tracking is off: turn on Tracking > Track Entities.");
     return;
   }
 
@@ -9382,7 +9380,7 @@ InitChapters (void)
   SK_LOGi0 (L"Chapter table pointer @ %p, Chapter Select confirm @ %p", chapters.table, confirm);
 }
 
-// Debug > Chapters: one item per entry (a submenu per character where it has two)
+// Game > Chapters: one item per entry (a submenu per character where it has two)
 void
 DrawChapterMenu (void)
 {
@@ -9448,7 +9446,7 @@ DrawChapterMenu (void)
   ImGui::EndMenu ();
 }
 
-// Debug > Phases: a submenu per phase, one item per sub-phase (start point)
+// Game > Phases: a submenu per phase, one item per sub-phase (start point)
 void
 DrawPhaseMenu (void)
 {
@@ -9948,22 +9946,23 @@ DebugFlagCommand (const std::string& what, const std::string& state)
   return std::format ("{} turned {}", flag->name, want ? "on" : "off");
 }
 
-// The panels, in the order of the list down the FAR Debug window's side
+// The panels, each a window of its own, opened from the top bar's menu of its group
 bool PanelAlways  (void) { return true;           }
 bool PanelSources (void) { return tracker.hooked; }
 
 struct panel_s
 {
-  const char* name;     // list entry, popped-out window title and console name
+  const char* name;     // menu entry and console name
   const char* console;  // FAR.Debug panel <console>
-  const char* group;    // heading above the first panel of a group
+  const char* group;    // the top bar's menu, from the first panel of a group on
   void      (*draw)      (void);
   bool      (*available) (void);
   const char* unavailable;
-  ImVec2      size;     // popped-out window, first use
+  ImVec2      size;     // its window, first use
+  const char* title;    // its window's title, if not the name
 } const panels [panel_count] =
 {
-  { "Settings",           "settings",  "Tracking", DrawSettings,              PanelAlways,              nullptr,                                                             { 520.0f, 300.0f } },
+  { "Settings",           "settings",  "Tracking", DrawSettings,              PanelAlways,              nullptr,                                                             { 520.0f, 300.0f }, "Tracking Settings" },
   { "Entities",           "entities",  nullptr,    DrawActorTable,            PanelAlways,              nullptr,                                                             { 900.0f, 420.0f } },
   { "Event Log",          "events",    nullptr,    DrawEvents,                PanelAlways,              nullptr,                                                             { 900.0f, 300.0f } },
   { "Spawn Sources",      "sources",   nullptr,    DrawSources,               PanelSources,             "The entity registration hook is not installed (pattern not found).", { 700.0f, 320.0f } },
@@ -9979,61 +9978,94 @@ struct panel_s
 std::string
 PanelWindowName (int panel)
 {
-  return std::format ("FAR {}###FAR_Panel_{}", panels [panel].name, panels [panel].console);
+  return std::format ( "FAR {}###FAR_Panel_{}", panels [panel].title != nullptr ? panels [panel].title : panels [panel].name,
+                         panels [panel].console );
 }
 
+// Opens a panel's window, in front
 void
 ShowPanel (int panel)
 {
   ui.tools = true;
 
-  if (ui.popped [panel])
+  if (std::exchange (ui.windows [panel], true))
     ImGui::SetWindowFocus (PanelWindowName (panel).c_str ());
-  else
-    ui.panel = panel;
 }
 
-// The menu bar of the FAR Debug window: View picks panels and pops them out,
-// Debug holds the actions; the right side shows what is running.
+// The panels of one group, as entries that open and close their windows; false if it has none
 void
-DrawMenuBar (void)
+DrawPanelItems (const char* group)
 {
-  if (! ImGui::BeginMenuBar ())
-    return;
+  bool in_group = false;
 
-  if (ImGui::BeginMenu ("View"))
+  for (int i = 0; i < panel_count; ++i)
   {
-    for (int i = 0; i < panel_count; ++i)
+    const panel_s& panel = panels [i];
+
+    if (panel.group != nullptr)
+      in_group = (strcmp (panel.group, group) == 0);
+
+    if (! in_group)
+      continue;
+
+    if (bool open = ui.windows [i]; ImGui::MenuItem (panel.name, nullptr, &open, panel.available ()))
     {
-      const panel_s& panel = panels [i];
-
-      if (panel.group != nullptr && i != 0)
-        ImGui::Separator ();
-
-      if (ImGui::MenuItem (panel.name, ui.popped [i] ? "window" : nullptr,
-                           ui.panel == i && ! ui.popped [i], panel.available ()))
+      if (open)
         ShowPanel (i);
-
-      if (panel.unavailable != nullptr && ! panel.available () && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-        SK_FAR_SetTooltip ("%s", panel.unavailable);
+      else
+        ui.windows [i] = false;
     }
 
-    ImGui::Separator ();
+    if (panel.unavailable != nullptr && ! panel.available () && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      SK_FAR_SetTooltip ("%s", panel.unavailable);
+  }
+}
 
-    if (ImGui::BeginMenu ("Own Window"))
-    {
-      for (int i = 0; i < panel_count; ++i)
-        ImGui::MenuItem (panels [i].name, nullptr, &ui.popped [i], panels [i].available ());
+// What the tracker does, for the right end of the top bar
+std::string
+TrackerStatus (void)
+{
+  if (! tracker.enabled)
+    return "tracking off";
 
-      ImGui::EndMenu ();
-    }
+  std::string status = std::format ("{} entities", tracker.actors.size ());
 
-    if (ImGui::IsItemHovered ())
-      SK_FAR_SetTooltip ("Pop panels out into windows of their own, to see several at once. "
-                         "Closing such a window puts the panel back into the FAR Debug window.");
+  if (tracker.game.have)
+    status += std::format ("  |  {}{}", PhaseName (tracker.game.phase), tracker.game.loading ? ", loading" : "");
 
-    ImGui::Separator ();
+  if (tracker.recording)
+    status += "  |  recording";
 
+  if (tracker.capturing >= 0)
+    status += std::format ("  |  capture {} {:.0f} s", tracker.capturing == 0 ? "A" : "B",
+                             tracker.captures [tracker.capturing].time);
+  else if (tracker.trigger.capture >= 0)
+    status += std::format ("  |  capture {} armed", tracker.trigger.capture == 0 ? "A" : "B");
+
+  if (! WriteWatchStatus ().empty ())
+    status += "  |  write watch";
+
+  return status;
+}
+
+// The debug tools' bar across the top of the screen, as a Mac's: the menus (FAR Debug, then one for each
+//   group of panels and Tools), and on the right the pause controls and what the tracker does
+void
+DrawTopBar (ImGuiWindowFlags flags)
+{
+  const bool shown =
+    ImGui::BeginViewportSideBar ( "##FAR_DebugBar", ImGui::GetMainViewport (), ImGuiDir_Up, ImGui::GetFrameHeight (),
+                                    flags | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_MenuBar );
+
+  if (! (shown && ImGui::BeginMenuBar ()))
+  {
+    ImGui::End ();
+    return;
+  }
+
+  if (ImGui::BeginMenu ("FAR Debug"))
+  {
     if (bool on = menu_dbg.overlay; ImGui::MenuItem ("Menu Hit Boxes", nullptr, &on, menu_dbg.hooked_hits))
       menu_dbg.overlay = on;
 
@@ -10048,29 +10080,33 @@ DrawMenuBar (void)
     ImGui::MenuItem ("Keep Visible With the Control Panel Closed", nullptr, &ui.keep_visible);
 
     if (ImGui::IsItemHovered ())
-      SK_FAR_SetTooltip ("The debug windows stay over the game but take no input until the control panel opens again.");
+      SK_FAR_SetTooltip ("The bar and the debug windows stay over the game but take no input until the control panel opens again.");
 
     ImGui::Separator ();
+
+    bool any = ui.movie_player;
+
+    for (const bool open : ui.windows)
+      any |= open;
+
+    if (ImGui::MenuItem ("Close All Windows", nullptr, false, any))
+    {
+      std::ranges::fill (ui.windows, false);
+      ui.movie_player = false;
+    }
 
     if (ImGui::MenuItem ("Close Debug Tools"))
       ui.tools = false;
 
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("Hides the bar and its windows; they open as they were again from the control panel's Debug Tools button.");
+
     ImGui::EndMenu ();
   }
 
-  if (ImGui::BeginMenu ("Debug"))
+  if (ImGui::BeginMenu ("Tracking"))
   {
-    if (ImGui::MenuItem (timectl.paused ? "Resume" : "Pause", nullptr, false, timectl.available.load ()))
-      SetPaused (! timectl.paused);
-
-    if (ImGui::MenuItem ("Step One Frame", nullptr, false, timectl.available.load ()))
-      StepFrames (1);
-
-    if (ImGui::MenuItem (std::format ("Step {} Frames", ui.step_count).c_str (), nullptr, false, timectl.available.load ()))
-      StepFrames (ui.step_count);
-
-    if (bool freeze = timectl.freeze_scripts; ImGui::MenuItem ("Hold Scripts While Paused", nullptr, &freeze, timectl.hooked))
-      timectl.freeze_scripts = freeze;
+    DrawPanelItems ("Tracking");
 
     ImGui::Separator ();
 
@@ -10105,7 +10141,7 @@ DrawMenuBar (void)
 
     if (ImGui::BeginMenu ("Dump to Log"))
     {
-      if (ImGui::MenuItem ("Entities"))             DumpSnapshot ();
+      if (ImGui::MenuItem ("Entities"))           DumpSnapshot ();
       if (ImGui::MenuItem ("Spawn Sources"))      DumpSources  ();
       if (ImGui::MenuItem ("Frame-Rate Compare")) DumpCompare  ();
 
@@ -10127,113 +10163,71 @@ DrawMenuBar (void)
     }
 
     ImGui::EndDisabled ();
+    ImGui::EndMenu     ();
+  }
+
+  if (ImGui::BeginMenu ("World"))
+  {
+    DrawPanelItems ("World");
+    ImGui::EndMenu ();
+  }
+
+  if (ImGui::BeginMenu ("Timing"))
+  {
+    DrawPanelItems ("Timing");
+    ImGui::EndMenu ();
+  }
+
+  if (ImGui::BeginMenu ("Game"))
+  {
+    DrawPanelItems ("Game");
 
     ImGui::Separator ();
-    DrawChapterMenu ();
-    DrawPhaseMenu   ();
+    DrawChapterMenu  ();
+    DrawPhaseMenu    ();
 
     ImGui::EndMenu ();
   }
 
-  // Status, right-aligned
-  std::string status;
-
-  if (tracker.enabled)
+  if (ImGui::BeginMenu ("Tools"))
   {
-    status += std::format ("{} entities", tracker.actors.size ());
+    ImGui::MenuItem ("Movie Player", nullptr, &ui.movie_player, SK_FAR_MoviePlayer_Available ());
 
-    if (tracker.game.have)
-      status += std::format ("  |  {}{}", PhaseName (tracker.game.phase), tracker.game.loading ? ", loading" : "");
+    if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
+      SK_FAR_SetTooltip ( SK_FAR_MoviePlayer_Available ()
+        ? "Plays any of the game's pre-rendered movies from the title screen or the main menu, in a window of its own."
+        : "Not in this version of the game (2021 and later only)." );
 
-    if (tracker.recording)
-      status += "  |  recording";
-
-    if (tracker.capturing >= 0)
-      status += std::format ("  |  capture {} {:.0f} s", tracker.capturing == 0 ? "A" : "B",
-                               tracker.captures [tracker.capturing].time);
-    else if (tracker.trigger.capture >= 0)
-      status += std::format ("  |  capture {} armed", tracker.trigger.capture == 0 ? "A" : "B");
-
-    if (! WriteWatchStatus ().empty ())
-      status += "  |  write watch";
+    ImGui::EndMenu ();
   }
-  else
-    status += "tracking off";
 
-  const float width = ImGui::CalcTextSize (status.c_str ()).x + ImGui::GetStyle ().ItemSpacing.x * 2.0f;
+  // On the right: Pause | Step | 10 - + Step N | Hold Scripts  running | Track Entities  what the tracker does,
+  //   right-aligned by the width they took the frame before (the texts change length)
+  static float right_width = 0.0f;
 
-  if (ImGui::GetContentRegionAvail ().x > width)
-    ImGui::SetCursorPosX (ImGui::GetCursorPosX () + ImGui::GetContentRegionAvail ().x - width);
+  ImGui::SameLine ();
 
-  ImGui::TextUnformatted (status.c_str ());
+  if (const float avail = ImGui::GetContentRegionAvail ().x; avail > right_width)
+    ImGui::SetCursorPosX (ImGui::GetCursorPosX () + avail - right_width);
+
+  const float right_x = ImGui::GetCursorScreenPos ().x;
+
+  DrawPauseControls ();
+  ImGui::Separator  ();
+
+  if (bool on = tracker.enabled; ImGui::Checkbox ("Track Entities", &on))
+    SetTracking (on);
+
+  if (ImGui::IsItemHovered ())
+    SK_FAR_SetTooltip ("%s", track_entities_tip);
+
+  ImGui::SameLine     ();
+  ImGui::TextDisabled ("%s", TrackerStatus ().c_str ());
+
+  right_width = ImGui::GetItemRectMax ().x - right_x + ImGui::GetStyle ().ItemSpacing.x * 2.0f;
 
   ImGui::EndMenuBar ();
-}
-
-// The list of panels down the side of the FAR Debug window
-void
-DrawPanelList (void)
-{
-  for (int i = 0; i < panel_count; ++i)
-  {
-    const panel_s& panel = panels [i];
-
-    if (panel.group != nullptr)
-      ImGui::SeparatorText (panel.group);
-
-    const bool available = panel.available ();
-
-    ImGui::BeginDisabled (! available);
-
-    const std::string label =
-      ui.popped [i] ? std::format ("{} (window)##panel{}", panel.name, i)
-                    : std::format ("{}##panel{}",          panel.name, i);
-
-    if (ImGui::Selectable (label.c_str (), ui.panel == i && ! ui.popped [i]))
-      ShowPanel (i);
-
-    ImGui::EndDisabled ();
-
-    if (! available && panel.unavailable != nullptr && ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
-      SK_FAR_SetTooltip ("%s", panel.unavailable);
-
-    if (available && ImGui::BeginPopupContextItem ())
-    {
-      if (ImGui::MenuItem ("Own Window", nullptr, &ui.popped [i]) && ! ui.popped [i])
-        ui.panel = i;
-
-      ImGui::EndPopup ();
-    }
-  }
-
-  ImGui::Spacing     ();
-  ImGui::TextDisabled ("Right-click: own window");
-}
-
-// The selected panel, beside the list
-void
-DrawPanelArea (void)
-{
-  const int      i     = ui.panel;
-  const panel_s& panel = panels [i];
-
-  if (! panel.available ())
-  {
-    ImGui::TextDisabled ("%s", panel.unavailable != nullptr ? panel.unavailable : "Not available.");
-    return;
-  }
-
-  if (ui.popped [i])
-  {
-    ImGui::TextDisabled ("%s is in its own window.", panel.name);
-
-    if (ImGui::Button ("Bring It Back"))
-      ui.popped [i] = false;
-
-    return;
-  }
-
-  panel.draw ();
+  ImGui::End        ();
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -10546,56 +10540,23 @@ SK_FAR_DebugTools_DrawWindows (bool control_panel_open)
 
   std::scoped_lock lock (tracker.lock);
 
-  // One window: menu bar, pause controls, the list of panels and the selected panel
-  ImGui::SetNextWindowSize (ImVec2 (1080.0f, 600.0f), ImGuiCond_FirstUseEver);
+  // The bar across the top: menus, pause controls, the tracker's status
+  DrawTopBar (flags);
 
-  // Where popped-out panels open the first time: beside the FAR Debug window
-  //   if there is room on the screen, otherwise stepped down over it
-  ImVec2 main_pos, main_size;
-
-  if (ImGui::Begin ("FAR Debug###FAR_Debug", &ui.tools, flags | ImGuiWindowFlags_MenuBar))
-  {
-    DrawMenuBar       ();
-    DrawPauseControls ();
-    ImGui::Separator  ();
-
-    const float list_width = ImGui::GetFontSize () * 10.0f;
-
-    if (ImGui::BeginChild ("##FAR_PanelList", ImVec2 (list_width, 0.0f), true))
-      DrawPanelList ();
-
-    ImGui::EndChild ();
-    ImGui::SameLine ();
-
-    if (ImGui::BeginChild ("##FAR_Panel", ImVec2 (0.0f, 0.0f), false))
-      DrawPanelArea ();
-
-    ImGui::EndChild ();
-  }
-
-  main_pos  = ImGui::GetWindowPos  (); // also when collapsed
-  main_size = ImGui::GetWindowSize ();
-
-  ImGui::End ();
-
-  if (! ui.tools) // closed with the window's X or from the menu
+  if (! ui.tools) // closed from the bar
     return;
 
-  // Panels popped out into windows of their own; closing one puts it back
+  // Each open panel in its window; the first time, stepped down from the top left, below the bar
+  const ImGuiViewport* viewport = ImGui::GetMainViewport ();
+  const float          step     = ImGui::GetFrameHeightWithSpacing () * 1.5f;
+
   for (int i = 0; i < panel_count; ++i)
   {
-    if (! (ui.popped [i] && panels [i].available ()))
+    if (! (ui.windows [i] && panels [i].available ()))
       continue;
 
-    const float  step    = ImGui::GetFrameHeightWithSpacing () * 2.0f;
-    const ImVec2 display = ImGui::GetIO ().DisplaySize;
-    const ImVec2 beside  = ImVec2 (main_pos.x + main_size.x + 8.0f, main_pos.y + step * static_cast <float> (i % 4));
-
-    ImGui::SetNextWindowPos  ( beside.x + panels [i].size.x <= display.x
-                                 ? beside
-                                 : ImVec2 (main_pos.x + step * static_cast <float> (1 + i % 4),
-                                           main_pos.y + step * static_cast <float> (1 + i % 4)),
-                               ImGuiCond_FirstUseEver );
+    ImGui::SetNextWindowPos  ( ImVec2 (viewport->WorkPos.x + step * static_cast <float> (1 + i),
+                                       viewport->WorkPos.y + step * static_cast <float> (1 + i)), ImGuiCond_FirstUseEver );
     ImGui::SetNextWindowSize (panels [i].size, ImGuiCond_FirstUseEver);
 
     bool open = true;
@@ -10606,11 +10567,12 @@ SK_FAR_DebugTools_DrawWindows (bool control_panel_open)
     ImGui::End ();
 
     if (! open)
-    {
-      ui.popped [i] = false;
-      ui.panel      = i;
-    }
+      ui.windows [i] = false;
   }
+
+  // Tools
+  if (ui.movie_player)
+    SK_FAR_MoviePlayer_Window (&ui.movie_player, flags);
 }
 
 
@@ -13177,7 +13139,7 @@ constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
   "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump entities/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
-  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off | panel <name> [window/back] | "
+  "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off (the top bar and its windows) | panel [<name> [on/off]] | "
   "culling [list] [hidden/all/overridden/differs/suspect] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> | culling blocks [area] | culling entries [text] | culling import "
   "(map models checked here, and FAR_Culling.ini overrides) | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
@@ -13194,6 +13156,7 @@ constexpr const char* debug_help =
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
   "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] [boss[:em<class>][:<s>]] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; boss: watch the boss's attacks and compare each of them; the saves are put back) | scenes look | scenes things [<m>] (the enemies and objects around the player: logs\\far_things.txt) | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
+  "movie <name>|next|previous|stop|list|then menu/next/again|status / movie window [on|off] (plays any of the game's movies, from the title screen or the main menu: movie ev0240; list: their names; then: what follows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
@@ -13805,6 +13768,23 @@ public:
       else if (cmd == "scenes")
         result = SK_FAR_SceneRunner_Command (rest ());
 
+      // movie <name>|next|previous|stop|list|then menu/next/again|status | movie window [on|off]
+      else if (cmd == "movie")
+      {
+        const std::string args = rest ();
+
+        if (args.starts_with ("window"))
+        {
+          ui.movie_player = SK_FAR_MoviePlayer_Available () && ParseOnOff (args.size () > 7 ? args.substr (7) : "", ui.movie_player);
+          ui.tools       |= ui.movie_player;
+
+          result = ui.movie_player ? "Movie Player window open (debug tools' top bar: Tools > Movie Player)" : "Movie Player window closed";
+        }
+
+        else
+          result = SK_FAR_MoviePlayer_Command (args);
+      }
+
       // test run <file> | test stop | test status
       else if (cmd == "test")
       {
@@ -13892,11 +13872,11 @@ public:
       else if (cmd == "windows")
         ui.tools = ParseOnOff (take (), ui.tools);
 
-      // panel [<name> [window|back]]: show a panel in the FAR Debug window, or pop it out / back in
+      // panel [<name> [on|off]]: open or close a panel's window (the debug tools' top bar with it)
       else if (cmd == "panel")
       {
-        const std::string name  = take ();
-        const std::string where = take ();
+        const std::string name = take ();
+        const std::string what = take ();
 
         int found = -1;
 
@@ -13909,12 +13889,13 @@ public:
 
         if (found < 0)
         {
-          result = "panel <name> [window|back]:";
+          result = "panel <name> [on|off]:";
 
-          for (const panel_s& panel : panels)
-            result += std::format (" {}", panel.console);
+          for (int i = 0; i < panel_count; ++i)
+            result += std::format (" {}{}", panels [i].console, ui.windows [i] ? " (open)" : "");
 
-          result += std::format ("  (showing {}{})", panels [ui.panel].console, ui.tools ? "" : ", closed");
+          if (! ui.tools)
+            result += "  (debug tools closed)";
         }
 
         else if (! panels [found].available ())
@@ -13922,13 +13903,12 @@ public:
 
         else
         {
-          if      (where == "window") ui.popped [found] = true;
-          else if (where == "back")   ui.popped [found] = false;
+          ui.windows [found] = what.empty () || what == "window" ? true  // window/back: the old words
+                             :                     what == "back"   ? false
+                             : ParseOnOff (what, ui.windows [found]);
+          ui.tools          |= ui.windows [found];
 
-          ui.tools = true;
-          ui.panel = found;
-
-          result = std::format ("{}{}", panels [found].name, ui.popped [found] ? " (own window)" : "");
+          result = std::format ("{} window {}", panels [found].name, ui.windows [found] ? "open" : "closed");
         }
       }
 

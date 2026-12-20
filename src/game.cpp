@@ -3060,6 +3060,7 @@ SK_FAR_InitPlugin (void)
     SK_FAR_FindTitlePatches  (SK_FAR_CodeScan { });
     SK_FAR_ApplyTitlePatches ();
     SK_FAR_FindAutoLoad      (SK_FAR_CodeScan { });
+    SK_FAR_MoviePlayer_Find  (SK_FAR_CodeScan { });
 
     SK_FAR_FixLeaderboardRange (SK_FAR_CodeScan { });
 

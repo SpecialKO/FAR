@@ -95,6 +95,7 @@
     <ClCompile Include="src\input.cpp" />
     <ClCompile Include="src\fps_fixes.cpp" />
     <ClCompile Include="src\movies.cpp" />
+    <ClCompile Include="src\movie_player.cpp" />
     <ClCompile Include="src\scan.cpp" />
     <ClCompile Include="src\shadows.cpp" />
     <ClCompile Include="src\shadow_culling.cpp" />
