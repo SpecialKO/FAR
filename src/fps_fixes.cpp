@@ -159,6 +159,15 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_lobbed    { "Lobbed bullets' fall" },
              rate_shellbrake{ "Engels shell's braking" },
              rate_lunge     { "Em3000 (opera boss) lunge" },
+             rate_stagelight{ "Em3000 (opera boss) stage lights' aim" },
+             rate_pleases   { "Player eases toward points (Pl0000)" },
+             rate_podeases  { "Pod and floating weapon eases" },
+             rate_enemyeases{ "Enemy eases toward points (every enemy, Em4100, Em5000, Es4000, Em8800)" },
+             rate_npceases  { "NPC eases (flying, scripted motion, following, standing)" },
+             rate_hapeases  { "Air curve and shooting camera eases (hap)" },
+             rate_blockease { "Movable block ease" },
+             rate_camheight { "Camera height ease (cCameraGame +24)" },
+             rate_uieases   { "UI eases (gun range, side-quest timer)" },
              rate_sway2     { "Shoot 'em up flyers' side sway (second copy)" },
              rate_flypoint  { "Small flyer's move to a point (state 5E)" },
              rate_airpull   { "Enemies pulled to the player (hits in the air)" },
@@ -6113,6 +6122,10 @@ InstallRateFixes (void)
   //   * Em3000's lunge goes 0.05 of the way.  The flyers of the shoot 'em up sections have their sway
   //       in two copies, of which rate_shmup and rate_facing cover the other.  A small flyer goes a
   //         tenth of its way to a point.
+  //   * Em3000's two stage lights turn to points that go 0.05 of the way to 2B and to the boss
+  //       (+2C400, +2C410), or both to the boss for a while (found in the fight with the scene
+  //         runner's boss mode, not by reading: the code is reached by a jump, not a call).  In
+  //           mode 2 (+2C458) they go 0.3 of the way.
   //   * Every ordinary enemy is pulled 0.01 of the way to the player for half a second after some hits
   //       in the air, and 0.1 of the way to something for 10 frames when shocked.
   //   * The Pod program Gravity pulls bullets by a move per frame.
@@ -6122,14 +6135,30 @@ InstallRateFixes (void)
   //       Engels's turret spins up by 0.1, and it aims by half a degree.
   //   * Engels's and Em3000's guns wait 0.13 to 0.42 s between shots, and forget what the wait ran
   //       over: 0.25 s is 16 frames at 60 FPS, but 30 at 120, not 32.
+  //   * Points moved a fixed share of the way each frame by the game's vector helpers (exe+266010,
+  //       266080 and 266000, or the lerp exe+266630), found by scanning every call of them for a
+  //         share that is a constant, or one of a few constants held in a register (2026-12-20;
+  //           one scale jumps to an add shared with another path): 2B, 9S and A2 (18: positions,
+  //             +1480, +1AC0, +1AD0, +16A60...; the pull onto the rail cannon's seat, exe+4BD738, is
+  //               rate_cannonseat's), the Pod (its hover offset among them) and the floating
+  //                 weapons, every enemy's +2AED0 and the shared update's +2C340, Em4100, Em5000,
+  //                   Es4000, Em8800's joints, NPCs that fly, move by script, follow or stand, hap's
+  //                     air curves, path camera and shooting camera, movable blocks, the camera's
+  //                       height (exe+73C7F0, called from menus and the HUD) and three UI parts.
+  //                         Shares read from fields or worked out each frame were left alone.
   //   * The last group changes nothing in a fight: turns, feet, spins, death poses.  Each of its
   //       entries works on its own, and one that is not found is skipped.
   //
   //   The numbers are for 60 FPS; below, rate_kind_e says what becomes of each.  Compared in the
   //     game at 60 and 120 FPS with spawned enemies put into these states (2026-12-20), the setRtn 24
-  //       pull in the Prologue itself, except the sway in shoot 'em up sections, Engels's guns and aim,
-  //         and the last group: those were only tested as code.  Every pattern matches the listed number
-  //           of times in all 2021+ builds; NieRAutomataCompat.exe needs its own (the second one) for three.
+  //       pull in the Prologue itself, Em3000's stage light that follows 2B (in the scene runner's
+  //         boss mode) and the Pod's hover offset (pushed 1 m away and timed back: 1.21/s at 60, 120
+  //           and 144 FPS, 2.43/s at 120 without the fix), except the sway in shoot 'em up sections,
+  //             Engels's guns and aim, the stage lights' other modes, the last group and the other
+  //               scanned eases: those were only tested as code.  Every pattern matches the listed
+  //                 number of times in all 2021+ builds; NieRAutomataCompat.exe needs its own (the
+  //                   second one) for ten, two of them a byte longer (other_len), and one leaves the
+  //                     register open for the Store build.
   {
     static const struct
     {
@@ -6140,6 +6169,7 @@ InstallRateFixes (void)
       size_t        count  = 1;
       int           offset = 0;
       const char*   other  = nullptr;
+      size_t        other_len = 0;               // other's length, when it is not len
     } list [] = {
       { &rate_heal,       rate_step,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 8F BC 75 02 00 0F 2F CE F3 0F 11 8F BC 75 02 00 72 ?? F3 0F 10 15" }, // exe+5CCA1F Em8000 heals 1/3600 of its health, mulss 0.0002778
       { &rate_bipedspin,  rate_share,      5, "F3 41 0F 59 C2 F3 0F 58 C6" }, // exe+540731 em004x +275C4 turn, mulss 0.1
@@ -6156,6 +6186,64 @@ InstallRateFixes (void)
       { &rate_shellbrake, rate_share,      8, "F3 0F 5C 86 B8 11 00 00" }, // exe+5EDD75 BehaviorBullet +11BC *= 1 - +11B8
       { &rate_lunge,      rate_share,      8, "0F 28 D6 48 8D 54 24 ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 4C 8D 44 24 ?? 49 8B D6 49 8B CE" }, // exe+6838D6 Em3000 toward a point, movaps 0.05
       { &rate_lunge,      rate_step,      12, "F3 0F 58 D6 F3 0F 11 97 94 7E 02 00" }, // exe+683CF3 Em3000 +27E94 ramp, addss 0.05
+      { &rate_stagelight, rate_share,      8, "41 0F 28 D3 48 8D 55 30 48 8D 4D 40 E8 ?? ?? ?? ?? 4C 8D 45 40 49 8B D6" }, // exe+6D806C Em3000 lights' aim at 2B and the boss, movaps 0.05
+      { &rate_stagelight, rate_share,      7, "0F 28 D7 48 8D 55 80 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0 49 8B D6", 1, 0,
+          "0F 28 D7 48 8D 54 24 70 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80 49 8B D6", 8 }, // exe+6D7927 both at the boss (+2C458 = 4), movaps 0.05
+      { &rate_stagelight, rate_share,      8, "41 0F 28 D1 48 8D 55 80 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0", 1, 0,
+          "41 0F 28 D1 48 8D 54 24 70 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80", 9 }, // exe+6D7C7C Em3000 lights' aim while +2C458 = 2, movaps 0.3
+      { &rate_pleases,    rate_share,      8, "41 0F 28 D0 48 8D 55 80 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0" }, // exe+42EFE6 Pl0000 +109A0, movaps 0.1
+      { &rate_pleases,    rate_share,      8, "0F 28 D6 48 8D 54 24 40 48 8D 4C 24 50 E8 ?? ?? ?? ?? 4C 8D 44 24 50 48 8D 97 20 6F 01 00", 1, 0,
+          "0F 28 D6 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8D 97 20 6F 01 00" }, // exe+430334 Pl0000 +16F20, movaps 0.1
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 1D ?? ?? ?? ?? 48 8D 4B 50 48 8B D1 4C 8D 83 50 6E 01 00 E8 ?? ?? ?? ??" }, // exe+4B3F44 Pl0000 position to +16E50 (lerp), movss 0.01
+      { &rate_pleases,    rate_share,      8, "41 0F 28 D2 48 8D 55 80 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60" }, // exe+4B4416 Pl0000 position to an entity, movaps 0.1
+      { &rate_pleases,    rate_share,      8, "41 0F 28 D2 48 8D 55 80 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0" }, // exe+4B488B Pl0000 an entity's position, movaps 0.1
+      { &rate_pleases,    rate_share,      8, "0F 28 D6 48 8D 54 24 60 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70" }, // exe+4B4D73 Pl0000 position, movaps 0.1
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 87 88 14 00 00 33 D2 48 8B 06 48 8B CE F3 0F 10 9F 84 14 00 00 F3 0F 10 97 80 14 00 00" }, // exe+4B72B0 Pl0000 +1480, movss 0.3
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80 48 8D 97 80 14 00 00" }, // exe+4B781C Pl0000 +1480, movss 0.3
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 70 48 8D 8C 24 80 00 00 00 E8 ?? ?? ?? ?? 4C 8D 84 24 80 00 00 00 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 87 88 14 00 00", 1, 0,
+          "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 87 88 14 00 00 33 D2 48 8B 06 48 8B CE F3 0F 10 9F 84 14 00 00 F3 0F 10 13" }, // exe+4B8C30 Pl0000 +1480, movss 0.3
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 E7 48 8D 4D 07 E8 ?? ?? ?? ?? 4C 8D 45 07 48 8D 53 50 48 8D 4B 50" }, // exe+4C5FB7 Pl0000 an entity's position, beyond 5 m, movss 0.05
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4D B0 E8 ?? ?? ?? ?? 4C 8D 45 B0" }, // exe+4CDE8C Pl0000 +1480, movss 0.3
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 70 48 8D 8C 24 80 00 00 00 E8 ?? ?? ?? ?? 4C 8D 84 24 80 00 00 00 48 8B D3 48 8B CB E8 ?? ?? ?? ?? E9 ?? ?? ?? ??", 1, 0,
+          "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D7" }, // exe+4CEBE4 Pl0000 +1AC0, movss 0.1
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 94 24 80 00 00 00 48 8D 4C 24 70 E8 ?? ?? ?? ??", 1, 0,
+          "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 70 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D7" }, // exe+4CECEC Pl0000 +1AC0, movss 0.1
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 1D ?? ?? ?? ?? 48 8D 57 40 48 8D 4C 24 40 F3 0F 11 44 24 44 E8 ?? ?? ?? ??" }, // exe+4D7E07 Pl0000 position from its last (+40, lerp), movss 0.1
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 49 8B D6" }, // exe+4E2FC8 Pl0000 +16D70, movss 0.02
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8D 97 60 6A 01 00" }, // exe+50D8ED Pl0000 +16A60, movss 0.05
+      { &rate_pleases,    rate_share,      8, "41 0F 28 D1 48 8D 55 90 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0 49 8B D6 49 8B CE E8 ?? ?? ?? ?? C7 44 24 70 00 00 00 00" }, // exe+4C4B42 Pl0000 +1AD0, movaps 0.1 (xmm9)
+      { &rate_pleases,    rate_share,      8, "41 0F 28 D1 48 8D 55 90 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0 49 8B D6 49 8B CE E8 ?? ?? ?? ?? EB ??" }, // exe+4C4B95 Pl0000 +1AD0, movaps 0.1 (xmm9)
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4C 24 50 E8 ?? ?? ?? ?? 4C 8D 44 24 50 EB ??" }, // exe+598651 BehaviorFunnel (Pod) +1B30 (its hover offset, [+3CF8] set), movss 0.02
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D3" }, // exe+59867C BehaviorFunnel (Pod) +1B30, movss 0.02
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 48 8D 57 50" }, // exe+6E1472 BehaviorFunnel (Pod) position, movss 0.1
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 17 48 8D 4D 07 E8 ?? ?? ?? ??" }, // exe+6E164C BehaviorFunnel (Pod) position, movss 0.1
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 A0 48 8D 4C 24 50 E8 ?? ?? ?? ?? 4C 8D 44 24 50" }, // exe+6F5DC0 BehaviorFunnel (Pod) position, movss 0.3
+      { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80" }, // exe+673D3E BehaviorWeapon position, movss 0.3
+      { &rate_podeases,   rate_share,      7, "0F 28 D6 48 8D 55 80 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60" }, // exe+596E74 BehaviorFunnel (Pod) +1B30, movaps 0.02 or 1
+      { &rate_podeases,   rate_share,      8, "0F 28 D6 48 8D 54 24 50 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80 48 8B D6 48 8B CE E8 ?? ?? ?? ?? F3 0F 10 3D ?? ?? ?? ??" }, // exe+596ECA BehaviorFunnel (Pod) +1B30 (the hover offset while idle), movaps 0.02 or 1
+      { &rate_enemyeases, rate_share,      9, "41 0F 28 D6 48 8D 54 24 60 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0", 1, 0,
+          "41 0F 28 D6 48 8D 54 24 50 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0" }, // exe+560552 every enemy (slot +570) +2AED0, movaps 0.1
+      { &rate_enemyeases, rate_share,      8, "0F 28 ?? 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8D 97 40 C3 02 00" }, // exe+68A109 EmBase update +2C340, movaps 0.1
+      { &rate_enemyeases, rate_share,      8, "0F 28 D6 48 8D 54 24 20 48 8D 4C 24 30 E8 ?? ?? ?? ?? 4C 8D 44 24 30 48 8B D3 48 8B CB E8 ?? ?? ?? ?? 48 83 C3 30 48 83 C5 30 49 83 EE 01 0F 85 ?? ?? ?? ?? BD 00 0E 00 00" }, // exe+57569B Em4100 +850, movaps 0.1
+      { &rate_enemyeases, rate_share,      8, "0F 28 D6 48 8D 54 24 20 48 8D 4C 24 30 E8 ?? ?? ?? ?? 4C 8D 44 24 30 48 8B D3 48 8B CB E8 ?? ?? ?? ?? 48 83 C3 30 48 83 C5 30 49 83 EE 01 0F 85 ?? ?? ?? ?? 44 0F 28 5C 24 40" }, // exe+575B52 Em5000 +2DC50, movaps 0.1
+      { &rate_enemyeases, rate_share,      8, "0F 28 D6 48 8D 54 24 20 48 8D 4C 24 30 E8 ?? ?? ?? ?? 4C 8D 44 24 30 48 8B D7" }, // exe+415FDB Es4000 +2C60, movaps 0.1
+      { &rate_enemyeases, rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 97 48 8D 4D 87 E8 ?? ?? ?? ??" }, // exe+6E51F5 Em8800 a joint to another, movss 0.1
+      { &rate_enemyeases, rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 D7 48 8D 4D C7 E8 ?? ?? ?? ?? 4C 8D 45 C7" }, // exe+6E542E Em8800 a joint to another, movss 0.1
+      { &rate_npceases,   rate_share,      9, "41 0F 28 D6 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40" }, // exe+70FF3D FlightStateNPC position, movaps 0.1
+      { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C7 48 8D 4D C7 E8 ?? ?? ?? ?? 4C 8D 45 C7" }, // exe+7122B8 MotionSetStateNPC position, beyond 4 cm, movss 0.01
+      { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 97 48 8D 4D A7 C7 45 9B 00 00 00 00 E8 ?? ?? ?? ??" }, // exe+713C82 Pl1000FollowStateNPC position, movss 0.1
+      { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 20 48 8D 4C 24 20 E8 ?? ?? ?? ?? 4C 8D 44 24 20" }, // exe+718842 StandStateNPC position, beyond 4 cm, movss 0.01
+      { &rate_hapeases,   rate_share,      9, "41 0F 28 D3 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8B D3" }, // exe+39AA11 AirBezierAction +3A0, movaps 0.01
+      { &rate_hapeases,   rate_share,      9, "41 0F 28 D5 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40" }, // exe+39AB7F AirBezierAction +390, movaps 0.05
+      { &rate_hapeases,   rate_share,      9, "41 0F 28 D1 48 8D 54 24 30 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D3" }, // exe+39C691 AirCurveAction +300, movaps 0.05
+      { &rate_hapeases,   rate_share,      9, "41 0F 28 D1 48 8D 54 24 30 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 49 8B D4" }, // exe+39C761 AirCurveAction +2F0, movaps 0.05
+      { &rate_hapeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8D 97 E0 6B 01 00" }, // exe+4F514F CameraShooting +16BE0, movss 0.05
+      { &rate_hapeases,   rate_share,     10, "0F 28 DE 4C 8D 87 20 03 00 00 48 8D 97 70 04 00 00 48 8D 8F 70 04 00 00 E8 ?? ?? ?? ??" }, // exe+3A2F46 PathCameraAction +470 (lerp), movaps 0.1 or 1
+      { &rate_blockease,  rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4D 80 C7 44 24 44 00 00 00 00 E8 ?? ?? ?? ??" }, // exe+43FD41 BehaviorMovableBlock position, movss 0.05
+      { &rate_camheight,  rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 80 48 8D 4C 24 70 E8 ?? ?? ?? ??" }, // exe+73D1F3 cCameraGame +24 to +8BD0, movss 0.1
+      { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 0F 28 B4 24 90 00 00 00" }, // exe+93D337 UIGunRange +A0, movss 0.1
+      { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 48 8B D3" }, // exe+93D75D UIGunRangeCursor +A0, movss 0.1
+      { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 85 C0" }, // exe+94D82C UISubQuestTimer +A0, movss 0.1
       { &rate_sway2,      rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F E4 AF 02 00", 2 }, // exe+6D74E2 +2AFE4, mulss 0.1
       { &rate_sway2,      rate_step,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 8F 9C AF 02 00" }, // exe+6D76B1 +2AF94, mulss 0.1
       { &rate_flypoint,   rate_step,       7, "0F 28 D7 48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 48 8D 55 ?? 48 8B CB" }, // exe+55F0BF state 5E, a tenth of the way, movaps 0.1
@@ -6258,10 +6346,14 @@ InstallRateFixes (void)
     {
       const auto& t = list [i];
 
-      auto sites = FindAll (t.group->name, t.pattern, t.offset, t.count);
+      auto   sites = FindAll (t.group->name, t.pattern, t.offset, t.count);
+      size_t len   = t.len;
 
       if (sites.empty () && t.other != nullptr)
-        sites  = FindAll (t.group->name, t.other,   t.offset, t.count);
+      {
+        sites = FindAll (t.group->name, t.other,   t.offset, t.count);
+        len   = t.other_len != 0 ? t.other_len : t.len;
+      }
 
       every = every && ! sites.empty ();
 
@@ -6271,19 +6363,19 @@ InstallRateFixes (void)
 
         switch (t.kind)
         {
-          case rate_reg_keep:  stub = BuildRateRegKeep      (e, chase, s, t.len);         break;
+          case rate_reg_keep:  stub = BuildRateRegKeep      (e, chase, s, len);           break;
           case rate_vec_add:   stub = BuildRateVecAdd       (e, s);                       break;
           case rate_ease_call: stub = BuildRateEaseCall     (e, chase, s);                break;
-          case rate_before_0:  stub = BuildRateScaleThenAdd (e, s, t.len, 0);             break;
-          case rate_before_8:  stub = BuildRateScaleThenAdd (e, s, t.len, 8);             break;
-          case rate_after_0:   stub = BuildRateLoadScale    (e, s, t.len, 0);             break;
+          case rate_before_0:  stub = BuildRateScaleThenAdd (e, s, len, 0);               break;
+          case rate_before_8:  stub = BuildRateScaleThenAdd (e, s, len, 8);               break;
+          case rate_after_0:   stub = BuildRateLoadScale    (e, s, len, 0);               break;
           case rate_past_zero: stub = BuildRatePastZero     (e, s);                       break;
           case rate_reload:    stub = BuildRateReloadCarry  (e, s);                       break;
-          default:             stub = BuildRateOperand      (e, chase, s, t.len, t.kind); break;
+          default:             stub = BuildRateOperand      (e, chase, s, len, t.kind);   break;
         }
 
         if (stub != nullptr)
-          jumps.push_back ({ s, stub, t.len });
+          jumps.push_back ({ s, stub, len });
 
         else
         {
@@ -6512,7 +6604,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
