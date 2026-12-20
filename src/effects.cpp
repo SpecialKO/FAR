@@ -24,7 +24,7 @@
 // NieR:Automata - lighting and surface fixes (part of the FAR plug-in)
 //
 //   Ambient occlusion at full resolution, sun shafts with more steps and their shadow
-//     minimum, sharper leaf shadows, water refraction without speckles, and a smooth
+//     minimum, sharper leaf shadows, water refraction without speckles, and an even
 //       grid over menus and loading screens. Each draws with FAR's own copy of the game's
 //         shader, in place of the game's draw. Also bloom without flickering lights, which
 //           draws the game's shaders into a target of FAR's own, smooth bloom, which upscales
@@ -37,8 +37,413 @@
 #include "dxbc.h"
 
 
-// The UI grid is a single 54-index draw (9 quads) of a BC1 texture through a
-//   point sampler in slot 0. Returns true if it was drawn with a linear sampler.
+//////////////////////////////////////////////////////////////////////////////
+// The grid over menus, loading screens and hacking
+//
+//   The UI grid is a single 54-index draw (9 quads) of a BC1 texture through a point sampler in
+//     slot 0: lines 4 units wide, one every 12, in a picture of 3200x1800 units that fills the
+//       viewport.  Those are whole pixels only at 1600x900 and 3200x1800.  At 1920x1080 a line of
+//         2.4 pixels comes every 7.2: they were 2 or 3 pixels wide, with 4 or 5 in between.
+//
+//   The same draw goes through a viewport of another size instead, so that 12 units are the nearest
+//     whole number of pixels (7 at 1920x1080, 10 at 2560x1440, 14 at 3840x2160), moved by less than
+//       a pixel so that every line covers whole pixels.  Where that viewport is the smaller one, the
+//         halves of the picture are drawn one by one, each moved outward by whole steps of the grid.
+//
+//   Other draws have as many quads (windows), but the grid is subtracted from what is there.  Each
+//     texture is tried first as well: its draw's middle, a pixel per unit, is drawn to a texture of
+//       FAR's own, whose lines are then looked for.  Until that is known, and if it is no such grid,
+//         it is drawn with a linear sampler.
+//////////////////////////////////////////////////////////////////////////////
+constexpr int FAR_UIGridStep  = 12,                           // Units from a line to the next
+              FAR_UIGridWidth = 3200, FAR_UIGridHeight = 1800, // Units in the picture
+              FAR_UIGridTry   = FAR_UIGridStep * 2;
+
+struct far_ui_grid_lines_s
+{
+  int start = 0, // Of a line, in units from the picture's middle (0-11)
+      width = 0;
+};
+
+struct far_ui_grid_s
+{
+  enum kind_e { asking, grid, other };
+
+  struct texture_s
+  {
+    const void*         texture = nullptr; // Only compared
+    kind_e              kind    = asking;
+    ULONG64             used    = 0;       // Frame
+    far_ui_grid_lines_s x, y;
+  } textures [8];
+
+  const void*                        trying = nullptr; // The texture whose try is on its way
+  SK_ComPtr <ID3D11Texture2D>        tex, read;
+  SK_ComPtr <ID3D11RenderTargetView> rtv;
+
+  SK_ComPtr <ID3D11RasterizerState>  game_rs, our_rs;  // The last one seen, and its twin with a scissor test
+} static far_ui_grid;
+
+// The lines of one axis: one run of 'width' in each step
+bool
+SK_FAR_UIGrid_FindLines (const bool (&on) [FAR_UIGridTry], far_ui_grid_lines_s& lines)
+{
+  int width = 0, start = -1;
+
+  for (int i = 0; i < FAR_UIGridStep; ++i)
+  {
+    if (on [i] != on [i + FAR_UIGridStep])
+      return false;
+
+    if (on [i])
+    {
+      ++width;
+
+      if (! on [(i + FAR_UIGridStep - 1) % FAR_UIGridStep])
+      {
+        if (start >= 0)
+          return false;
+
+        start = i;
+      }
+    }
+  }
+
+  lines = { start, width };
+
+  return start >= 0;
+}
+
+// What came of a try, or asking if there is nothing to tell yet (the grid fades in)
+far_ui_grid_s::kind_e
+SK_FAR_UIGrid_Look (const D3D11_MAPPED_SUBRESOURCE& map, far_ui_grid_s::texture_s& texture)
+{
+  float value [FAR_UIGridTry][FAR_UIGridTry],
+        low  = std::numeric_limits <float>::max (),
+        high = 0.0f;
+
+  for (int y = 0; y < FAR_UIGridTry; ++y)
+  {
+    auto* row = reinterpret_cast <const float *> (static_cast <const uint8_t *> (map.pData) + y * map.RowPitch);
+
+    for (int x = 0; x < FAR_UIGridTry; ++x)
+    {
+      const float* c = row + x * 4;
+
+      value [y][x] = (c [0] + c [1] + c [2]) * c [3];
+
+      low  = std::min (low,  value [y][x]);
+      high = std::max (high, value [y][x]);
+    }
+  }
+
+  if (! (high > 0.0001f && high - low > high * 0.1f))
+    return far_ui_grid_s::asking;
+
+  const float middle = (low + high) * 0.5f;
+
+  bool columns [FAR_UIGridTry],
+       rows    [FAR_UIGridTry];
+
+  std::fill (std::begin (columns), std::end (columns), true);
+  std::fill (std::begin (rows),    std::end (rows),    true);
+
+  for   (int y = 0; y < FAR_UIGridTry; ++y)
+    for (int x = 0; x < FAR_UIGridTry; ++x)
+      if (value [y][x] < middle)
+        columns [x] = rows [y] = false;
+
+  for   (int y = 0; y < FAR_UIGridTry; ++y)
+    for (int x = 0; x < FAR_UIGridTry; ++x)
+      if ((value [y][x] >= middle) != (columns [x] || rows [y]))
+        return far_ui_grid_s::other;
+
+  return SK_FAR_UIGrid_FindLines (columns, texture.x) &&
+         SK_FAR_UIGrid_FindLines (rows,    texture.y) ? far_ui_grid_s::grid
+                                                      : far_ui_grid_s::other;
+}
+
+// Draws the picture's middle, a pixel per unit, to FAR's own texture
+void
+SK_FAR_UIGrid_Try ( ID3D11DeviceContext *pDevCtx,
+                    UINT                 IndexCount,
+                    UINT                 StartIndexLocation,
+                    INT                  BaseVertexLocation )
+{
+  auto& grid = far_ui_grid;
+
+  if (grid.read.p == nullptr)
+  {
+    SK_ComPtr <ID3D11Device> pDev;
+    pDevCtx->GetDevice (&pDev.p);
+
+    CD3D11_TEXTURE2D_DESC desc ( DXGI_FORMAT_R32G32B32A32_FLOAT, FAR_UIGridTry, FAR_UIGridTry, 1, 1,
+                                 D3D11_BIND_RENDER_TARGET );
+
+    if (pDev.p == nullptr || FAILED (pDev->CreateTexture2D (&desc, nullptr, &grid.tex.p)) ||
+                             FAILED (pDev->CreateRenderTargetView (grid.tex.p, nullptr, &grid.rtv.p)))
+      return;
+
+    desc.BindFlags      = 0;
+    desc.Usage          = D3D11_USAGE_STAGING;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    if (FAILED (pDev->CreateTexture2D (&desc, nullptr, &grid.read.p)))
+      return;
+  }
+
+  ID3D11RenderTargetView*           rtvs [D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = { };
+  SK_ComPtr <ID3D11DepthStencilView> dsv;
+  SK_ComPtr <ID3D11BlendState>       blend;
+  FLOAT                              factor [4] = { };
+  UINT                               mask       = 0;
+
+  pDevCtx->OMGetRenderTargets (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv.p);
+  pDevCtx->OMGetBlendState    (&blend.p, factor, &mask);
+
+  const CD3D11_VIEWPORT view ( FAR_UIGridStep - FAR_UIGridWidth  * 0.5f,
+                               FAR_UIGridStep - FAR_UIGridHeight * 0.5f, FAR_UIGridWidth, FAR_UIGridHeight );
+  const D3D11_RECT      all  = { 0, 0, FAR_UIGridTry, FAR_UIGridTry };
+  constexpr FLOAT       none [4] = { };
+
+  pDevCtx->ClearRenderTargetView (grid.rtv.p, none);
+  pDevCtx->OMSetRenderTargets    (1, &grid.rtv.p, nullptr);
+  pDevCtx->OMSetBlendState       (nullptr, nullptr, 0xFFFFFFFF);
+  pDevCtx->RSSetViewports        (1, &view);
+  pDevCtx->RSSetScissorRects     (1, &all);
+
+  _D3D11_DrawIndexed_Original (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+
+  pDevCtx->OMSetRenderTargets    (D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv.p);
+  pDevCtx->OMSetBlendState       (blend.p, factor, mask);
+
+  for (auto* rtv : rtvs)
+    if (rtv != nullptr)
+        rtv->Release ();
+
+  pDevCtx->CopyResource (grid.read.p, grid.tex.p);
+}
+
+struct far_ui_grid_axis_s
+{
+  float left, size; // Of the viewport
+  float move;       // Of each half, outward (0: drawn in one)
+  LONG  middle;     // Where the halves meet
+  int   step, line; // Pixels
+};
+
+// Where the viewport has to be for lines on whole pixels
+far_ui_grid_axis_s
+SK_FAR_UIGrid_Align (float left, float size, int units, const far_ui_grid_lines_s& lines)
+{
+  const double step   = std::max (1.0, std::round (static_cast <double> (size) * FAR_UIGridStep / units)),
+               unit   = step / FAR_UIGridStep,
+               line   = std::clamp (std::round (lines.width * unit), 1.0, std::max (1.0, step - 1.0)),
+               middle = left + size * 0.5;
+
+  // A line's middle, to the middle of as many whole pixels
+  double move  = line * 0.5 - (middle + (lines.start + lines.width * 0.5) * unit);
+         move -= std::round (move);
+
+  const double our_size = units * unit,
+               our_left = middle + move - our_size * 0.5,
+               gap      = std::max (our_left - left, (left + size) - (our_left + our_size));
+
+  return { static_cast <float> (our_left), static_cast <float> (our_size),
+           static_cast <float> (gap > 0.01 ? std::ceil (gap / step) * step : 0.0),
+           std::lround (middle), static_cast <int> (step), static_cast <int> (line) };
+}
+
+// True if the draw's texture is the grid, and was drawn on whole pixels
+bool
+SK_FAR_UIGrid_Draw ( ID3D11DeviceContext      *pDevCtx,
+                     ID3D11ShaderResourceView *pSRV,
+                     UINT                      IndexCount,
+                     UINT                      StartIndexLocation,
+                     INT                       BaseVertexLocation )
+{
+  auto& grid = far_ui_grid;
+
+  SK_ComPtr <ID3D11BlendState> pBlend;
+  FLOAT                        factor [4] = { };
+  UINT                         mask       = 0;
+
+  pDevCtx->OMGetBlendState (&pBlend.p, factor, &mask);
+
+  if (pBlend.p == nullptr)
+    return false;
+
+  D3D11_BLEND_DESC blend_desc = { };
+  pBlend->GetDesc (&blend_desc);
+
+  if (! blend_desc.RenderTarget [0].BlendEnable || blend_desc.RenderTarget [0].BlendOp != D3D11_BLEND_OP_REV_SUBTRACT)
+    return false;
+
+  SK_ComPtr <ID3D11Resource> pTexture;
+  pSRV->GetResource (&pTexture.p);
+
+  const ULONG64 frame = SK_GetFramesDrawn ();
+
+  // This texture's, or the one unused for the longest time.  One not seen for a while may be gone,
+  //   with another in its place.
+  auto* texture = &grid.textures [0];
+
+  for (auto& it : grid.textures)
+  {
+    if (it.texture == pTexture.p) { texture = &it; break; }
+    if (it.used < texture->used)    texture = &it;
+  }
+
+  if (texture->texture != pTexture.p || texture->used + 600 < frame)
+  {
+    *texture = { pTexture.p };
+
+    if (grid.trying == pTexture.p)
+        grid.trying  = nullptr;
+  }
+
+  texture->used = frame;
+
+  if (texture->kind == far_ui_grid_s::other || pDevCtx->GetType () != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    return false;
+
+  UINT           views = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
+                 rects = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+  D3D11_VIEWPORT view [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+  D3D11_RECT     rect [D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = { };
+
+  pDevCtx->RSGetViewports    (&views, view);
+  pDevCtx->RSGetScissorRects (&rects, rect);
+
+  if (views == 0)
+    return false;
+
+  auto restore = [&]
+  {
+    pDevCtx->RSSetViewports    (views, view);
+    pDevCtx->RSSetScissorRects (rects, rects != 0 ? rect : nullptr);
+  };
+
+  if (texture->kind == far_ui_grid_s::asking)
+  {
+    D3D11_MAPPED_SUBRESOURCE map = { };
+
+    if (grid.trying == pTexture.p && grid.read.p != nullptr)
+    {
+      const HRESULT hr = pDevCtx->Map (grid.read.p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+
+      if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        return false;
+
+      grid.trying = nullptr;
+
+      if (SUCCEEDED (hr))
+      {
+        texture->kind = SK_FAR_UIGrid_Look (map, *texture);
+
+        pDevCtx->Unmap (grid.read.p, 0);
+      }
+    }
+
+    if (texture->kind == far_ui_grid_s::asking)
+    {
+      SK_FAR_UIGrid_Try (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+      restore ();
+
+      grid.trying = pTexture.p;
+    }
+
+    if (texture->kind != far_ui_grid_s::grid)
+      return false;
+  }
+
+  // Too small for lines and gaps of whole pixels
+  if (view [0].Width  * FAR_UIGridStep < FAR_UIGridWidth  * 2.5f ||
+      view [0].Height * FAR_UIGridStep < FAR_UIGridHeight * 2.5f)
+    return false;
+
+  SK_ComPtr <ID3D11RasterizerState> pRS;
+  pDevCtx->RSGetState (&pRS.p);
+
+  D3D11_RASTERIZER_DESC rs_desc = CD3D11_RASTERIZER_DESC (D3D11_DEFAULT);
+
+  if (pRS.p != nullptr)
+      pRS->GetDesc (&rs_desc);
+
+  const bool game_scissor = rs_desc.ScissorEnable != FALSE && rects != 0;
+
+  if (grid.our_rs.p == nullptr || grid.game_rs.p != pRS.p)
+  {
+    SK_ComPtr <ID3D11Device> pDev;
+    pDevCtx->GetDevice (&pDev.p);
+
+    rs_desc.ScissorEnable = TRUE;
+
+    SK_ComPtr <ID3D11RasterizerState> pNew;
+
+    if (pDev.p == nullptr || FAILED (pDev->CreateRasterizerState (&rs_desc, &pNew.p)))
+      return false;
+
+    grid.our_rs  = pNew;
+    grid.game_rs = pRS;
+  }
+
+  const auto x = SK_FAR_UIGrid_Align (view [0].TopLeftX, view [0].Width,  FAR_UIGridWidth,  texture->x),
+             y = SK_FAR_UIGrid_Align (view [0].TopLeftY, view [0].Height, FAR_UIGridHeight, texture->y);
+
+  static int last_step = 0;
+
+  if (std::exchange (last_step, x.step * 1000 + y.step) != x.step * 1000 + y.step)
+    SK_LOG0 ( ( L"Menu grid: lines of %d pixels every %d, %d every %d down (%.0fx%.0f)",
+                x.line, x.step, y.line, y.step, view [0].Width, view [0].Height ), L"FAR PlugIn" );
+
+  const D3D11_RECT whole =
+  {
+    std::lround (view [0].TopLeftX),                  std::lround (view [0].TopLeftY),
+    std::lround (view [0].TopLeftX + view [0].Width), std::lround (view [0].TopLeftY + view [0].Height)
+  };
+
+  pDevCtx->RSSetState (grid.our_rs.p);
+
+  for   (int down  = 0; down  < (y.move != 0.0f ? 2 : 1); ++down)
+    for (int right = 0; right < (x.move != 0.0f ? 2 : 1); ++right)
+    {
+      D3D11_VIEWPORT part = view [0];
+
+      part.TopLeftX = x.left + (right != 0 ? x.move : -x.move);
+      part.TopLeftY = y.left + (down  != 0 ? y.move : -y.move);
+      part.Width    = x.size;
+      part.Height   = y.size;
+
+      D3D11_RECT cut = whole;
+
+      if (x.move != 0.0f) (right != 0 ? cut.left : cut.right)  = x.middle;
+      if (y.move != 0.0f) (down  != 0 ? cut.top  : cut.bottom) = y.middle;
+
+      if (game_scissor)
+      {
+        cut.left   = std::max (cut.left,   rect [0].left);
+        cut.top    = std::max (cut.top,    rect [0].top);
+        cut.right  = std::min (cut.right,  rect [0].right);
+        cut.bottom = std::min (cut.bottom, rect [0].bottom);
+      }
+
+      if (cut.left >= cut.right || cut.top >= cut.bottom)
+        continue;
+
+      pDevCtx->RSSetViewports    (1, &part);
+      pDevCtx->RSSetScissorRects (1, &cut);
+
+      _D3D11_DrawIndexed_Original (pDevCtx, IndexCount, StartIndexLocation, BaseVertexLocation);
+    }
+
+  pDevCtx->RSSetState (pRS.p);
+  restore ();
+
+  return true;
+}
+
+// Returns true if the grid was drawn: on whole pixels, or with a linear sampler
 bool
 SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
                           UINT                 IndexCount,
@@ -68,6 +473,9 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
     return false;
 
   // The game reuses one point sampler; remember the linear twin of the last one seen
+  if (SK_FAR_UIGrid_Draw (pDevCtx, pSRV.p, IndexCount, StartIndexLocation, BaseVertexLocation))
+    return true;
+
   static SK_ComPtr <ID3D11SamplerState> pLastPoint;
   static SK_ComPtr <ID3D11SamplerState> pLinear;
 

@@ -155,10 +155,10 @@ sk::ParameterStringW* far_focus_lock                = nullptr;
 sk::ParameterStringW* far_free_look                 = nullptr;
 sk::ParameterBool*    far_ui_smooth_grid            = nullptr;
 
-// The faint grid drawn over menus and loading screens is authored for 1600x900
-//   and drawn with a point sampler; at other resolutions its lines alternate
-//     between thinner and thicker. Drawing it with a linear sampler instead
-//       evens the lines out.
+// The faint grid drawn over menus, loading screens and hacking is authored for
+//   1600x900 and drawn with a point sampler; at other resolutions its lines
+//     alternate between thinner and thicker. Drawing it a little larger or
+//       smaller puts them on whole pixels, each as wide and as far apart.
 bool                  __FAR_SmoothUIGrid            = true;
 
 sk::ParameterBool*    far_ao_fullres                = nullptr;
