@@ -165,7 +165,7 @@ SK_FAR_InstallLODDistance (void)
 //      map cell (173 m, as LodMod's hard list), or everywhere. They win over LodMod's lists:
 //        [Trigger 0x<area>:<index>] / [Cell 0x<player area>] / [Everywhere]
 //          0x<model area>_<model_name> = draw | hide | game
-//    Debug Tools > View > Manual Culling lists every model checked in the current place with
+//    Debug Tools > Game > Manual Culling lists every model checked in the current place with
 //      the game's answer and FAR's (FAR asks the game too); its Draw checkboxes, and
 //        FAR.Debug culling, write this file. Blink flips one model to find it on screen, and
 //          marks it there (its box, name and distance, or an arrow at the screen edge).
@@ -626,7 +626,7 @@ SK_FAR_SaveCullingOverrides (void)
     return false;
   }
 
-  fputs ( "; FAR manual culling overrides, written by Debug Tools > View > Manual Culling\r\n"
+  fputs ( "; FAR manual culling overrides, written by Debug Tools > Game > Manual Culling\r\n"
           ";   and by FAR.Debug culling.\r\n"
           ";\r\n"
           ";  Sections: [Trigger 0x<area>:<index>] (one of the game's culling triggers),\r\n"
@@ -1739,7 +1739,7 @@ SK_FAR_Culling_DrawMarker (bool)
     SK_FAR_DrawCullingMark (hover_key, hover_box.center, hover_box.half, IM_COL32 (80, 220, 255, 255), view, vp, eye);
 }
 
-// FAR Debug window, Manual Culling panel: every model checked in the current place, what FAR
+// Debug tools, Manual Culling window (Game > Manual Culling): every model checked in the current place, what FAR
 //   does with it and why, and a three-state Draw checkbox per model (draw / hide / no override)
 bool
 SK_FAR_Culling_Available (void)
@@ -1911,7 +1911,7 @@ SK_FAR_Culling_DrawHere (void)
 
   if (! __FAR_DisableManualCulling)
   {
-    ImGui::TextWrapped ("Debug Tools > LOD Culling > Disable Manual Culling is off: the game hides models\n"
+    ImGui::TextWrapped ("Disable Manual Culling (LOD Culling, above) is off: the game hides models\n"
                         "by its own lists, and FAR does not see what it hides.");
     return;
   }
@@ -2275,6 +2275,27 @@ SK_FAR_Culling_DrawEntries (void)
 void
 SK_FAR_Culling_DrawWindow (void)
 {
+  // The control panel's LOD Culling settings, to change them here too (saved to FAR.ini at once)
+  if (SK_FAR_Culling_Installed ())
+  {
+    const bool open = ImGui::CollapsingHeader ("LOD Culling", ImGuiTreeNodeFlags_DefaultOpen);
+
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("The same settings as Debug Tools > LOD Culling in FAR's control panel.");
+
+    if (open)
+    {
+      ImGui::TreePush ("");
+
+      if (SK_FAR_Culling_DrawControls (true))
+        far_prefs->write (far_prefs_file);
+
+      ImGui::TreePop ();
+    }
+
+    ImGui::Spacing ();
+  }
+
   if (ImGui::BeginTabBar ("##FAR_CullTabs"))
   {
     if (ImGui::BeginTabItem ("Here"))
@@ -2558,16 +2579,15 @@ SK_FAR_Culling_Installed (void)
   return far_culling.pChanged != nullptr;
 }
 
-// The LOD Culling section, under Debug Tools (debug_tools.cpp); true if a setting changed
+// The LOD Culling settings, in the control panel (under Debug Tools) and at the top of the
+//   Manual Culling window (in_window); true if a setting changed
 bool
-SK_FAR_Culling_DrawSettings (void)
+SK_FAR_Culling_DrawControls (bool in_window)
 {
-  if ((! SK_FAR_Culling_Installed ()) || (! SK_FAR_SubHeader ("LOD Culling")))
+  if (! SK_FAR_Culling_Installed ())
     return false;
 
   bool changed = false;
-
-  ImGui::TreePush ("");
 
   if (ImGui::Checkbox ("Disable Manual Culling", &__FAR_DisableManualCulling))
   {
@@ -2636,11 +2656,7 @@ SK_FAR_Culling_DrawSettings (void)
 
   // What it does, while it is on
   if (! __FAR_DisableManualCulling)
-  {
-    ImGui::TreePop ();
-
     return changed;
-  }
 
   // Of the current place's models
   const uint64_t place  = SK_FAR_GetCullingPlace ();
@@ -2681,10 +2697,24 @@ SK_FAR_Culling_DrawSettings (void)
     ImGui::Text ("No culling trigger here, %zu FAR_Culling.ini overrides", overrides);
 
   if (ImGui::IsItemHovered ())
-    SK_FAR_SetTooltip ("Every model checked here, what the game and FAR do with it, and overrides "
-                       "to draw or hide it: Debug Tools > View > Manual Culling.");
+    SK_FAR_SetTooltip ( in_window ? "Every model checked here, what the game and FAR do with it, and overrides "
+                                    "to draw or hide it: the Here tab below."
+                                  : "Every model checked here, what the game and FAR do with it, and overrides "
+                                    "to draw or hide it: Debug Tools > Game > Manual Culling." );
 
-  ImGui::TreePop ();
+  return changed;
+}
+
+// The LOD Culling section, under Debug Tools (debug_tools.cpp); true if a setting changed
+bool
+SK_FAR_Culling_DrawSettings (void)
+{
+  if ((! SK_FAR_Culling_Installed ()) || (! SK_FAR_SubHeader ("LOD Culling")))
+    return false;
+
+  ImGui::TreePush ("");
+  const bool changed = SK_FAR_Culling_DrawControls (false);
+  ImGui::TreePop  ();
 
   return changed;
 }
