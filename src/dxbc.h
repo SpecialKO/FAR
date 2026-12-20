@@ -311,6 +311,67 @@ SK_FAR_PatchSpotShaftShader (std::vector <uint8_t>& blob)
   return SK_FAR_DXBC_EditProgram (blob, edits, std::size (edits), 6, 11);
 }
 
+// The tone mappers' vignette (2021+ code), which all four compute the same way:
+//
+//     pow (saturate ((1 - length (uv - 0.5)) / g_VignettoParam.x), g_VignettoParam.y)
+//
+//   In FAR's copies the last step of that pow gives 1 (none); all else is the game's.
+inline bool
+SK_FAR_PatchVignetteShader (std::vector <uint8_t>& blob)
+{
+  static constexpr uint32_t old_exp [] = { 0x08000038, 0x00100012, 0, 0x0010000A, 0, 0x0020801A, 1, 2,
+                                                                       // mul r0.x, r0.x, cb1[2].y
+                                           0x05000019, 0x00100012, 0, 0x0010000A, 0 };
+                                                                       // exp r0.x, r0.x
+  static constexpr uint32_t new_exp [] = { 0x08000038, 0x00100012, 0, 0x0010000A, 0, 0x0020801A, 1, 2,
+                                           0x05000036, 0x00100012, 0, 0x00004001, 0x3F800000 };
+                                                                       // mov r0.x, l(1.0)
+
+  auto u32 = [&](size_t off) { uint32_t v; memcpy (&v, blob.data () + off, 4); return v; };
+
+  if (blob.size () < 32 || memcmp (blob.data (), "DXBC", 4) != 0 || u32 (24) != blob.size ())
+    return false;
+
+  const uint32_t chunks = u32 (28);
+
+  if (chunks > 64 || 32 + 4 * chunks > blob.size ())
+    return false;
+
+  size_t at = 0;
+
+  for ( uint32_t i = 0 ; i < chunks ; ++i )
+  {
+    const size_t off = u32 (32 + 4 * i);
+
+    if (off + 8 > blob.size () || off + 8 + u32 (off + 4) > blob.size ())
+      return false;
+
+    if (memcmp (blob.data () + off, "SHEX", 4) != 0)
+      continue;
+
+    const size_t size = u32 (off + 4);
+
+    for ( size_t pos = 0 ; pos + sizeof (old_exp) <= size ; pos += 4 )
+    {
+      if (memcmp (blob.data () + off + 8 + pos, old_exp, sizeof (old_exp)) != 0)
+        continue;
+
+      if (at != 0)
+        return false; // Not the one vignette
+
+      at = pos / 4;
+    }
+  }
+
+  if (at == 0)
+    return false;
+
+  const SK_FAR_ShaderEdit edit =
+    { at, old_exp, std::size (old_exp), new_exp, std::size (new_exp) };
+
+  return SK_FAR_DXBC_EditProgram (blob, &edit, 1, 0, 0);
+}
+
 // The game's UI in HDR (2021+ code): its pixel shaders' "_hdr" versions write their colour twice,
 //   as it is for the SDR image (o0), and for the HDR image (o1) made linear from sRGB:
 //

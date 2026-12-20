@@ -792,6 +792,8 @@ extern sk::ParameterStringW*                  far_focus_lock;
 extern sk::ParameterStringW*                  far_free_look;
 extern sk::ParameterBool*                     far_ui_smooth_grid;
 extern bool                                   __FAR_SmoothUIGrid;
+extern sk::ParameterBool*                     far_vignette_disable;
+extern bool                                   __FAR_DisableVignette;
 extern sk::ParameterBool*                     far_ao_fullres;
 extern bool                                   __FAR_FullResAO;
 extern bool                                   __FAR_AODepthMips;            // the full-size SAO pass reads depth with mips
@@ -1152,6 +1154,11 @@ SK_FAR_UseShadowMaskShader (ID3D11DeviceContext     *pDevCtx,
                             SK_FAR_PixelShaderScope& scope );
 
 // effects.cpp: the spot lights' shafts with FAR's copy of their shader, whose march always ends
+void
+SK_FAR_UseVignetteShader   (ID3D11DeviceContext     *pDevCtx,
+                            SK_FAR_PixelShaderScope& scope );
+bool
+SK_FAR_IsVignetteSprite    (ID3D11DeviceContext     *pDevCtx);
 void
 SK_FAR_UseSpotShaftShader  (ID3D11DeviceContext     *pDevCtx,
                             SK_FAR_PixelShaderScope& scope );

@@ -326,6 +326,12 @@ sk::ParameterBool*    far_bloom_smooth              = nullptr;
 //     with a smooth filter.
 bool                  __FAR_BloomSmooth             = far_graphics_defaults.bloom_smooth;
 
+sk::ParameterBool*    far_vignette_disable          = nullptr;
+
+// The picture without the darkened edges the game gives it, in the world and over menus and
+//   hacking (effects.cpp, SK_FAR_UseVignetteShader). A matter of taste, so no preset sets it.
+bool                  __FAR_DisableVignette         = false;
+
 sk::ParameterInt*     far_shaft_steps               = nullptr;
 sk::ParameterBool*    far_shaft_steady              = nullptr;
 
@@ -2300,6 +2306,12 @@ SK_FAR_DrawIndexed (
       return;
   }
 
+  else if (IndexCount == 6 && __FAR_DisableVignette && (! game_state.is2017 ()))
+  {
+    if (SK_FAR_IsVignetteSprite (This))
+      return;
+  }
+
   else if (IndexCount == 24 && __FAR_ShadowScaleUsed > 1 && (! game_state.is2017 ()))
   {
     if (SK_FAR_DrawShaftShadowMin (This, IndexCount, StartIndexLocation, BaseVertexLocation))
@@ -2411,6 +2423,12 @@ SK_FAR_Draw (
 
   if ((! cull) && SK_FAR_HDRUI_Draw (This, false, VertexCount, StartVertexLocation, 0, hdr_ui))
     return;
+
+  // The tone mapper draws with FAR's copy of its shader, without the vignette, until this returns
+  SK_FAR_PixelShaderScope vignette;
+
+  if ((! cull) && VertexCount == 4 && __FAR_DisableVignette && (! game_state.is2017 ()))
+    SK_FAR_UseVignetteShader (This, vignette);
 
   // The spot lights' shafts draw with FAR's copy of their shader until this returns
   SK_FAR_PixelShaderScope spot_shafts;
@@ -3726,6 +3744,22 @@ SK_FAR_InitPlugin (void)
     __FAR_BloomSmooth = far_bloom_smooth->get_value ();
 
 
+    far_vignette_disable =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Disable Vignette"));
+
+    far_vignette_disable->register_to_ini ( far_prefs,
+                                              L"FAR.Lighting",
+                                                L"DisableVignette" );
+
+    if (! static_cast <sk::iParameter *> (far_vignette_disable)->load ())
+    {
+      far_vignette_disable->store (false);
+    }
+
+    __FAR_DisableVignette = far_vignette_disable->get_value ();
+
+
     far_shaft_steps =
       dynamic_cast <sk::ParameterInt *>
         (far_factory->create_parameter <int> (L"Sun Shaft Ray March Step Multiplier"));
@@ -3888,6 +3922,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkyShaftDebug", SK_CreateVar (SK_IVariable::Int,     &__FAR_SkyShaftDebug));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastPauseMenu", SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastPauseMenu));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FullResAO",     SK_CreateVar (SK_IVariable::Boolean, &__FAR_FullResAO));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.DisableVignette", SK_CreateVar (SK_IVariable::Boolean, &__FAR_DisableVignette));
     SK_GetCommandProcessor ()->AddVariable ("FAR.AODepthMips",   SK_CreateVar (SK_IVariable::Boolean, &__FAR_AODepthMips));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastSkinBlur",  SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSkinBlur));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkinBlurLog",   SK_CreateVar (SK_IVariable::Int,     &__FAR_SkinBlurLog));
@@ -4163,6 +4198,20 @@ SK_FAR_PlugInCfg (void)
             SK_FAR_SetTooltip ("The game's bloom is an eighth of the resolution and stretched onto the screen, "
                                "which gives the glow around lights square, blocky edges at high resolutions. "
                                "Upscales it with a smooth filter instead, at a small GPU cost.");
+
+          if (ImGui::Checkbox ("Disable Vignette", &__FAR_DisableVignette))
+          {
+            changed = true;
+
+            far_vignette_disable->store (__FAR_DisableVignette);
+          }
+
+          if (ImGui::IsItemHovered ())
+            SK_FAR_SetTooltip ("The game darkens the edges and corners of the screen, in the world and over "
+                               "menus and hacking. Leaves that out.\n\n"
+                               "Over menus and hacking it is a picture drawn across the screen, so leaving it "
+                               "out also saves a little GPU time there (about 0.05 ms per frame at 3840x2160 "
+                               "on an RTX 4090). In the world it makes no difference to performance.");
 
           int shaft_steps = (__FAR_ShaftSteps >= 8) ? 3 : (__FAR_ShaftSteps >= 4) ? 2 :
                             (__FAR_ShaftSteps >= 2) ? 1 : 0;

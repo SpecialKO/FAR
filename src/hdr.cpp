@@ -77,6 +77,7 @@ struct far_hdr_s {
   SK_ComPtr <ID3D11PixelShader>   game_ps, ps;  // The game's, once seen
   SK_ComPtr <ID3D11ComputeShader> game_cs [2], cs [2]; // Outputs as FAR_HDR_ENCODE_CS_CRC
   int                             ps_peak      = -1;   // What ours were built for
+  bool                            ps_vignette  = true;
   int                             cs_peak  [2] = { -1, -1 };
   bool                            ps_failed     = false;
   bool                            cs_failed [2] = { };
@@ -132,8 +133,12 @@ float3 Grade (Texture2D lut, SamplerState s, float3 c)
 void main ( float4 pos : SV_POSITION,  float2 uv : TEXCOORD0,
         out float4 o0  : SV_Target0, out float4 o1 : SV_Target1 )
 {
+#if VIGNETTE
   const float2 d        = uv - 0.5;
   const float  vignette = pow (saturate ((1.0 - sqrt (dot (d, d))) / g_VignettoParam.x), g_VignettoParam.y);
+#else
+  const float  vignette = 1.0; // Disable Vignette (effects.cpp)
+#endif
 
   const float3 scene  = g_Texture0.Sample (g_Texture0Sampler, uv).rgb * vignette +
                         g_Texture2.Sample (g_Texture2Sampler, uv).rgb;
@@ -212,15 +217,16 @@ void main (uint3 id : SV_DispatchThreadID)
 
 static SK_ComPtr <ID3DBlob>
 SK_FAR_CompileHDRShader ( const char* hlsl, size_t len, const char* name, const char* target, int peak,
-                          bool        pq = true )
+                          bool        pq = true, bool vignette = true )
 {
   char peak_nits [16] = { }, paper_white [16] = { };
   snprintf (peak_nits,   sizeof (peak_nits),   "%d.0", peak);
   snprintf (paper_white, sizeof (paper_white), "%.1f", FAR_HDR_PAPER_WHITE);
 
-  const D3D_SHADER_MACRO defines [4] = { { "PEAK_NITS",   peak_nits   },
+  const D3D_SHADER_MACRO defines [5] = { { "PEAK_NITS",   peak_nits   },
                                          { "PAPER_WHITE", paper_white },
-                                         { "ENCODE_PQ",   pq ? "1" : "0" }, { nullptr, nullptr } };
+                                         { "ENCODE_PQ",   pq       ? "1" : "0" },
+                                         { "VIGNETTE",    vignette ? "1" : "0" }, { nullptr, nullptr } };
 
   SK_ComPtr <ID3DBlob> code, errors;
 
@@ -273,17 +279,20 @@ SK_FAR_DrawHDRToneMap ( ID3D11DeviceContext *pDevCtx,
   if (peak == 0 || state.ps_failed)
     return false;
 
-  if (state.ps.p == nullptr || state.ps_peak != peak)
+  const bool vignette = (! __FAR_DisableVignette);
+
+  if (state.ps.p == nullptr || state.ps_peak != peak || state.ps_vignette != vignette)
   {
     state.ps.Release ();
-    state.ps_peak = peak;
+    state.ps_peak     = peak;
+    state.ps_vignette = vignette;
 
     SK_ComPtr <ID3D11Device> pDev;
     pDevCtx->GetDevice (&pDev.p);
 
     auto code =
       SK_FAR_CompileHDRShader (far_hdr_tonemap_hlsl, sizeof (far_hdr_tonemap_hlsl) - 1,
-                                 "FAR_HDRToneMap", "ps_5_0", peak);
+                                 "FAR_HDRToneMap", "ps_5_0", peak, true, vignette);
 
     if ( code.p == nullptr ||
          FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps.p)) )

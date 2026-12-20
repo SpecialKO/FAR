@@ -29,6 +29,7 @@
 //         shader, in place of the game's draw. Also bloom without flickering lights, which
 //           draws the game's shaders into a target of FAR's own, smooth bloom, which upscales
 //             it with a cubic filter of FAR's own, and the skin blur drawn only around the skin.
+//               And the picture without its darkened edges (Disable Vignette).
 //
 
 #include <SpecialK/stdafx.h>
@@ -472,10 +473,10 @@ SK_FAR_DrawSmoothUIGrid ( ID3D11DeviceContext *pDevCtx,
       srv_desc.Format        != DXGI_FORMAT_BC1_UNORM)
     return false;
 
-  // The game reuses one point sampler; remember the linear twin of the last one seen
   if (SK_FAR_UIGrid_Draw (pDevCtx, pSRV.p, IndexCount, StartIndexLocation, BaseVertexLocation))
     return true;
 
+  // The game reuses one point sampler; remember the linear twin of the last one seen
   static SK_ComPtr <ID3D11SamplerState> pLastPoint;
   static SK_ComPtr <ID3D11SamplerState> pLinear;
 
@@ -3331,6 +3332,208 @@ SK_FAR_UseSpotShaftShader ( ID3D11DeviceContext     *pDevCtx,
 
   scope.pDevCtx = pDevCtx;
   scope.game_ps = pPS;
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// The vignette, the darkened edges of the picture (Disable Vignette)
+//
+//   In the world it is part of the tone mapper, worked out for each pixel (SK_FAR_PatchVignetteShader):
+//     the scene is multiplied by it, then the bloom is added. FAR draws with a copy of the game's
+//       shader that multiplies by 1.
+//
+//   Over menus and hacking, the UI also draws a picture of one across the screen: 2134x1200 texels
+//     of the 4096x4096 sheet that has the film grain above it and the grid's lines below, with its
+//       brightness as the opacity of black. That draw is left out.
+static constexpr uint32_t FAR_TONEMAP_PS_CRC [] = { 0x7fd47208,   // SDR
+                                                    0x26363039,   // HDR
+                                                    0xa3b040a5,   // Simple
+                                                    0x85e0a27b }; // HDR, "hdrwin"
+
+struct far_vignette_s {
+  struct tonemap_s {
+    SK_ComPtr <ID3D11PixelShader> game_ps, ps;
+    bool                          failed = false;
+  } tonemap [std::size (FAR_TONEMAP_PS_CRC)];
+
+  SK_ComPtr <ID3D11Texture2D>     asking, read; // The sheet being looked at, and its four blocks
+} static far_vignette;
+
+void
+SK_FAR_UseVignetteShader ( ID3D11DeviceContext     *pDevCtx,
+                           SK_FAR_PixelShaderScope& scope )
+{
+  SK_ComPtr <ID3D11PixelShader> pPS;
+
+  const uint32_t crc =
+    SK_FAR_GetBoundPSCrc (pDevCtx, pPS);
+
+  for ( size_t i = 0 ; i < std::size (FAR_TONEMAP_PS_CRC) ; ++i )
+  {
+    if (crc != FAR_TONEMAP_PS_CRC [i])
+      continue;
+
+    auto& state = far_vignette.tonemap [i];
+
+    // (Another one of the same: the game can make its shaders again)
+    if (state.game_ps.p != pPS.p)
+    {
+      state.game_ps = pPS;
+      state.ps.Release ();
+      state.failed  = true;
+
+      SK_ComPtr <ID3D11Device> pDev;
+      pDevCtx->GetDevice (&pDev.p);
+
+      std::vector <uint8_t> code = SK_FAR_GetShaderBytecode (pPS.p, crc);
+
+      if ( pDev.p != nullptr && SK_FAR_PatchVignetteShader (code) &&
+           SUCCEEDED (pDev->CreatePixelShader (code.data (), code.size (), nullptr, &state.ps.p)) )
+        state.failed = false;
+
+      SK_LOG0 ( ( L"Vignette: %ws the tone mapper %08x",
+                    state.failed ? L"FAR cannot leave it out of"
+                                 : L"left out of", crc ), L"FAR PlugIn" );
+    }
+
+    if (state.failed)
+      return;
+
+    pDevCtx->PSSetShader (state.ps.p, nullptr, 0);
+
+    scope.pDevCtx = pDevCtx;
+    scope.game_ps = pPS;
+
+    return;
+  }
+}
+
+// What a sheet turned out to be, kept with it (a byte: 1 if it is the one with the vignette)
+static constexpr GUID FAR_VignetteSheet =
+  { 0x5b0c6a1e, 0x3d57, 0x4f0e, { 0x9a, 0x41, 0x7c, 0x2e, 0xd8, 0x66, 0x10, 0xb3 } };
+
+// Whether a 6-index draw (one sprite) is the UI's picture of a vignette
+bool
+SK_FAR_IsVignetteSprite (ID3D11DeviceContext *pDevCtx)
+{
+  static constexpr UINT FAR_SheetSize = 4096;
+
+  SK_ComPtr <ID3D11ShaderResourceView> pSRV;
+  pDevCtx->PSGetShaderResources (0, 1, &pSRV.p);
+
+  if (pSRV.p == nullptr)
+    return false;
+
+  D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = { };
+  pSRV->GetDesc (&srv_desc);
+
+  if (srv_desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D ||
+      srv_desc.Format        != DXGI_FORMAT_BC1_UNORM)
+    return false;
+
+  SK_ComPtr <ID3D11Resource>  pRes;
+  SK_ComPtr <ID3D11Texture2D> pTex;
+
+  pSRV->GetResource (&pRes.p);
+
+  if (pRes.p == nullptr || FAILED (pRes->QueryInterface <ID3D11Texture2D> (&pTex.p)))
+    return false;
+
+  D3D11_TEXTURE2D_DESC desc = { };
+  pTex->GetDesc (&desc);
+
+  if (desc.Width != FAR_SheetSize || desc.Height != FAR_SheetSize)
+    return false;
+
+  // Laid over the picture (the sheet's film grain and grid are subtracted from it)
+  SK_ComPtr <ID3D11BlendState> pBlend;
+  FLOAT                        factor [4];
+  UINT                         mask;
+
+  pDevCtx->OMGetBlendState (&pBlend.p, factor, &mask);
+
+  if (pBlend.p == nullptr)
+    return false;
+
+  D3D11_BLEND_DESC blend = { };
+  pBlend->GetDesc (&blend);
+
+  if ( (! blend.RenderTarget [0].BlendEnable)                            ||
+       blend.RenderTarget [0].BlendOp   != D3D11_BLEND_OP_ADD            ||
+       blend.RenderTarget [0].SrcBlend  != D3D11_BLEND_SRC_ALPHA         ||
+       blend.RenderTarget [0].DestBlend != D3D11_BLEND_INV_SRC_ALPHA )
+    return false;
+
+  uint8_t verdict = 0;
+  UINT    size    = sizeof (verdict);
+
+  if (SUCCEEDED (pTex->GetPrivateData (FAR_VignetteSheet, &size, &verdict)) && size == sizeof (verdict))
+    return verdict != 0;
+
+  // Not seen yet: read two of the vignette's corners, its left edge and its middle. Drawn as the
+  //   game draws it for the frame or two until they are here.
+  auto& state = far_vignette;
+
+  static constexpr UINT blocks [4][2] = { { 0, 1804 }, { 0, 3000 }, { 0, 2404 }, { 1068, 2404 } };
+
+  if (state.asking.p == nullptr)
+  {
+    if (state.read.p == nullptr)
+    {
+      SK_ComPtr <ID3D11Device> pDev;
+      pDevCtx->GetDevice (&pDev.p);
+
+      const CD3D11_TEXTURE2D_DESC read_desc ( DXGI_FORMAT_BC1_UNORM, 4 * 4, 4, 1, 1, 0,
+                                              D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ );
+
+      if (pDev.p == nullptr || FAILED (pDev->CreateTexture2D (&read_desc, nullptr, &state.read.p)))
+        return false;
+    }
+
+    for ( UINT i = 0 ; i < 4 ; ++i )
+    {
+      const D3D11_BOX box = { blocks [i][0], blocks [i][1], 0, blocks [i][0] + 4, blocks [i][1] + 4, 1 };
+
+      pDevCtx->CopySubresourceRegion (state.read.p, 0, i * 4, 0, 0, pTex.p, 0, &box);
+    }
+
+    state.asking = pTex;
+
+    return false;
+  }
+
+  D3D11_MAPPED_SUBRESOURCE mapped = { };
+
+  if (FAILED (pDevCtx->Map (state.read.p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)))
+    return false;
+
+  float bright [4] = { };
+
+  for ( UINT i = 0 ; i < 4 ; ++i )
+  {
+    // A block's two end colours (5:6:5)
+    const uint16_t* ends =
+      reinterpret_cast <const uint16_t *> (static_cast <const uint8_t *> (mapped.pData) + i * 8);
+
+    for ( int c = 0 ; c < 2 ; ++c )
+      bright [i] += ((ends [c] >> 11) / 31.0f + ((ends [c] >> 5) & 63) / 63.0f + (ends [c] & 31) / 31.0f) / 6.0f;
+  }
+
+  pDevCtx->Unmap (state.read.p, 0);
+
+  // (0.47, 0.47, 0.28 and 0.01)
+  verdict =
+    ( bright [0] > 0.35f && bright [1] > 0.35f && bright [2] > 0.15f && bright [2] < 0.4f && bright [3] < 0.06f )
+                         ? 1 : 0;
+
+  SK_LOG0 ( ( L"Vignette: %ws (%.2f, %.2f, %.2f, %.2f)",
+                verdict != 0 ? L"the UI's picture of one is left out"
+                             : L"a sheet of the UI's without one",
+                bright [0], bright [1], bright [2], bright [3] ), L"FAR PlugIn" );
+
+  state.asking->SetPrivateData (FAR_VignetteSheet, sizeof (verdict), &verdict);
+  state.asking.Release ();
+
+  return false;
 }
 
 // Sun shadow casters cut out of their texture (leaves, grass, fences) are drawn into the shadow
