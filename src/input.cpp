@@ -195,7 +195,10 @@ SK_FAR_GameGlobals                game_globals;              // For the debug to
 //   options. Every reason for the Pause Screen (a script's PauseMask, as in conversations; the player
 //   jumping, falling or attacking; global event flags) ends at one `mov ecx,4` (4 = Pause Screen,
 //   0 = Pause Menu): call [rax+350h] | test eax,eax | je | xor ecx,ecx | jmp | mov ecx,4 | sub ecx,3
+// Hacking has a screen of its own ("System interference"), picked before that by `mov ecx,3`, which
+//   jumps to the same sub ecx,3: test [flags],4000h | jne | test al,2 | je | mov ecx,3 | jmp
 patch_site_s site_pausemenu { "Pause menu decision",     "FF 90 50 03 00 00 85 C0 74 04 33 C9 EB 05 B9 04 00 00 00 83 E9 03 74 ?? C7 05 ?? ?? ?? ?? 00 00 00 00 83 F9 01 74 ?? C7 05 ?? ?? ?? ?? 02 00 00 00", 14 };
+patch_site_s site_pausehack { "Pause menu in hacking",   "00 40 00 00 75 04 A8 02 74 07 B9 03 00 00 00 EB ?? E8", 10 };
 // The debug menu's FLAG TOOLS screen reads a table of { name, description, group, bit, slot }:
 //   lookup by slot:  lea rax,[table+18h] | lea r9,[table+418h] | lea r15,[image] | cmp [rax],esi
 //   on open / reset: two loops over the table, 16 entries per pass (cmp edi / r10d,20h | jb)
@@ -1321,9 +1324,9 @@ BuildDebugMenuStub (emitter_s& e, uint8_t* site)
 }
 
 // Pause decision: when FAR's key is armed, consumes it and picks the Pause Menu (ecx = 0)
-//   instead of the Pause Screen (ecx = 4)
+//   instead of the game's: the Pause Screen (ecx = 4) or hacking's (ecx = 3)
 uint8_t*
-BuildPauseMenuStub (emitter_s& e, uint8_t* site)
+BuildPauseMenuStub (emitter_s& e, uint8_t* site, uint8_t screen)
 {
   uint8_t* stub = e.p;
 
@@ -1334,7 +1337,7 @@ BuildPauseMenuStub (emitter_s& e, uint8_t* site)
   e.jmp       (site + 5);
 
   e.bind8 (orig);
-  e.bytes ({ 0xB9, 0x04, 0x00, 0x00, 0x00 });                    // mov ecx,4: Pause Screen
+  e.bytes ({ 0xB9, screen, 0x00, 0x00, 0x00 });                  // mov ecx,screen: the game's
   e.jmp   (site + 5);
 
   return stub;
@@ -3989,6 +3992,7 @@ InstallPatches (void)
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_debug   = FindSite (site_debugmenu);
   const bool found_pause   = FindSite (site_pausemenu);
+  const bool found_phack   = FindSite (site_pausehack);
   const bool found_loading = FindSite (site_loadtype) && FindSite (site_loadwait) &&
                              FindSite (site_uitime)   && FindSite (site_loadflag);
 
@@ -4438,9 +4442,15 @@ InstallPatches (void)
 
         if (hooked && found_pause)
         {
-          auto* stub = BuildPauseMenuStub (e, site_pausemenu.addr);
+          auto* stub = BuildPauseMenuStub (e, site_pausemenu.addr, 4);
           WriteJump (site_pausemenu.addr, stub, 5);
           has_pausemenu = true;
+
+          if (found_phack)
+          {
+            stub = BuildPauseMenuStub (e, site_pausehack.addr, 3);
+            WriteJump (site_pausehack.addr, stub, 5);
+          }
         }
       }
 
@@ -4795,8 +4805,8 @@ SK_FAR_Input_ControlPanel (void)
                           "a gamepad); it is used with the keyboard as usual once open.\n\n"
                           "Force Pause Menu: press it, then pause within 5 seconds, to get the full Pause Menu "
                           "(map, items, save / load) where the game would only show the Pause Screen, such as "
-                          "mid-jump or in a conversation that does not end. Saving during an event may not "
-                          "restore it properly; loading a save is the safe use.%s",
+                          "mid-jump, in a conversation that does not end or while hacking. Saving during an "
+                          "event may not restore it properly; loading a save is the safe use.%s",
                           has_debugflags ? "\n\nIts FLAG TOOLS also list 15 debug flags the game still uses but "
                                            "does not show: debug cameras, invincibility, unlimited slow motion "
                                            "and gauge, hacking auto fire, hiding the UI, and stopping models, "
