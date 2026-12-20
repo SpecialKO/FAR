@@ -13158,7 +13158,7 @@ constexpr const char* debug_help =
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
-  "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; the saves are put back) | scenes look | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
+  "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] [boss[:em<class>][:<s>]] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; boss: watch the boss's attacks and compare each of them; the saves are put back) | scenes look | scenes things [<m>] (the enemies and objects around the player: logs\\far_things.txt) | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
@@ -14091,12 +14091,13 @@ SK_FAR_DebugTools_Robot (bool on)
 }
 
 void
-SK_FAR_DebugTools_RobotPad (uint32_t buttons, float x, float y, float turn)
+SK_FAR_DebugTools_RobotPad (uint32_t buttons, float x, float y, float turn, float tilt)
 {
   autoplay.buttons = buttons;
   autoplay.lx      = AutoplayAxis (x);
   autoplay.ly      = AutoplayAxis (y);
   autoplay.rx      = AutoplayAxis (turn);
+  autoplay.ry      = AutoplayAxis (tilt);
 }
 
 bool
@@ -14193,6 +14194,23 @@ SK_FAR_DebugTools_Invulnerable (bool on)
   const bool  was = g.flags != nullptr && (*(g.flags + 1) & 0x4000) != 0;
 
   SetInvulnerable (on);
+
+  return was;
+}
+
+bool
+SK_FAR_DebugTools_KeepHealth (bool on)
+{
+  const auto& g = SK_FAR_Game_Globals ();
+
+  if (g.flags == nullptr)
+    return false;
+
+  auto*      word = const_cast <volatile uint32_t *> (g.flags + 1); // DBG #48: the player's health does not go down
+  const bool was  = (*word & 0x8000) != 0;
+
+  if (on) *word |=  0x8000;
+  else    *word &= ~0x8000U;
 
   return was;
 }

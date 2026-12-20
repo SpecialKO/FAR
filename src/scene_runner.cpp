@@ -51,6 +51,13 @@
 //         hitch:<s>:<ms> make frames longer while it is there, fields:5f40,5ec4 writes down what it
 //           has at these offsets.
 //
+//   boss (or boss:em3000, or boss:em3000:120) is for fights: the robot stays near the boss without a blow
+//     until it has seen its attacks a few times (90 seconds at most, or as many as it says), takes a
+//       quarter of its health, watches again and so on, so each phase is seen.  If nothing hurts the boss,
+//         the robot goes for its helpers (the opera boss hides in its dress until they are gone).  It plays
+//           the hacking games in between.  The player can be hit, but loses no health.  fight_log.cpp
+//             writes down what the enemies do, and compares it.
+//
 //   A scene is over once the story goes on and the player can walk again: two steps in different
 //     directions, as the game moves the player as well.  Then the runs are compared by
 //     - what followed something else equally fast in both runs at 60 FPS, but late or never at 120 (the
@@ -158,6 +165,8 @@ namespace
     uintptr_t obj  = 0;
     int       hp   = 0;
     bool      big  = false;                    // its middle is out of reach (the factory's bucket wheel)
+    uint32_t  type = 0;                        // an enemy's class ...
+    int       most = 0;                        // ... and all its health
   };
 
   // An enemy from its first frame on: where it was, and what it did there
@@ -230,7 +239,7 @@ namespace
     std::vector <vec_s>       steps;            // ... those that led somewhere
 
     float                     saved_fps          = 0.0f;
-    bool                      saved_invulnerable = false;
+    bool                      saved_invulnerable = false, saved_health = false;
     std::filesystem::path     saves, copy;
     std::wstring              stamp;            // the runs' time, in the recordings' names
     bool                      ending = false;   // the last run ended in a joke ending: the game saves a few seconds into it
@@ -265,11 +274,33 @@ namespace
     std::map <std::pair <aim_e, uint32_t>, int>    failed; // ... since it did not get there, how many times
     double   talked  = 0.0;                // when it last pressed the button at someone
 
+    uint32_t hacked    = 0;                // what it shoots at in a hacking game
+    int      hack_left = 0;                // ... what is left of everything there
+    double   hack_at   = 0.0;              // ... since when nothing got less
+
     struct walk_s { vec_s pos; double at = 0.0, since = 0.0; float along = 0.0f; };
     std::map <uint32_t, walk_s>                    walks;  // who is on their way somewhere
     std::map <uintptr_t, double>                   skip;  // enemies out of reach, until when
     std::map <uint32_t, double>                    used;  // things with a prompt, until when
   } robot;
+
+  // A fight, in spells: watches the boss, then takes a quarter of its health
+  struct boss_s
+  {
+    bool     on    = false;
+    uint32_t type  = 0;                    // its class, 0: whoever has the most health
+    double   watch = 90.0;                 // a spell's longest
+
+    // The run's
+    uint32_t id     = 0;                   // its class
+    uint32_t handle = 0;
+    bool     hurts  = false;               // the robot attacks
+    double   spell  = 0.0, last = 0.0;     // the seconds of this spell, with control over the player
+    int      target = 0;                   // the health to leave it
+    int      hold   = 0;                   // ... and to keep it at meanwhile: the partner fights as well
+    double   others = 0.0;                 // nothing hurts it: until when the robot goes for the others
+    int      tries  = 0;                   // ... how many times in a row
+  } boss;
 
   double
   Now (void)
@@ -301,6 +332,15 @@ namespace
   Peek (uintptr_t src, T& out)
   {
     return PeekBytes (src, &out, sizeof (T));
+  }
+
+  // A value of an object that is there, at the end of a frame
+  template <typename T>
+  void
+  Poke (uintptr_t at, const T& value)
+  {
+    __try   { if (T old; Peek (at, old) && old != value) *reinterpret_cast <volatile T *> (at) = value; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
   }
 
   // The class's name from MSVC's RTTI, see event_timeline.cpp
@@ -738,6 +778,19 @@ namespace
     return w.along > 20.0f || (walks && now - w.since < 30.0);
   }
 
+  // A hacking game runs (see input.cpp, the pause button's decision)
+  bool
+  Hacking (void)
+  {
+    static uint8_t* const site = SK_FAR_Input_FindPattern ("Hacking flag", "F7 05 ?? ?? ?? ?? 00 40 00 00 75 04 A8 02 74 07");
+
+    int32_t  disp = 0;
+    uint32_t word = 0;
+
+    return site != nullptr && Peek (reinterpret_cast <uintptr_t> (site) + 2, disp) &&
+           Peek (reinterpret_cast <uintptr_t> (site) + 10 + disp, word) && (word & 0x4000) != 0;
+  }
+
   // Everyone who is there: their handle, object and class (Em0010: 20010h)
   template <typename F>
   void
@@ -863,8 +916,30 @@ namespace
 
       if ((id >> 16) == 2 && Peek (obj + obj_flags, flags) && (flags & 0x80000) == 0 && Peek (obj + obj_hp, hp) && hp > 0 &&
             Peek (obj + obj_alert, alert) && (alert == 2 || (runner.hunt && id == runner.watch)))
-        robot.enemies.push_back ({ aim_e::enemy, handle, p, obj, hp });
+      {
+        int most = 0;
+        Peek (obj + obj_hp + 4, most);
+
+        robot.enemies.push_back ({ aim_e::enemy, handle, p, obj, hp, false, id, most });
+      }
     });
+
+    if (! (boss.on && boss.id == 0))
+      return;
+
+    const aim_s* best = nullptr;
+
+    for ( const auto& e : robot.enemies )
+    {
+      if ((boss.type == 0 || boss.type == e.type) && (best == nullptr || e.most > best->most))
+        best = &e;
+    }
+
+    if (best != nullptr)
+    {
+      boss.id = best->type;
+      Say (std::format ("the boss is em{:04x}, with {} of {} health", boss.id & 0xFFFF, best->hp, best->most));
+    }
   }
 
   // What the scene waits for, from the game's data
@@ -977,6 +1052,34 @@ namespace
       const float up = a.pos.y - robot.pos.y;
       return there (a) && up > -8.0f && up < 20.0f;
     };
+
+    // (Whoever else is there, and wherever it is)
+    if (boss.on && boss.id != 0)
+    {
+      // Those on the same floor first, then one after the other wherever they sit
+      if (now < boss.others)
+      {
+        const auto helper = [&](const aim_s& a) { return a.type != boss.id && there (a); };
+        const auto level  = [&](const aim_s& a) { return helper (a) && std::abs (a.pos.y - robot.pos.y) < 3.0f; };
+
+        const aim_s* h = nearest (robot.enemies, 80.0f, level);
+
+        for ( const auto& a : robot.enemies )
+        {
+          if (a.id == robot.aim.id && (h == nullptr ? helper (a) : level (a)))
+            return a;
+        }
+
+        if (h == nullptr)
+          h = nearest (robot.enemies, 80.0f, helper);
+
+        if (h != nullptr)
+          return *h;
+      }
+
+      if (const aim_s* b = nearest (robot.enemies, 1e9f, [&](const aim_s& a) { return a.type == boss.id && there (a); }); b != nullptr)
+        return *b;
+    }
 
     if (const aim_s* e = nearest (robot.enemies, 45.0f, fights); e != nullptr)
       return *e;
@@ -1235,16 +1338,154 @@ namespace
     return true;
   }
 
+  // Whether the robot attacks the boss now, or watches it
+  bool
+  Hurts (double now)
+  {
+    const aim_s& a = robot.aim;
+
+    boss.spell += std::clamp (now - boss.last, 0.0, 0.1);
+    boss.last   = now;
+
+    // Another one, or the same in the story's next part
+    if (boss.handle != a.id)
+    {
+      if (boss.handle != 0)
+        Say (std::format ("the boss is there anew, with {} of {} health", a.hp, a.most));
+
+      SK_FAR_FightLog_Spell ();
+
+      boss.handle = a.id;
+      boss.hold   = a.hp;
+      boss.hurts  = false;
+      boss.spell  = 0.0;
+      boss.tries  = 0;
+    }
+
+    // (No less than the robot left it)
+    if (! boss.hurts && a.hp < boss.hold)
+      Poke (a.obj + obj_hp, boss.hold);
+
+    if (boss.hurts)
+    {
+      if (a.hp > boss.target && now - robot.fight_at < 15.0)
+        return true;
+
+      Say (std::format ( "{} at {} of {} health, {:.0f} s later: {}", a.hp > boss.target ? "nothing hurts the boss" : "the boss is", a.hp, a.most, boss.spell,
+                           a.hp > boss.target && robot.enemies.size () > 1 ? "goes for the others" : "watches it" ));
+      SK_FAR_FightLog_Spell ();
+
+      // Its helpers then, for longer each time, and no more watching until something hurts it
+      boss.tries  = a.hp > boss.target ? boss.tries + 1 : 0;
+      boss.others = boss.tries > 0 ? now + std::min (30.0 * boss.tries, 90.0) : 0.0;
+
+      boss.hurts = false;
+      boss.spell = 0.0;
+      boss.hold  = std::max (a.hp, boss.target);
+    }
+
+    // Nothing it has not done twice already for a while
+    const double news = now - runner.since - SK_FAR_FightLog_News ();
+
+    if (boss.tries == 0 && boss.spell < boss.watch && (boss.spell < 20.0 || news < 25.0))
+      return false;
+
+    boss.hurts  = true;
+    boss.target = a.most > 0 ? static_cast <int> (a.most * ((a.hp * 4LL - 1) / a.most) / 4) : 0;
+
+    if (boss.tries == 0)
+      Say (std::format ("has watched the boss for {:.0f} s{}: from {} to {} of {} health", boss.spell, news < 25.0 ? "" : ", with nothing new",
+                          a.hp, boss.target, a.most));
+    else
+      Say (std::format ("tries the boss again, {} enemies are left", robot.enemies.size ()));
+
+    boss.spell     = 0.0;
+    robot.fight_at = now;
+    robot.fight_hp = a.hp;
+
+    return true;
+  }
+
+  // A hacking game: shoots at what is nearest, the solid blocks (F5xxxh) last, from a few metres away
+  void
+  Hack (double now, float& x, float& y, float& aim_x, float& aim_y)
+  {
+    constexpr float from = 2.5f;
+
+    aim_s best;
+    float dist = 1e9f;
+    int   left = 0;
+
+    Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+    {
+      int   hp = 0;
+      vec_s p;
+
+      if (ClassOf (obj) != ".?AVHackingEnemy@@" || ! (Peek (obj + obj_hp, hp) && hp > 0 && Peek (obj + obj_pos, p)))
+        return;
+
+      const auto  skip  = robot.skip.find (obj);
+      const float d     = Flat (p, robot.pos) + ((id >> 12) == 0xF5 ? 1000.0f : 0.0f) + (skip != robot.skip.end () && skip->second > now ? 500.0f : 0.0f);
+
+      left += hp;
+
+      if (d < dist)
+      {
+        best = { aim_e::enemy, handle, p, obj, hp };
+        dist = d;
+      }
+    });
+
+    if (best.kind == aim_e::none)
+      return;
+
+    if (robot.hack_left != left)
+    {
+      robot.hack_left = left;
+      robot.hack_at   = runner.moved = now;
+    }
+
+    if (robot.hacked != best.id)
+    {
+      robot.hacked  = best.id;
+      robot.hack_at = now;
+    }
+
+    float turn = 0.0f;
+
+    Steer (best.pos, aim_x, aim_y, turn);
+
+    const float away = Flat (best.pos, robot.pos);
+
+    // Nothing gets through for three seconds: from somewhere else, then at something else
+    const double idle = now - robot.hack_at;
+
+    if (idle > 6.0)
+      robot.skip [best.obj] = now + 8.0;
+
+    if (idle > 3.0)
+    {
+      x =  aim_y;
+      y = -aim_x;
+    }
+
+    else if (away > from + 0.5f || away < from - 1.0f)
+    {
+      x = away > from ? aim_x : -aim_x;
+      y = away > from ? aim_y : -aim_y;
+    }
+  }
+
   // Each frame: what the gamepad does
   void
   Robot (double now, const SK_FAR_TimelineState& s)
   {
     struct pad_s
     {
-      float    x = 0.0f, y = 0.0f, turn = 0.0f;
+      float    x = 0.0f, y = 0.0f, turn = 0.0f, tilt = 0.0f;
       uint32_t buttons = 0;
 
-     ~pad_s (void) { SK_FAR_DebugTools_RobotPad (buttons, x, y, turn); }
+     ~pad_s (void) { SK_FAR_DebugTools_RobotPad (buttons, x, y, turn, tilt); }
     } pad;
 
     if (s.loading)
@@ -1346,6 +1587,17 @@ namespace
       return;
     }
 
+    // A hacking game: a little world of its own, with things to shoot
+    if (Hacking ())
+    {
+      Hack (now, pad.x, pad.y, pad.turn, pad.tilt);
+
+      pad.buttons    = pad_rb;
+      robot.stuck_at = 0.0;
+      boss.last      = now;
+      return;
+    }
+
     if (now - robot.scanned > 0.25)
       Look (now);
 
@@ -1359,6 +1611,25 @@ namespace
 
     Steer (robot.aim.pos, pad.x, pad.y, pad.turn);
 
+    if (enemy && boss.on && robot.aim.type == boss.id && ! Hurts (now))
+    {
+      // Close by for eight seconds, then out of its arms' reach
+      const bool far_off = static_cast <int> (boss.spell / 8.0) % 2 == 1;
+
+      if (far_off ? dist > 13.0f : dist < 4.0f)
+        pad.x = pad.y = 0.0f;
+
+      else if (far_off)
+      {
+        pad.x = -pad.x;
+        pad.y = -pad.y;
+      }
+
+      robot.stuck_at = 0.0;
+      robot.fight_at = runner.moved = now;
+      return;
+    }
+
     if (enemy)
     {
       // The Pod fires all the while; the blade within reach
@@ -1366,6 +1637,18 @@ namespace
 
       if (dist < (robot.aim.big ? 40.0f : 6.0f))
         tap (pad_x, 0.22);
+
+      // A helper on a balcony or the like: only the Pod gets there
+      if (boss.on && robot.aim.type != boss.id && std::abs (robot.aim.pos.y - robot.pos.y) > 3.0f)
+      {
+        const float up   = std::atan2 (robot.aim.pos.y - robot.cam.y, Flat (robot.aim.pos, robot.cam)),
+                    look = std::atan2 (robot.look.y    - robot.cam.y, Flat (robot.look,    robot.cam));
+
+        pad.tilt = std::clamp ((up - look) * 2.0f, -0.6f, 0.6f);
+
+        if (dist < 20.0f)
+          pad.x = pad.y = robot.stuck_at = 0.0f;
+      }
 
       if (robot.aim.hp < robot.fight_hp)
       {
@@ -1381,7 +1664,7 @@ namespace
                                                                  { return Flat (g.pos, robot.aim.pos) < 40.0f; });
 
         Say (std::format ("leaves an enemy at {} for a while: nothing hurts it", Text (robot.aim.pos)));
-        robot.skip [robot.aim.obj] = now + (here ? 4.0 : 30.0);
+        robot.skip [robot.aim.obj] = now + (here && ! (boss.on && robot.aim.type != boss.id) ? 4.0 : 30.0);
         robot.fight_at             = now;
       }
     }
@@ -2098,6 +2381,9 @@ namespace
         out += "    " + l + "\n";
     }
 
+    if (boss.on)
+      out += SK_FAR_FightLog_Report ();
+
     const std::string verdict = scene.runs.size () > 1 ? Verdict (scene, late, left) : "one run only";
 
     runner.last = std::format ("scene {} {}: {}", scene.index, scene.label, verdict);
@@ -2110,6 +2396,9 @@ namespace
   WriteEvents (const scene_s& scene)
   {
     int n = 0;
+
+    if (boss.on)
+      SK_FAR_FightLog_Write (runner.report.parent_path () / std::format (L"far_scene_{}_{}_deeds.tsv", scene.index, runner.stamp));
 
     if (runner.watch != 0)
     {
@@ -2284,7 +2573,11 @@ namespace
       {
         const std::string name = SK_WideCharToUTF8 (rel.wstring ());
 
-        std::filesystem::copy_file (runner.copy / rel, it->path (), std::filesystem::copy_options::overwrite_existing, e2);
+        // (Another copy of the game may have saved it: what is replaced stays with the copies)
+        std::filesystem::copy_file (it->path (), runner.copy / (name + " (replaced)"), std::filesystem::copy_options::overwrite_existing, e2);
+
+        if (! e2)
+          std::filesystem::copy_file (runner.copy / rel, it->path (), std::filesystem::copy_options::overwrite_existing, e2);
 
         auto& list = e2 ? failed : out;
 
@@ -2309,6 +2602,14 @@ namespace
     runner.step  = step;
   }
 
+  // The player takes no damage.  A boss shall fight them all the same: there only the health stays up
+  void
+  Protect (void)
+  {
+    SK_FAR_DebugTools_Invulnerable (! boss.on);
+    SK_FAR_DebugTools_KeepHealth   (  boss.on);
+  }
+
   void
   EndAll (const std::string& why)
   {
@@ -2319,6 +2620,7 @@ namespace
     SK_FAR_DebugTools_RobotPad     (0, 0.0f, 0.0f, 0.0f);
     SK_FAR_DebugTools_Robot        (false);
     SK_FAR_DebugTools_Invulnerable (runner.saved_invulnerable);
+    SK_FAR_DebugTools_KeepHealth   (runner.saved_health);
     SK_FAR_Input_HoldPartnerPrompt (false);
     SK_FAR_EventTimeline_Force     (false);
     LimitTo                        (runner.saved_fps);
@@ -2366,6 +2668,18 @@ namespace
     Step (step_e::between);
   }
 
+  // What everyone in it does, each frame
+  void
+  Fight (double since)
+  {
+    SK_FAR_FightLog_Frame ( since, boss.id != 0 ? boss.id : boss.type, reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ()),
+                              SK_FAR_Game_CutscenePlaying () != 0 || Hacking () );
+
+    Characters ([](uint32_t handle, uintptr_t obj, uint32_t id) { SK_FAR_FightLog_Entity (handle, obj, id); });
+
+    SK_FAR_FightLog_EndFrame ();
+  }
+
   // A frame of the scene
   void
   Play (double now, const SK_FAR_TimelineState& state)
@@ -2374,6 +2688,9 @@ namespace
     run_s&   run   = scene.runs    [runner.run];
 
     run.frames++;
+
+    if (boss.on)
+      Fight (now - runner.since);
 
     Watch (now - runner.since);
     Robot (now, state);
@@ -2385,7 +2702,7 @@ namespace
       runner.place = state.place;
       runner.passed++;
 
-      SK_FAR_DebugTools_Invulnerable (true);
+      Protect ();
 
       // The story's own endings are A to E
       if (state.place.starts_with ("Ending_") && state.place.size () > 7 && state.place [7] > 'E')
@@ -2547,10 +2864,19 @@ SK_FAR_SceneRunner_EndFrame (void)
 
       LimitTo (static_cast <float> (scene.runs [runner.run].rate));
 
-      SK_FAR_DebugTools_Invulnerable (true);
+      Protect ();
 
-      runner.t0 = state.now;
-      robot     = { };
+      runner.t0   = state.now;
+      robot       = { };
+      boss.id     = 0;
+      boss.handle = 0;
+      boss.others = 0.0;
+      boss.tries  = 0;
+      boss.hurts  = false;
+      boss.spell  = 0.0;
+
+      if (boss.on && runner.run == 0)
+        SK_FAR_FightLog_Clear ();
 
       SK_FAR_DebugTools_RefillWorld (runner.world);
 
@@ -2588,7 +2914,10 @@ SK_FAR_SceneRunner_EndFrame (void)
       }
 
       // (The game resets the flag with a new scene)
-      SK_FAR_DebugTools_Invulnerable (true);
+      Protect ();
+
+      if (boss.on)
+        SK_FAR_FightLog_Run (run.rate);
 
       run.started    = true;
       run.begun      = state.now;
@@ -2699,6 +3028,8 @@ namespace
     runner.hitches.clear ();
     runner.fields .clear ();
 
+    boss = { };
+
     for ( size_t i = 1 ; i < words.size () ; ++i )
     {
       const std::string& w = words [i];
@@ -2752,6 +3083,21 @@ namespace
         }
       }
 
+      // boss, boss:em3000, boss:120, boss:em3000:120
+      else if (w == "boss" || w.starts_with ("boss:"))
+      {
+        boss.on      = true;
+        runner.limit = 1200.0;
+
+        for ( const auto& what : Split (w.substr (std::min <size_t> (5, w.size ())), ':') )
+        {
+          if (what.starts_with ("em"))
+            boss.type  = 0x20000 | strtoul (what.c_str () + 2, nullptr, 16);
+          else
+            boss.watch = std::clamp (atof (what.c_str ()), 5.0, 1000.0);
+        }
+      }
+
       else if (w.starts_with ("quiet:")) runner.quiet = std::max (10.0, atof (w.c_str () + 6));
 
       else if (isdigit (static_cast <unsigned char> (w [0])))
@@ -2788,7 +3134,8 @@ SK_FAR_SceneRunner_Command (const std::string& args)
 {
   const char* usage = "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends,all] [parts:<n>] [limit:<s>] [quiet:<s>]"
                       " [watch:em<class>[:<s to leave it alone>|:hit] [uneven:<ms>] [hitch:<s>:<ms>] [fields:<offset>,...]]"
-                      " | scenes stop | scenes status | scenes look | scenes way <x> <y> <z>"
+                      " [boss[:em<class>][:<s to watch it>]]"
+                      " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes way <x> <y> <z>"
                       " | scenes ray <x> <y> <z> <x> <y> <z>";
 
   const auto        words = Split (args, ' ');
@@ -2802,6 +3149,51 @@ SK_FAR_SceneRunner_Command (const std::string& args)
   {
     runner.stop = ! idle;
     return idle ? "No scene is run" : "Stopping";
+  }
+
+  // Everyone and everything around the player
+  if (what == "things")
+  {
+    const float reach = words.size () > 1 ? static_cast <float> (atof (words [1].c_str ())) : 50.0f;
+
+    if (idle)
+      SK_FAR_DebugTools_RobotSees (&robot.pos.x, &robot.cam.x, &robot.look.x);
+
+    std::string out = std::format ("The player is at {}, hacking: {}\n", Text (robot.pos), Hacking () ? "yes" : "no");
+
+    Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+    {
+      vec_s p;
+      int   v [6] = { };
+
+      Peek (obj + obj_pos, p);
+
+      if (! (Flat (p, robot.pos) < reach))
+        return;
+
+      Peek (obj + obj_state,     v [0]);
+      Peek (obj + obj_state + 4, v [1]);
+      Peek (obj + obj_hp,        v [2]);
+      Peek (obj + obj_hp + 4,    v [3]);
+      Peek (obj + obj_flags,     v [4]);
+
+      if ((id >> 16) == 2)
+        Peek (obj + obj_alert, v [5]);
+
+      out += std::format ( "{:08x} {:05x} {} at {}, {:.1f} m: state {:x}/{}, health {} of {}, flags {:x}, alert {}\n", handle, id, ClassOf (obj), Text (p),
+                             Flat (p, robot.pos), v [0], v [1], v [2], v [3], static_cast <uint32_t> (v [4]), v [5] );
+    });
+
+    // (Too long for a console)
+    const auto path = std::filesystem::path (SK_GetConfigPath ()) / L"logs" / L"far_things.txt";
+
+    if (FILE* f = _wfsopen (path.c_str (), L"wb", _SH_DENYWR); f != nullptr)
+    {
+      fputs  (out.c_str (), f);
+      fclose (f);
+    }
+
+    return std::format ("{} things: logs\\far_things.txt", std::count (out.begin (), out.end (), '\n') - 1);
   }
 
   if (what == "look")
@@ -2904,7 +3296,8 @@ SK_FAR_SceneRunner_Command (const std::string& args)
   }
 
   runner.saved_fps          = __target_fps;
-  runner.saved_invulnerable = SK_FAR_DebugTools_Invulnerable (true);
+  runner.saved_invulnerable = SK_FAR_DebugTools_Invulnerable (! boss.on);
+  runner.saved_health       = SK_FAR_DebugTools_KeepHealth   (  boss.on);
   runner.report             = std::filesystem::path (SK_GetConfigPath ()) / L"logs" / L"far_scene_runner.txt";
   runner.scene              = 0;
   runner.run                = 0;

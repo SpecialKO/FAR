@@ -474,15 +474,27 @@ void        SK_FAR_SceneRunner_EndFrame (void);
 void        SK_FAR_SceneRunner_Shutdown (void);
 std::string SK_FAR_SceneRunner_Command  (const std::string& args); // FAR.Debug scenes
 
+// The fight log, a debugging aid (fight_log.cpp): what each enemy of a fight does, for the scene runner's boss mode
+void        SK_FAR_FightLog_Clear    (void);                                    // Another fight
+void        SK_FAR_FightLog_Run      (int rate);                                // The same one again
+void        SK_FAR_FightLog_Frame    (double time, uint32_t main, uintptr_t player, bool quiet); // A frame begins; main: the boss's class; quiet: a cutscene or the like
+void        SK_FAR_FightLog_Entity   (uint32_t handle, uintptr_t obj, uint32_t id);
+void        SK_FAR_FightLog_EndFrame (void);
+void        SK_FAR_FightLog_Spell    (void);                                    // Forgets what the boss has done already ...
+double      SK_FAR_FightLog_News     (void);                                    // ... and when it last did something for the first or second time
+std::string SK_FAR_FightLog_Report   (void);
+bool        SK_FAR_FightLog_Write    (const std::wstring& path);
+
 // ... and what it uses of the debug tools
 bool        SK_FAR_DebugTools_Robot        (bool on);                         // The virtual gamepad; false: a test script has it
-void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks
+void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn, float tilt = 0.0f); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
 std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
+bool        SK_FAR_DebugTools_KeepHealth   (bool on);                         // Hit, but losing no health; what it was
 bool        SK_FAR_FPSFixes_TestOff        (const std::string& fix, bool off); // One fix off, to see if a test finds what it fixes
 void        SK_FAR_Input_HoldPartnerPrompt (bool off);                        // No prompt on 2B / 9S, whatever the setting says
 
