@@ -12727,6 +12727,7 @@ struct hw_break_s
 {
   static constexpr int    slots   = 4;
   std::atomic <uintptr_t> address [slots] { };
+  std::atomic <uintptr_t> retired [slots] { };   // what off took away: hits a thread still raises for it
   uint32_t                size    [slots] { 4, 4, 4, 4 };
   bool                    reads   [slots] { };   // rw: reads too (DR7 R/W 11)
   PVOID                   handler = nullptr;
@@ -12757,7 +12758,35 @@ HwBreakHandler (EXCEPTION_POINTERS* info)
   }
 
   if (slot < 0)
+  {
+    // A breakpoint off took away that this thread still has: off clears the threads one by one,
+    //   and a thread inside this handler at the time gets its registers back from the exception's
+    //   context when it goes on.  Its own registers still name the old address: turned off here,
+    //   for this thread.  Passed on, nothing would take it and the game would end
+    if ((ctx->ContextFlags & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS)
+    {
+      const DWORD64 dr [hw_break_s::slots] = { ctx->Dr0, ctx->Dr1, ctx->Dr2, ctx->Dr3 };
+      DWORD64       old_bits               = 0;
+
+      for (int i = 0; i < hw_break_s::slots; ++i)
+      {
+        const uintptr_t old = hw_break.retired [i].load ();
+
+        if ((ctx->Dr6 & (1ull << i)) != 0 && old != 0 && dr [i] == old)
+          old_bits |= (3ull << (2 * i)) | (0xFull << (16 + 4 * i));  // its enables, R/W and length
+      }
+
+      if (old_bits != 0)
+      {
+        ctx->Dr7 &= ~old_bits;
+        ctx->Dr6  = 0;
+
+        return EXCEPTION_CONTINUE_EXECUTION;
+      }
+    }
+
     return EXCEPTION_CONTINUE_SEARCH;
+  }
 
   ctx->Dr6 = 0;
 
@@ -12914,8 +12943,14 @@ HwBreakCommand (const std::string& a, const std::string& b, const std::string& c
 
   if (a == "off")
   {
-    for (auto& address : hw_break.address)
-      address = 0;
+    // Kept before the address goes, for the hits that come while the threads are cleared
+    for (int i = 0; i < hw_break_s::slots; ++i)
+    {
+      if (const uintptr_t address = hw_break.address [i].load (); address != 0)
+        hw_break.retired [i] = address;
+
+      hw_break.address [i] = 0;
+    }
 
     const int threads = HwBreakSetAll ();
 
