@@ -206,6 +206,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_bosstimers{ "Engels and Em3000 gun reloads (short timers)" },
              rate_hackprog  { "9S hacking Eve (progress per frame)" },
              rate_holdend   { "Enemies' wait after a hold is lifted (1/6 s)" },
+             rate_eveheal   { "Eve's health refill (1/300 per frame)" },
              rate_looks     { "Enemy turns, feet, spins and death poses" },
              rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
              rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
@@ -1225,6 +1226,36 @@ BuildRateSubEax (emitter_s& e, uint8_t* site, size_t total)
   RateOp   (e, { 0x2B }, 0, &rate->step256);                      // sub eax,[step256]
   CopyCode (e, site + 2, total - 2);
   e.jmp    (site + total);
+
+  return stub;
+}
+
+// add ebx,eax | add [reg+disp32],ebx (2 + 6 bytes), with ebx = x / n from a multiply before it:
+//   whole points added each frame.  Adds round (x / n x step) instead, at least 1 where x / n is,
+//     so the amount builds up as fast at any rate.  eax is free there; keeps the other registers.
+uint8_t*
+BuildRateIntAddEbx (emitter_s& e, uint8_t* site)
+{
+  SK_ReleaseAssert (site [0] == 0x03 && site [1] == 0xD8 && site [2] == 0x01 && (site [3] & 0xF8) == 0x98);
+
+  uint8_t* stub = e.p;
+
+  e.call   (rate_step_fn);
+  e.bytes  ({ 0x03, 0xD8 });                                      // add  ebx,eax (x / n, rounded to zero)
+  RateOp   (e, { 0x8B }, 0, &rate->step_q16);                     // mov  eax,[step_q16]
+  e.bytes  ({ 0x0F, 0xAF, 0xC3 });                                // imul eax,ebx
+  e.bytes  ({ 0x05 }); e.i32 (0x8000);                            // add  eax,8000h
+  e.bytes  ({ 0xC1, 0xF8, 0x10 });                                // sar  eax,16
+  e.bytes  ({ 0x85, 0xDB });                                      // test ebx,ebx
+  auto none = e.jcc8 (cc_le);                                     // nothing at 60 FPS either: as it is
+  e.bytes  ({ 0x85, 0xC0 });                                      // test eax,eax
+  auto some = e.jcc8 (cc_g);
+  e.bytes  ({ 0xB8 }); e.i32 (1);                                 // mov  eax,1
+  e.bind8  (some);
+  e.bytes  ({ 0x8B, 0xD8 });                                      // mov  ebx,eax
+  e.bind8  (none);
+  CopyCode (e, site + 2, 6);                                      // add  [reg+disp32],ebx
+  e.jmp    (site + 8);
 
   return stub;
 }
@@ -4544,6 +4575,21 @@ InstallRateFixes (void)
     finish (rate_holdend, ok);
   }
 
+  // Eve's health refill when her first bar runs out in the City Ruins (200_10, Em5000 state 3EEh
+  //   step 3, exe+5C5291): health [+858h] grows by max health [+85Ch] / 300 each frame, so the refill
+  //     (animation 05AB) took 300 frames: 5.0 s at 60 FPS, 2.6 s at 120 (scene runner's boss mode,
+  //       two runs at each rate, 2026-12-21).
+  {
+    auto refill = FindAll ("Eve's health refill", "B8 B5 81 4E 1B F7 AE 5C 08 00 00 8B DA C1 FB 05 8B C3 C1 E8 1F 03 D8 01 9E 58 08 00 00", 21);
+
+    const bool ok = all ({ &refill });
+
+    if (ok) // add ebx,eax | add [rsi+858h],ebx
+      jumps.push_back ({ refill [0], BuildRateIntAddEbx (e, refill [0]), 8 });
+
+    finish (rate_eveheal, ok);
+  }
+
   // The camera's sway (exe+7440f0: two motions on each axis, speed += acceleration, position += speed,
   //   both once per frame, turning around at random points), which the cannon's sight has: 4.2 s a
   //     sway at 60 FPS, 0.65 s at 430.  The sight's inner ring (exe+996980) is put 8 frames' worth
@@ -6726,7 +6772,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
