@@ -801,7 +801,8 @@ namespace
            Peek (reinterpret_cast <uintptr_t> (site) + 10 + disp, word) && (word & 0x4000) != 0;
   }
 
-  // Everyone who is there: their handle, object and class (Em0010: 20010h)
+  // Everyone who is there: their handle, object and class (Em0010: 20010h), and if asked their entry
+  //   in the entity table
   template <typename F>
   void
   Characters (F&& each)
@@ -832,7 +833,12 @@ namespace
         continue;
 
       if (uint32_t id = 0; Peek (obj + obj_id, id))
-        each (e.handle, obj, id);
+      {
+        if constexpr (std::is_invocable_v <F, uint32_t, uintptr_t, uint32_t, uintptr_t>)
+          each (e.handle, obj, id, e.info);
+        else
+          each (e.handle, obj, id);
+      }
     }
   }
 
@@ -2704,7 +2710,7 @@ namespace
     SK_FAR_FightLog_Frame ( since, boss.id != 0 ? boss.id : boss.type, reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ()),
                               SK_FAR_Game_CutscenePlaying () != 0 || Hacking () );
 
-    Characters ([](uint32_t handle, uintptr_t obj, uint32_t id) { SK_FAR_FightLog_Entity (handle, obj, id); });
+    Characters ([](uint32_t handle, uintptr_t obj, uint32_t id, uintptr_t info) { SK_FAR_FightLog_Entity (handle, obj, id, info); });
 
     SK_FAR_FightLog_EndFrame ();
   }

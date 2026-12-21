@@ -123,7 +123,8 @@ namespace
     shot_s      shot;
     vec_s       pos;
     bool        flies = false;
-    int         rests = 0;                      // frames it has not moved for
+    bool        ours  = false;                  // the players' (2B's, 9S's, their Pods'): never an enemy's
+    float       rests = 0.0f;                   // seconds it has not moved for
     uint64_t    seen  = 0;
   };
 
@@ -428,7 +429,7 @@ namespace
   }
 
   void
-  Bullet (uint32_t handle, uintptr_t obj, uint32_t id)
+  Bullet (uint32_t handle, uintptr_t obj, uint32_t id, uintptr_t info)
   {
     vec_s pos;
 
@@ -443,12 +444,32 @@ namespace
     b.pos  = pos;
     b.seen = fight.frame;
 
+    // The name it was made with: "pl0000" for the players' and their Pods' bullets, which keep the
+    //   enemy they aim at (em5100's handle at +da0: they were its shots), "BehaviorWeapon..." for
+    //     their weapons', "BehaviorFunnel..." for their Pods' lasers
+    if (is_new)
+    {
+      char name [32] = { };
+
+      if (info != 0 && PeekBytes (info + 0x08, name, sizeof (name) - 1))
+        b.ours = strncmp (name, "pl", 2) == 0 || strncmp (name, "BehaviorWeapon", 14) == 0 || strncmp (name, "BehaviorFunnel", 14) == 0;
+    }
+
+    if (b.ours)
+      return;
+
     // (Over a hundred metres a second: it was put there)
     if (way > 100.0f * fight.step + 1.0f)
       Lands (b);
 
     else if (way > 1e-4f)
     {
+      fighter_s* f = b.flies ? nullptr : OwnerOf (obj, id);
+
+      // (One that sits where its owner is, is a part of it that goes along: em5100's two Et2000)
+      if (vec_s at; f != nullptr && Peek (f->obj + obj_pos, at) && Way (at, pos) < 1e-3f)
+        return;
+
       if (! b.flies)
       {
         b.flies      = true;
@@ -456,7 +477,7 @@ namespace
         b.shot.id    = id;
         b.shot.run   = static_cast <int> (fight.runs.size ());
 
-        if (fighter_s* f = OwnerOf (obj, id); f != nullptr)
+        if (f != nullptr)
         {
           b.shot.owner = f->id;
 
@@ -467,10 +488,12 @@ namespace
 
       b.shot.path += way;
       b.shot.secs += fight.step;
-      b.rests      = 0;
+      b.rests      = 0.0f;
     }
 
-    else if (++b.rests > 3)
+    // (Still for a while: 4 frames at 60 FPS, 8 at 120; in frames, a short stop was a new shot at
+    //   the higher rate only)
+    else if ((b.rests += fight.step) > 0.06f)
       Lands (b);
   }
 
@@ -1110,13 +1133,13 @@ SK_FAR_FightLog_Frame (double time, uint32_t main, uintptr_t player, bool quiet)
 
 // Each entity that is there, each frame
 void
-SK_FAR_FightLog_Entity (uint32_t handle, uintptr_t obj, uint32_t id)
+SK_FAR_FightLog_Entity (uint32_t handle, uintptr_t obj, uint32_t id, uintptr_t info)
 {
   if (fight.runs.empty ())
     return;
 
   if ((id >> 16) == 4 || (id >> 12) == 0x31)
-    return Bullet (handle, obj, id);
+    return Bullet (handle, obj, id, info);
 
   if ((id >> 16) != 2)
     return;
@@ -1150,9 +1173,25 @@ SK_FAR_FightLog_Entity (uint32_t handle, uintptr_t obj, uint32_t id)
   const float way  = Way (f.pos, pos);
   const float turn = std::abs (std::remainder (yaw - f.yaw, 6.2831853f)) * 57.29578f;
 
-  f.pos  = pos;
-  f.yaw  = yaw;
   f.seen = fight.frame;
+
+  // The update that changed the state or the animation also moved the enemy by the new one: the
+  //   desert boss's dash after animation 0554 showed up as 0554's last frame, a frame of 1.0 m at
+  //     60 FPS and 0.5 m at 120.  So what ends here ends where the enemy was a frame ago, and what
+  //       begins here begins there and gets this frame's move.
+  const std::string now [parts] = { std::format ("{:x}", state), std::format ("{:x}/{}", state, step), Motion (obj) };
+
+  for ( int p = 0 ; p < parts ; ++p )
+  {
+    if (now [p] == f.now [p].what && ! is_new)
+      continue;
+
+    Close (f, f.now [p]);
+    Open  (f, static_cast <part_e> (p), now [p], (! is_new) && ! fight.quiet);
+  }
+
+  f.pos = pos;
+  f.yaw = yaw;
 
   for ( auto& d : f.now )
   {
@@ -1164,17 +1203,6 @@ SK_FAR_FightLog_Entity (uint32_t handle, uintptr_t obj, uint32_t id)
 
     if (way > 1e-4f)
       d.track.emplace_back (d.secs, d.path);
-  }
-
-  const std::string now [parts] = { std::format ("{:x}", state), std::format ("{:x}/{}", state, step), Motion (obj) };
-
-  for ( int p = 0 ; p < parts ; ++p )
-  {
-    if (now [p] == f.now [p].what && ! is_new)
-      continue;
-
-    Close (f, f.now [p]);
-    Open  (f, static_cast <part_e> (p), now [p], (! is_new) && ! fight.quiet);
   }
 
   if (f.traced && f.frames++ > 2 && f.obj == obj)

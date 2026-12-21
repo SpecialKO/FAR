@@ -10295,9 +10295,15 @@ BlendMotion_Detour (uintptr_t blend, float* out, void* arg)
         float blend_in [4] = { };                                // blend-in weight, elapsed, -, step
         SafeRead (child + 0x184, blend_in, sizeof (blend_in));
 
-        fprintf (motion_log.csv, ",%llX,%llX,%.4f,%X,%.4f,%.4f,%.3f,%.4f,%.4f,%.5f",
+        char name [17] = { };                                    // the animation, e.g. 0554
+        SafeRead (child + 0x38, name, 16);
+
+        for (char& c : name)
+          if (c != '\0' && ! isalnum (static_cast <unsigned char> (c)) && c != '_') c = '?';
+
+        fprintf (motion_log.csv, ",%llX,%llX,%s,%.4f,%X,%.4f,%.4f,%.3f,%.4f,%.4f,%.5f",
                  static_cast <unsigned long long> (child  & 0xFFFFFF),
-                 static_cast <unsigned long long> (vtable - tracker.exe_base),
+                 static_cast <unsigned long long> (vtable - tracker.exe_base), name,
                  weight, flags, frame, prev, length, blend_in [0], blend_in [1], blend_in [3]);
 
         (void)motion;
@@ -10353,7 +10359,7 @@ StartMotionLog (uintptr_t blend, double seconds)
   motion_log.blend = blend;
 
   if (motion_log.csv != nullptr)
-    fputs ("t,frame,ret,dx,dy,dz,wsum,layers (child,vtable,weight,flags,frame,prev,length,blend-in weight,elapsed,step)...\n", motion_log.csv);
+    fputs ("t,frame,ret,dx,dy,dz,wsum,layers (child,vtable,name,weight,flags,frame,prev,length,blend-in weight,elapsed,step)...\n", motion_log.csv);
 
   ReleaseSRWLockExclusive (&motion_log.lock);
 

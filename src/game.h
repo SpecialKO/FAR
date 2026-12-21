@@ -479,7 +479,7 @@ std::string SK_FAR_SceneRunner_Command  (const std::string& args); // FAR.Debug 
 void        SK_FAR_FightLog_Clear    (void);                                    // Another fight
 void        SK_FAR_FightLog_Run      (int rate);                                // The same one again
 void        SK_FAR_FightLog_Frame    (double time, uint32_t main, uintptr_t player, bool quiet); // A frame begins; main: the boss's class; quiet: a cutscene or the like
-void        SK_FAR_FightLog_Entity   (uint32_t handle, uintptr_t obj, uint32_t id);
+void        SK_FAR_FightLog_Entity   (uint32_t handle, uintptr_t obj, uint32_t id, uintptr_t info); // info: its entry in the entity table
 void        SK_FAR_FightLog_EndFrame (void);
 void        SK_FAR_FightLog_Spell    (void);                                    // Forgets what the boss has done already ...
 double      SK_FAR_FightLog_News     (void);                                    // ... and when it last did something for the first or second time
