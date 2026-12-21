@@ -9511,6 +9511,81 @@ AutoplayStatus (void)
 void EnemySweepFrame (void);
 void DebugFlagsFrame (void);
 
+// The player's level (the scene runner's robot keeps it above its enemies').  exe+436640, the player's
+//   (Pl0000) vtable +340, nobody calls it directly: it sets the level (+14BC), the experience that level
+//     starts at (the save image's, exe+14949E0), the most health and full health, from the player's level
+//       table (+2078); it does nothing above the player's highest level (+2B6C, 99).  The experience lives
+//         in the live save image only, as all else the runs change, until the game saves
+constexpr const char* player_level_pattern =
+  "48 89 5C 24 08 57 48 83 EC 20 8B FA 48 8B D9 3B 91 ?? ?? ?? ?? 7F ?? 48 81 C1 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B CB 44 8B 00 "
+  "44 89 05 ?? ?? ?? ?? 8B 40 04 89 83 ?? ?? ?? ?? 48 8B 03 FF 90 ?? ?? ?? ?? 89 83 ?? ?? ?? ?? 89 83 ?? ?? ?? ?? B0 01 89 BB";
+
+using SetPlayerLevel_pfn = bool (__fastcall *)(void* player, int level);
+
+struct player_level_s
+{
+  std::once_flag     found;
+  SetPlayerLevel_pfn set     = nullptr;
+  int32_t            highest = 0;              // the player's fields: the highest level ...
+  int32_t            level   = 0;              // ... and the level
+  std::atomic <int>  wish    = 0;              // to raise it to, on the next time step
+} player_level;
+
+bool
+FindPlayerLevel (void)
+{
+  std::call_once (player_level.found, []
+  {
+    if (uint8_t* s = SK_FAR_Input_FindPattern ("Player level", player_level_pattern); s != nullptr)
+    {
+      memcpy (&player_level.highest, s + 17, sizeof (int32_t));
+      memcpy (&player_level.level,   s + 82, sizeof (int32_t));
+
+      player_level.set = reinterpret_cast <SetPlayerLevel_pfn> (s);
+    }
+  });
+
+  return player_level.set != nullptr;
+}
+
+bool
+CallSetPlayerLevel (void* player, int level)
+{
+  __try
+  {
+    return player_level.set (player, level);
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// Game thread
+void
+PlayerLevelFrame (void)
+{
+  const int wish = player_level.wish.exchange (0);
+
+  if (wish <= 0 || ! FindPlayerLevel ())
+    return;
+
+  const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+  int32_t    before = 0, highest = 0;
+
+  if (player == 0 || ! (Read (player + player_level.level, before) && Read (player + player_level.highest, highest)) ||
+        highest < 1 || highest > 999 || before < 1 || before > highest)
+    return;
+
+  if (const int level = std::min (wish, static_cast <int> (highest)); level > before)
+  {
+    const bool ok = CallSetPlayerLevel (reinterpret_cast <void *> (player), level);
+
+    SK_LOGi0 (L"Player level %d -> %d: %hs", before, level, ok ? "set" : "failed");
+  }
+}
+
 void
 __fastcall
 TimeStep_Detour (void* time)
@@ -9538,6 +9613,8 @@ TimeStep_Detour (void* time)
 
   if (save_edit.slot != nullptr)
     ApplySaveEdits ();
+
+  PlayerLevelFrame ();
 
   if (const int index = chapters.pending.exchange (-1); index >= 0)
   {
@@ -14314,6 +14391,23 @@ SK_FAR_DebugTools_Robot (bool on)
   ours = on;
 
   return true;
+}
+
+int
+SK_FAR_DebugTools_PlayerLevel (void)
+{
+  int32_t level = 0;
+
+  if (const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ()); player != 0 && FindPlayerLevel ())
+    Read (player + player_level.level, level);
+
+  return level > 0 && level < 1000 ? level : 0;
+}
+
+void
+SK_FAR_DebugTools_RaisePlayer (int level)
+{
+  player_level.wish = level;
 }
 
 void

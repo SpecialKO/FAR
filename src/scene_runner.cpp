@@ -208,6 +208,7 @@ namespace
   {
     int                 index = 0;
     std::string         label;
+    int                 level = 0, foes = 0;    // the player's level in its runs (0: the save's), the enemies' highest
     std::vector <run_s> runs;
   };
 
@@ -290,6 +291,8 @@ namespace
     float    mobile_yaw = 0.0f;            // the mobile form: the camera's turn the game reads both sticks against ...
     float    facing     = 0.0f;            // ... and where the unit faces (a turn as mobile_yaw's) ...
     uintptr_t shot      = 0;               // ... and the enemy it fires at
+    int      foes       = 0;               // the highest level of the enemies in battle it saw
+    int      raised     = 0;               // the level it had the player raised to
     double   lock_tap   = 0.0;             // when it last pressed LT for a lock-on
 
     // How well it aimed at the enemy it fights: into its log when it turns to another (see AimedSay)
@@ -979,8 +982,11 @@ namespace
       if ((id >> 16) == 2 && Peek (obj + obj_flags, flags) && (flags & 0x80000) == 0 && Peek (obj + obj_hp, hp) && hp > 0 &&
             Peek (obj + obj_alert, alert) && (alert == 2 || (runner.hunt && id == runner.watch)))
       {
-        int most = 0;
+        int most = 0, level = 0;
         Peek (obj + obj_hp + 4, most);
+
+        if (Peek (obj + obj_level, level) && level > robot.foes && level < 1000)
+          robot.foes = level;
 
         robot.enemies.push_back ({ aim_e::enemy, handle, p, obj, hp, false, id, most });
       }
@@ -1852,6 +1858,28 @@ namespace
       robot.form = form;
       Say (form == form_e::mobile  ? "the flight unit's mobile form: aims with the right stick" :
            form == form_e::fighter ? "the flight unit's fighter form" : "on foot");
+    }
+
+    // The player's level: 5 or more above the enemies in battle, else raised to 8 above the strongest of
+    //   them (up to its highest, 99), as the game's level-up does: a save behind the story lost its fights
+    //     before the boss came.  The scene's later runs start at the level the first one raised it to,
+    //       the same at 60 and 120 FPS
+    if (scene_s& scene = runner.scenes [runner.scene]; true)
+    {
+      const int level = SK_FAR_DebugTools_PlayerLevel ();
+
+      scene.foes = std::max (scene.foes, robot.foes);
+
+      if (robot.foes > 0 && level > 0 && level < robot.foes + 5)
+        scene.level = std::max (scene.level, std::min (robot.foes + 8, 99));
+
+      if (level > 0 && scene.level > level && robot.raised < scene.level)
+      {
+        robot.raised = scene.level;
+
+        SK_FAR_DebugTools_RaisePlayer (scene.level);
+        Say (std::format ("the player raised from level {} to {} (enemies up to level {})", level, scene.level, scene.foes));
+      }
     }
 
     // (It shall come in as it does when nobody disturbs it)

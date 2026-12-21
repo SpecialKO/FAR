@@ -498,6 +498,8 @@ std::string SK_FAR_MoviePlayer_Command      (const std::string& args);     // FA
 bool        SK_FAR_DebugTools_Robot        (bool on);                         // The virtual gamepad; false: a test script has it
 void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn, float tilt = 0.0f); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
+int         SK_FAR_DebugTools_PlayerLevel  (void);                            // The controlled player's level, 0: no player or not known
+void        SK_FAR_DebugTools_RaisePlayer  (int level);                       // ... raised to it on the next time step, as the game's level-up does
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
 uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            // The game's time steps so far: they stop while a tutorial window waits
