@@ -1644,6 +1644,162 @@ SK_FAR_GetCreateDXGIFactory1 (void)
   return CreateFactory1;
 }
 
+// Smaller sizes for a display that has only one.
+//
+//  Remote Desktop's display gives DXGI exactly one mode, the session's own size (2560x1440 at
+//    32 Hz here), and the game's sizes are its display's modes: over Remote Desktop the options
+//      menu offered that one size and nothing else, so a game copy could not be set to 1280x720.
+//        The game runs at sizes its display lacks well enough: windowed at the size chosen, and
+//          borderless or fullscreen at the listed size closest to it (exe+25e5f0), scaled to the
+//            window by DXGI.
+//
+//  After the game builds its list (at startup, and when FAR builds it again), a monitor whose
+//    modes all have one size gets the usual smaller 16:9 sizes added to its sizes (+98h, 0Ch each:
+//      width, height, refresh as a float; +A0h of them), at its refresh rates, in the game's
+//        ascending order (the menu drops a size equal to the one before it). Its DXGI modes (+88h,
+//          +90h of them) stay as DXGI gave them, so FAR's comparison with DXGI still matches.
+//
+//  The new sizes come from the game's own allocator, as the old ones did: a monitor's clean-up
+//    (exe+254f60) frees them through it. The old sizes are left in memory (a few bytes).
+//
+//   the sizes allocated (allocator, bytes, 0, 0) in the list builder's monitor part:
+//     xor r9d,r9d | xor r8d,r8d | mov rdx,rax | mov rcx,rbx | call alloc | mov [r15+98h],rax
+using SK_FAR_GameAlloc_pfn = void* (__fastcall *)(void* pAllocator, size_t bytes, void* pTag, int flags);
+static SK_FAR_GameAlloc_pfn        SK_FAR_GameAlloc                 = nullptr;
+static SK_FAR_BuildDisplayList_pfn SK_FAR_BuildDisplayList_Original = nullptr;
+
+struct far_display_size_s {
+  int   width;
+  int   height;
+  float refresh;
+};
+
+static_assert (sizeof (far_display_size_s) == 0x0C);
+
+// The game's allocator, with any fault caught (no C++ objects here, for __try)
+static void*
+SK_FAR_CallGameAlloc (void* pAllocator, size_t bytes)
+{
+  __try
+  {
+    return SK_FAR_GameAlloc (pAllocator, bytes, nullptr, 0);
+  }
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return nullptr;
+  }
+}
+
+static void
+SK_FAR_AddDisplaySizes (uint8_t* pDisplayMgr, void* pAllocator)
+{
+  static constexpr SIZE far_sizes [] = {
+    { 1280,  720 }, { 1600,  900 }, { 1920, 1080 }, { 2560, 1440 },
+    { 3200, 1800 }, { 3840, 2160 }, { 5120, 2880 }
+  };
+
+  if (SK_FAR_GameAlloc == nullptr || pDisplayMgr == nullptr || pAllocator == nullptr)
+    return;
+
+  uint8_t*  pCards = *reinterpret_cast <uint8_t * const *> (pDisplayMgr + 0x128);
+  const int cards  = *reinterpret_cast <const int *>       (pDisplayMgr + 0x130);
+
+  if (pCards == nullptr || cards <= 0 || cards > 0xFF)
+    return;
+
+  for ( int card = 0 ; card < cards ; ++card )
+  {
+    uint8_t*  pOutputs = *reinterpret_cast <uint8_t * const *> (pCards + card * 0x118 + 0x108);
+    const int outputs  = *reinterpret_cast <const int *>       (pCards + card * 0x118 + 0x110);
+
+    if (pOutputs == nullptr || outputs <= 0 || outputs > 0xFF)
+      continue;
+
+    for ( int out = 0 ; out < outputs ; ++out )
+    {
+      uint8_t*             pOutput = pOutputs + out * 0xB8;
+      far_display_size_s*& pSizes  = *reinterpret_cast <far_display_size_s **> (pOutput + 0x98);
+      int&                 count   = *reinterpret_cast <int *>                  (pOutput + 0xA0);
+
+      if (pSizes == nullptr || count <= 0 || count > 0x400)
+        continue;
+
+      const int width  = pSizes [0].width;
+      const int height = pSizes [0].height;
+
+      bool one_size = true;
+
+      for ( int i = 1 ; i < count && one_size ; ++i )
+      {
+        one_size = pSizes [i].width == width && pSizes [i].height == height;
+      }
+
+      if (! one_size)
+        continue;
+
+      std::vector <far_display_size_s> sizes (pSizes, pSizes + count);
+
+      int new_sizes = 0;
+
+      for ( const auto& size : far_sizes )
+      {
+        if (size.cx > width || size.cy > height || (size.cx == width && size.cy == height))
+          continue;
+
+        ++new_sizes;
+
+        for ( int i = 0 ; i < count ; ++i )
+        {
+          sizes.push_back ({ size.cx, size.cy, pSizes [i].refresh });
+        }
+      }
+
+      if (new_sizes == 0)
+        continue;
+
+      // Ascending by width, then height; the display's own refresh rates keep their order
+      std::stable_sort ( sizes.begin (), sizes.end (),
+        [](const far_display_size_s& a, const far_display_size_s& b)
+        {
+          return a.width != b.width ? a.width < b.width : a.height < b.height;
+        } );
+
+      auto* pNew =
+        static_cast <far_display_size_s *> (
+          SK_FAR_CallGameAlloc (pAllocator, sizes.size () * sizeof (far_display_size_s)) );
+
+      if (pNew == nullptr)
+      {
+        dll_log->Log ( L"[FAR Window]  %ws has one size, %dx%d; no memory for smaller ones",
+                         reinterpret_cast <const wchar_t *> (pOutput), width, height );
+        continue;
+      }
+
+      memcpy (pNew, sizes.data (), sizes.size () * sizeof (far_display_size_s));
+
+      pSizes = pNew;
+      count  = static_cast <int> (sizes.size ());
+
+      dll_log->Log ( L"[FAR Window]  %ws has one size, %dx%d (Remote Desktop?); %d smaller sizes "
+                     L"added for the options menu", reinterpret_cast <const wchar_t *> (pOutput),
+                       width, height, new_sizes );
+    }
+  }
+}
+
+static int
+__fastcall
+SK_FAR_BuildDisplayList_Detour (uint8_t* pDisplayMgr, void* pAllocator)
+{
+  const int built =
+    SK_FAR_BuildDisplayList_Original (pDisplayMgr, pAllocator);
+
+  if (built == 1)
+    SK_FAR_AddDisplaySizes (pDisplayMgr, pAllocator);
+
+  return built;
+}
+
 void
 SK_FAR_FindDisplayListBuilder (const SK_FAR_CodeScan& scan)
 {
@@ -1698,6 +1854,39 @@ SK_FAR_FindDisplayListBuilder (const SK_FAR_CodeScan& scan)
 
   dll_log->Log ( L"[FAR Window]  Display list built again after display changes @ %p (allocator +%xh)",
                    pBuild, alloc_ofs );
+
+  // Smaller sizes for a display that has only one (above): after each build, the game's and FAR's
+  uint8_t* pSizesAlloc =
+    scan.find ( { 0x45, 0x33, 0xC9,                         // xor  r9d,r9d
+                  0x45, 0x33, 0xC0,                         // xor  r8d,r8d
+                  0x48, 0x8B, 0xD0,                         // mov  rdx,rax
+                  0x48, 0x8B, 0xCB,                         // mov  rcx,rbx (allocator)
+                  0xE8,   -1,   -1,   -1,   -1,             // call alloc
+                  0x49, 0x89, 0x87, 0x98, 0x00, 0x00, 0x00  // mov  [r15+98h],rax (sizes)
+                }, 1, true );
+
+  if (pSizesAlloc != nullptr)
+  {
+    SK_FAR_GameAlloc =
+      reinterpret_cast <SK_FAR_GameAlloc_pfn> (
+        pSizesAlloc + 17 + *reinterpret_cast <int32_t *> (pSizesAlloc + 13) );
+  }
+
+  if ( pSizesAlloc != nullptr &&
+       MH_OK ==
+         SK_CreateFuncHook ( L"NieR:Automata Display List", pBuild,
+                               SK_FAR_BuildDisplayList_Detour,
+         static_cast_p2p <void> (&SK_FAR_BuildDisplayList_Original) ) &&
+       MH_OK == SK_EnableHook (pBuild) )
+  {
+    dll_log->Log ( L"[FAR Window]  A display with one size gets smaller ones (allocator @ %p)",
+                     SK_FAR_GameAlloc );
+  }
+  else
+  {
+    SK_FAR_GameAlloc = nullptr;
+    dll_log->Log (L"[FAR Window]  Display sizes not found; a display with one size keeps it");
+  }
 
   uint8_t* pSaved =
     scan.find ( { 0x48, 0x63, 0x4F,   -1,                   // movsxd rcx,[rdi+item]
@@ -2067,6 +2256,10 @@ SK_FAR_RefreshDisplayList (void)
 
   if (pDisplayMgr == nullptr)
     return;
+
+  // A list built before this copy of FAR loaded (a live reload) gets its smaller sizes here
+  SK_FAR_AddDisplaySizes ( pDisplayMgr,
+    *reinterpret_cast <void * const *> (pDisplayMgr + far_display_alloc_ofs) );
 
   SK_ComPtr <IDXGIFactory1> pFactory;
 
