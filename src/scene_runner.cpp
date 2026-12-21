@@ -262,6 +262,10 @@ namespace
     std::string               last;             // the last scene's verdict
   } runner;
 
+  // On foot, or the flight unit's form: its fighter (it fires ahead), or its mobile form (it turns
+  //   to the right stick and fires that way)
+  enum class form_e { foot, fighter, mobile };
+
   struct robot_s
   {
     double   scanned = 0.0, pressed = 0.0, near_since = 0.0, blind = 0.0;
@@ -281,6 +285,22 @@ namespace
     float    hold_yaw = 0.0f;
     aim_s    aim;
     uint64_t moves = 0;
+
+    form_e   form       = form_e::foot;    // on foot, or the flight unit's form (see Form)
+    float    mobile_yaw = 0.0f;            // the mobile form: the camera's turn the game reads both sticks against ...
+    float    facing     = 0.0f;            // ... and where the unit faces (a turn as mobile_yaw's) ...
+    uintptr_t shot      = 0;               // ... and the enemy it fires at
+    double   lock_tap   = 0.0;             // when it last pressed LT for a lock-on
+
+    // How well it aimed at the enemy it fights: into its log when it turns to another (see AimedSay)
+    struct aimed_s
+    {
+      uintptr_t obj    = 0;
+      vec_s     pos;
+      int       frames = 0, on_it = 0, other = 0; // locked on it, on another one
+      float     side   = 0.0f, up = 0.0f;  // the camera's angles off without a lock-on, summed up
+      bool      unit   = false;            // ... or the flight unit's facing (its mobile form)
+    } aimed;
 
     uint32_t goal    = 0;                  // the marker it was last after
     uint32_t blocked = 0;                  // a marker with something in the way: someone near may open it
@@ -1025,12 +1045,150 @@ namespace
     SK_FAR_DebugTools_PutPlayer (pos, robot.hold_yaw);
   }
 
+  // Fields of the player the robot reads, at the offsets the game's own code uses
+  struct player_fields_s
+  {
+    ptrdiff_t lock    = 0;                 // the lock-on: not 0 while it holds (exe+51b1ea clears it) ...
+    ptrdiff_t target  = 0;                 // ... and its enemy's handle
+    ptrdiff_t yaw     = 0;                 // the camera's turn the sticks are read against (exe+52817d)
+    ptrdiff_t fighter = 0;                 // the flight unit: 0 in its mobile form ... (exe+4f6a00)
+    ptrdiff_t view    = 0;                 // ... and its view: 0 on foot; 1, 2 and 7 - 9 aim all around
+    ptrdiff_t facing  = 0;                 // the mobile form's facing, a turn as yaw's (exe+52832a)
+  };
+
+  const player_fields_s&
+  PlayerFields (void)
+  {
+    static const player_fields_s fields = []
+    {
+      player_fields_s f;
+      int32_t         a = 0, b = 0;
+
+      if (const uint8_t* s = SK_FAR_Input_FindPattern ( "Lock-on clear",
+            "48 8D 8F ?? ?? ?? ?? 89 B7 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 B7 ?? ?? ?? ?? 48 81 C4 58 01 00 00" );
+          s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 20, a) && Peek (reinterpret_cast <uintptr_t> (s) + 3, b))
+      {
+        f.lock   = a;
+        f.target = b;
+      }
+
+      if (const uint8_t* s = SK_FAR_Input_FindPattern ( "Flight unit camera turn",
+            "83 BF ?? ?? ?? ?? 00 74 0B F3 44 0F 10 8F ?? ?? ?? ?? EB 04 45 0F 28 C8 48 8B CF E8" );
+          s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 14, a))
+        f.yaw = a;
+
+      if (const uint8_t* s = SK_FAR_Input_FindPattern ( "Flight unit all-round aim",
+            "83 B9 ?? ?? ?? ?? 00 75 1D 8B 81 ?? ?? ?? ?? 85 C0 7E 13 83 F8 02 7E 08 83 C0 F9 83 F8 02 77 06 B8 01 00 00 00 C3" );
+          s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 2, a) && Peek (reinterpret_cast <uintptr_t> (s) + 11, b))
+      {
+        f.fighter = a;
+        f.view    = b;
+      }
+
+      if (const uint8_t* s = SK_FAR_Input_FindPattern ( "Flight unit facing",
+            "F3 41 0F 59 C5 41 0F 28 DF 0F 28 D0 0F 28 CE F3 0F 10 87 ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 0F 11 87 ?? ?? ?? ?? EB 13" );
+          s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 19, a))
+        f.facing = a;
+
+      return f;
+    } ();
+
+    return fields;
+  }
+
+  // On foot (the flight unit's view 0), or the unit's form.  Its mobile form is the game's own test
+  //   (exe+4f6a00): the right stick's angle, turned by the camera's ('yaw'), is where the unit faces and
+  //     fires, as in a hacking game; 'facing' is where it faces now
+  form_e
+  Form (float& yaw, float& facing)
+  {
+    const auto& f       = PlayerFields ();
+    const auto  player  = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+    int32_t     fighter = 1, view = 0;
+
+    if (player == 0 || f.fighter == 0 || f.yaw == 0 || f.facing == 0 ||
+        ! (Peek (player + f.fighter, fighter) && Peek (player + f.view, view)) || view == 0)
+      return form_e::foot;
+
+    if (fighter == 0 && (view == 1 || view == 2 || (view >= 7 && view <= 9)) &&
+        Peek (player + f.yaw, yaw) && Peek (player + f.facing, facing))
+      return form_e::mobile;
+
+    return form_e::fighter;
+  }
+
+  // The enemy the player's lock-on holds (its handle), 0 without one
+  uint32_t
+  LockedOn (void)
+  {
+    const auto& f      = PlayerFields ();
+    const auto  player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+    uint32_t    lock   = 0, target = 0;
+
+    if (player == 0 || f.lock == 0 || ! (Peek (player + f.lock, lock) && Peek (player + f.target, target)) || lock == 0)
+      return 0;
+
+    return target;
+  }
+
+  // How far the camera looks past an enemy, in radians: sideways (as Steer's x: above 0, the enemy is
+  //   to the right) and up or down (above 0: higher).  From the camera, at 0.8 m above the enemy's feet
+  void
+  AimError (const vec_s& at, float& side, float& up)
+  {
+    const float fx = robot.look.x - robot.cam.x, fz = robot.look.z - robot.cam.z;
+    const float dx = at.x         - robot.cam.x, dz = at.z         - robot.cam.z;
+
+    side = std::atan2 (dz * fx - dx * fz, dx * fx + dz * fz);
+    up   = std::atan2 (at.y + 0.8f - robot.cam.y, std::hypot (dx, dz)) -
+           std::atan2 (robot.look.y - robot.cam.y, std::hypot (fx, fz));
+  }
+
+  // The camera stick for an angle off: past the game's deadzone (200 of 1000) at once, then more the
+  //   further off, nothing within a degree.  (Steer's x * 1.5 stayed in the deadzone within about 8
+  //     degrees: the camera stopped short of the enemy)
+  float
+  CameraStick (float off)
+  {
+    if (std::abs (off) < 0.0175f)
+      return 0.0f;
+
+    return std::copysign (std::min (0.22f + 1.2f * std::abs (off), 0.9f), off);
+  }
+
+  // How well it aimed at the enemy it fought, into its log
+  void
+  AimedSay (void)
+  {
+    auto& a = robot.aimed;
+
+    const int free = a.frames - a.on_it - a.other;
+
+    if (a.frames >= 30 && a.unit)
+      Say (std::format ( "fought the enemy at {} for {} frames: the flight unit faced {:.1f} deg off it on average",
+                         Text (a.pos), a.frames, a.side / a.frames * 57.29578f ));
+
+    else if (a.frames >= 30)
+      Say (std::format ( "fought the enemy at {} for {} frames: locked on it {:.0f} %, on another {:.0f} %; the rest the camera {:.1f} deg off sideways and {:.1f} deg up or down on average",
+                         Text (a.pos), a.frames, 100.0 * a.on_it / a.frames, 100.0 * a.other / a.frames,
+                         free > 0 ? a.side / free * 57.29578f : 0.0f, free > 0 ? a.up / free * 57.29578f : 0.0f ));
+
+    a = { };
+  }
+
   // The stick for the way to a place, as the camera sees it, and the camera's own turn
   void
   Steer (const vec_s& to, float& x, float& y, float& turn)
   {
     float fx = robot.look.x - robot.cam.x, fz = robot.look.z - robot.cam.z;
     float dx = to.x - robot.pos.x,         dz = to.z - robot.pos.z;
+
+    // (The flight unit's mobile form: the turn the game reads the sticks against; its camera looks down)
+    if (robot.form == form_e::mobile)
+    {
+      fx = std::sin (robot.mobile_yaw);
+      fz = std::cos (robot.mobile_yaw);
+    }
 
     const float f = std::hypot (fx, fz), d = std::hypot (dx, dz);
 
@@ -1090,11 +1248,14 @@ namespace
       return t == robot.tried.end () || t->second < now;
     };
 
-    // (Not those on another floor)
+    // (Not those on another floor.  In the flight unit: further, its guns reach them, but within 40 m
+    //   of its height: it fires level, and those 240 m above it in the Flooded City can't be hit)
+    const bool flying = robot.form != form_e::foot;
+
     const auto fights = [&](const aim_s& a)
     {
       const float up = a.pos.y - robot.pos.y;
-      return there (a) && up > -8.0f && up < 20.0f;
+      return there (a) && (flying ? std::abs (up) < 40.0f : (up > -8.0f && up < 20.0f));
     };
 
     // (Whoever else is there, and wherever it is)
@@ -1125,8 +1286,28 @@ namespace
         return *b;
     }
 
-    if (const aim_s* e = nearest (robot.enemies, 45.0f, fights); e != nullptr)
+    // The one the lock-on holds; else the nearest, but the one it fights already while no other is 3 m
+    //   nearer.  (The nearest of a few about as near changed every half second, and the camera with it)
+    if (const uint32_t locked = LockedOn (); locked != 0)
+    {
+      for ( const auto& a : robot.enemies )
+      {
+        if (a.id == locked && fights (a) && Flat (a.pos, robot.pos) < 45.0f)
+          return a;
+      }
+    }
+
+    if (const aim_s* e = nearest (robot.enemies, flying ? 100.0f : 45.0f, fights); e != nullptr)
+    {
+      for ( const auto& a : robot.enemies )
+      {
+        if (robot.aim.kind == aim_e::enemy && a.id == robot.aim.id && fights (a) &&
+            Flat (a.pos, robot.pos) < Flat (e->pos, robot.pos) + 3.0f)
+          return a;
+      }
+
       return *e;
+    }
 
     const aim_s* goal    = nearest (robot.goals, 1e9f, fresh);
     const bool   blocked = goal != nullptr && goal->id == robot.blocked;
@@ -1562,7 +1743,13 @@ namespace
       float    x = 0.0f, y = 0.0f, turn = 0.0f, tilt = 0.0f;
       uint32_t buttons = 0;
 
-     ~pad_s (void) { SK_FAR_DebugTools_RobotPad (buttons, x, y, turn, tilt); }
+      // The right stick on an enemy: steering after it leaves it there
+      bool     aimed = false;
+      float    aim_x = 0.0f, aim_y = 0.0f;
+
+      void aim (float ax, float ay) { aimed = true; aim_x = ax; aim_y = ay; }
+
+     ~pad_s (void) { SK_FAR_DebugTools_RobotPad (buttons, x, y, aimed ? aim_x : turn, aimed ? aim_y : tilt); }
     } pad;
 
     if (s.loading)
@@ -1658,6 +1845,14 @@ namespace
     }
 
     robot.blind = 0.0;
+
+    // The flight unit's mobile form: both sticks read against the game's camera turn (see Steer)
+    if (const form_e form = Form (robot.mobile_yaw, robot.facing); form != robot.form)
+    {
+      robot.form = form;
+      Say (form == form_e::mobile  ? "the flight unit's mobile form: aims with the right stick" :
+           form == form_e::fighter ? "the flight unit's fighter form" : "on foot");
+    }
 
     // (It shall come in as it does when nobody disturbs it)
     if (robot.waits)
@@ -1759,6 +1954,85 @@ namespace
     if (now - robot.scanned > 0.25)
       Look (now);
 
+    // The flight unit fires all the while: enemies come from everywhere, and it fired only while it
+    //   went for one
+    if (robot.form != form_e::foot)
+      pad.buttons |= pad_rb;
+
+    // Its mobile form turns to the right stick and fires that way, as in a hacking game: at the enemy
+    //   within 100 m and 40 m of its height that is nearest, counting a half turn away as 25 m further
+    //     (the game turns the unit at its own pace: exe+262910 closes a share of the gap each frame, up
+    //       to a step), the one the robot goes for as 10 m and the one it fires at already as 5 m nearer,
+    //         where it is in this frame.  (It turned only to the camera's left and right, and without an
+    //           enemy to go for, it faced and fired the way it flew: to a marker, away from the enemies)
+    if (robot.form == form_e::mobile)
+    {
+      const auto where = [&](const aim_s& e)
+      {
+        vec_s p = e.pos;
+        Peek (e.obj + obj_pos, p);
+        return p;
+      };
+
+      const auto away = [&](const vec_s& p) { return std::hypot (p.x - robot.pos.x, p.y - robot.pos.y, p.z - robot.pos.z); };
+
+      const aim_s* best    = nullptr;
+      float        closest = 1e9f;
+
+      for ( const auto& e : robot.enemies )
+      {
+        const vec_s p    = where (e);
+        const float dist = away (p);
+
+        if (e.hp <= 0 || dist >= 100.0f || std::abs (p.y - robot.pos.y) >= 40.0f)
+          continue;
+
+        const float off  = std::abs (std::remainder (robot.facing - std::atan2 (p.x - robot.pos.x, p.z - robot.pos.z), 6.2831853f));
+        const float cost = dist + 25.0f * off / 3.1415927f
+                         - (robot.aim.kind == aim_e::enemy && e.obj == robot.aim.obj ? 10.0f : 0.0f)
+                         - (e.obj == robot.shot                                       ?  5.0f : 0.0f);
+
+        if (cost < closest)
+        {
+          best    = &e;
+          closest = cost;
+        }
+      }
+
+      if (best != nullptr)
+      {
+        const vec_s at = where (*best);
+
+        float ax = 0.0f, ay = 0.0f, turn = 0.0f;
+
+        Steer (at, ax, ay, turn);
+        pad.aim (ax, ay);
+
+        robot.shot = best->obj;
+
+        auto& a = robot.aimed;
+
+        if (a.obj != best->obj)
+        {
+          AimedSay ();
+          a.obj  = best->obj;
+          a.unit = true;
+        }
+
+        // (From where the unit is: a turn as the camera's, std::atan2 (x, z))
+        const float off = std::remainder (robot.facing - std::atan2 (at.x - robot.pos.x, at.z - robot.pos.z), 6.2831853f);
+
+        a.pos     = at;
+        a.frames += 1;
+        a.side   += std::abs (off);
+      }
+
+      // No enemy near: the right stick let go, and the unit faces the way it flies.  (It got the
+      //   camera's turn, meant for on foot, and faced and fired any way)
+      else
+        pad.aim (0.0f, 0.0f);
+    }
+
     if (robot.aim.kind == aim_e::none)
       return;
 
@@ -1766,6 +2040,9 @@ namespace
     const bool  zone  = robot.aim.kind == aim_e::zone;
     const float dist  = Flat (robot.aim.pos, robot.pos);
     const float reach = robot.close ? 6.0f : enemy ? 2.5f : robot.aim.kind == aim_e::person ? 1.8f : 1.2f;
+
+    if (! enemy && ! robot.aimed.unit && robot.aimed.obj != 0)
+      AimedSay ();
 
     Steer (robot.aim.pos, pad.x, pad.y, pad.turn);
 
@@ -1886,22 +2163,58 @@ namespace
     if (enemy)
     {
       // The Pod fires all the while; the blade within reach
-      pad.buttons |= pad_rb | pad_lt;
+      pad.buttons |= pad_rb;
 
       if (dist < (robot.aim.big ? 40.0f : 6.0f))
         tap (pad_x, 0.22);
 
-      // A helper on a balcony or the like: only the Pod gets there
-      if (boss.on && robot.aim.type != boss.id && std::abs (robot.aim.pos.y - robot.pos.y) > 3.0f)
+      // The flight unit's mobile form aims above; the fighter form as it was
+      if (robot.form == form_e::fighter)
+        pad.buttons |= pad_lt;
+
+      else if (robot.form == form_e::foot)
       {
-        const float up   = std::atan2 (robot.aim.pos.y - robot.cam.y, Flat (robot.aim.pos, robot.cam)),
-                    look = std::atan2 (robot.look.y    - robot.cam.y, Flat (robot.look,    robot.cam));
+        // The lock-on (LT) takes hold on a press and lets go when its enemy dies or gets out of reach:
+        //   held while it holds, else pressed again four times a second.  (Held all the time, it locked
+        //     on once in a fight: 1.2 s of 22)  Locked on, the game keeps the camera on its enemy ...
+        const uint32_t locked = LockedOn ();
 
-        pad.tilt = std::clamp ((up - look) * 2.0f, -0.6f, 0.6f);
+        if (locked == 0 && now - robot.lock_tap >= 0.25)
+          robot.lock_tap = now;
 
-        if (dist < 20.0f)
-          pad.x = pad.y = robot.stuck_at = 0.0f;
+        if (locked != 0 || now - robot.lock_tap < 0.1)
+          pad.buttons |= pad_lt;
+
+        // ... else the camera turns to it from where it is, sideways and up or down.  (It turned only
+        //   sideways, toward where the enemy is from 2B, and stopped some 8 degrees short)
+        float side = 0.0f, up = 0.0f;
+
+        AimError (robot.aim.pos, side, up);
+
+        pad.aim (locked != 0 ? 0.0f : CameraStick (side), locked != 0 ? 0.0f : CameraStick (up));
+
+        if (dist < 40.0f)
+        {
+          auto& a = robot.aimed;
+
+          if (a.obj != robot.aim.obj)
+          {
+            AimedSay ();
+            a.obj = robot.aim.obj;
+          }
+
+          a.pos     = robot.aim.pos;
+          a.frames += 1;
+          a.on_it  += locked != 0 && locked == robot.aim.id ? 1 : 0;
+          a.other  += locked != 0 && locked != robot.aim.id ? 1 : 0;
+          a.side   += locked == 0 ? std::abs (side) : 0.0f;
+          a.up     += locked == 0 ? std::abs (up)   : 0.0f;
+        }
       }
+
+      // A helper on a balcony or the like: only the Pod gets there
+      if (boss.on && robot.aim.type != boss.id && std::abs (robot.aim.pos.y - robot.pos.y) > 3.0f && dist < 20.0f)
+        pad.x = pad.y = robot.stuck_at = 0.0f;
 
       if (robot.aim.hp < robot.fight_hp)
       {
@@ -2905,6 +3218,7 @@ namespace
     scene_s& scene = runner.scenes [runner.scene];
     run_s&   run   = scene.runs [runner.run];
 
+    AimedSay ();
     SK_FAR_DebugTools_RobotPad (0, 0.0f, 0.0f, 0.0f);
 
     run.finished = finished;
