@@ -4803,12 +4803,105 @@ SetHapToken (const char* name)
   return true;
 }
 
-// "\n PL/A2\n" in the save's text block -> "PL/A2"
+// The tokens the game has: a list sorted by hash, of 20h-byte entries with the token at +10h and its
+//   hash at token+20h; the list is at store+98h and its length at +A0h, as the set function reads them
+//     (lea rcx,[rbx+90h] | call find | mov rcx,[rbx+0A0h] | shl rcx,5 | add rcx,[rbx+98h], at +28h in
+//       every 2021+ exe).  Not read when the set function is not that one.
+bool
+HapTokenListKnown (void)
+{
+  static const bool known = []
+  {
+    if (! FindHapTokens ())
+      return false;
+
+    static constexpr uint8_t find  [] = { 0x48, 0x8D, 0x8B, 0x90, 0x00, 0x00, 0x00 };
+    static constexpr uint8_t count [] = { 0x48, 0x8B, 0x8B, 0xA0, 0x00, 0x00, 0x00 };
+    static constexpr uint8_t list  [] = { 0x48, 0x03, 0x8B, 0x98, 0x00, 0x00, 0x00 };
+
+    const auto* set = reinterpret_cast <const uint8_t *> (hap_tokens.set);
+
+    return memcmp (set + 0x28, find,  sizeof (find))  == 0 &&
+           memcmp (set + 0x34, count, sizeof (count)) == 0 &&
+           memcmp (set + 0x3F, list,  sizeof (list))  == 0;
+  } ();
+
+  return known;
+}
+
+// 1 if the game has a token with one of the hashes, 0 if it has none, -1 if the list could not be read
+int
+FindHapTokenHash (const uint32_t* hashes, size_t count)
+{
+  __try
+  {
+    const auto*   store   = static_cast <const uint8_t *> (hap_tokens.store);
+    const auto*   entries = *reinterpret_cast <const uint8_t * const *> (store + 0x98);
+    const int64_t size    = *reinterpret_cast <const int64_t *>         (store + 0xA0);
+
+    for (int64_t i = 0; i < size; ++i)
+    {
+      const auto* token = *reinterpret_cast <const uint8_t * const *> (entries + i * 0x20 + 0x10);
+
+      if (token == nullptr)
+        continue;
+
+      const uint32_t hash = *reinterpret_cast <const uint32_t *> (token + 0x20);
+
+      for (size_t h = 0; h < count; ++h)
+        if (hash == hashes [h])
+          return 1;
+    }
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return -1;
+  }
+
+  return 0;
+}
+
+bool
+CallHapTokenHash (const char* name, uint32_t& hash)
+{
+  __try
+  {
+    hash = hap_tokens.hash (name, static_cast <int> (strlen (name)));
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+
+  return true;
+}
+
+// 1 if the game has one of the tokens, 0 if it has none of them, -1 if that cannot be told
+int
+HasHapToken (std::initializer_list <const char*> names)
+{
+  if (! HapTokenListKnown ())
+    return -1;
+
+  uint32_t hashes [8] = { };
+  size_t   count      = 0;
+
+  for (const char* name : names)
+    if (count == std::size (hashes) || ! CallHapTokenHash (name, hashes [count++]))
+      return -1;
+
+  return FindHapTokenHash (hashes, count);
+}
+
+// "\n PL/A2\n" in the save's text block (a save file, or the text alone) -> "PL/A2"
+template <class Text>
 std::string
-SaveToken (const std::vector <uint8_t>& data, const char* prefix)
+SaveToken (const Text& data, const char* prefix)
 {
   const std::string key = std::string ("\n ") + prefix;
-  const auto        end = data.begin () + std::min (data.size (), static_cast <size_t> (0x10000));
+  const auto        end = data.begin () + std::min (data.size (), static_cast <size_t> (0x7C + 0x30000));
   const auto        at  = std::search (data.begin (), end, key.begin (), key.end ());
 
   if (at == end)
@@ -4869,10 +4962,69 @@ StartDebugRoom (void)
   SK_LOGi0 (L"Debug Room requested (phase FA0 START)");
 }
 
+// A phase started before the game loaded a save or a chapter from its menu (the title screen of a game
+//   just started) has no character and no route, and every part of a level kept for a route is left
+//     out (see world_memory_s).  FAR then takes the missing one(s) from the newest save, as the scene
+//       runner does; what the game has stays as it is.
+void
+FillMissingPlayTokens (void)
+{
+  const int pl    = HasHapToken ({ "PL/2B", "PL/9S", "PL/A2" });
+  const int route = HasHapToken ({ "Route/A", "Route/B", "Route/C", "Route/D" });
+
+  if (pl < 0 || route < 0)
+    SK_LOGi0 (L"Phase start: the game's character and route tokens could not be read; left as they are");
+
+  if (pl != 0 && route != 0)
+    return;
+
+  std::filesystem::path           newest;
+  std::filesystem::file_time_type time { };
+  std::error_code                 ec;
+
+  for ( std::filesystem::directory_iterator it (SaveFolder (), ec), end ; (! ec) && it != end ; it.increment (ec) )
+  {
+    std::error_code e2;
+    const auto      t = std::filesystem::last_write_time (it->path (), e2);
+
+    if ((! e2) && it->path ().filename ().wstring ().starts_with (L"SlotData_") && it->path ().extension () == L".dat" &&
+         (newest.empty () || t > time))
+    {
+      newest = it->path ();
+      time   = t;
+    }
+  }
+
+  std::vector <uint8_t> data;
+
+  if (FILE* f = newest.empty () ? nullptr : _wfopen (newest.c_str (), L"rb"); f != nullptr)
+  {
+    data.resize (save_file_size);
+    data.resize (fread (data.data (), 1, data.size (), f));
+    fclose (f);
+  }
+
+  const std::string from = newest.empty () ? std::string ("no save") : SK_WideCharToUTF8 (newest.filename ().wstring ());
+
+  for (const auto& [missing, prefix] : { std::pair { pl == 0, "PL/" }, std::pair { route == 0, "Route/" } })
+  {
+    if (! missing)
+      continue;
+
+    const std::string token = SaveToken (data, prefix);
+    const bool        set   = ! token.empty () && SetHapToken (token.c_str ());
+
+    SK_LOGi0 (L"Phase start: the game had no %hs token; %hs from %hs: %hs", prefix,
+              token.empty () ? "none" : token.c_str (), from.c_str (), set ? "set" : "not set");
+  }
+}
+
 void
 StartPhase (int index)
 {
   const phase_entry_s& entry = phase_entries [index];
+
+  FillMissingPlayTokens ();
 
   uint64_t params [3] = { 1, 0x78, 0 };
 
@@ -4897,6 +5049,11 @@ StartPhase (int index)
 //         alone keeps what the last try did, and the factory's lift door, for one, is then created
 //           open, with its invisible walls still up.  It has to be while another phase is loaded: the
 //             scripts write their state into the memory as they go.
+//   The text does not set the character and route being played (PL/2B, Route/A): the game sets them
+//     as hap tokens when a save is loaded from its menu or a chapter is picked.  A game that never did
+//       has neither, and every part of a level kept for a route is then left out (Eve's fight in the
+//         City Ruins, 200_10 / 200_20, never moves on: 9S never starts hacking her).  FAR sets both
+//           from the text, as the Debug Room's save slot does; the game replaces the old value of each.
 struct world_memory_s
 {
   using Load_pfn   = bool (__fastcall *)(char* text);
@@ -4967,7 +5124,15 @@ RefillWorld (void)
 
   const bool ok = CallWorldLoad (world_memory.next.data (), world_memory.next.size ());
 
-  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs", world_memory.next.size (), ok ? "done" : "FAILED");
+  const std::string pl    = SaveToken (world_memory.next, "PL/");
+  const std::string route = SaveToken (world_memory.next, "Route/");
+
+  const bool pl_ok    = ok && ! pl.empty    () && SetHapToken (pl.c_str    ());
+  const bool route_ok = ok && ! route.empty () && SetHapToken (route.c_str ());
+
+  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs; tokens %hs (%hs), %hs (%hs)",
+            world_memory.next.size (), ok ? "done" : "FAILED", pl.c_str (), pl_ok ? "set" : "not set",
+                                                               route.c_str (), route_ok ? "set" : "not set");
 }
 
 // The phase request is taken from the Start Menu's Debug Room code
@@ -9461,7 +9626,8 @@ DrawPhaseMenu (void)
 
   ImGui::TextDisabled ("Starts a phase at one of its start points, as the debug build's Phase Jump did.");
   ImGui::TextDisabled ("Story progress, route and character stay as they are: start points of another");
-  ImGui::TextDisabled ("route or character may not work. Restart points are marked with *.");
+  ImGui::TextDisabled ("route or character may not work. Before a save is loaded (the title screen),");
+  ImGui::TextDisabled ("the route and character are taken from the newest save. Restart points are marked with *.");
   ImGui::Separator ();
 
   int  phase = -1;
