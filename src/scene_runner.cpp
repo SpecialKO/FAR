@@ -3460,7 +3460,7 @@ SK_FAR_SceneRunner_Command (const std::string& args)
   const char* usage = "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends,all] [parts:<n>] [limit:<s>] [quiet:<s>]"
                       " [watch:em<class>[:<s to leave it alone>|:hit] [uneven:<ms>] [hitch:<s>:<ms>] [fields:<offset>,...]]"
                       " [boss[:em<class>][:<s to watch it>] [cut:<s>] [nohit] [quarters:<n>]]"
-                      " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes way <x> <y> <z>"
+                      " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes acts [all] | scenes way <x> <y> <z>"
                       " | scenes ray <x> <y> <z> <x> <y> <z>";
 
   const auto        words = Split (args, ' ');
@@ -3531,6 +3531,110 @@ SK_FAR_SceneRunner_Command (const std::string& args)
     }
 
     return std::format ("{} things: logs\\far_things.txt", std::count (out.begin (), out.end (), '\n') - 1);
+  }
+
+  // Every action of the level scripts that run, by script: what each waits for (a script whose actions
+  //   all rest is left out, unless "acts all")
+  if (what == "acts")
+  {
+    struct array_s { uintptr_t data, count;     };
+    struct head_s  { uint32_t  id, flags, state; };
+
+    const bool all_items = words.size () > 1 && words [1] == "all";
+    const auto name      = [](uint32_t hash) { return hash == 0 ? std::string ("0") : SK_FAR_DebugTools_HashName (hash); };
+
+    const uintptr_t list  = LevelScripts ();
+    array_s         items = { };
+
+    if (list == 0 || ! Peek (list, items) || items.count == 0 || items.count > 4096)
+      return "No level scripts";
+
+    std::vector <uintptr_t> item (items.count), acts;
+
+    if (! PeekBytes (items.data, item.data (), item.size () * sizeof (uintptr_t)))
+      return "The level scripts could not be read";
+
+    std::string out = std::format ("The player is at {}; {} scripts\n", Text (robot.pos), item.size ());
+    size_t      shown = 0;
+
+    for ( size_t i = 0 ; i < item.size () ; ++i )
+    {
+      array_s a = { };
+
+      if (! Peek (item [i] + 0x30, a) || a.count == 0 || a.count > 4096)
+        continue;
+
+      acts.resize (a.count);
+
+      if (! PeekBytes (a.data, acts.data (), acts.size () * sizeof (uintptr_t)))
+        continue;
+
+      std::string text;
+      bool        busy = false;
+
+      for ( const uintptr_t act : acts )
+      {
+        head_s   h        = { };
+        uint32_t raw [8]  = { };
+
+        if (! Peek (act + 0x18, h))
+          continue;
+
+        PeekBytes (act + 0x70, raw, sizeof (raw));
+
+        std::string type = ClassOf (act);
+
+        if (type.starts_with (".?AV"))
+          type = type.substr (4, type.find ('@') - 4);
+
+        busy |= h.state != 0;
+        text += std::format ("    {} {}: state {}, flags {:x}", type, name (h.id), name (h.state), h.flags);
+
+        if (type == "HapGoalLocationAction")
+        {
+          vec_s p;
+          if (Peek (act + 0x70, p))
+            text += std::format (", at {} ({:.1f} m)", Text (p), Flat (p, robot.pos));
+        }
+
+        else if (type.starts_with ("Area"))
+        {
+          array_s   shapes = { };
+          uintptr_t shape  = 0;
+          vec_s     p;
+
+          if (Peek (act + 0x90, shapes) && shapes.count > 0 && shapes.count < 64 && Peek (shapes.data, shape) && Peek (shape + 0x40, p))
+            text += std::format (", {} shape(s), the first at {} ({:.1f} m)", shapes.count, Text (p), Flat (p, robot.pos));
+        }
+
+        else if (type == "ConditionBlock")
+        {
+          struct { uint32_t target, pad, event; } want = { };
+          if (Peek (act + 0x80, want))
+            text += std::format (", waits for {} of {}", name (want.event), name (want.target));
+        }
+
+        text += std::format ("  [+70: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}]\n",
+                               raw [0], raw [1], raw [2], raw [3], raw [4], raw [5], raw [6], raw [7]);
+      }
+
+      if (busy || all_items)
+      {
+        out += std::format ("script {} @ {:x}\n", i, item [i]) + text;
+        ++shown;
+      }
+    }
+
+    // (Too long for a console)
+    const auto path = std::filesystem::path (SK_GetConfigPath ()) / L"logs" / L"far_acts.txt";
+
+    if (FILE* f = _wfsopen (path.c_str (), L"wb", _SH_DENYWR); f != nullptr)
+    {
+      fputs  (out.c_str (), f);
+      fclose (f);
+    }
+
+    return std::format ("{} of {} scripts: logs\\far_acts.txt", shown, item.size ());
   }
 
   if (what == "look")
