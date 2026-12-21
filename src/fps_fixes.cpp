@@ -6989,7 +6989,10 @@ namespace
              steps    = 0,   // x 65536
              most     = 0;   // calls in one frame
     double   secs     = 0.0, // the frames with calls
-             gap_secs = 0.0; // the gaps
+             gap_secs = 0.0, // the gaps
+             frame_steps = 0.0; // each frame's mean step (60 FPS frames), added up: a frame counts once, however
+                                //   many calls it had.  (By the calls, the slow frames, which have more of them when
+                                //     there are more enemies, weigh more: 1.13x at a 96-120 FPS "120", 0.95x elsewhere)
   };
 
   struct rate_probe_track_s
@@ -7059,9 +7062,7 @@ namespace
     if (s.frames == 0 || s.calls == 0 || secs <= 0.0)
       return 0.0;
 
-    const double per_frame = static_cast <double> (s.calls) / static_cast <double> (s.frames);
-
-    return static_cast <double> (s.steps) / 65536.0 / per_frame / secs;
+    return s.frame_steps / secs;
   }
 
   std::string
@@ -7085,8 +7086,9 @@ namespace
 
     text += "FAR.Debug ratefix: the frame-rate fixes of the list in fps_fixes.cpp (InstallRateFixes), as the game ran them\n";
     text += "  rate = 60 FPS frames' worth of steps a second for each thing moved (should be 60 and the same at every frame rate),\n";
-    text += "  n = calls in a frame with any, step = mean step of the calls (expected: 60 x the frame time), gaps = frames\n";
-    text += "  without a call between frames with (up to 3), as a share of all such frames.  Only frames outside menus and loads,\n";
+    text += "  n = calls in a frame with any, step = mean step of a frame's calls, over the frames (expected: 60 x the frame\n";
+    text += "  time), gaps = frames without a call between frames with (up to 3), as a share of all such frames.  Each frame\n";
+    text += "  counts once, however many calls it had: slow frames often have more.  Only frames outside menus and loads,\n";
     text += "  and while the scene runner runs, only those of the scenes it plays.\n\n";
 
     text += "Frames counted:";
@@ -7181,7 +7183,7 @@ namespace
         lines += std::format ("    {:>9}: rate {:6.1f}  n {:6.2f} (most {})  step {:.3f} (expected {:.3f})  gaps {:4.1f} %  {} frames\n",
                                 RateProbeName (fps), RateProbeRate (s),
                                 static_cast <double> (s.calls) / static_cast <double> (std::max <uint64_t> (1, s.frames)), s.most,
-                                static_cast <double> (s.steps) / 65536.0 / static_cast <double> (s.calls), expect,
+                                s.frame_steps / static_cast <double> (s.frames), expect,
                                 100.0 * static_cast <double> (s.gaps) / static_cast <double> (s.frames + s.gaps), s.frames);
       }
     }
@@ -7268,6 +7270,7 @@ SK_FAR_RateProbe_EndFrame (void)
       s.calls  += static_cast <uint64_t> (dc);
       s.steps  += static_cast <uint64_t> (ds);
       s.secs   += dt;
+      s.frame_steps += static_cast <double> (ds) / 65536.0 / static_cast <double> (dc);
       s.most    = std::max (s.most, static_cast <uint64_t> (dc));
 
       if (t.seen && t.zeros > 0)
