@@ -78,17 +78,50 @@ namespace
     return addr >= game_begin && addr < game_end;
   }
 
+  // CreateDXGIFactory1 of the system's dxgi.dll, by its full path.  Special K is the game's
+  //   local dxgi.dll: LoadLibraryExW (L"dxgi.dll", ..., LOAD_LIBRARY_SEARCH_SYSTEM32) returns
+  //     Special K, as a module of that name is loaded already (the search flags only matter for
+  //       a file not yet loaded).  Special K's CreateDXGIFactory1 waits for its GPU vendor library
+  //         (NvAPI, ~150 ms) and then starts its DXGI start-up on the calling thread: at boot, on
+  //           Special K's plug-in thread, while the game's main thread goes on.  A game that asks
+  //             for its own factory meanwhile is let through when this thread is, and can make its
+  //               D3D11 device before Special K hooks D3D11CreateDevice (~13 ms later): the start
+  //                 then fails with the game's "Graphic::Startup() FAILED. No Graphic Memory".
+  //                   The system's factory starts nothing of Special K's, and FAR's boot no longer
+  //                     waits ~0.5 s in it.  (Special K's own DXGI start-up has the same race with
+  //                       the game: startup_error.cpp waits for the hook at the game's call.)
+  using CreateDXGIFactory1_pfn = HRESULT (WINAPI *)(REFIID, void**);
+
+  CreateDXGIFactory1_pfn
+  SystemCreateDXGIFactory1 (void)
+  {
+    static const CreateDXGIFactory1_pfn pfn = []
+    {
+      wchar_t wszPath [MAX_PATH + 16] = { };
+
+      const UINT len =
+        GetSystemDirectoryW (wszPath, MAX_PATH);
+
+      if (len == 0 || len >= MAX_PATH)
+        return static_cast <CreateDXGIFactory1_pfn> (nullptr);
+
+      wcscat_s (wszPath, L"\\dxgi.dll");
+
+      return
+        reinterpret_cast <CreateDXGIFactory1_pfn> (
+          GetProcAddress (LoadLibraryExW (wszPath, nullptr, 0), "CreateDXGIFactory1") );
+    }();
+
+    return pfn;
+  }
+
   // Does any adapter on the system have a real output?  Also picks the adapter
   //   that should carry the virtual one: hardware, most dedicated video memory.
   bool
   FindVirtualOutputAdapter (LUID& luid_out)
   {
-    using CreateDXGIFactory1_pfn = HRESULT (WINAPI *)(REFIID, void**);
-
-    static auto CreateFactory1 =
-      reinterpret_cast <CreateDXGIFactory1_pfn> (
-        GetProcAddress ( LoadLibraryExW (L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-                           "CreateDXGIFactory1" ) );
+    const auto CreateFactory1 =
+      SystemCreateDXGIFactory1 ();
 
     if (CreateFactory1 == nullptr)
       return false;
@@ -468,12 +501,9 @@ SK_FAR_Display_Init (void)
   game_begin = reinterpret_cast <uintptr_t> (pBase);
   game_end   = game_begin + pNt->OptionalHeader.SizeOfImage;
 
-  using CreateDXGIFactory1_pfn = HRESULT (WINAPI *)(REFIID, void**);
-
-  auto CreateFactory1 =
-    reinterpret_cast <CreateDXGIFactory1_pfn> (
-      GetProcAddress ( LoadLibraryExW (L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-                         "CreateDXGIFactory1" ) );
+  // The system's factory, not Special K's (see SystemCreateDXGIFactory1)
+  const auto CreateFactory1 =
+    SystemCreateDXGIFactory1 ();
 
   SK_ComPtr <IDXGIFactory1> pFactory;
   SK_ComPtr <IDXGIAdapter1> pAdapter;

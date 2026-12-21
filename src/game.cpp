@@ -1328,6 +1328,10 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
 
   if (0 == InterlockedCompareExchange (&__FAR_init, 1, 0))
   {
+    // How the graphics start-up went (whether the game made its device before Special K hooked it)
+    extern void SK_FAR_StartupError_LogStart (void);
+                SK_FAR_StartupError_LogStart ();
+
     // The game has loaded SystemData.dat and set up its display by now
     extern void SK_FAR_SyncDisplayIndex (void);
                 SK_FAR_SyncDisplayIndex ();
@@ -2501,6 +2505,14 @@ SK_FAR_InitPlugin (void)
   // First, before the game can enumerate its display outputs
   extern void SK_FAR_Display_Init (void);
               SK_FAR_Display_Init ();
+
+  // What fails, if the game's graphics do not start (its "No Graphic Memory" covers anything)
+  if (! (SK_FAR_Reloaded || SK_FAR_LateLoad))
+  {
+    extern void SK_FAR_StartupError_Init (void);
+                SK_FAR_StartupError_Init ();
+  }
+
               SK_FAR_FindDisplayIndex     (SK_FAR_CodeScan { });
               SK_FAR_FindDisplayListBuilder     (SK_FAR_CodeScan { });
               SK_FAR_KeepGameHDR                (SK_FAR_CodeScan { });

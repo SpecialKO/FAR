@@ -126,6 +126,7 @@
     <ClCompile Include="src\script_lookup.cpp" />
     <ClCompile Include="src\small_jobs.cpp" />
     <ClCompile Include="src\steam_calls.cpp" />
+    <ClCompile Include="src\startup_error.cpp" />
     <!-- From the Special K SDK -->
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim.cpp" />
     <ClCompile Include="$(SpecialKSdk)imgui_shim\sk_imgui_shim_gen.cpp" />
