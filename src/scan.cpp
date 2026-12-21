@@ -388,6 +388,13 @@ ScanMany (const std::vector <const key_t*>& keys, const code_s::ranges_t& sectio
 
   for (auto& piece : pieces)
   {
+    // Under the loader lock no pool thread would start before the wait below ends
+    if (SK_FAR_InitLoaderLock)
+    {
+      scan_piece (piece);
+      continue;
+    }
+
     jobs.push_back ({ &scan_piece, &piece });
 
     PTP_WORK work =

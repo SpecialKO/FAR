@@ -330,9 +330,15 @@ uint8_t*    SK_FAR_ScanCode       (const uint8_t* bytes, const uint8_t* mask, si
 void        SK_FAR_ScanCache_Save (const wchar_t* when); // Writes what is new in the cache (not in a reloaded copy)
 
 // Work on one of the Windows thread pool's threads (sk_api.cpp): with wait, SK_FAR_Pool_Wait waits
-//   for it and must be called. Without a pool, the work is done before this returns
+//   for it and must be called. Without a pool, or with wait while SK_FAR_InitLoaderLock is set,
+//     the work is done before this returns
 PTP_WORK    SK_FAR_Pool_Start     (void (*fn)(void), const wchar_t* name, bool wait);
 void        SK_FAR_Pool_Wait      (PTP_WORK work);
+
+// While FAR's init runs under the loader lock (Special K's SK_PLUGIN_INIT_LOADER_LOCK: loaded as
+//   Special K's DLL starts, before the game's code). No thread starts before the init returns, so
+//     nothing in it may wait for one: work it would wait for is done on the init's own thread
+extern bool SK_FAR_InitLoaderLock;
 
 // FAR's patching on other threads after the init: a save loaded at startup waits for all of it (game_fixes.cpp)
 void        SK_FAR_Patching_Begin (void);

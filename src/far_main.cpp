@@ -35,6 +35,7 @@ void SK_FAR_ScanCache_Save (const wchar_t* when); // scan.cpp
 extern void     SK_FAR_InitPlugin (void);
 extern bool     SK_FAR_Reloaded;
 extern bool     SK_FAR_LateLoad;
+extern bool     SK_FAR_InitLoaderLock; // sk_api.cpp
 void            SK_FAR_ReleaseTimeScale (void); // Ends a debug pause before a reload (game_fixes.cpp)
 void            SK_FAR_DebugTools_Shutdown (void); // Closes the debug logs (debug_tools.cpp)
 void            SK_FAR_SceneRunner_Shutdown   (void); // Gives the pad, the limit and the fixes back (scene_runner.cpp)
@@ -78,7 +79,13 @@ namespace
     SK_FAR_Reloaded = (flags & SK_PLUGIN_INIT_RELOAD) != 0;
     SK_FAR_LateLoad = (flags & 0x4)                   != 0; // SK_PLUGIN_INIT_LATE
 
+    // Loaded as Special K's DLL starts, under the loader lock (SK_PLUGIN_INIT_LOADER_LOCK, 0x8,
+    //   newer than this SDK): until the init returns, no thread starts, so none is waited for
+    SK_FAR_InitLoaderLock = (flags & 0x8) != 0;
+
     SK_FAR_InitPlugin ();
+
+    SK_FAR_InitLoaderLock = false;
 
     // Special K's first-frame callback came before this copy (a reload, or installed
     //   while the game runs: SK_PLUGIN_INIT_LATE, 0x4, newer than this SDK): what it does, now

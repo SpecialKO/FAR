@@ -446,9 +446,20 @@ SK_FAR_Pool_Run (PTP_CALLBACK_INSTANCE, PVOID context, PTP_WORK)
   delete work;
 }
 
+bool SK_FAR_InitLoaderLock = false;
+
 PTP_WORK
 SK_FAR_Pool_Start (void (*fn)(void), const wchar_t* name, bool wait)
 {
+  // A pool thread would not start before the wait for it ends: never (work not waited for
+  //   goes to the pool, and runs once the game's start-up lets threads start)
+  if (wait && SK_FAR_InitLoaderLock)
+  {
+    fn ();
+
+    return nullptr;
+  }
+
   auto* work = new far_pool_work_s { fn, name };
 
   PTP_WORK tp_work =
