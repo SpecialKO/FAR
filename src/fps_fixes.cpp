@@ -2039,7 +2039,9 @@ enum rate_kind_e
   rate_before_8,  //                        xmm8
   rate_after_0,   // BuildRateLoadScale, xmm0
   rate_past_zero, // BuildRatePastZero
-  rate_reload     // BuildRateReloadCarry
+  rate_reload,    // BuildRateReloadCarry
+  rate_share_step // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
+                  //   x -= x * share + c, as two BuildRateOperand stubs in a row
 };
 
 // xmm0 -> what 'kind' makes of it, with xmmT free to use.  Keeps the other registers and the flags.
@@ -2094,9 +2096,10 @@ EmitRateKind (emitter_s& e, uint8_t* chase, rate_kind_e kind, int t)
 // movss / addss / mulss / subss xmmN,<xmmK or memory>, or movaps xmmN,xmmK | <the rest of len bytes>,
 //   none of it rip-relative: the operand is an amount for one 60 FPS frame, and is used as 'kind'
 //     makes it, while xmmK or the memory stays as it is.  Keeps the other registers and the flags.
-//       nullptr if the instruction is not of that form.
+//       nullptr if the instruction is not of that form.  Goes on at 'next' (another stub) if given,
+//         else after the len bytes.
 uint8_t*
-BuildRateOperand (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, rate_kind_e kind)
+BuildRateOperand (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, rate_kind_e kind, uint8_t* next = nullptr)
 {
   uint8_t*      p    = site;
   const bool    ss   = *p == 0xF3;             if (ss) ++p;
@@ -2157,7 +2160,7 @@ BuildRateOperand (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, rate_
   e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (0x44 | T), 0x24, 0x10 }); // movups xmmT,[rsp+10h]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
   CopyCode (e, p, site + len - p);
-  e.jmp   (site + len);
+  e.jmp   (next != nullptr ? next : site + len);
 
   return stub;
 }
@@ -6317,6 +6320,12 @@ InstallRateFixes (void)
   //                 its distance +3B0, offsets and what it eases back to after a reset).  Left alone:
   //                   picks between two values by a random number, random offsets added to a
   //                     point being built, midpoints, and math helpers that only look alike.
+  //       Also the game camera's mode 0, the ordinary one (exe+72f7b0: +39C and the blend +3B4 rise
+  //         by a register's 0.02 every frame), and mode 1Eh's pull-back (exe+732ec0: +3C0 and +3D4
+  //           lose 1 % and a constant every frame).  Not changed: the flight unit's stick angles
+  //             (+15BE0 .., exe+5176f0, only in player states 70h-82h, which none of the flights
+  //               tried uses) and the camera's +7E0 turn at exe+72630a (its timer +7CC is only ever
+  //                 set to 0).
   //   * In the City Ruins fight with Eve (200_20), 9S hacks him (Pl0000 +16500, exe+42BC1E): the
   //       progress grows by 0.0001 per frame while 9S is in state B8, and by the share of health Eve
   //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
@@ -6464,6 +6473,9 @@ InstallRateFixes (void)
       { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C1 F3 0F 58 C1 F3 0F 11 87 40 02 00 00" }, // exe+73E125 cCameraGame +240 (after a reset), mulss 0.1 (in a register)
       { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA 0F 2F 0D ?? ?? ?? ??" }, // exe+73E1D8 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
       { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA F3 0F 11 8F 38 02 00 00" }, // exe+73E225 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
+      { &rate_cameases,   rate_step,       9, "F3 44 0F 10 05 ?? ?? ?? ?? F3 44 0F 10 3D ?? ?? ?? ?? F3 41 0F 58 F0" }, // exe+730077 mode 0 (and 9): xmm8 = 0.02, added to +39C (up to 0.1) and +3B4 (up to 1.0) every frame
+      { &rate_cameases,   rate_share_step, 12, "F3 0F 59 C3 F3 0F 58 05 ?? ?? ?? ?? F3 0F 5C C8 F3 0F 10 83 C4 03 00 00" }, // exe+73305E mode 1Eh pull-back: +3C0 -= +3C0 x 0.01 + 0.35
+      { &rate_cameases,   rate_share_step, 12, "F3 0F 59 C3 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 8B C4 03 00 00" }, // exe+733091 mode 1Eh pull-back: +3D4 -= +3D4 x 0.01 + 0.05
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 0F 28 B4 24 90 00 00 00" }, // exe+93D337 UIGunRange +A0, movss 0.1
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 48 8B D3" }, // exe+93D75D UIGunRangeCursor +A0, movss 0.1
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 85 C0" }, // exe+94D82C UISubQuestTimer +A0, movss 0.1
@@ -6595,6 +6607,10 @@ InstallRateFixes (void)
           case rate_after_0:   stub = BuildRateLoadScale    (e, s, len, 0);               break;
           case rate_past_zero: stub = BuildRatePastZero     (e, s);                       break;
           case rate_reload:    stub = BuildRateReloadCarry  (e, s);                       break;
+          case rate_share_step:
+            if (uint8_t* amount = BuildRateOperand (e, chase, s + 4, len - 4, rate_step))
+              stub = BuildRateOperand (e, chase, s, 4, rate_share, amount);
+            break;
           default:             stub = BuildRateOperand      (e, chase, s, len, t.kind);   break;
         }
 
@@ -7105,7 +7121,7 @@ namespace
   RateKindName (int kind)
   {
     static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
-                                    "before (0)", "before (8)", "after (0)", "past zero", "reload" };
+                                    "before (0)", "before (8)", "after (0)", "past zero", "reload", "share + step" };
 
     return kind >= 0 && kind < static_cast <int> (std::size (names)) ? names [kind] : "?";
   }
