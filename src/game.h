@@ -471,6 +471,7 @@ std::string                        SK_FAR_EventTimeline_Waits   (void);      // 
 
 // The scene runner, a debugging aid (scene_runner.cpp): plays story scenes by itself at several frame rates
 void        SK_FAR_SceneRunner_EndFrame (void);
+bool        SK_FAR_SceneRunner_Between  (void); // Running, but not playing a scene
 void        SK_FAR_SceneRunner_Shutdown (void);
 std::string SK_FAR_SceneRunner_Command  (const std::string& args); // FAR.Debug scenes
 
@@ -1400,6 +1401,8 @@ bool SK_FAR_FrameProbe_Hashing   (void); // FAR.Debug frameprobe <n> hash
 void SK_FAR_FrameProbe_Call      (const far_probe_call_s& call);
 void SK_FAR_Jobs_EndFrame       (void); // jobs.cpp: Keep Worker Threads Awake, FAR.Debug jobprobe
 void SK_FAR_EntityProbe_EndFrame (void); // entity_probe.cpp: FAR.Debug entityprobe
+void        SK_FAR_RateProbe_EndFrame (void);                   // fps_fixes.cpp: FAR.Debug ratefix
+std::string SK_FAR_RateProbe_Command  (const std::string& what); // on|off|reset|report
 
 bool        SK_FAR_EntityPasses_Found   (void); // entity_probe.cpp: the update's entity passes' calls (2021+ code)
 

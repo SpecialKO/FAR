@@ -43,7 +43,10 @@
 
 #include <SpecialK/stdafx.h>
 
+#include <array>
 #include <bit>
+#include <format>
+#include <map>
 
 #include "game.h"
 
@@ -101,7 +104,7 @@ struct alignas (16) rate_data_s
 
 static_assert (sizeof (rate_data_s) == 64);
 
-constexpr size_t rate_mem_size = 65536; // Rate data and stubs (one allocation granule)
+constexpr size_t rate_mem_size = 131072; // Rate data, stubs and FAR.Debug ratefix's counters (two allocation granules)
 
 rate_data_s* rate         = nullptr;
 uint8_t*     rate_step_fn = nullptr; // Writes rate->step, step256, step_q16; keeps all registers
@@ -131,6 +134,29 @@ struct rate_group_s
   const char* name;
   bool        installed = false;
 };
+
+// FAR.Debug ratefix, a debug tool: InstallRateFixes puts a block in front of each stub of its list of
+//   fixes (EmitRateProbe), jumped over until the tool is on.  It counts the stub's calls and adds up
+//     the step that each call's thread had (x 65536), in two counters at the top of the rate memory.
+//       At the end of each frame FAR takes what came since the last and files it under the frame rate
+//         limit in force (SK_FAR_RateProbe_EndFrame), outside menus and loads, and while the scene runner
+//           runs, only in the scenes it plays.  A fix that is right gives each thing it moves 60
+//             frames' worth of steps a second at any frame rate: the steps of a second, over the calls
+//               in a frame that has any.  A place that the game runs only every few frames shows as
+//                 frames without a call between ones with (the gaps), and as a lower rate.
+struct rate_probe_site_s
+{
+  const rate_group_s* group  = nullptr;
+  int                 kind   = 0;       // rate_kind_e
+  const uint8_t*      site   = nullptr; // in the game
+  uint8_t*            toggle = nullptr; // EB xx: off, 66 90: on
+  uint8_t             skip   = 0;       // xx
+  volatile int64_t*   count  = nullptr; // [0] calls, [1] steps x 65536
+};
+
+constexpr size_t rate_probe_bytes = 8192; // The counters, at the top of the rate memory: 512 places
+
+std::vector <rate_probe_site_s> rate_probe_sites;
 
 rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_hackpath  { "Hacking enemy patterns (figure-8, sway, spin)" },
@@ -3629,6 +3655,46 @@ MaterialClock_Detour (void)
   return c.out;
 }
 
+// FAR.Debug ratefix's block in front of a stub (rate_probe_site_s): jmp over the counting | call
+//   rate_step_fn | pushfq | push rax | mov eax,[step_q16] | lock add [steps],rax | lock inc qword
+//     [calls] | pop rax | popfq | jmp stub.  Keeps every register and the flags.  Where the game's jump
+//       goes: the block, or the stub itself once the counters are used up.
+uint8_t*
+EmitRateProbe (emitter_s& e, uint8_t* mem, const rate_group_s& group, int kind, const uint8_t* site, uint8_t* stub)
+{
+  const size_t n = rate_probe_sites.size ();
+
+  if (n >= rate_probe_bytes / 16)
+    return stub;
+
+  auto* count =
+    reinterpret_cast <volatile int64_t *> (mem + rate_mem_size - rate_probe_bytes + n * 16);
+
+  count [0] = 0;
+  count [1] = 0;
+
+  // (The first two bytes are rewritten as one, so they must not cross a cache line)
+  if ((reinterpret_cast <uintptr_t> (e.p) & 1) != 0)
+    e.bytes ({ 0xCC });
+
+  uint8_t* block = e.p;
+
+  e.bytes ({ 0xEB, 0x00 });                                       // jmp over the counting
+  uint8_t* over = e.p - 1;
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x9C, 0x50 });                                       // pushfq | push rax
+  RateOp  (e, { 0x8B }, 0, &rate->step_q16);                      // mov eax,[step_q16]
+  e.bytes ({ 0xF0, 0x48, 0x01, 0x05 }); e.rip (&count [1]);       // lock add [steps],rax
+  e.bytes ({ 0xF0, 0x48, 0xFF, 0x05 }); e.rip (&count [0]);       // lock inc qword ptr [calls]
+  e.bytes ({ 0x58, 0x9D });                                       // pop rax | popfq
+  e.bind8 (over);
+  e.jmp   (stub);
+
+  rate_probe_sites.push_back ({ &group, kind, site, block, block [1], count });
+
+  return block;
+}
+
 void
 InstallRateFixes (void)
 {
@@ -6375,7 +6441,7 @@ InstallRateFixes (void)
         }
 
         if (stub != nullptr)
-          jumps.push_back ({ s, stub, len });
+          jumps.push_back ({ s, EmitRateProbe (e, mem, *t.group, t.kind, s, stub), len });
 
         else
         {
@@ -6392,11 +6458,12 @@ InstallRateFixes (void)
     }
   }
 
-  SK_ReleaseAssert (e.p < mem + rate_mem_size);
+  SK_ReleaseAssert (e.p < mem + rate_mem_size - rate_probe_bytes);
 
   FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
 
-  SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs", rate_groups, rate_total, static_cast <size_t> (e.p - mem));
+  SK_LOGi0 (L"Frame-rate fixes: %d of %d installed, %zu bytes of stubs, %zu places counted by FAR.Debug ratefix",
+              rate_groups, rate_total, static_cast <size_t> (e.p - mem), rate_probe_sites.size ());
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -6805,4 +6872,379 @@ SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
   }
 
   return n;
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
+// FAR.Debug ratefix: what the fixes of InstallRateFixes's list do in the game (rate_probe_site_s)
+//////////////////////////////////////////////////////////////////////////////
+namespace
+{
+  struct rate_probe_stats_s
+  {
+    uint64_t frames   = 0,   // with calls
+             gaps     = 0,   // without, between two with (up to 3 in a row)
+             calls    = 0,
+             steps    = 0,   // x 65536
+             most     = 0;   // calls in one frame
+    double   secs     = 0.0, // the frames with calls
+             gap_secs = 0.0; // the gaps
+  };
+
+  struct rate_probe_track_s
+  {
+    int64_t  calls     = 0,  // the counters as last read
+             steps     = 0;
+    int      zeros     = 0;  // frames without a call since the last with
+    double   zero_secs = 0.0;
+    bool     seen      = false;
+    std::map <int, rate_probe_stats_s> by_rate;
+  };
+
+  struct
+  {
+    bool                                          on   = false;
+    int64_t                                       last = 0;
+    double                                        freq = 0.0;
+    std::vector <rate_probe_track_s>              sites;
+    std::map <int, std::pair <uint64_t, double>>  frames; // by rate: frames counted, their seconds
+  } rate_probe;
+
+  constexpr int rate_probe_max_gap = 3;
+
+  void
+  RateProbeToggle (bool on)
+  {
+    for (auto& p : rate_probe_sites)
+    {
+      const auto v = static_cast <SHORT> (on ? 0x9066 : 0xEB | (p.skip << 8));
+
+      InterlockedExchange16 (reinterpret_cast <volatile SHORT *> (p.toggle), v);
+    }
+
+    if (! rate_probe_sites.empty ())
+      FlushInstructionCache (GetCurrentProcess (), nullptr, 0);
+  }
+
+  void
+  RateProbeReset (void)
+  {
+    rate_probe.sites.assign (rate_probe_sites.size (), { });
+    rate_probe.frames.clear ();
+    rate_probe.last = 0;
+
+    for (size_t i = 0; i < rate_probe_sites.size (); ++i)
+    {
+      rate_probe.sites [i].calls = rate_probe_sites [i].count [0];
+      rate_probe.sites [i].steps = rate_probe_sites [i].count [1];
+    }
+  }
+
+  const char*
+  RateKindName (int kind)
+  {
+    static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
+                                    "before (0)", "before (8)", "after (0)", "past zero", "reload" };
+
+    return kind >= 0 && kind < static_cast <int> (std::size (names)) ? names [kind] : "?";
+  }
+
+  // 60 FPS frames' worth of steps a second, for each thing moved (the calls in a frame with any)
+  double
+  RateProbeRate (const rate_probe_stats_s& s)
+  {
+    const double secs = s.secs + s.gap_secs;
+
+    if (s.frames == 0 || s.calls == 0 || secs <= 0.0)
+      return 0.0;
+
+    const double per_frame = static_cast <double> (s.calls) / static_cast <double> (s.frames);
+
+    return static_cast <double> (s.steps) / 65536.0 / per_frame / secs;
+  }
+
+  std::string
+  RateProbeName (int fps)
+  {
+    return fps > 0 ? std::format ("{} FPS", fps) : std::string ("no limit");
+  }
+
+  // The report: logs\far_ratefix.txt, and one line back
+  std::string
+  RateProbeReport (void)
+  {
+    if (rate_probe.sites.size () != rate_probe_sites.size ())
+      return "FAR.Debug ratefix: nothing counted yet (ratefix on)";
+
+    constexpr uint64_t enough = 30; // frames with calls, for a rate
+
+    const auto base = reinterpret_cast <uintptr_t> (GetModuleHandleW (nullptr));
+
+    std::string text, lines;
+
+    text += "FAR.Debug ratefix: the frame-rate fixes of the list in fps_fixes.cpp (InstallRateFixes), as the game ran them\n";
+    text += "  rate = 60 FPS frames' worth of steps a second for each thing moved (should be 60 and the same at every frame rate),\n";
+    text += "  n = calls in a frame with any, step = mean step of the calls (expected: 60 x the frame time), gaps = frames\n";
+    text += "  without a call between frames with (up to 3), as a share of all such frames.  Only frames outside menus and loads,\n";
+    text += "  and while the scene runner runs, only those of the scenes it plays.\n\n";
+
+    text += "Frames counted:";
+
+    for (const auto& [fps, f] : rate_probe.frames)
+      text += std::format ("  {} {} ({:.0f} s)", RateProbeName (fps), f.first, f.second);
+
+    text += "\n\n";
+
+    int same = 0, differs = 0, one = 0, none = 0, off = 0;
+
+    std::map <const rate_group_s*, std::array <int, 5>> groups;
+    std::vector <const rate_group_s*>                    order;
+
+    for (size_t i = 0; i < rate_probe_sites.size (); ++i)
+    {
+      const auto& p = rate_probe_sites [i];
+      const auto& t = rate_probe.sites [i];
+
+      if (! groups.contains (p.group))
+      {
+        groups [p.group] = { };
+        order.push_back (p.group);
+      }
+
+      auto& g = groups [p.group];
+
+      std::string verdict;
+
+      std::vector <std::pair <int, double>> rates; // with enough frames
+
+      for (const auto& [fps, s] : t.by_rate)
+        if (s.frames >= enough)
+          rates.push_back ({ fps, RateProbeRate (s) });
+
+      bool any = false;
+
+      for (const auto& [fps, s] : t.by_rate)
+        any = any || s.calls != 0;
+
+      if (! p.group->installed)
+      {
+        verdict = "not installed";
+        ++off; ++g [4];
+      }
+
+      else if (rates.size () >= 2)
+      {
+        double lo = rates [0].second, hi = rates [0].second;
+
+        for (const auto& [fps, r] : rates)
+        {
+          lo = std::min (lo, r);
+          hi = std::max (hi, r);
+        }
+
+        if (lo > 0.0 && hi / lo <= 1.10)
+        {
+          verdict = "same rate";
+          ++same; ++g [0];
+        }
+
+        else
+        {
+          verdict = std::format ("DIFFERS ({:.2f}x)", lo > 0.0 ? hi / lo : 0.0);
+          ++differs; ++g [1];
+        }
+      }
+
+      else if (any)
+      {
+        verdict = "reached at one rate only";
+        ++one; ++g [2];
+      }
+
+      else
+      {
+        verdict = "not reached";
+        ++none; ++g [3];
+      }
+
+      lines += std::format ("{:<52} exe+{:06X} {:<11} {}\n", p.group->name,
+                              reinterpret_cast <uintptr_t> (p.site) - base, RateKindName (p.kind), verdict);
+
+      for (const auto& [fps, s] : t.by_rate)
+      {
+        if (s.calls == 0)
+          continue;
+
+        const double expect = s.frames != 0 ? 60.0 * s.secs / static_cast <double> (s.frames) : 0.0;
+
+        lines += std::format ("    {:>9}: rate {:6.1f}  n {:6.2f} (most {})  step {:.3f} (expected {:.3f})  gaps {:4.1f} %  {} frames\n",
+                                RateProbeName (fps), RateProbeRate (s),
+                                static_cast <double> (s.calls) / static_cast <double> (std::max <uint64_t> (1, s.frames)), s.most,
+                                static_cast <double> (s.steps) / 65536.0 / static_cast <double> (s.calls), expect,
+                                100.0 * static_cast <double> (s.gaps) / static_cast <double> (s.frames + s.gaps), s.frames);
+      }
+    }
+
+    text += std::format ("{} places: {} at the same rate at every frame rate, {} differ, {} reached at one rate only, {} not reached, {} not installed\n\n",
+                           rate_probe_sites.size (), same, differs, one, none, off);
+
+    text += "By fix: same / differ / one rate only / not reached / not installed\n";
+
+    for (const auto* g : order)
+    {
+      const auto& c = groups [g];
+      text += std::format ("  {:<52} {} / {} / {} / {} / {}\n", g->name, c [0], c [1], c [2], c [3], c [4]);
+    }
+
+    text += "\n" + lines;
+
+    const std::wstring dir = std::wstring (SK_GetConfigPath ()) + LR"(logs\)";
+
+    if (FILE* txt = _wfsopen ((dir + L"far_ratefix.txt").c_str (), L"w", _SH_DENYWR))
+    {
+      fputs  (text.c_str (), txt);
+      fclose (txt);
+    }
+
+    return std::format ("FAR.Debug ratefix: {} places, {} same rate, {} DIFFER, {} one rate only, {} not reached, {} not installed (logs\\far_ratefix.txt)",
+                          rate_probe_sites.size (), same, differs, one, none, off);
+  }
+}
+
+// Once a frame (game.cpp)
+void
+SK_FAR_RateProbe_EndFrame (void)
+{
+  if (! rate_probe.on)
+    return;
+
+  LARGE_INTEGER now;
+  QueryPerformanceCounter (&now);
+
+  const double dt = rate_probe.last != 0 ? static_cast <double> (now.QuadPart - rate_probe.last) / rate_probe.freq : 0.0;
+
+  rate_probe.last = now.QuadPart;
+
+  const bool counted = dt > 0.0 && dt < 0.25 && ! game_state.isLoading () && ! game_state.isInMenu () &&
+                       ! SK_FAR_SceneRunner_Between ();
+  const int  fps     = static_cast <int> (std::lround (static_cast <float> (::__target_fps)));
+
+  if (counted)
+  {
+    auto& f = rate_probe.frames [fps];
+
+    f.first  += 1;
+    f.second += dt;
+  }
+
+  for (size_t i = 0; i < rate_probe_sites.size (); ++i)
+  {
+    const auto& p = rate_probe_sites [i];
+    auto&       t = rate_probe.sites [i];
+
+    const int64_t calls = p.count [0],
+                  steps = p.count [1];
+
+    const int64_t dc = calls - t.calls,
+                  ds = steps - t.steps;
+
+    t.calls = calls;
+    t.steps = steps;
+
+    if (! counted)
+    {
+      t.seen      = false;
+      t.zeros     = 0;
+      t.zero_secs = 0.0;
+      continue;
+    }
+
+    if (dc > 0)
+    {
+      auto& s = t.by_rate [fps];
+
+      s.frames += 1;
+      s.calls  += static_cast <uint64_t> (dc);
+      s.steps  += static_cast <uint64_t> (ds);
+      s.secs   += dt;
+      s.most    = std::max (s.most, static_cast <uint64_t> (dc));
+
+      if (t.seen && t.zeros > 0)
+      {
+        s.gaps     += static_cast <uint64_t> (t.zeros);
+        s.gap_secs += t.zero_secs;
+      }
+
+      t.seen      = true;
+      t.zeros     = 0;
+      t.zero_secs = 0.0;
+    }
+
+    else if (t.seen)
+    {
+      t.zeros     += 1;
+      t.zero_secs += dt;
+
+      if (t.zeros > rate_probe_max_gap)
+      {
+        t.seen      = false;
+        t.zeros     = 0;
+        t.zero_secs = 0.0;
+      }
+    }
+  }
+}
+
+// FAR.Debug ratefix on|off|reset|report
+std::string
+SK_FAR_RateProbe_Command (const std::string& what)
+{
+  if (rate_probe_sites.empty ())
+    return "FAR.Debug ratefix: the frame-rate fixes have no counters (not installed)";
+
+  if (what == "on")
+  {
+    if (rate_probe.freq == 0.0)
+    {
+      LARGE_INTEGER f;
+      QueryPerformanceFrequency (&f);
+      rate_probe.freq = static_cast <double> (f.QuadPart);
+    }
+
+    RateProbeReset ();
+    RateProbeToggle (true);
+    rate_probe.on = true;
+
+    return std::format ("FAR.Debug ratefix: counting {} places; 'ratefix report' writes logs\\far_ratefix.txt", rate_probe_sites.size ());
+  }
+
+  if (what == "off")
+  {
+    RateProbeToggle (false);
+    rate_probe.on = false;
+
+    return RateProbeReport ();
+  }
+
+  if (what == "reset")
+  {
+    RateProbeReset ();
+    return "FAR.Debug ratefix: counts cleared";
+  }
+
+  if (what == "report" || what.empty ())
+    return RateProbeReport ();
+
+  return "FAR.Debug ratefix on|off|reset|report";
+}
+
+// FAR is unloading: the stubs stay in the game, but without the counting
+void
+SK_FAR_RateProbe_Shutdown (void)
+{
+  if (rate_probe.on)
+  {
+    RateProbeToggle (false);
+    rate_probe.on = false;
+  }
 }

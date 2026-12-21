@@ -2785,6 +2785,15 @@ namespace
 } // namespace
 
 // At the end of each frame (SK_FAR_EndFrameEx, on the render thread)
+// Running, but not playing a scene: on the way to one, or loading it (FAR.Debug ratefix skips these frames)
+bool
+SK_FAR_SceneRunner_Between (void)
+{
+  const step_e step = runner.step;
+
+  return step != step_e::idle && step != step_e::play;
+}
+
 void
 SK_FAR_SceneRunner_EndFrame (void)
 {

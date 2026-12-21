@@ -13164,6 +13164,7 @@ constexpr const char* debug_help =
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
+  "ratefix on|off|reset|report (the frame-rate fixes' calls and steps, filed by frame rate: is each right at every rate; logs\\far_ratefix.txt) | "
   "farrate [<hz>|off|reset|all [<near m> [<in view m>]]] (Far Enemy Updates: idle ordinary enemies far from the players and the camera, and out of view unless farther still, updated <hz> times a second this session; the distances; all: whatever the enemy and the scene, a test; none: its counts) | farrate list (each enemy and why it is updated every frame or not, to logs\\far_farrate.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
@@ -13496,6 +13497,10 @@ public:
         const std::string n = take ();
         result = SK_FAR_StartEntityProbe (n.empty () ? 200 : atoi (n.c_str ()));
       }
+
+      // ratefix on|off|reset|report
+      else if (cmd == "ratefix")
+        result = SK_FAR_RateProbe_Command (take ());
 
       // farrate [<hz>|off|reset|all|list [<near m> [<in view m>]]]
       else if (cmd == "farrate")
