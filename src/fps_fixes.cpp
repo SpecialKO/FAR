@@ -193,6 +193,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_hapeases  { "Air curve and shooting camera eases (hap)" },
              rate_blockease { "Movable block ease" },
              rate_camheight { "Camera height ease (cCameraGame +24)" },
+             rate_cameases  { "Game camera eases (cCameraGame: distance, offsets, after a reset)" },
              rate_uieases   { "UI eases (gun range, side-quest timer)" },
              rate_sway2     { "Shoot 'em up flyers' side sway (second copy)" },
              rate_flypoint  { "Small flyer's move to a point (state 5E)" },
@@ -6307,6 +6308,15 @@ InstallRateFixes (void)
   //                     air curves, path camera and shooting camera, movable blocks, the camera's
   //                       height (exe+73C7F0, called from menus and the HUD) and three UI parts.
   //                         Shares read from fields or worked out each frame were left alone.
+  //   * Single values eased with the share in a register (2026-12-21, a scan for subss | mulss xmmN,
+  //       xmmK | addss | movss to a field, the share loaded from a constant: 117 places, 46 of them
+  //         neither fixed before nor counting time already): 2B, 9S and A2 (+1480, +1488, +1A7C,
+  //           +1A88, +1A90, +1AC0, +15BC0 .. +15BCC, +15C14, +15C18, +15CE0, +15D8C), the shooting
+  //             camera, every enemy's +C90 and +27600, the floating weapons (+43A0, +43A4) and the
+  //               Pod (+1810), NPCs that fly or follow, Pl0013, and the game camera (rate_cameases:
+  //                 its distance +3B0, offsets and what it eases back to after a reset).  Left alone:
+  //                   picks between two values by a random number, random offsets added to a
+  //                     point being built, midpoints, and math helpers that only look alike.
   //   * In the City Ruins fight with Eve (200_20), 9S hacks him (Pl0000 +16500, exe+42BC1E): the
   //       progress grows by 0.0001 per frame while 9S is in state B8, and by the share of health Eve
   //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
@@ -6379,6 +6389,20 @@ InstallRateFixes (void)
       { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8D 97 60 6A 01 00" }, // exe+50D8ED Pl0000 +16A60, movss 0.05
       { &rate_pleases,    rate_share,      8, "41 0F 28 D1 48 8D 55 90 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0 49 8B D6 49 8B CE E8 ?? ?? ?? ?? C7 44 24 70 00 00 00 00" }, // exe+4C4B42 Pl0000 +1AD0, movaps 0.1 (xmm9)
       { &rate_pleases,    rate_share,      8, "41 0F 28 D1 48 8D 55 90 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0 49 8B D6 49 8B CE E8 ?? ?? ?? ?? EB ??" }, // exe+4C4B95 Pl0000 +1AD0, movaps 0.1 (xmm9)
+      { &rate_pleases,    rate_share,      8, "F3 0F 59 D7 F3 0F 58 D1 F3 0F 59 E2" }, // exe+4B256A Pl0000 +1A88 (the share of the +1480 blend), mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      8, "F3 0F 59 CF F3 0F 58 0A F3 0F 11 0A E9 ?? ?? ?? ?? 48 8D 97 C0 1A 00 00" }, // exe+4C6EEC Pl0000 +1AC0, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 C8 F3 0F 58 0A F3 0F 11 0A" }, // exe+4C7831 Pl0000 +1AC0, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      8, "F3 0F 59 CF F3 0F 58 C8 F3 0F 11 8B 90 1A 00 00" }, // exe+4CB35E Pl0000 +1A90, mulss 0.01 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 D3 F3 0F 58 D1 F3 0F 11 97 80 14 00 00" }, // exe+4CB79B Pl0000 +1480, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 F3 F3 0F 58 F0 F3 0F 11 B7 90 1A 00 00" }, // exe+4CB90E Pl0000 +1A90, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 F3 0F 11 8F 7C 1A 00 00" }, // exe+4CBF7C Pl0000 +1A7C, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 CF F3 0F 58 C8 F3 0F 11 8F 88 14 00 00" }, // exe+4D3FEF Pl0000 +1488, mulss 0.01 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 F9 F3 0F 58 F8 F3 0F 11 BF 7C 1A 00 00" }, // exe+4D4176 Pl0000 +1A7C, mulss 0.01 or worked out (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 CD F3 0F 58 C8 F3 0F 11 8F E0 5C 01 00" }, // exe+4E2099 Pl0000 +15CE0, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 44 0F 59 D6 F3 44 0F 58 D0 F3 44 0F 11 97 8C 5D 01 00" }, // exe+4E255E Pl0000 +15D8C, mulss 0.05 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 F5 F3 0F 58 F0 F3 0F 11 B7 18 5C 01 00" }, // exe+4E28FA Pl0000 +15C18, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      5, "F3 41 0F 59 CD F3 0F 58 C8 F3 0F 10 86 1C 5C 01 00" }, // exe+516D2D Pl0000 +15C14, mulss 0.1 (in a register)
+      { &rate_pleases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? F3 0F 5C C8 F3 0F 59 CA" }, // exe+516E50 Pl0000 +15BC0 .. +15BCC (four), movss 0.05 (in a register)
       { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4C 24 50 E8 ?? ?? ?? ?? 4C 8D 44 24 50 EB ??" }, // exe+598651 BehaviorFunnel (Pod) +1B30 (its hover offset, [+3CF8] set), movss 0.02
       { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D3" }, // exe+59867C BehaviorFunnel (Pod) +1B30, movss 0.02
       { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 48 8D 57 50" }, // exe+6E1472 BehaviorFunnel (Pod) position, movss 0.1
@@ -6387,6 +6411,14 @@ InstallRateFixes (void)
       { &rate_podeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80" }, // exe+673D3E BehaviorWeapon position, movss 0.3
       { &rate_podeases,   rate_share,      7, "0F 28 D6 48 8D 55 80 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60" }, // exe+596E74 BehaviorFunnel (Pod) +1B30, movaps 0.02 or 1
       { &rate_podeases,   rate_share,      8, "0F 28 D6 48 8D 54 24 50 48 8D 4D 80 E8 ?? ?? ?? ?? 4C 8D 45 80 48 8B D6 48 8B CE E8 ?? ?? ?? ?? F3 0F 10 3D ?? ?? ?? ??" }, // exe+596ECA BehaviorFunnel (Pod) +1B30 (the hover offset while idle), movaps 0.02 or 1
+      { &rate_podeases,   rate_share,      8, "F3 0F 59 DE F3 0F 58 D8 F3 0F 11 9B A0 43 00 00" }, // exe+5765E7 BehaviorWeapon +43A0, mulss 0.05 (in a register)
+      { &rate_podeases,   rate_share,      8, "F3 0F 59 FE F3 0F 58 F8 0F 28 DF F3 0F 11 BB A4 43 00 00 E8 ?? ?? ?? ?? 48 8D 54 24 50" }, // exe+5766C4 BehaviorWeapon +43A4, mulss 0.01 (in a register)
+      { &rate_podeases,   rate_share,      8, "F3 0F 59 FE F3 0F 58 F8 0F 28 DF F3 0F 11 BB A4 43 00 00 E8 ?? ?? ?? ?? 48 8D 54 24 30" }, // exe+57682C BehaviorWeapon +43A4, mulss 0.01 (in a register)
+      { &rate_podeases,   rate_share,      8, "F3 0F 59 C6 F3 0F 58 C1 F3 0F 11 83 A0 43 00 00" }, // exe+57674D BehaviorWeapon +43A0, mulss 0.01 (in a register)
+      { &rate_podeases,   rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 F3 0F 11 8B A0 43 00 00" }, // exe+5767C1 BehaviorWeapon +43A0, mulss 0.01 (in a register)
+      { &rate_podeases,   rate_share,      5, "F3 41 0F 59 CB F3 0F 58 C8 F3 0F 11 8B 10 18 00 00" }, // exe+596603 BehaviorFunnel (Pod) +1810, mulss 0.05 (in a register)
+      { &rate_podeases,   rate_share,      5, "F3 41 0F 59 C3 F3 41 0F 58 C0 F3 0F 11 83 10 18 00 00 E9 ?? ?? ?? ??" }, // exe+5967E7 BehaviorFunnel (Pod) +1810, mulss 0.05 (in a register)
+      { &rate_podeases,   rate_share,      5, "F3 41 0F 59 C3 F3 41 0F 58 C0 F3 0F 11 83 10 18 00 00 E8 ?? ?? ?? ??" }, // exe+596877 BehaviorFunnel (Pod) +1810, mulss 0.05 (in a register)
       { &rate_enemyeases, rate_share,      9, "41 0F 28 D6 48 8D 54 24 60 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0", 1, 0,
           "41 0F 28 D6 48 8D 54 24 50 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0" }, // exe+560552 every enemy (slot +570) +2AED0, movaps 0.1
       { &rate_enemyeases, rate_share,      8, "0F 28 ?? 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8D 97 40 C3 02 00" }, // exe+68A109 EmBase update +2C340, movaps 0.1
@@ -6395,18 +6427,43 @@ InstallRateFixes (void)
       { &rate_enemyeases, rate_share,      8, "0F 28 D6 48 8D 54 24 20 48 8D 4C 24 30 E8 ?? ?? ?? ?? 4C 8D 44 24 30 48 8B D7" }, // exe+415FDB Es4000 +2C60, movaps 0.1
       { &rate_enemyeases, rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 97 48 8D 4D 87 E8 ?? ?? ?? ??" }, // exe+6E51F5 Em8800 a joint to another, movss 0.1
       { &rate_enemyeases, rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 D7 48 8D 4D C7 E8 ?? ?? ?? ?? 4C 8D 45 C7" }, // exe+6E542E Em8800 a joint to another, movss 0.1
+      { &rate_enemyeases, rate_share,      8, "F3 0F 59 CF F3 0F 58 0A F3 0F 11 0A E9 ?? ?? ?? ?? 48 8D 97 00 76 02 00" }, // exe+53F563 every enemy (53F2C0) +27600, mulss 0.1 (in a register)
+      { &rate_enemyeases, rate_share,      5, "F3 41 0F 59 D2 F3 0F 58 D0 F3 0F 10 87 98 0C 00 00", 2, 0 }, // exe+55C0B1 every enemy (exe+55BBA0, 55C740) +C90, mulss 0.1 (in a register)
       { &rate_npceases,   rate_share,      9, "41 0F 28 D6 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40" }, // exe+70FF3D FlightStateNPC position, movaps 0.1
       { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C7 48 8D 4D C7 E8 ?? ?? ?? ?? 4C 8D 45 C7" }, // exe+7122B8 MotionSetStateNPC position, beyond 4 cm, movss 0.01
       { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 97 48 8D 4D A7 C7 45 9B 00 00 00 00 E8 ?? ?? ?? ??" }, // exe+713C82 Pl1000FollowStateNPC position, movss 0.1
       { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 20 48 8D 4C 24 20 E8 ?? ?? ?? ?? 4C 8D 44 24 20" }, // exe+718842 StandStateNPC position, beyond 4 cm, movss 0.01
+      { &rate_npceases,   rate_share,      5, "F3 41 0F 59 CE F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4F 7C" }, // exe+70FA96 FlightStateNPC +7C, mulss 0.1 (in a register)
+      { &rate_npceases,   rate_share,      7, "F3 0F 59 DE 0F 57 F6 F3 0F 58 D8 F3 0F 10 05 ?? ?? ?? ??" }, // exe+7130F5 Pl0013 +C70, mulss 0.02 (in a register)
+      { &rate_npceases,   rate_share,      8, "F3 0F 59 C6 F3 0F 58 C1 F3 0F 11 46 54" }, // exe+715DDA Pl1001FollowStateNPC +54 (up only), mulss 0.05 (in a register)
+      { &rate_npceases,   rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 41 0F 2F C9" }, // exe+71BC92 Pl1000FollowStateNPC +80, mulss 0.02 (in a register)
+      { &rate_npceases,   rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 F3 0F 11 8B 88 00 00 00" }, // exe+71BCEF Pl1000FollowStateNPC +88, mulss 0.02 (in a register)
+      { &rate_npceases,   rate_share,      8, "F3 0F 59 C6 F3 0F 58 C1 F3 0F 11 47 54" }, // exe+71CCB7 FollowStateNPC +54 (up only), mulss 0.05 (in a register)
       { &rate_hapeases,   rate_share,      9, "41 0F 28 D3 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8B D3" }, // exe+39AA11 AirBezierAction +3A0, movaps 0.01
       { &rate_hapeases,   rate_share,      9, "41 0F 28 D5 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40" }, // exe+39AB7F AirBezierAction +390, movaps 0.05
       { &rate_hapeases,   rate_share,      9, "41 0F 28 D1 48 8D 54 24 30 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D3" }, // exe+39C691 AirCurveAction +300, movaps 0.05
       { &rate_hapeases,   rate_share,      9, "41 0F 28 D1 48 8D 54 24 30 48 8D 4C 24 60 E8 ?? ?? ?? ?? 4C 8D 44 24 60 49 8B D4" }, // exe+39C761 AirCurveAction +2F0, movaps 0.05
       { &rate_hapeases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8D 97 E0 6B 01 00" }, // exe+4F514F CameraShooting +16BE0, movss 0.05
       { &rate_hapeases,   rate_share,     10, "0F 28 DE 4C 8D 87 20 03 00 00 48 8D 97 70 04 00 00 48 8D 8F 70 04 00 00 E8 ?? ?? ?? ??" }, // exe+3A2F46 PathCameraAction +470 (lerp), movaps 0.1 or 1
+      { &rate_hapeases,   rate_share,      5, "F3 41 0F 59 C8 F3 0F 58 C8 F3 0F 10 87 AC 6B 01 00" }, // exe+4F5335 CameraShooting +16BB0, mulss 0.1 (in a register)
+      { &rate_hapeases,   rate_share,      5, "F3 41 0F 59 F8 F3 0F 58 CE F3 0F 58 F8" }, // exe+4F535A CameraShooting +16BAC, mulss 0.1 (in a register)
       { &rate_blockease,  rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 40 48 8D 4D 80 C7 44 24 44 00 00 00 00 E8 ?? ?? ?? ??" }, // exe+43FD41 BehaviorMovableBlock position, movss 0.05
       { &rate_camheight,  rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 80 48 8D 4C 24 70 E8 ?? ?? ?? ??" }, // exe+73D1F3 cCameraGame +24 to +8BD0, movss 0.1
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 FA F3 41 0F 5D C1 F3 0F 58 F9" }, // exe+7271FD cCameraGame +550, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 F3 0F 11 8B 10 08 00 00" }, // exe+72AD47 cCameraGame +810, mulss 0.5 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 FA F3 0F 58 F8 F3 0F 10 87 00 8B 00 00" }, // exe+72D66A cCameraGame +8AFC, mulss 0.02 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 F2 F3 0F 11 7C 24 40 F3 0F 58 F0" }, // exe+72D687 cCameraGame +8B00, mulss 0.02 (in a register)
+      { &rate_cameases,   rate_share,      8, "F3 0F 59 CE F3 0F 58 C8 F3 0F 11 8F B0 03 00 00" }, // exe+72E53C cCameraGame +3B0, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 44 0F 59 D6 F3 44 0F 58 D0 F3 44 0F 11 97 B0 03 00 00" }, // exe+72E60C cCameraGame +3B0, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 45 0F 59 D7 F3 44 0F 58 D0 41 0F 28 DA" }, // exe+730B38 cCameraGame +3B0, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      8, "F3 0F 59 CB F3 0F 58 C8 0F 28 C2 F3 0F 59 C3" }, // exe+733086 cCameraGame +3C4, mulss 0.01 (in a register)
+      { &rate_cameases,   rate_share,      8, "F3 0F 59 CB F3 0F 58 C8 F3 0F 11 8B E4 03 00 00" }, // exe+7330C5 cCameraGame +3E4, mulss 0.01 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 CB F3 0F 58 CA F3 0F 11 8F C0 03 00 00" }, // exe+7333B9 cCameraGame +3C0 toward the player's +16BC0, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 CB F3 0F 58 C8 F3 0F 11 8F B0 03 00 00" }, // exe+7336ED cCameraGame +3B0 toward the player's +16BBC, mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C1 F3 0F 58 C1 0F 2F 05 ?? ?? ?? ??" }, // exe+73E0DB cCameraGame +240 (after a reset), mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C1 F3 0F 58 C1 F3 0F 11 87 40 02 00 00" }, // exe+73E125 cCameraGame +240 (after a reset), mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA 0F 2F 0D ?? ?? ?? ??" }, // exe+73E1D8 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
+      { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA F3 0F 11 8F 38 02 00 00" }, // exe+73E225 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 0F 28 B4 24 90 00 00 00" }, // exe+93D337 UIGunRange +A0, movss 0.1
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 07 48 8D 4D 17 E8 ?? ?? ?? ?? 4C 8D 45 17 48 8B D3" }, // exe+93D75D UIGunRangeCursor +A0, movss 0.1
       { &rate_uieases,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8B D3 48 8B CB E8 ?? ?? ?? ?? F3 0F 10 03 48 8D 4F 40 F3 0F 10 4B 04 F3 0F 11 44 24 30 F3 0F 10 43 08 F3 0F 11 44 24 38 F3 0F 11 4C 24 34 E8 ?? ?? ?? ?? 85 C0" }, // exe+94D82C UISubQuestTimer +A0, movss 0.1
@@ -6772,7 +6829,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
