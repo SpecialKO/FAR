@@ -56,7 +56,11 @@
 //       quarter of its health, watches again and so on, so each phase is seen.  If nothing hurts the boss,
 //         the robot goes for its helpers (the opera boss hides in its dress until they are gone).  It plays
 //           the hacking games in between.  The player can be hit, but loses no health.  fight_log.cpp
-//             writes down what the enemies do, and compares it.
+//             writes down what the enemies do, and compares it.  cut:20 takes nearly all the rest of a
+//               quarter itself after 20 seconds of blows, for bosses the robot hardly hits (Eve); a blow
+//                 takes the last bit, since a boss whose health is only written to 0 is not beaten.
+//                   nohit never hurts it and keeps its health, to see whether a part ends in time;
+//                     quarters:1 stops after one quarter of its health and keeps the rest.
 //
 //   A scene is over once the story goes on and the player can walk again: two steps in different
 //     directions, as the game moves the player as well.  Then the runs are compared by
@@ -290,6 +294,9 @@ namespace
     bool     on    = false;
     uint32_t type  = 0;                    // its class, 0: whoever has the most health
     double   watch = 90.0;                 // a spell's longest
+    double   cut   = 0.0;                  // seconds of blows, then FAR takes the rest of the quarter (0: never)
+    bool     never = false;                // nohit: no blow at all, the health kept (does a part end in time?)
+    int      quarters = 0;                 // quarters:<n>: no blow after this many quarters (0: no end)
 
     // The run's
     uint32_t id     = 0;                   // its class
@@ -300,6 +307,9 @@ namespace
     int      hold   = 0;                   // ... and to keep it at meanwhile: the partner fights as well
     double   others = 0.0;                 // nothing hurts it: until when the robot goes for the others
     int      tries  = 0;                   // ... how many times in a row
+    double   hurt_at = 0.0;                // when the blows began
+    bool     cut_done = false;             // FAR took the rest of this quarter
+    int      taken    = 0;                 // quarters taken in this run
   } boss;
 
   double
@@ -1366,8 +1376,24 @@ namespace
     if (! boss.hurts && a.hp < boss.hold)
       Poke (a.obj + obj_hp, boss.hold);
 
+    if (boss.never || (boss.quarters > 0 && boss.taken >= boss.quarters))
+      return false;
+
     if (boss.hurts)
     {
+      // Too slow (cut:<s>): nearly all the rest of the quarter at once.  A blow must still take the last
+      //   half per cent: a boss whose health is only written to 0 is not beaten (Eve gets all of it back)
+      const int last_hp = boss.target + std::max (1, a.most / 200);
+
+      if (boss.cut > 0.0 && ! boss.cut_done && a.hp > last_hp && now - boss.hurt_at >= boss.cut)
+      {
+        Say (std::format ("takes the boss from {} to {} of {} health itself, after {:.0f} s of blows; a blow takes the rest", a.hp, last_hp, a.most, now - boss.hurt_at));
+        Poke (a.obj + obj_hp, last_hp);
+        boss.cut_done  = true;
+        robot.fight_at = now;
+        return true;
+      }
+
       if (a.hp > boss.target && now - robot.fight_at < 15.0)
         return true;
 
@@ -1377,6 +1403,7 @@ namespace
 
       // Its helpers then, for longer each time, and no more watching until something hurts it
       boss.tries  = a.hp > boss.target ? boss.tries + 1 : 0;
+      boss.taken += a.hp > boss.target ? 0 : 1;
       boss.others = boss.tries > 0 ? now + std::min (30.0 * boss.tries, 90.0) : 0.0;
 
       boss.hurts = false;
@@ -1400,6 +1427,8 @@ namespace
       Say (std::format ("tries the boss again, {} enemies are left", robot.enemies.size ()));
 
     boss.spell     = 0.0;
+    boss.hurt_at   = now;
+    boss.cut_done  = false;
     robot.fight_at = now;
     robot.fight_hp = a.hp;
 
@@ -2883,6 +2912,7 @@ SK_FAR_SceneRunner_EndFrame (void)
       boss.tries  = 0;
       boss.hurts  = false;
       boss.spell  = 0.0;
+      boss.taken  = 0;
 
       if (boss.on && runner.run == 0)
         SK_FAR_FightLog_Clear ();
@@ -3108,6 +3138,9 @@ namespace
       }
 
       else if (w.starts_with ("quiet:")) runner.quiet = std::max (10.0, atof (w.c_str () + 6));
+      else if (w.starts_with ("cut:"))   boss.cut     = std::max (0.0,  atof (w.c_str () + 4));
+      else if (w == "nohit")            boss.never   = true;
+      else if (w.starts_with ("quarters:")) boss.quarters = std::max (0, atoi (w.c_str () + 9));
 
       else if (isdigit (static_cast <unsigned char> (w [0])))
       {
@@ -3143,7 +3176,7 @@ SK_FAR_SceneRunner_Command (const std::string& args)
 {
   const char* usage = "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends,all] [parts:<n>] [limit:<s>] [quiet:<s>]"
                       " [watch:em<class>[:<s to leave it alone>|:hit] [uneven:<ms>] [hitch:<s>:<ms>] [fields:<offset>,...]]"
-                      " [boss[:em<class>][:<s to watch it>]]"
+                      " [boss[:em<class>][:<s to watch it>] [cut:<s>] [nohit] [quarters:<n>]]"
                       " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes way <x> <y> <z>"
                       " | scenes ray <x> <y> <z> <x> <y> <z>";
 
