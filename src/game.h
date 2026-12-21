@@ -500,6 +500,8 @@ void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, 
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
+uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            // The game's time steps so far: they stop while a tutorial window waits
+bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file);       // A whole SlotData_#.dat into the live save image, before the next phase
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
 std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
@@ -1408,6 +1410,7 @@ bool        SK_FAR_EntityPasses_Found   (void); // entity_probe.cpp: the update'
 
 // entity_rate.cpp: Far Enemy Updates (FAR.FarEnemyRate; FAR.Debug farrate)
 bool        SK_FAR_EntityRate_Found    (void);
+bool        SK_FAR_EntityRate_IsBoss   (uint32_t objid);                    // a boss or one of its parts (not the machines of a wave fight)
 bool        SK_FAR_EntityRate_Skip     (const uint8_t* obj, uint32_t slot, float& extra); // entity_probe.cpp's stubs: skip this call, or what it makes up for
 bool        SK_FAR_EntityRate_Wants    (void);                              // keep the entity passes patched
 void        SK_FAR_EntityRate_EndFrame (void);

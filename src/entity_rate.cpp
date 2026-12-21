@@ -1357,6 +1357,16 @@ namespace
   }
 }
 
+// A boss or one of its parts, by its object ID (as Far Enemy Updates tells them from the others: the
+//   game's own boss health bar list, and the classes of the story's bosses and characters)
+bool
+SK_FAR_EntityRate_IsBoss (uint32_t objid)
+{
+  Find ();
+
+  return Kind (objid) == kind_e::boss;
+}
+
 // The setting: the build has the timer update and the entity passes' calls
 bool
 SK_FAR_EntityRate_Found (void)

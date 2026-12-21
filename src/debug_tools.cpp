@@ -4458,6 +4458,9 @@ struct chapters_s
 
 TimeStep_pfn TimeStep_Original = nullptr;
 
+// The game's time steps so far: none while a window it waits for (a tutorial) holds the world
+std::atomic <uint64_t> time_steps { 0 };
+
 struct chapter_info_s
 {
   int         index      = -1;
@@ -4650,6 +4653,9 @@ struct debug_room_s
   std::mutex             lock;
   std::vector <uint8_t>  slot_data;
   int                    slot     = -1;
+
+  // ... or the scene runner's save, before its next phase starts (SK_FAR_DebugTools_QueueSaveImage)
+  std::atomic <bool>     image_pending = false;
 } debug_room;
 
 // Every sub-phase (start point) of the phases that have data in the retail game, from the
@@ -4925,7 +4931,25 @@ LoadSlotIntoImage (void)
 
   if (uint8_t* image = LiveSaveImage (); image != nullptr)
   {
-    memcpy (image, debug_room.slot_data.data (), debug_room.slot_data.size ());
+    const uint8_t* data = debug_room.slot_data.data ();
+    const size_t   size = debug_room.slot_data.size ();
+
+    // Where the save goes on from: its phase ("160_A_Ruined_City_2B" at +395F4h), room (+39614h), the
+    //   player's place (+3963Ch) and facing.  With it in the image the game puts the player there
+    //     whatever phase starts next (the scene runner's runs all began in the City Ruins), and it
+    //       stays after that.  So the scene runner's copy leaves it empty, as in a game where no save
+    //         was loaded: only the player (level, chips, weapons) and the rest come from the save
+    constexpr size_t go_on_from = 0x395E0, go_on_end = 0x39680;
+
+    if (debug_room.slot < 0 && size > go_on_end)
+    {
+      memcpy (image,              data,             go_on_from);
+      memset (image + go_on_from, 0,                go_on_end - go_on_from);
+      memcpy (image + go_on_end,  data + go_on_end, size - go_on_end);
+    }
+
+    else
+      memcpy (image, data, size);
 
     const std::string pl    = SaveToken (debug_room.slot_data, "PL/");
     const std::string route = SaveToken (debug_room.slot_data, "Route/");
@@ -4933,9 +4957,13 @@ LoadSlotIntoImage (void)
     const bool pl_ok    = ! pl.empty    () && SetHapToken (pl.c_str    ());
     const bool route_ok = ! route.empty () && SetHapToken (route.c_str ());
 
-    SK_LOGi0 (L"Save slot %d copied into the live save image @ %p; tokens %hs (%hs), %hs (%hs)",
-              debug_room.slot + 1, image, pl.c_str (), pl_ok ? "set" : "not set",
-                                          route.c_str (), route_ok ? "set" : "not set");
+    // (The scene runner's has no slot number; it copies it before each run)
+    if (debug_room.slot >= 0)
+      SK_LOGi0 (L"Save slot %d copied into the live save image @ %p; tokens %hs (%hs), %hs (%hs)",
+                debug_room.slot + 1, image, pl.c_str (), pl_ok ? "set" : "not set",
+                                            route.c_str (), route_ok ? "set" : "not set");
+    else
+      SK_LOGi0 (L"The scene runner's save copied into the live save image @ %p (the player's level, chips and weapons)", image);
   }
 
   debug_room.slot_data.clear ();
@@ -9487,6 +9515,8 @@ void
 __fastcall
 TimeStep_Detour (void* time)
 {
+  time_steps.fetch_add (1, std::memory_order_relaxed);
+
   AutoplayFrame ();
 
   if (debug_room.pending.exchange (false))
@@ -9495,6 +9525,10 @@ TimeStep_Detour (void* time)
   EnemySpawnFrame ();
   EnemySweepFrame ();
   DebugFlagsFrame ();
+
+  // (Before the world's memory and the phase: the player is made from the image as the phase starts)
+  if (debug_room.image_pending.exchange (false))
+    LoadSlotIntoImage ();
 
   if (world_memory.pending.exchange (false))
     RefillWorld ();
@@ -14343,6 +14377,34 @@ SK_FAR_DebugTools_PutPlayer (const float pos [3], float heading)
     if (void* player = SK_FAR_Game_Player (); player != nullptr)
       WarpPlayer (player, to, rot);
   });
+}
+
+// A whole save (SlotData_#.dat) into the live save image on the next time step, before the world's
+//   memory is refilled and a phase starts: the player is then made with the save's level, chips and
+//     weapons, as after loading it in the menu.  (A game where no save was loaded from the menu has
+//       an empty image: the player starts at level 1, with 800 health)
+bool
+SK_FAR_DebugTools_QueueSaveImage (const std::string& file)
+{
+  if (file.size () != save_file_size || LiveSaveImage () == nullptr)
+    return false;
+
+  std::scoped_lock lock (debug_room.lock);
+
+  debug_room.slot_data.assign (file.begin (), file.end ());
+  debug_room.slot          = -1;
+  debug_room.image_pending = true;
+
+  return true;
+}
+
+// The game's time steps so far (0: the time step was not found).  They stop while a window the game
+//   waits for is open (a tutorial: the confirm button closes it), and FAR's phase jumps wait with them
+uint64_t
+SK_FAR_DebugTools_TimeSteps (void)
+{
+  // (From 1: a reload of FAR while such a window is open starts its own count again)
+  return TimeStep_Original != nullptr ? time_steps.load (std::memory_order_relaxed) + 1 : 0;
 }
 
 // The story phase (file) of a scene in the list, -1 if there is none

@@ -52,7 +52,8 @@
 //           has at these offsets.
 //
 //   boss (or boss:em3000, or boss:em3000:120) is for fights: the robot stays near the boss without a blow
-//     until it has seen its attacks a few times (90 seconds at most, or as many as it says), takes a
+//     (without a class, the toughest enemy the game counts as a boss, as Far Enemy Updates does: the
+//       machines of a wave are fought as without boss) until it has seen its attacks a few times (90 seconds at most, or as many as it says), takes a
 //       quarter of its health, watches again and so on, so each phase is seen.  If nothing hurts the boss,
 //         the robot goes for its helpers (the opera boss hides in its dress until they are gone).  It plays
 //           the hacking games in between.  The player can be hit, but loses no health.  fight_log.cpp
@@ -130,6 +131,7 @@ namespace
 
   constexpr ptrdiff_t obj_pos   = 0x50,
                       obj_id    = 0x5B8,
+                      obj_level = 0x594,         // an enemy's level (the enemy sweep's)
                       obj_flags = 0x598,         // 80000h: a peaceful one
                       obj_name  = 0x66C,
                       obj_state = 0x670,         // ... and its step
@@ -140,6 +142,7 @@ namespace
   constexpr int       away_first = 48, away_second = 120;
 
   constexpr uint32_t  pad_a = 0x1000, pad_b = 0x2000, pad_x = 0x4000, pad_rb = 0x0200, pad_lt = 0x10000;
+  constexpr uint32_t  pad_up = 0x0001, pad_down = 0x0002, pad_right = 0x0008;
 
   struct vec_s
   {
@@ -241,6 +244,11 @@ namespace
     vec_s                     tried_at;
     int                       tries   = 0;      // the steps it has tried
     std::vector <vec_s>       steps;            // ... those that led somewhere
+    uint64_t                  ticks    = 0;     // the game's time steps ...
+    double                    still_at = 0.0;   // ... since when there were no more
+    bool                      window   = false; // a window the game waits for is open (a tutorial)
+    int                       windows  = 0;     // ... how many the runs met
+    uint32_t                  close    = 0;     // ... the button it is pressed with now: cancel, then confirm
 
     float                     saved_fps          = 0.0f;
     bool                      saved_invulnerable = false, saved_health = false;
@@ -248,6 +256,7 @@ namespace
     std::wstring              stamp;            // the runs' time, in the recordings' names
     bool                      ending = false;   // the last run ended in a joke ending: the game saves a few seconds into it
     std::string               world, slot;      // as the newest save has it: every run starts with it
+    std::string               image;            // ... the whole file: the player's level, chips and weapons
     bool                      is_away = false;  // in another part of the story, to come from there
     std::filesystem::path     report;
     std::string               last;             // the last scene's verdict
@@ -257,8 +266,17 @@ namespace
   {
     double   scanned = 0.0, pressed = 0.0, near_since = 0.0, blind = 0.0;
     double   stuck_at = 0.0, side_until = 0.0, hold_until = 0.0, fight_at = 0.0;
+    double   setup_at = 0.0;               // when the Bunker's settings with 9S began (see Robot)
+    double   setup_tl = 0.0, setup_seen = 0.0; // the timeline's clock then, and when it last looked at the signals
+    bool     setup_done = false;           // the script's SUICIDE_SETUP_DONE came: only B from then on
     float    stuck_dist = 0.0f;
     int      stuck = 0, fight_hp = 0;
+
+    // An enemy behind a wall: the way around (the path search, as to a marker), not straight at it
+    uintptr_t around    = 0;               // the enemy it walks around to
+    double    sight_at  = 0.0;             // when it last looked whether a wall is between them
+    uintptr_t bumped_by = 0;               // the enemy going straight at got stuck ...
+    int       bumped    = 0;               // ... how often
     vec_s    pos, cam, look, hold;
     float    hold_yaw = 0.0f;
     aim_s    aim;
@@ -267,6 +285,14 @@ namespace
     uint32_t goal    = 0;                  // the marker it was last after
     uint32_t blocked = 0;                  // a marker with something in the way: someone near may open it
     uint32_t put     = 0;                  // ... or nobody: FAR puts the player there
+
+    // Put where there is no floor (the Bunker's marker far below its deck): the player falls into
+    //   nothing, the game brings them back, and the robot put them there again and again
+    std::pair <aim_e, uint32_t>           put_aim;          // what it was put to last, from where ...
+    vec_s                                 put_from;
+    double                                put_check = 0.0;  // ... until when a fall counts
+    float                                 round     = 1.0f; // which way round a boss it backs off
+    std::set <std::pair <aim_e, uint32_t>> fell;            // never put there again
     uint32_t asked   = 0;                  // the last one the robot pressed the button at
     int      bumps   = 0;                  // ran into something on its way
     bool     close   = false;              // as near as it gets
@@ -292,7 +318,7 @@ namespace
   struct boss_s
   {
     bool     on    = false;
-    uint32_t type  = 0;                    // its class, 0: whoever has the most health
+    uint32_t type  = 0;                    // its class, 0: the boss with the most health (the game's bosses only)
     double   watch = 90.0;                 // a spell's longest
     double   cut   = 0.0;                  // seconds of blows, then FAR takes the rest of the quarter (0: never)
     bool     never = false;                // nohit: no blow at all, the health kept (does a part end in time?)
@@ -943,11 +969,13 @@ namespace
     if (! (boss.on && boss.id == 0))
       return;
 
+    // (Not the toughest of a wave's machines: watching one of them, the robot would never fight, and
+    //   the next would be the boss anew.  Until a boss comes, the robot fights as without boss)
     const aim_s* best = nullptr;
 
     for ( const auto& e : robot.enemies )
     {
-      if ((boss.type == 0 || boss.type == e.type) && (best == nullptr || e.most > best->most))
+      if ((boss.type == 0 ? SK_FAR_EntityRate_IsBoss (e.type) : boss.type == e.type) && (best == nullptr || e.most > best->most))
         best = &e;
     }
 
@@ -1249,6 +1277,15 @@ namespace
       return;
     }
 
+    if (robot.fell.contains ({ robot.aim.kind, robot.aim.id }))
+    {
+      Say (std::format ("finds no way from {}, {:.0f} m away, and fell from there before: waits", Text (robot.pos), dist));
+
+      robot.tried [{ robot.aim.kind, robot.aim.id }] = now + 60.0;
+      robot.aim                                      = { };
+      return;
+    }
+
     runs [runner.run].puts++;
 
     // A few metres before it, on this side; after that right there
@@ -1263,7 +1300,12 @@ namespace
     to.y += 0.3f;
 
     Say (std::format ("finds no way from {}, {:.0f} m away: put to {}", Text (robot.pos), dist, Text (to)));
+
+    robot.put_from = robot.pos;
     Put (to, robot.aim.pos, dist > 60.0f ? 4.0 : 0.6);
+
+    robot.put_aim   = { robot.aim.kind, robot.aim.id };
+    robot.put_check = robot.hold_until + 4.0;
   }
 
   // Along the way; the stick's direction (false: none yet)
@@ -1526,6 +1568,16 @@ namespace
     if (s.loading)
       return;
 
+    // A window the game waits for (a tutorial, a menu): cancel, then confirm, nothing else moves meanwhile
+    if (runner.window)
+    {
+      if (std::fmod (now - runner.still_at - 2.0, 1.5) < 0.1)
+        pad.buttons |= runner.close;
+
+      robot.stuck_at = robot.near_since = 0.0;
+      return;
+    }
+
     // A tap: down for a tenth of a second
     const auto tap = [&](uint32_t button, double every)
     {
@@ -1544,6 +1596,59 @@ namespace
     {
       if (robot.blind == 0.0)
         robot.blind = now;
+
+      // The Bunker's settings with 9S (13_A_bunker_Setup; black at first, "RECORDING"): the story waits
+      //   for the player to set them as 9S asks, after half a minute of talk.  Brightness up (right), A,
+      //     "How does this look?" (Okay), text, voice volume up, A, "Are we good now?" (Yes), text,
+      //       Self-Destruct: On (up from Off), A, text.  When each comes differs, so one round of buttons
+      //         that does the right thing on each of them, a button a second, until the player can walk:
+      //           right raises a slider and does nothing elsewhere; up and down do nothing on a slider
+      //             (tried), pick On from Off, and pick an answer's first line (down, up: A alone does
+      //               nothing until the cursor shows); B moves text on, and closes an answer unpicked.
+      //   The round can't leave the menus at the end (three B in a row; its A goes back in), so once the
+      //     script's signal SUICIDE_SETUP_DONE has come (BRIGHTNESS_SETUP_DONE, VOICE_SETUP_DONE, ... are
+      //       the others) it presses only B: the last text, then out of the page and the menu.
+      //   (Not in 11_A_bunker_monitorHD before it: its opening plays then.  Tried out by hand on copy 2)
+      const bool setup = s.place.find ("bunker_Setup") != std::string::npos;
+
+      //   (Again whenever the game has the control in that phase: the player shows for a moment in between)
+      if (setup && now - robot.blind > 3.0)
+      {
+        static constexpr uint32_t round [] = { pad_right, pad_right, pad_up, pad_a, 0, pad_down, pad_up, pad_a, 0, pad_b, 0 };
+
+        if (robot.setup_at == 0.0)
+        {
+          robot.setup_at = now;
+          robot.setup_tl = SK_FAR_EventTimeline_State ().now - 1.0;
+          Say ("the Bunker's settings with 9S: brightness, voice volume, Self-Destruct on");
+        }
+
+        if (! robot.setup_done && now - robot.setup_seen > 0.5)
+        {
+          robot.setup_seen = now;
+
+          for (const auto& e : SK_FAR_EventTimeline_Since (robot.setup_tl))
+          {
+            if (e.name == "SUICIDE_SETUP_DONE")
+            {
+              robot.setup_done = true;
+              Say ("the settings are done (SUICIDE_SETUP_DONE): only B, out of the menu");
+              break;
+            }
+          }
+        }
+
+        const double t = now - robot.setup_at;
+        const size_t k = static_cast <size_t> (t);
+
+        if (robot.setup_done)
+          tap (pad_b, 1.0);
+        else if (t - k < 0.15)
+          pad.buttons |= round [k % std::size (round)];
+
+        robot.stuck_at = robot.near_since = 0.0;
+        return;
+      }
 
       if (! cutscene && now - robot.blind > 4.0)
         tap (pad_b, 1.5);
@@ -1622,6 +1727,24 @@ namespace
       return;
     }
 
+    // Let go there, the player falls: no floor (the Bunker: a marker in a room not loaded, over space).
+    //   Back to where it was, or the game sets the player down there again and again, falling each time
+    if (robot.put_check != 0.0)
+    {
+      if (robot.pos.y < robot.hold.y - 10.0f)
+      {
+        robot.fell.insert (robot.put_aim);
+        robot.put_check = 0.0;
+
+        Say (std::format ("falls from where it was put ({}): back to {}, never puts it there again", Text (robot.hold), Text (robot.put_from)));
+        Put (robot.put_from, { robot.put_from.x, robot.put_from.y, robot.put_from.z + 1.0f }, 1.0);
+        return;
+      }
+
+      else if (now > robot.put_check)
+        robot.put_check = 0.0;
+    }
+
     // A hacking game: a little world of its own, with things to shoot
     if (Hacking ())
     {
@@ -1646,6 +1769,75 @@ namespace
 
     Steer (robot.aim.pos, pad.x, pad.y, pad.turn);
 
+    // An enemy: straight at it while nothing is in between; by the path search, as to a marker, when a
+    //   wall is (a ray from the eyes to it ends short), or going straight got stuck twice.  No way there:
+    //     another one for 20 s.  (It ran into a wall while the Pod shot through a window, as long as the
+    //       Pod's hits kept the fight going; and into the arena's walls on its way to a boss it watches.)
+    //   True: it walks around
+    const auto around = [&](void) -> bool
+    {
+      const uintptr_t obj = robot.aim.obj;
+
+      if (robot.bumped_by == obj && robot.bumped >= 2)
+      {
+        if (robot.around != obj)
+          Say (std::format ("going straight at the enemy at {} got stuck: walks around", Text (robot.aim.pos)));
+
+        robot.around = obj;
+      }
+
+      else if (now - robot.sight_at > 0.5)
+      {
+        robot.sight_at = now;
+
+        const vec_s eye  { robot.pos.x,     robot.pos.y     + 1.2f, robot.pos.z     };
+        const vec_s them { robot.aim.pos.x, robot.aim.pos.y + 0.5f, robot.aim.pos.z };
+        const auto  away = [&](const vec_s& p) { return std::hypot (p.x - eye.x, p.y - eye.y, p.z - eye.z); };
+
+        // (Within a metre and a half of it: the enemy itself.  Nothing in between any more: straight again)
+        if (vec_s hit; Ray (eye, them, &hit) && away (hit) < away (them) - 1.5f)
+        {
+          if (robot.around != obj)
+            Say (std::format ("a wall between it and the enemy at {} ({:.0f} m): walks around", Text (robot.aim.pos), dist));
+
+          robot.around = obj;
+        }
+
+        else if (robot.around == obj)
+          robot.around = 0;
+      }
+
+      if (robot.around != obj || now < robot.side_until)
+        return false;
+
+      const vec_s at   = robot.aim.pos;
+      vec_s       next = at;
+      bool        jump = false;
+
+      if (! Walk (now, at, dist, next, jump))
+      {
+        pad.x = pad.y = 0.0f;
+
+        // (The path search found none and let go of it)
+        if (robot.aim.kind == aim_e::none)
+        {
+          robot.skip [obj] = now + 20.0;
+          robot.around     = 0;
+
+          Say (std::format ("finds no way to the enemy at {}: another for 20 s", Text (at)));
+        }
+
+        return true;
+      }
+
+      Steer (next, pad.x, pad.y, pad.turn);
+
+      if (jump)
+        tap (pad_a, 0.45);
+
+      return true;
+    };
+
     if (enemy && boss.on && robot.aim.type == boss.id && ! Hurts (now))
     {
       // Close by for eight seconds, then out of its arms' reach
@@ -1654,11 +1846,37 @@ namespace
       if (far_off ? dist > 13.0f : dist < 4.0f)
         pad.x = pad.y = 0.0f;
 
+      // Away from it and around it, the camera on it: straight away, it ran into walls.  A wall within
+      //   3 m that way (a ray at chest height): only around it, then the other way round, then it stays
       else if (far_off)
       {
-        pad.x = -pad.x;
-        pad.y = -pad.y;
+        const float ax = (robot.pos.x - robot.aim.pos.x) / std::max (dist, 0.1f),
+                    az = (robot.pos.z - robot.aim.pos.z) / std::max (dist, 0.1f);
+        const vec_s eye { robot.pos.x, robot.pos.y + 1.2f, robot.pos.z };
+
+        static constexpr float ways [4][3] = { { 0.8f, 0.6f, 1.0f }, { 0.0f, 1.0f, 1.0f }, { 0.8f, 0.6f, -1.0f }, { 0.0f, 1.0f, -1.0f } };
+
+        pad.x = pad.y = 0.0f;
+
+        for ( const auto& w : ways )
+        {
+          const float side = w [1] * w [2] * robot.round;
+          const vec_s to   { eye.x + (ax * w [0] + az * side) * 3.0f, eye.y, eye.z + (az * w [0] - ax * side) * 3.0f };
+
+          if (Ray (eye, to))
+            continue;
+
+          float turn = 0.0f;
+          Steer (to, pad.x, pad.y, turn);
+
+          robot.round *= w [2];
+          break;
+        }
       }
+
+      // To it, around a wall in between
+      else
+        around ();
 
       robot.stuck_at = 0.0;
       robot.fight_at = runner.moved = now;
@@ -1704,7 +1922,8 @@ namespace
       }
     }
 
-    if (dist <= reach)
+    // (Not while far below it: under a marker in a room that is not loaded)
+    if (dist <= reach && (enemy || robot.pos.y > robot.aim.pos.y - 8.0f))
     {
       robot.stuck_at = 0.0;
 
@@ -1738,6 +1957,9 @@ namespace
 
       return;
     }
+
+    if (enemy && around ())
+      return;
 
     if (! enemy && now >= robot.side_until)
     {
@@ -1791,6 +2013,13 @@ namespace
       robot.stuck_at   = 0.0;
       robot.side_until = now + 1.0;
       robot.stuck++;
+
+      // (Straight at an enemy: twice, and it walks around)
+      if (enemy)
+      {
+        robot.bumped    = robot.bumped_by == robot.aim.obj ? robot.bumped + 1 : 1;
+        robot.bumped_by = robot.aim.obj;
+      }
     }
   }
 
@@ -2543,7 +2772,8 @@ namespace
     if (data.size () < 0x80 || data.compare (0x7C, 7, "version") != 0)
       return { };
 
-    runner.slot = SK_WideCharToUTF8 (newest.filename ().wstring ());
+    runner.slot  = SK_WideCharToUTF8 (newest.filename ().wstring ());
+    runner.image = data;
 
     return data.substr (0x7C, std::min (data.find ('\0', 0x7C), data.size ()) - 0x7C);
   }
@@ -2855,6 +3085,51 @@ SK_FAR_SceneRunner_EndFrame (void)
     return EndAll ("Stopped");
   }
 
+  // A window the game waits for (a tutorial: the Access Points one in the City Ruins): the world stands
+  //   still, and FAR's phase jumps wait with it, until a button closes it.  Confirm does, as a player
+  //     would; the cancel button the robot taps at text windows does not.  (Not while the game loads,
+  //       plays a movie or a hacking game: its time step may rest then)
+  //   A menu stops the world too: an access point's, which the robot's text-window button opens when it
+  //     stands at one (on a pad it is also the action button), or the pause menu.  There confirm picks
+  //       Quick Save or a menu page, again and again, and no flag tells them from a tutorial (an access
+  //         point's menu: menu flag 0, cursor shown; the pause menu: menu flag 1, no cursor).  So cancel
+  //           first, which closes a menu and does nothing in a tutorial; confirm only if the world still
+  //             stands, twice at most; then cancel only
+  if ( const uint64_t ticks = SK_FAR_DebugTools_TimeSteps ();
+         ticks != runner.ticks || ticks == 0 || state.loading || SK_FAR_Game_CutscenePlaying () != 0 || Hacking () )
+  {
+    runner.ticks    = ticks;
+    runner.still_at = now;
+    runner.window   = false;
+  }
+
+  else if (now - runner.still_at > 2.0 && ! runner.window)
+  {
+    runner.window = true;
+    runner.windows++;
+
+    const auto& g    = SK_FAR_Game_Globals ();
+    const auto  flag = [](const volatile auto* p) { return p != nullptr ? static_cast <uint32_t> (*p) : 0xFFFFFFFFu; };
+
+    SK_LOGi0 ( L"Scene runner: the game's world has stood still for 2 s outside a load: closes the window it waits for "
+               L"(cancel, then confirm; menu flag %x, pause phase %x, cursor %x)",
+                 flag (game_state.pMenu), flag (g.pause_phase), flag (game_state.pCursorVisible) );
+
+    if (runner.step == step_e::play)
+      Say ("the world stands still: closes the window the game waits for (cancel, then confirm)");
+  }
+
+  // (Down for a tenth of a second, every 1.5 s: cancel, confirm, cancel, confirm, then cancel only.
+  //   While a scene plays, the robot taps it)
+  const double  since_still = now - runner.still_at - 2.0;
+  const int     press       = runner.window ? static_cast <int> (since_still / 1.5) : 0;
+  const bool    confirm     = runner.window && std::fmod (since_still, 1.5) < 0.1;
+
+  runner.close = (press == 1 || press == 3) ? pad_a : pad_b;
+
+  if (runner.step != step_e::play)
+    SK_FAR_DebugTools_RobotPad (confirm ? runner.close : 0, 0.0f, 0.0f, 0.0f, 0.0f);
+
   switch (runner.step.load ())
   {
     case step_e::between:
@@ -2923,7 +3198,9 @@ SK_FAR_SceneRunner_EndFrame (void)
       if (boss.on && runner.run == 0)
         SK_FAR_FightLog_Clear ();
 
-      SK_FAR_DebugTools_RefillWorld (runner.world);
+      // (A game started without loading a save from the menu has the player at level 1)
+      SK_FAR_DebugTools_QueueSaveImage (runner.image);
+      SK_FAR_DebugTools_RefillWorld    (runner.world);
 
       if (const std::string error = SK_FAR_DebugTools_StartPhase (scene.index, scene.label); ! error.empty ())
         EndRun (false, error);
@@ -3207,7 +3484,14 @@ SK_FAR_SceneRunner_Command (const std::string& args)
     if (idle)
       SK_FAR_DebugTools_RobotSees (&robot.pos.x, &robot.cam.x, &robot.look.x);
 
-    std::string out = std::format ("The player is at {}, hacking: {}\n", Text (robot.pos), Hacking () ? "yes" : "no");
+    const auto& g     = SK_FAR_Game_Globals ();
+    const auto  flag  = [](const volatile auto* p) { return p != nullptr ? static_cast <uint32_t> (*p) : 0xFFFFFFFFu; };
+
+    std::string out = std::format ( "The player is at {}, hacking: {}, time steps: {}; menu {:x}, pause phase {:x} step {:x}, cursor {:x}, "
+                                    "world active {:x}, not loading {:x}, loading {:x}, shortcuts {:x}\n",
+                                      Text (robot.pos), Hacking () ? "yes" : "no", SK_FAR_DebugTools_TimeSteps (), flag (game_state.pMenu),
+                                      flag (g.pause_phase), flag (g.pause_step), flag (game_state.pCursorVisible), flag (game_state.pWorldActive),
+                                      flag (game_state.pNotLoading), flag (game_state.pLoading), flag (game_state.pShortcuts) );
 
     Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
     {
@@ -3225,11 +3509,16 @@ SK_FAR_SceneRunner_Command (const std::string& args)
       Peek (obj + obj_hp + 4,    v [3]);
       Peek (obj + obj_flags,     v [4]);
 
+      int level = 0;
+
       if ((id >> 16) == 2)
         Peek (obj + obj_alert, v [5]);
 
-      out += std::format ( "{:08x} {:05x} {} at {}, {:.1f} m: state {:x}/{}, health {} of {}, flags {:x}, alert {}\n", handle, id, ClassOf (obj), Text (p),
-                             Flat (p, robot.pos), v [0], v [1], v [2], v [3], static_cast <uint32_t> (v [4]), v [5] );
+      if ((id >> 16) <= 2)
+        Peek (obj + obj_level, level);
+
+      out += std::format ( "{:08x} {:05x} {} at {}, {:.1f} m: state {:x}/{}, health {} of {}, flags {:x}, alert {}, level {}, object {:x}\n", handle, id, ClassOf (obj), Text (p),
+                             Flat (p, robot.pos), v [0], v [1], v [2], v [3], static_cast <uint32_t> (v [4]), v [5], level, obj );
     });
 
     // (Too long for a console)
@@ -3362,7 +3651,7 @@ SK_FAR_SceneRunner_Command (const std::string& args)
   Write (std::format ( "\n######## {:04}-{:02}-{:02} {:02}:{:02}  scenes {}\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, args ));
 
   Write ( runner.world.empty () ? std::string ("No save was found: a run may find doors open and scripts done from the one before it\n")
-                                : std::format ("Every run starts with the world as {} has it\n", runner.slot) );
+                                : std::format ("Every run starts with the world and the player (level, chips, weapons) as {} has them\n", runner.slot) );
 
   Step (step_e::between);
 
