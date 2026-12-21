@@ -204,6 +204,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_engelsaim { "Engels turret spin and aim" },
              rate_shock     { "Shocked enemies' pull (10 frames)" },
              rate_bosstimers{ "Engels and Em3000 gun reloads (short timers)" },
+             rate_hackprog  { "9S hacking Eve (progress per frame)" },
+             rate_holdend   { "Enemies' wait after a hold is lifted (1/6 s)" },
              rate_looks     { "Enemy turns, feet, spins and death poses" },
              rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
              rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
@@ -932,6 +934,35 @@ BuildRateAddScaledRipAny (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x0F, 0x10, static_cast <uint8_t> (0x04 | (tmp << 3)), 0x24 }); // movups xmmT,[rsp]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.jmp   (site + 8);
+
+  return stub;
+}
+
+// comiss xmm1,[x] | movaps xmm0,xmm1 | subss xmm0,[x]  (18 bytes, the same x): a countdown that ends
+//   when no more than one frame's x is left.  Both use x * step, so it ends on time at any rate.
+//     Uses xmm2 as scratch, kept.  nullptr if the code is not of that form.
+uint8_t*
+BuildRateCountdownCmpSub (emitter_s& e, uint8_t* site)
+{
+  static const uint8_t head [] = { 0x0F, 0x2F, 0x0D }, mid [] = { 0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x5C, 0x05 };
+
+  if (memcmp (site, head, sizeof (head)) != 0 || memcmp (site + 7, mid, sizeof (mid)) != 0 ||
+      DecodeRipTarget (site, 3, 7) != DecodeRipTarget (site + 10, 4, 8))
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x14, 0x24 });                           // movups [rsp],xmm2
+  SseRip  (e, sse_movss, 2, DecodeRipTarget (site, 3, 7));
+  SseRip  (e, sse_mulss, 2, &rate->step);                         // xmm2 = x * step
+  e.bytes ({ 0x0F, 0x2F, 0xCA });                                 // comiss xmm1,xmm2
+  e.bytes ({ 0x0F, 0x28, 0xC1 });                                 // movaps xmm0,xmm1
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC2 });                           // subss xmm0,xmm2 (flags kept)
+  e.bytes ({ 0x0F, 0x10, 0x14, 0x24 });                           // movups xmm2,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.jmp   (site + 18);
 
   return stub;
 }
@@ -4495,6 +4526,24 @@ InstallRateFixes (void)
     finish (rate_shell, ok);
   }
 
+  // The game's hold on enemies (exe+1029B00 bit 2000h, set while a boss changes phase): once it
+  //   is lifted, enemies still wait [+2D8C], 1/6 s from [+2D88], less 1/60 s each frame (exe+94DDD6),
+  //     before they decide anything.  The Desert Housing boss (Em5000, id 25100) stood still for 11
+  //       frames after each of its phase changes: 0.18 s at 60 FPS, 0.09 s at 120 (scene runner's
+  //         boss mode, cause found live with hwbreak on the flag, 2026-12-21).
+  {
+    auto wait = FindAll ("Hold's end countdown", "0F 2F 0D ?? ?? ?? ?? 0F 28 C1 F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 86 8C 2D 00 00", 0);
+
+    uint8_t* stub = all ({ &wait }) ? BuildRateCountdownCmpSub (e, wait [0]) : nullptr;
+
+    const bool ok = stub != nullptr;
+
+    if (ok) // comiss xmm1,[1/60] | movaps xmm0,xmm1 | subss xmm0,[1/60]
+      jumps.push_back ({ wait [0], stub, 18 });
+
+    finish (rate_holdend, ok);
+  }
+
   // The camera's sway (exe+7440f0: two motions on each axis, speed += acceleration, position += speed,
   //   both once per frame, turning around at random points), which the cannon's sight has: 4.2 s a
   //     sway at 60 FPS, 0.65 s at 430.  The sight's inner ring (exe+996980) is put 8 frames' worth
@@ -6212,6 +6261,11 @@ InstallRateFixes (void)
   //                     air curves, path camera and shooting camera, movable blocks, the camera's
   //                       height (exe+73C7F0, called from menus and the HUD) and three UI parts.
   //                         Shares read from fields or worked out each frame were left alone.
+  //   * In the City Ruins fight with Eve (200_20), 9S hacks him (Pl0000 +16500, exe+42BC1E): the
+  //       progress grows by 0.0001 per frame while 9S is in state B8, and by the share of health Eve
+  //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
+  //           FPS the fight ended early: 10,000 frames of hacking is 167 s at 60 FPS, 83 s at 120
+  //             (found with the scene runner's boss mode, measured with hwbreak at 60 and 120 FPS).
   //   * The last group changes nothing in a fight: turns, feet, spins, death poses.  Each of its
   //       entries works on its own, and one that is not found is skipped.
   //
@@ -6356,6 +6410,7 @@ InstallRateFixes (void)
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 89 88 08 3E" }, // exe+6836C1 Em3000, 0.1333 s
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 00 00 80 3E" }, // exe+6837CC Em3000, 0.25 s
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 55 55 D5 3E" }, // exe+6837F9 Em3000, 0.4167 s
+      { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
       { &rate_looks,      rate_share,      8, "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 F2", 2 }, // exe+55C135 +275D8, mulss 0.01
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F 98 0C 00 00", 2 }, // exe+55C0CE +C98, mulss 0.1
@@ -6671,7 +6726,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
