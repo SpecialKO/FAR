@@ -7,6 +7,7 @@
   "games":       [ { "platform": "steam", "id": "524220" },
                    { "platform": "xbox",  "id": "39EA002F.NieRAutomataPC" } ],
   "load_stage":  "boot",
+  "loader_lock_safe": true,
   "api":         { "major": 1, "min_minor": 0 },
   "update":      { "manifest": "https://github.com/SpecialKO/FAR/releases/latest/download/version.ini",
                    "signing_key": "uz//gMmjC+/Z9TfAS6MtBWuuwGZTYEJUBQZV8cl3TxHefddat430sQsJEw1OWGqgAi5IkKUYLDITTVhriJT8cg==" },
