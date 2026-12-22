@@ -208,6 +208,8 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_hackprog  { "9S hacking Eve (progress per frame)" },
              rate_holdend   { "Enemies' wait after a hold is lifted (1/6 s)" },
              rate_eveheal   { "Eve's health refill (1/300 per frame)" },
+             rate_elevwait  { "Elevator ride waits (step + 1 per frame)" },
+             rate_handstay  { "Black hand's stay and removal (40 and 300 frames)" },
              rate_looks     { "Enemy turns, feet, spins and death poses" },
              rate_em2000    { "Em2000 path speed (step taken twice) and its ease" },
              rate_dropgate  { "Enemy target drop roll (controlled machine nearby)" },
@@ -4931,6 +4933,46 @@ InstallRateFixes (void)
     finish (rate_stop, ok);
   }
 
+  // The black hand (BehaviorFunnelSkillHandModel, sounds core_pl_AS_black_hand_*): after it strikes
+  //   it stays 40 frames (+674, set at exe+6775FC), is then hidden and removed 300 frames later
+  //     (exe+677647), each counted down by a dec every frame: at 120 FPS it was gone after 0.33 s,
+  //       not 0.67 s.  Each countdown now takes the whole 60 FPS frames passed, with its own unspent
+  //         time.  (Found by the frame-rate emulator, 2026-12-20; both patterns unique in every 2021+
+  //           build.  The game's code at 60 FPS and below, and with the setting off)
+  {
+    auto stay   = FindAll ("Black hand stay (40 frames)",     "C7 87 74 06 00 00 28 00 00 00 8B 87 74 06 00 00 FF C8 89 87 74 06 00 00 85 C0 7F", 10);
+    auto remove = FindAll ("Black hand removal (300 frames)", "C7 87 74 06 00 00 2C 01 00 00 89 87 70 06 00 00 8B 87 74 06 00 00 FF C8 89 87 74 06 00 00 85 C0 7F", 16);
+
+    const bool ok = all ({ &stay, &remove });
+
+    if (ok)
+    {
+      // mov eax,[rdi+674h] | dec eax (8 bytes) -> eax = [rdi+674h] - whole frames passed.  xmm0 is kept.
+      for (auto* s : { stay [0], remove [0] })
+      {
+        auto* acc = reinterpret_cast <float *> (e.p);            // This countdown's unspent frame time
+        *acc      = 0.0f;
+        e.p      += 16;
+
+        uint8_t* frames = BuildRateWholeFrames (e, acc);
+        uint8_t* stub   = e.p;
+
+        e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });               // lea rsp,[rsp-10h]
+        e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                     // movups [rsp],xmm0
+        e.call  (frames);                                         // eax = whole 60 FPS frames passed
+        e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                     // movups xmm0,[rsp]
+        e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });               // lea rsp,[rsp+10h]
+        e.bytes ({ 0xF7, 0xD8 });                                 // neg eax
+        e.bytes ({ 0x03, 0x87, 0x74, 0x06, 0x00, 0x00 });         // add eax,[rdi+674h]
+        e.jmp   (s + 8);                                          // mov [rdi+674h],eax | test eax,eax | jg
+
+        jumps.push_back ({ s, stub, 8 });
+      }
+    }
+
+    finish (rate_handstay, ok);
+  }
+
   // Scripted camera blends (exe+73b9a0): the eye, target, fov and roll move
   //   cur += (target - cur) x t every frame, t a constant chase factor (0.05, the
   //     camera's own, or hap normalInterRate) clamped where its paths meet, or
@@ -6331,6 +6373,10 @@ InstallRateFixes (void)
   //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
   //           FPS the fight ended early: 10,000 frames of hacking is 167 s at 60 FPS, 83 s at 120
   //             (found with the scene runner's boss mode, measured with hwbreak at 60 and 120 FPS).
+  //   * The world's elevators (the function at exe+8291C0, ElevatorUnlock flags of the Forest Castle,
+  //       Flooded City, Desert, Shopping Mall and DLC): a wait of 80 that loses the frame step and
+  //         1 more every frame, 0.67 s at 60 FPS, 0.44 s at 120.  The 1 becomes 1 x step (four
+  //           identical places, found by the frame-rate emulator, 2026-12-20).
   //   * The last group changes nothing in a fight: turns, feet, spins, death poses.  Each of its
   //       entries works on its own, and one that is not found is skipped.
   //
@@ -6526,6 +6572,7 @@ InstallRateFixes (void)
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 00 00 80 3E" }, // exe+6837CC Em3000, 0.25 s
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 55 55 D5 3E" }, // exe+6837F9 Em3000, 0.4167 s
       { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
+      { &rate_elevwait,   rate_step,       8, "F3 0F 5C C8 F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 14 0F 57 C0 0F 2F C8", 4, 4 }, // exe+829CAA, 829D2D, 82A3C6, 82A445 elevator wait +14 -= step + 1, subss 1.0
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
       { &rate_looks,      rate_share,      8, "F3 0F 59 35 ?? ?? ?? ?? F3 0F 58 F2", 2 }, // exe+55C135 +275D8, mulss 0.01
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F 98 0C 00 00", 2 }, // exe+55C0CE +C98, mulss 0.1
@@ -6845,7 +6892,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
