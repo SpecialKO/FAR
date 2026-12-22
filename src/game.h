@@ -468,6 +468,7 @@ const char*                        SK_FAR_EventTimeline_Lane    (int lane);
 SK_FAR_TimelineState               SK_FAR_EventTimeline_State   (void);
 std::vector <SK_FAR_TimelineEvent> SK_FAR_EventTimeline_Since   (double t0);
 std::string                        SK_FAR_EventTimeline_Waits   (void);      // The signals scripts wait for now
+std::vector <std::string>          SK_FAR_EventTimeline_Handlers(void);      // The script event handlers there now, by name
 
 // The scene runner, a debugging aid (scene_runner.cpp): plays story scenes by itself at several frame rates
 void        SK_FAR_SceneRunner_EndFrame (void);

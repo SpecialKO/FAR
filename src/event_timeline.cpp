@@ -2737,6 +2737,20 @@ SK_FAR_EventTimeline_Waits (void)
   return out;
 }
 
+// The level scripts' event handlers there now, by name (area_goal_HIT, ev0211_DONE, this_p100_16_start)
+std::vector <std::string>
+SK_FAR_EventTimeline_Handlers (void)
+{
+  std::scoped_lock lock (tl.lock);
+
+  std::vector <std::string> out;
+
+  for ( const auto& [key, s] : tl.scripts )
+    out.emplace_back (s.name);
+
+  return out;
+}
+
 // FAR is unloading (the game exits, or a reload)
 void
 SK_FAR_EventTimeline_Shutdown (void)
