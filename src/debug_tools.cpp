@@ -13449,6 +13449,7 @@ constexpr const char* debug_help =
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
   "ratefix on|off|reset|report (the frame-rate fixes' calls and steps, filed by frame rate: is each right at every rate; logs\\far_ratefix.txt) | "
+  "cloth [on|off] (cloth and hair in steps of 1/60 s; off: the game's own calls; its steps, calls and time since the last cloth) | "
   "farrate [<hz>|off|reset|all [<near m> [<in view m>]]] (Far Enemy Updates: idle ordinary enemies far from the players and the camera, and out of view unless farther still, updated <hz> times a second this session; the distances; all: whatever the enemy and the scene, a test; none: its counts) | farrate list (each enemy and why it is updated every frame or not, to logs\\far_farrate.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
@@ -13785,6 +13786,10 @@ public:
       // ratefix on|off|reset|report
       else if (cmd == "ratefix")
         result = SK_FAR_RateProbe_Command (take ());
+
+      // cloth [on|off]
+      else if (cmd == "cloth")
+        result = SK_FAR_FPSFixes_ClothCommand (take ());
 
       // farrate [<hz>|off|reset|all|list [<near m> [<in view m>]]]
       else if (cmd == "farrate")

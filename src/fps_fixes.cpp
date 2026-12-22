@@ -47,6 +47,8 @@
 #include <bit>
 #include <format>
 #include <map>
+#include <memory>
+#include <unordered_map>
 
 #include "game.h"
 
@@ -196,7 +198,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_cameases  { "Game camera eases (cCameraGame: distance, offsets, after a reset, mode 3)" },
              rate_uieases   { "UI eases (gun cursor and range, side-quest timer)" },
              rate_shotline  { "Bullets' pull onto their shooter's line (Pl0000, 30 frames)" },
-             rate_chains    { "Object point chains' follow (shared object update)" },
+             rate_cloth     { "Cloth and hair (60 steps a second)" },
              rate_sway2     { "Shoot 'em up flyers' side sway (second copy)" },
              rate_flypoint  { "Small flyer's move to a point (state 5E)" },
              rate_airpull   { "Enemies pulled to the player (hits in the air)" },
@@ -3754,6 +3756,389 @@ FrameTime_Detour (uint8_t* timer, int measure, float fixed)
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Cloth and hair
+//
+//  exe+84F0B0 (cloth, step) runs one cloth: 2B's skirt (96 points) and hair (24), 9S's coat, weapon
+//    ribbons, flags.  It takes the time step for the points' speed, but everything that shapes the
+//      movement is per frame: the speed kept (m_SpdRate, 0.93 for the skirt), the pull back to the
+//        animation (m_OriginalRate), the stretch (m_Stretchy), the angle limits (m_LimitSpringRate).
+//          And gravity adds to the speed once per frame.  At 120 FPS the skirt swings half as far as
+//            at 60 and settles in half the time; above 600 FPS the points lose their speed, too.
+//
+//  Converting those numbers to the step was tried first (all of the game's code in the emulator, on
+//    the real cloths): it is still 25-60 % off at 240 FPS, as the points' speed comes from where the
+//      limits put them.  So the game's code runs as it does at 60 FPS instead, in steps of one 60 FPS
+//        frame, and the frames between two steps show the cloth between them:
+//
+//    - A step that falls between two frames gets the bones' pose of that moment (the last frame's and
+//        this one's, blended), so the steps are the same at every frame rate.
+//    - The points keep the last step's places for the next one.  To show them, each is put where its
+//        bone's animation has it now + its offset from there, blended from the last two steps, and the
+//          function is called again with a step of 0: that moves no point by itself, it turns the bones
+//            to the points.  The limits and pulls are off for that call, the points are past them.
+//    - A single long frame has as many steps as fit in it.
+//
+//  The cloth so follows its body 1/60 s late, and is otherwise where it is at 60 FPS (0-4 % off, in
+//    the emulator at 75-700 FPS).  At 60 FPS and below it is the game's own call.
+//
+//  A cloth whose last call was not in the last frame (new, hidden, updated less often) starts over with
+//    the game's own call, and so does one the game resets (+C04, after a jump to another place).
+//////////////////////////////////////////////////////////////////////////////
+using Cloth_pfn = void (__fastcall *)(uint8_t* cloth, float step, uint32_t flag);
+      Cloth_pfn Cloth_Original = nullptr;
+
+// The cloth
+constexpr ptrdiff_t Cloth_On          = 0x000, // int
+                    Cloth_Stopped     = 0x014, // int
+                    Cloth_PointCount  = 0x020, // int
+                    Cloth_Points      = 0x028,
+                    Cloth_Model       = 0xB10,
+                    Cloth_Parent      = 0xB18, // model
+                    Cloth_LimitKeep   = 0xB38, // float, m_LimitSpringRate
+                    Cloth_Rounds      = 0xB44, // u16, m_BundleNum
+                    Cloth_PullBack    = 0xB74, // float, m_FirstBundleRate
+                    Cloth_Follow      = 0xBC4, // float, m_OriginalRate
+                    Cloth_Reset       = 0xC04, // int
+                    Cloth_Wait        = 0xC08; // int
+
+// Its points
+constexpr size_t    ClothPoint_Size   = 0x130;
+constexpr ptrdiff_t ClothPoint_Offset = 0x020, // from its bone, float3
+                    ClothPoint_Pos    = 0x050, // float4
+                    ClothPoint_Place  = 0x070, // where the bone's animation has it, float4
+                    ClothPoint_Bone   = 0x110,
+                    ClothPoint_Follow = 0x124; // float, instead of the cloth's when above 0
+
+// A model's bones: each starts with its matrix in the world, four rows
+constexpr size_t    ModelBone_Size    = 0x0B0;
+constexpr ptrdiff_t Model_Root        = 0x010, // a bone of its own
+                    Model_Bones       = 0x560,
+                    Model_BoneCount   = 0x568, // int
+                    Model_Flags       = 0x5C0, // 100000h: hidden
+                    Model_Gone        = 0x5C4; // & 3
+
+struct cloth_run_s
+{
+  struct kept_s { __m128 pos; float follow; };
+
+  const uint8_t*       points     = nullptr; // What it was made for
+  const uint8_t*       model      = nullptr;
+  const uint8_t*       bones      = nullptr;
+  int32_t              bone_count = 0;
+  uint32_t             frame      = 0;       // cloth_frame at its last call
+  float                part       = 0.0f,    // 60 FPS frames since the last step
+                       sum        = 0.0f;    // ... in its character's time
+  std::vector <__m128> from, to;             // The points' offsets from their places in the last two steps
+  std::vector <__m128> pose, now;            // The bones' matrices in the last frame and in this one, the root's first
+  std::vector <kept_s> kept;
+};
+
+struct
+{
+  SRWLOCK                                                            lock = SRWLOCK_INIT;
+  std::unordered_map <const void *, std::unique_ptr <cloth_run_s>>   runs;
+  uint32_t                                                           cleaned = 0;
+} cloths;
+
+std::atomic <uint32_t> cloth_frame = 1;
+std::atomic <bool>     cloth_fast  = false; // Above 60 FPS (ClothTick)
+
+// FAR.Debug cloth
+struct
+{
+  std::atomic <bool>     off    = false;
+  std::atomic <uint64_t> steps  = 0,
+                         shown  = 0,
+                         plain  = 0,
+                         ticks  = 0;
+  uint32_t               frame  = 0;
+  int64_t                since  = 0;
+} cloth_stats;
+
+template <typename T>
+T&
+FieldAt (uint8_t* base, ptrdiff_t offset)
+{
+  return *reinterpret_cast <T *> (base + offset);
+}
+
+// Will the game's function run it, without a reset first?
+bool
+ClothRuns (uint8_t* cloth)
+{
+  auto* model  = FieldAt <uint8_t *> (cloth, Cloth_Model);
+  auto* parent = FieldAt <uint8_t *> (cloth, Cloth_Parent);
+
+  return FieldAt <int32_t>   (cloth, Cloth_On)         != 0       &&
+         FieldAt <int32_t>   (cloth, Cloth_Stopped)    == 0       &&
+         FieldAt <int32_t>   (cloth, Cloth_PointCount) >  0       &&
+         FieldAt <uint8_t *> (cloth, Cloth_Points)     != nullptr &&
+         FieldAt <int32_t>   (cloth, Cloth_Reset)      == 0       &&
+         FieldAt <int32_t>   (cloth, Cloth_Wait)       >= 0       &&
+         model                                         != nullptr &&
+        (FieldAt <uint8_t>   (model, Model_Gone)  & 3)        == 0 &&
+        (FieldAt <uint32_t>  (model, Model_Flags) & 0x100000) == 0 &&
+         FieldAt <uint8_t *> (model, Model_Bones)      != nullptr &&
+         FieldAt <int32_t>   (model, Model_BoneCount)  >  0       &&
+        (parent == nullptr || (FieldAt <uint32_t> (parent, Model_Flags) & 0x100000) == 0);
+}
+
+cloth_run_s&
+ClothRun (const void* cloth, uint32_t frame)
+{
+  AcquireSRWLockExclusive (&cloths.lock);
+
+  // Those not called for a while: their object is likely gone.  None of them is in use, as that is
+  //   only ever within a frame
+  if (frame - cloths.cleaned > 600)
+  {
+    std::erase_if (cloths.runs, [&](const auto& run) { return frame - run.second->frame > 600; });
+                   cloths.cleaned = frame;
+  }
+
+  auto& slot = cloths.runs [cloth];
+
+  if (slot == nullptr)
+  {
+    slot        = std::make_unique <cloth_run_s> ();
+    slot->frame = frame - 2;
+  }
+
+  auto& run = *slot;
+
+  ReleaseSRWLockExclusive (&cloths.lock);
+
+  return run;
+}
+
+uint8_t*
+ModelBone (uint8_t* model, int32_t index)
+{
+  return index < 0 ? model + Model_Root
+                   : FieldAt <uint8_t *> (model, Model_Bones) + index * ModelBone_Size;
+}
+
+void
+ReadPose (uint8_t* model, int32_t count, std::vector <__m128>& pose)
+{
+  pose.resize ((count + 1) * 4);
+
+  for (int32_t i = -1; i < count; ++i)
+  {
+    const auto* rows = reinterpret_cast <const float *> (ModelBone (model, i));
+          auto* out  = &pose [(i + 1) * 4];
+
+    for (int r = 0; r < 4; ++r)
+      out [r] = _mm_loadu_ps (rows + r * 4);
+  }
+}
+
+// The pose at 'part' (0 .. 1) of the way from one to the other
+void
+WritePose (uint8_t* model, int32_t count, const std::vector <__m128>& from, const std::vector <__m128>& to, float part)
+{
+  const __m128 share = _mm_set1_ps (part);
+
+  for (int32_t i = -1; i < count; ++i)
+  {
+          auto* rows = reinterpret_cast <float *> (ModelBone (model, i));
+    const auto* a    = &from [(i + 1) * 4];
+    const auto* b    = &to   [(i + 1) * 4];
+
+    for (int r = 0; r < 4; ++r)
+      _mm_storeu_ps (rows + r * 4, part < 1.0f ? _mm_add_ps (a [r], _mm_mul_ps (_mm_sub_ps (b [r], a [r]), share))
+                                               : b [r]);
+  }
+}
+
+void
+ReadClothOffsets (uint8_t* points, size_t count, std::vector <__m128>& offsets)
+{
+  offsets.resize (count);
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    auto* point = points + i * ClothPoint_Size;
+
+    offsets [i] = _mm_sub_ps (_mm_loadu_ps (&FieldAt <float> (point, ClothPoint_Pos)),
+                              _mm_loadu_ps (&FieldAt <float> (point, ClothPoint_Place)));
+  }
+}
+
+// Turns the bones to where the points are now, between the last two steps
+void
+ShowCloth (uint8_t* cloth, cloth_run_s& run, uint32_t flag)
+{
+        auto*  points = FieldAt <uint8_t *> (cloth, Cloth_Points);
+  const size_t count  = run.to.size ();
+  const __m128 share  = _mm_set1_ps (std::clamp (run.part, 0.0f, 1.0f));
+
+  run.kept.resize (count);
+
+  for (size_t i = 0; i < count; ++i)
+  {
+          auto* point  = points + i * ClothPoint_Size;
+          auto* pos    = &FieldAt <float> (point, ClothPoint_Pos);
+    const auto* offset = &FieldAt <float> (point, ClothPoint_Offset);
+    const auto* bone   =  FieldAt <const float *> (point, ClothPoint_Bone);
+          auto& follow =  FieldAt <float> (point, ClothPoint_Follow);
+
+    run.kept [i] = { _mm_loadu_ps (pos), follow };
+
+    __m128 at = _mm_loadu_ps (bone + 12);
+           at = _mm_add_ps (at, _mm_mul_ps (_mm_loadu_ps (bone),     _mm_set1_ps (offset [0])));
+           at = _mm_add_ps (at, _mm_mul_ps (_mm_loadu_ps (bone + 4), _mm_set1_ps (offset [1])));
+           at = _mm_add_ps (at, _mm_mul_ps (_mm_loadu_ps (bone + 8), _mm_set1_ps (offset [2])));
+           at = _mm_add_ps (at, _mm_add_ps (run.from [i], _mm_mul_ps (_mm_sub_ps (run.to [i], run.from [i]), share)));
+
+    alignas (16) float xyz [4];
+    _mm_store_ps (xyz, at);
+    memcpy (pos, xyz, sizeof (float) * 3);
+
+    if (follow > 0.0f)
+        follow = 0.0f;
+  }
+
+  auto& limit  = FieldAt <float>    (cloth, Cloth_LimitKeep);
+  auto& pull   = FieldAt <float>    (cloth, Cloth_PullBack);
+  auto& follow = FieldAt <float>    (cloth, Cloth_Follow);
+  auto& rounds = FieldAt <uint16_t> (cloth, Cloth_Rounds);
+
+  const auto kept = std::tuple { limit, pull, follow, rounds };
+
+  std::tie (limit, pull, follow, rounds) = std::tuple { 1.0f, 0.0f, 0.0f, uint16_t { 0 } };
+
+  Cloth_Original (cloth, 0.0f, flag);
+
+  std::tie (limit, pull, follow, rounds) = kept;
+
+  for (size_t i = 0; i < count; ++i)
+  {
+    auto* point = points + i * ClothPoint_Size;
+
+    _mm_storeu_ps (&FieldAt <float> (point, ClothPoint_Pos), run.kept [i].pos);
+                    FieldAt <float> (point, ClothPoint_Follow) = run.kept [i].follow;
+  }
+}
+
+void
+RunCloth (uint8_t* cloth, float step, uint32_t flag)
+{
+  if ((! rate_cloth.installed) || (! rate->enabled) || cloth_stats.off || (! cloth_fast) || (! ClothRuns (cloth)))
+  {
+    ++cloth_stats.plain;
+    return Cloth_Original (cloth, step, flag);
+  }
+
+  // This frame's length in 60 FPS frames.  The world's step is without the frame times' jitter; in
+  //   slow motion the steps still come 60 times a second, each as short as at 60 FPS
+  const float    ui     = *reinterpret_cast <const float *> (ui_frame_time) * rate->x60;
+  const float    length = std::fabs (step - ui) < ui * 0.25f ? step : ui;
+
+  const uint32_t frame  = cloth_frame;
+        auto&    run    = ClothRun (cloth, frame);
+        auto*    points = FieldAt <uint8_t *> (cloth, Cloth_Points);
+  const auto     count  = static_cast <size_t> (FieldAt <int32_t> (cloth, Cloth_PointCount));
+        auto*    model  = FieldAt <uint8_t *> (cloth, Cloth_Model);
+        auto*    bones  = FieldAt <uint8_t *> (model, Model_Bones);
+  const int32_t  bone_n = FieldAt <int32_t>   (model, Model_BoneCount);
+
+  const bool goes_on =
+    run.frame == frame - 1   && run.points == points && run.to.size () == count &&
+    run.model == model       && run.bones  == bones  && run.bone_count == bone_n &&
+    length > 0.0f            && length < 4.0f;
+
+  if (! goes_on)
+  {
+    ReadPose (model, bone_n, run.pose);
+
+    ++cloth_stats.plain;
+    Cloth_Original (cloth, step, flag);
+
+    if (! ClothRuns (cloth))
+      return;
+
+    ReadClothOffsets (points, count, run.to);
+    run.from       = run.to;
+    run.points     = points;
+    run.model      = model;
+    run.bones      = bones;
+    run.bone_count = bone_n;
+    run.part       = 0.0f;
+    run.sum        = 0.0f;
+    run.frame      = frame;
+    return;
+  }
+
+  ReadPose (model, bone_n, run.now);
+
+  // How much of this frame is done.  Above 60 FPS there is a step in it or none, a slower frame has more
+  float done = 0.0f;
+
+  while (run.part + length * (1.0f - done) >= 1.0f - rate->frame_eps)
+  {
+    const float at = std::clamp (done + (1.0f - run.part) / length, done, 1.0f);
+
+    WritePose (model, bone_n, run.pose, run.now, at);
+
+    ++cloth_stats.steps;
+    Cloth_Original (cloth, run.sum + step * (at - done), flag);
+
+    // Gone or hidden by now: nothing to show, it starts over
+    if (! ClothRuns (cloth))
+      return;
+
+    run.from.swap (run.to);
+    ReadClothOffsets (points, count, run.to);
+
+    run.part = 0.0f;
+    run.sum  = 0.0f;
+    done     = at;
+  }
+
+  // A step turned the cloth's bones, too
+  if (done > 0.0f)
+    WritePose (model, bone_n, run.now, run.now, 1.0f);
+
+  run.part += length * (1.0f - done);
+  run.sum  += step   * (1.0f - done);
+  run.pose.swap (run.now);
+  run.frame = frame;
+
+  ++cloth_stats.shown;
+  ShowCloth (cloth, run, flag);
+}
+
+// Once per frame.  Whether the game runs above 60 FPS, by the average of the last frames: single
+//   frames are often longer or shorter
+void
+ClothTick (void)
+{
+  static float average = 1.0f;
+
+  if (rate == nullptr || ui_frame_time == nullptr)
+    return;
+
+  average += (std::clamp (*reinterpret_cast <const float *> (ui_frame_time) * rate->x60, 0.0f, 2.0f) - average) * 0.1f;
+
+  if      (average < 0.92f) cloth_fast = true;
+  else if (average > 0.97f) cloth_fast = false;
+
+  ++cloth_frame;
+}
+
+void
+__fastcall
+Cloth_Detour (uint8_t* cloth, float step, uint32_t flag)
+{
+  const int64_t start = SK_QueryPerf ().QuadPart;
+
+  RunCloth (cloth, step, flag);
+
+  cloth_stats.ticks += SK_QueryPerf ().QuadPart - start;
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Material clock (grass, trees, other material animations)
 //
 //  exe+7609B0 (2021+ code, one caller, exe+2F445D) returns the play time in 1/60 s as a float:
@@ -6056,6 +6441,51 @@ InstallRateFixes (void)
     finish (rate_steplock, ok);
   }
 
+  // Cloth and hair: see RunCloth.  A function hook, not a stub.  The pattern is in the function's checks at
+  //   the start (which also has most of the fields' offsets); the Compat build's start differs
+  {
+    auto checks = FindAll ("Cloth update",
+      "48 83 79 28 00 0F 84 ?? ?? ?? ?? F6 80 C4 05 00 00 03 74 0F 45 33 ED 4C 89 A9 10 0B 00 00 E9 ?? ?? ?? ?? "
+      "F7 80 C0 05 00 00 00 00 10 00 0F 85 ?? ?? ?? ?? 48 8B 81 18 0B 00 00 48 85 C0 74 10 "
+      "F7 80 C0 05 00 00 00 00 10 00 0F 85 ?? ?? ?? ?? 8B 81 04 0C 00 00", 0);
+    auto bones  = FindAll ("Cloth points' bones",
+      "48 69 F0 30 01 00 00 48 03 77 28 48 8B 9E 10 01 00 00 48 8D 8E 90 00 00 00", 0);
+    auto limit  = FindAll ("Cloth angle limits",  "F3 0F 10 8F 38 0B 00 00 0F 28 C6", 0);
+    auto pull   = FindAll ("Cloth pull back",     "0F 2F BF 74 0B 00 00", 0);
+    auto rounds = FindAll ("Cloth rounds",        "66 44 3B BF 44 0B 00 00 0F 83", 0);
+    auto follow = FindAll ("Cloth follow",
+      "F3 0F 10 9F C4 0B 00 00 8B C3 4C 69 C0 30 01 00 00 4C 03 47 28 F3 41 0F 10 80 24 01 00 00", 0);
+
+    bool ok = all ({ &checks, &bones, &limit, &pull, &rounds, &follow });
+
+    if (ok)
+    {
+      static constexpr uint8_t start  [] = { 0x40, 0x55, 0x57, 0x48, 0x8D, 0xAC, 0x24 };             // push rbp | push rdi | lea rbp,[rsp-..]
+      static constexpr uint8_t compat [] = { 0x48, 0x8B, 0xC4, 0x44, 0x89, 0x40, 0x18, 0x55, 0x57 }; // mov rax,rsp | mov [rax+18h],r8d | push rbp | push rdi
+
+      uint8_t* fn = nullptr;
+
+      for (ptrdiff_t back = 1; back <= 0x80 && fn == nullptr; ++back)
+      {
+        uint8_t* at = checks [0] - back;
+
+        if (memcmp (at, start, sizeof (start)) == 0 || memcmp (at, compat, sizeof (compat)) == 0)
+          fn = at;
+      }
+
+      ok = fn != nullptr &&
+           MH_OK == SK_CreateFuncHook ( L"NieR:Automata Cloth Update", fn, Cloth_Detour,
+                                          static_cast_p2p <void> (&Cloth_Original) );
+      if (ok)
+      {
+        MH_QueueEnableHook (fn);
+        SK_ApplyQueuedHooks ();
+      }
+    }
+
+    finish (rate_cloth, ok);
+  }
+
   // Material clock: see MaterialClock_Detour (2021+ code).  A function hook, not a stub.
   {
     auto fn = FindAll ("Material clock",
@@ -6802,8 +7232,6 @@ InstallRateFixes (void)
       { &rate_uieases,    rate_share,      7, "0F 28 D7 48 8D 55 07 48 8D 4D F7 E8 ?? ?? ?? ?? 4C 8D 45 F7" }, // exe+98F474 UIGunRangeCursor +D0, the same
       { &rate_shotline,   rate_step,       5, "F3 41 0F 58 C1 41 0F 28 F1 48 8D 54 24 70 48 8B CB F3 0F 11 86 30 15 00 00" }, // exe+5EDB08 BehaviorBullet frames +1530, addss 1.0 (in a register)
       { &rate_shotline,   rate_share,      7, "0F 28 DE 4C 8D 45 A0 48 8D 56 50 48 8D 4E 50 E8 ?? ?? ?? ??" }, // exe+5EDB95 BehaviorBullet +50 onto the line, share (1 - frames / 30)^2
-      { &rate_chains,     rate_share,      8, "F3 0F 10 9F C4 0B 00 00 8B C3 4C 69 C0 30 01 00 00 4C 03 47 28" }, // exe+84FC13 chain point +50 to its +70, share +BC4 ...
-      { &rate_chains,     rate_share,      9, "F3 41 0F 10 80 24 01 00 00 0F 2F C7 76 ?? 0F 28 D8 0F 2F DF 76 ?? 49 8D 48 50 49 83 C0 70 48 8B D1 E8 ?? ?? ?? ??" }, // exe+84FC28 ... or the point's own +124 when above 0
       { &rate_sway2,      rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F E4 AF 02 00", 2 }, // exe+6D74E2 +2AFE4, mulss 0.1
       { &rate_sway2,      rate_step,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 8F 9C AF 02 00" }, // exe+6D76B1 +2AF94, mulss 0.1
       { &rate_flypoint,   rate_step,       7, "0F 28 D7 48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 48 8D 55 ?? 48 8B CB" }, // exe+55F0BF state 5E, a tenth of the way, movaps 0.1
@@ -7422,6 +7850,41 @@ SK_FAR_FPSFixes_SetExtraStep (float frames)
     TlsSetValue (rate_tls.slot [1], reinterpret_cast <void *> (static_cast <uintptr_t> (std::bit_cast <uint32_t> (frames)) << 32));
 }
 
+// FAR.Debug cloth [on|off]: what it ran since the last time asked; off: the game's own calls
+std::string
+SK_FAR_FPSFixes_ClothCommand (const std::string& what)
+{
+  auto& s = cloth_stats;
+
+  if (what == "on" || what == "off")
+    s.off = what == "off";
+
+  const int64_t  now     = SK_QueryPerf ().QuadPart;
+  const uint32_t frame   = cloth_frame;
+  const double   seconds = s.since != 0 ? static_cast <double> (now - s.since) / static_cast <double> (SK_PerfFreq) : 0.0;
+  const double   frames  = std::max (1.0, static_cast <double> (frame - s.frame));
+  const uint64_t steps   = s.steps.exchange (0),
+                 shown   = s.shown.exchange (0),
+                 plain   = s.plain.exchange (0),
+                 ticks   = s.ticks.exchange (0);
+  size_t         known   = 0;
+
+  AcquireSRWLockShared (&cloths.lock);
+  known = cloths.runs.size ();
+  ReleaseSRWLockShared (&cloths.lock);
+
+  s.since = now;
+  s.frame = frame;
+
+  if (seconds <= 0.0)
+    return std::format ("cloth: {}, counting from now", s.off ? "off" : "on");
+
+  return std::format ("cloth: {}, {} known; {:.1f} s at {:.0f} FPS; per frame {:.2f} steps, {:.2f} shown between steps, "
+                      "{:.2f} of the game's own, {:.1f} us",
+    s.off ? "off" : "on", known, seconds, frames / seconds, steps / frames, shown / frames, plain / frames,
+      static_cast <double> (ticks) * 1.0e6 / static_cast <double> (SK_PerfFreq) / frames);
+}
+
 bool
 SK_FAR_FPSFixes_Available (void)
 {
@@ -7463,7 +7926,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_shotline, &rate_chains, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_shotline, &rate_cloth, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
@@ -7511,6 +7974,8 @@ SK_FAR_FPSFixes_PressBufferTick (void)
 void
 SK_FAR_FPSFixes_UITick (void)
 {
+  ClothTick ();
+
   if (rate == nullptr)
     return;
 

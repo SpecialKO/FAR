@@ -399,6 +399,7 @@ void        SK_FAR_FPSFixes_SetStateTimingSub  (bool enable); // ... also for su
 void        SK_FAR_FPSFixes_PressBufferTick    (void);        // Once per frame, after the game's update
 void        SK_FAR_FPSFixes_StateTimingTick    (void);        // Once per frame, after the game's update
 void        SK_FAR_FPSFixes_UITick             (void);        // Once per frame, after the game's update
+std::string SK_FAR_FPSFixes_ClothCommand       (const std::string& what); // FAR.Debug cloth: on|off, what it ran
 std::string SK_FAR_FPSFixes_StateTimingStatus  (void);        // On/off, changes seen, frames held back
 
 // Script signals and event triggers (fps_fixes.cpp hooks them for its fixes; the debug tools watch them)
