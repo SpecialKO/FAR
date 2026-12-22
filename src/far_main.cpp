@@ -57,6 +57,7 @@ void            SK_FAR_Scripts_Shutdown     (void); // the scripts' lookup back 
 void            SK_FAR_SmallJobs_Shutdown   (void); // the entity levels' jobs back to the game's (small_jobs.cpp)
 void            SK_FAR_SunShadows_Shutdown  (void); // the sun shadows' queue back to the game's (shadow_culling.cpp)
 void            SK_FAR_SteamCalls_Shutdown (void); // the game asks Steam itself again, FAR's thread stops (steam_calls.cpp)
+void            SK_FAR_MemoryPools_Shutdown (void); // the game's memory pools whole again (memory_pools.cpp)
 void            SK_FAR_DisplayList_Shutdown (void); // display changes no longer watched (game_fixes.cpp)
 extern HRESULT STDMETHODCALLTYPE
                 SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags);
@@ -121,6 +122,7 @@ namespace
     SK_FAR_SmallJobs_Shutdown ();
     SK_FAR_SunShadows_Shutdown ();
     SK_FAR_SteamCalls_Shutdown ();
+    SK_FAR_MemoryPools_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy

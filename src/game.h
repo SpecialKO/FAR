@@ -815,6 +815,7 @@ extern bool                                   __FAR_EventTimelineAlways;
 extern bool                                   __FAR_StateTiming;
 extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
+extern bool                                   __FAR_ReserveLessMemory;
 extern bool                                   __FAR_FixBossStream;
 #if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
 extern bool                                   __FAR_PlayTimePast99;         // the play time counts on past 99:59:59
@@ -861,6 +862,7 @@ extern sk::ParameterBool*                     far_steam_in_background;
 extern sk::ParameterBool*                     far_state_timing;
 extern sk::ParameterBool*                     far_fix_rates;
 extern sk::ParameterBool*                     far_foreign_saves;
+extern sk::ParameterBool*                     far_reserve_less_memory;
 extern sk::ParameterBool*                     far_fix_boss_stream;
 #if 0 // Count Play Time Past 99 Hours
 extern sk::ParameterBool*                     far_play_time_past_99;
@@ -1081,6 +1083,12 @@ std::string SK_FAR_SunShadows_Status    (int check_frames); // FAR.Debug sunshad
 bool        SK_FAR_SteamCalls_Found     (void);
 void        SK_FAR_SteamCalls_EndFrame  (void);
 std::string SK_FAR_SteamCalls_Status    (const std::string& what); // FAR.Debug steam [reset|ask]
+
+// memory_pools.cpp: Reserve Less Memory (2021+ code)
+bool        SK_FAR_MemoryPools_Found    (void);
+void        SK_FAR_MemoryPools_EndFrame (void);
+bool        SK_FAR_MemoryPools_Given    (size_t& given, size_t& all); // in MB; false: off
+std::string SK_FAR_MemoryPools_Status   (const std::string& what, int n); // FAR.Debug mempool [touch|fail <n>]
 
 void SK_FAR_RepeatUploads_EndFrame  (void); // repeat_uploads.cpp: FAR.Debug uploadcheck
 void SK_FAR_InstallJobs             (void); // jobs.cpp: 2021+ code

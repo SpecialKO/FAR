@@ -3906,6 +3906,37 @@ SK_FAR_Startup_DrawSettings (void)
                            "Takes effect the next time the game reads its saves (e.g. the Load menu).");
     }
 
+    // The game's memory pools (memory_pools.cpp)
+    if (SK_FAR_MemoryPools_Found ())
+    {
+      if (ImGui::Checkbox ("Reserve Less Memory", &__FAR_ReserveLessMemory))
+      {
+        changed = true;
+
+        far_reserve_less_memory->store (__FAR_ReserveLessMemory);
+      }
+
+      if (ImGui::IsItemHovered ())
+        SK_FAR_SetTooltip ("The game reserves 4.4 GB for itself as it starts and never uses about half of "
+                           "it.  This gives Windows back what the game has not used yet and asks for it "
+                           "again when the game needs it: about 3.5 GB less at the title screen and 2 GB "
+                           "less in play.\n\n"
+                           "Useful when several games or other large programs run at the same time and "
+                           "Windows runs out of memory.  It makes the game no faster, and Task Manager's "
+                           "Memory column hardly changes (it shows RAM; see \"Commit size\").\n\n"
+                           "The game still needs all of it for a moment as it starts.  If Windows has no "
+                           "memory left later, when the game needs more, the game can stop working in the "
+                           "middle of play.");
+
+      size_t given = 0, all = 0;
+
+      if (SK_FAR_MemoryPools_Given (given, all))
+      {
+        ImGui::SameLine     ();
+        ImGui::TextDisabled ("(%zu of %zu MB given back)", given, all);
+      }
+    }
+
 #if 0 // Count Play Time Past 99 Hours: turned off
     if (! far_play_time_jbe.empty ())
     {

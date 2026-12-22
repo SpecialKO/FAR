@@ -133,6 +133,7 @@ sk::ParameterBool*    far_steam_in_background       = nullptr;
 sk::ParameterBool*    far_state_timing              = nullptr;
 sk::ParameterBool*    far_fix_rates                 = nullptr;
 sk::ParameterBool*    far_foreign_saves             = nullptr;
+sk::ParameterBool*    far_reserve_less_memory       = nullptr;
 sk::ParameterBool*    far_fix_boss_stream           = nullptr;
 #if 0 // Count Play Time Past 99 Hours
 sk::ParameterBool*    far_play_time_past_99         = nullptr;
@@ -725,6 +726,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_HDRUI_EndFrame ();
   SK_FAR_Subtitles_EndFrame ();
   SK_FAR_SteamCalls_EndFrame ();
+  SK_FAR_MemoryPools_EndFrame ();
   SK_FAR_Jobs_EndFrame ();
   SK_FAR_EntityRate_EndFrame ();
   SK_FAR_EntityProbe_EndFrame ();
@@ -2927,6 +2929,20 @@ SK_FAR_InitPlugin (void)
       far_foreign_saves->store (__FAR_ForeignSaves = true);
     }
 
+    far_reserve_less_memory =
+        dynamic_cast <sk::ParameterBool *>
+          (far_factory->create_parameter <bool> (
+            L"Memory of the game's pools that was never used is given back to Windows until the game needs it") );
+
+    far_reserve_less_memory->register_to_ini ( far_prefs,
+                                                 L"FAR.Memory",
+                                                   L"ReserveLessMemory" );
+
+    if (! far_reserve_less_memory->load (__FAR_ReserveLessMemory))
+    {
+      far_reserve_less_memory->store (__FAR_ReserveLessMemory = false);
+    }
+
     // Before the game reads its saves, which can be before the first frame
     SK_FAR_FindSaveOwnerCheck  (SK_FAR_CodeScan { });
     SK_FAR_ApplySaveOwnerPatch ();
@@ -3956,6 +3972,7 @@ SK_FAR_InitPlugin (void)
                                                                      SK_CreateVar (SK_IVariable::Boolean, &__FAR_SubtitleBackgroundDialogue));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ReserveLessMemory", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReserveLessMemory));
     SK_GetCommandProcessor ()->AddVariable ("FAR.TitleBackground",   SK_CreateVar (SK_IVariable::Int,     &__FAR_TitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallerUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallerUploads));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SkipRepeatUploads", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SkipRepeatUploads));

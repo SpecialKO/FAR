@@ -13444,6 +13444,7 @@ constexpr const char* debug_help =
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
+  "mempool [touch|fail <n>] (Reserve Less Memory: what is given back, and how often it came in; touch: reads and writes some of it; fail: the next <n> tries to bring memory in fail) | "
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
@@ -13927,6 +13928,14 @@ public:
       else if (cmd == "subtitles")
       {
         result = SK_FAR_Subtitles_Status (take ());
+      }
+
+      // mempool [touch|fail <n>]: Reserve Less Memory
+      else if (cmd == "mempool")
+      {
+        const std::string what = take ();
+
+        result = SK_FAR_MemoryPools_Status (what, atoi (take ().c_str ()));
       }
 
       // steam [reset|ask]: Ask Steam in the Background's asks and answers
