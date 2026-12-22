@@ -252,6 +252,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_flymove   { "Per-frame position adds (player state 0x9A, Baa020)" },
              rate_platpush  { "Riders pushed off moving platforms (roller coaster)" },
              rate_matclock  { "Material clock (long play times)" },
+             rate_sceneclock{ "Scene clock (loading screen step, long sessions)" },
              rate_animals   { "Animal mounts (turn, charge and slow-down ramps)" },
              rate_animaljump{ "Animal mount jumps (take-off, climb, arc, air speed)" },
              rate_framemoves{ "Per-frame moves (player state 0x56, Em0030 rise and fade)" },
@@ -3723,6 +3724,67 @@ MaterialClock_Detour (void)
   return c.out;
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Scene clock (long sessions)
+//
+//  The scene manager (exe+102A360, 2021+ code) measures a frame step of its own every frame
+//    (exe+760C8C): +5C = (clock - +58) x 0.001 s, where the clock (exe+26CDC0, its only caller)
+//      is the milliseconds since the game started, as a float, and +58 is the last one.  The
+//        loading screen's countdowns and fades and many menu timers count by that step.  A float
+//          holds the milliseconds only to 2 ms after 4.7 hours, 4 ms after 9.3, 8 ms after 18.6
+//            and 16 ms after 37: once a frame is shorter than that, the step is often 0 (from 18.6
+//              hours at 144 FPS, one frame in eight, or 240; from 9.3 at 360; from 4.7 at 600), and
+//                jumps between whole steps of it otherwise (0, 8, 16 ms).
+//
+//  The step is not measured during a scene change, and the loading screen (exe+97CB4D, its
+//    object at exe+14007C0) counts its last 0.5 s down by the step the last frame left: a 0
+//      there holds the load forever.  Seen twice at 144 FPS (2026-12-22, games up 20.8 and 22.9
+//        hours): the loading screen stayed up, sound and input but nothing else; writing a step
+//          let the load finish at once.
+//
+//  This measures the time between the clock's calls itself (the performance counter, in double
+//    precision), and the step's last instruction (mulss xmm1,[0.001], 8 bytes) becomes a load of
+//      that (movss xmm1,[step], as long), in FAR's memory near the game.  The clock and +58 stay
+//        the game's own, so putting the instruction back (a reload) changes nothing else.  Long
+//          sessions have the problem at any frame rate (60 FPS from about 37 hours), so like the
+//            material clock this runs whether or not Fix Frame-Counted Animations is on.
+//////////////////////////////////////////////////////////////////////////////
+using SceneClock_pfn = float (__fastcall *)(void);
+SceneClock_pfn SceneClock_Original = nullptr;
+
+struct
+{
+  float*  step = nullptr; // What the step's instruction loads (seconds), in FAR's memory near the game
+  int64_t then = 0;       // The performance counter at the last call
+} scene_clock;
+
+float
+__fastcall
+SceneClock_Detour (void)
+{
+  const float   clock = SceneClock_Original ();
+  const int64_t now   = SK_QueryPerf ().QuadPart;
+
+  // The first call after a start or a reload has no last call to measure from: 1/60 s.  The
+  //   game's first frame takes none (its +58 is 0 then, and the step is left at 0)
+  float step = 1.0f / 60.0f;
+
+  if (scene_clock.then != 0 && now >= scene_clock.then && SK_PerfFreq > 0)
+  {
+    const double seconds =
+      static_cast <double> (now - scene_clock.then) / static_cast <double> (SK_PerfFreq);
+
+    step = static_cast <float> (std::min (seconds, 3600.0));
+  }
+
+  scene_clock.then = now;
+
+  if (scene_clock.step != nullptr)
+     *scene_clock.step = step;
+
+  return clock;
+}
+
 // FAR.Debug ratefix's block in front of a stub (rate_probe_site_s): jmp over the counting | call
 //   rate_step_fn | pushfq | push rax | mov eax,[step_q16] | lock add [steps],rax | lock inc qword
 //     [calls] | pop rax | popfq | jmp stub.  Keeps every register and the flags.  Where the game's jump
@@ -5896,6 +5958,51 @@ InstallRateFixes (void)
     }
 
     finish (rate_matclock, ok);
+  }
+
+  // Scene clock: see SceneClock_Detour (2021+ code).  A function hook and one instruction (the
+  //   Store's build keeps the scene manager in rbp, the Steam builds in rbx)
+  {
+    auto site = FindAll ("Scene clock step",
+      "E8 ?? ?? ?? ?? F3 0F 10 ?? 58 0F 57 C9 0F 2F D1 76 0F 0F 28 C8 F3 0F 5C CA "
+      "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 ?? 5C F3 0F 11 ?? 58", 0);
+
+    bool ok = all ({ &site });
+
+    if (ok)
+    {
+      uint8_t* clock = DecodeRipTarget (site [0], 1, 5);
+      uint8_t* load  = site [0] + 25; // mulss xmm1,[0.001]
+
+      e.p = reinterpret_cast <uint8_t *> ((reinterpret_cast <uintptr_t> (e.p) + 15) & ~uintptr_t { 15 });
+
+      scene_clock.step  = reinterpret_cast <float *> (e.p);
+     *scene_clock.step  = 1.0f / 60.0f;
+      e.p              += 16;
+
+      const intptr_t rel =
+        reinterpret_cast <intptr_t> (scene_clock.step) - reinterpret_cast <intptr_t> (load + 8);
+
+      ok = rel >= INT32_MIN && rel <= INT32_MAX &&
+           MH_OK == SK_CreateFuncHook ( L"NieR:Automata Scene Clock", clock, SceneClock_Detour,
+                                          static_cast_p2p <void> (&SceneClock_Original) );
+      if (ok)
+      {
+        MH_QueueEnableHook (clock);
+        SK_ApplyQueuedHooks ();
+
+        // movss xmm1,[step]: the opcode first (until the offset follows, that loads 0.001: a 1 ms
+        //   step for a frame), then the offset in one store where it can be
+        WriteByte (load + 2, 0x10);
+
+        const auto disp = static_cast <int32_t> (rel);
+
+        if (! StoreDisp (load + 4, disp))
+          WriteCode (load + 4, &disp, 4);
+      }
+    }
+
+    finish (rate_sceneclock, ok);
   }
 
   // Script signals: signal history, see SignalListRotate
