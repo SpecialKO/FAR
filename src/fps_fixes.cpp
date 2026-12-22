@@ -266,7 +266,15 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_marqueepp { "Settings text scrolling (back and forth, delays)" },
              rate_uifade    { "UI fades (menus, HUD, dialogs)" },
              rate_uitimers  { "UI timers (weapon menus, novel window)" },
-             rate_textskip  { "Text skip while the button is held" };
+             rate_textskip  { "Text skip while the button is held" },
+             rate_plmoves   { "Player timers (moves, gauges, waits)" },
+             rate_weapontimers { "Weapon, bullet and Pod timers" },
+             rate_worldtimers { "World timers (doors, floors, NPCs, lights)" },
+             rate_enemymoves{ "Enemy timers (turns, slides, ramps)" },
+             rate_scriptwaits { "Script and loading waits" },
+             rate_camtimers { "Camera timers" },
+             rate_systimers { "Hacking, fade and system timers" },
+             rate_menutimers{ "Menu and HUD timers" };
 
 // All matches of a pattern, or none unless there are exactly 'count'
 std::vector <uint8_t *>
@@ -372,7 +380,7 @@ SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t 
 constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
                   sse_subss = 0x5C, sse_minss = 0x5D, sse_divss = 0x5E, sse_maxss = 0x5F;
 constexpr uint8_t cc_ae     = 0x3;
-constexpr uint8_t cc_s      = 0x8, cc_l = 0xC;
+constexpr uint8_t cc_s      = 0x8, cc_ns = 0x9, cc_l = 0xC;
 
 void
 CopyCode (emitter_s& e, const uint8_t* src, size_t len)
@@ -2045,8 +2053,15 @@ enum rate_kind_e
   rate_after_0,   // BuildRateLoadScale, xmm0
   rate_past_zero, // BuildRatePastZero
   rate_reload,    // BuildRateReloadCarry
-  rate_share_step // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
+  rate_share_step, // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
                   //   x -= x * share + c, as two BuildRateOperand stubs in a row
+
+  rate_real,      // x * UI step: added to something that counts in real time (menus, scripts)
+  rate_load_step, // movss xmmN,[rip+c] (N 0-7) | <op> xmmM,xmmN: only what is added is x * step, as the
+                  //   code after uses xmmN too
+  rate_tick,      // BuildRateTick
+  rate_tick_cmp,  // BuildRateTickSub
+  rate_tick_lea   // BuildRateTickLea
 };
 
 // xmm0 -> what 'kind' makes of it, with xmmT free to use.  Keeps the other registers and the flags.
@@ -2065,6 +2080,13 @@ EmitRateKind (emitter_s& e, uint8_t* chase, rate_kind_e kind, int t)
     case rate_step:
       e.call   (rate_step_fn);
       SseRip   (e, sse_mulss, 0, &rate->step);
+      break;
+
+    case rate_real:
+      e.bytes  ({ 0x9C });                                        // pushfq
+      EmitRateUiStep (e, t);
+      e.bytes  ({ 0x9D });                                        // popfq
+      e.bytes  ({ 0xF3, 0x0F, 0x59, static_cast <uint8_t> (0xC0 | T) }); // mulss xmm0,xmmT
       break;
 
     case rate_share:
@@ -2166,6 +2188,114 @@ BuildRateOperand (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len, rate_
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
   CopyCode (e, p, site + len - p);
   e.jmp   (next != nullptr ? next : site + len);
+
+  return stub;
+}
+
+// Whole-number counters (dec eax | mov [rbx+134h],eax ..) can't take half a step: they only count on
+//   frames that start a 60 FPS frame (ui_tick).  On the others, the first 'gated' of the len bytes at
+//     'site' are left out, or the game goes on where the jump instruction at site + 'jump' leads.
+//       'rip': where the gated bytes have a rip-relative address (0: nowhere), which ends its
+//         instruction.  The code after must set the flags itself, and may see the same count again.
+uint8_t*
+BuildRateTick (emitter_s& e, uint8_t* site, size_t len, size_t gated, size_t rip, ptrdiff_t jump)
+{
+  uint8_t* other = nullptr;
+
+  if (gated == 0)
+      gated = len;
+
+  if (jump != 0)
+  {
+    uint8_t* j = site + jump;
+
+    if      (j [0] == 0x0F && (j [1] & 0xF0) == 0x80) other = DecodeRipTarget (j, 2, 6);
+    else if (                 (j [0] & 0xF0) == 0x70) other = j + 2 + static_cast <int8_t> (j [1]);
+    else
+      return nullptr;
+  }
+
+  uint8_t* stub = e.p;
+  uint8_t* skip = nullptr;
+
+  e.cmp_byte0 (&rate->ui_tick);
+
+  if (other != nullptr)
+    e.jcc (cc_e, other);
+  else
+    skip = e.jcc8 (cc_e);
+
+  if (rip != 0)
+  {
+    CopyCode (e, site, rip);
+    e.rip    (DecodeRipTarget (site, rip, rip + 4));
+    CopyCode (e, site + rip + 4, gated - rip - 4);
+  }
+
+  else
+    CopyCode (e, site, gated);
+
+  if (skip != nullptr)
+    e.bind8 (skip);
+
+  CopyCode (e, site + gated, len - gated);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// sub dword [reg+disp],1 | <the rest of len bytes, or a short jns>, a wait that is over once it goes
+//   below 0, after which the game looks for a button press: on frames that start no 60 FPS frame it
+//     only compares (cmp sets the same flags), so that those presses are not lost.
+uint8_t*
+BuildRateTickSub (emitter_s& e, uint8_t* site, size_t len)
+{
+  const uint8_t mod = site [1] >> 6;
+  const size_t  sub = mod == 1 ? 4 : 7;
+
+  if (site [0] != 0x83 || ((site [1] >> 3) & 7) != 5 || (mod != 1 && mod != 2) || (site [1] & 7) == 4 || site [sub - 1] != 1)
+    return nullptr;
+
+  const bool jns  = len == sub + 2 && site [sub] == 0x79;
+  uint8_t*   stub = e.p;
+
+  auto rest = [&](void)
+  {
+    if (jns) e.jcc    (cc_ns, site + len + static_cast <int8_t> (site [sub + 1]));
+    else     CopyCode (e, site + sub, len - sub);
+
+    e.jmp (site + len);
+  };
+
+  e.cmp_byte0 (&rate->ui_tick);
+  auto other = e.jcc8 (cc_e);
+  CopyCode (e, site, sub);
+  rest ();
+
+  e.bind8  (other);
+  e.bytes  ({ 0x83, static_cast <uint8_t> (site [1] | 0x10) });   // cmp dword [reg+disp],1
+  CopyCode (e, site + 2, sub - 2);
+  rest ();
+
+  return stub;
+}
+
+// lea rA,[rB+1] or [rB-1] (3 bytes) | <the rest of len bytes>: rA = rB on those frames
+uint8_t*
+BuildRateTickLea (emitter_s& e, uint8_t* site, size_t len)
+{
+  if (site [0] != 0x8D || (site [1] >> 6) != 1 || (site [1] & 7) == 4 || (site [2] != 0x01 && site [2] != 0xFF))
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.bytes  ({ 0x8B, static_cast <uint8_t> (site [1] | 0xC0) });   // mov rA,rB
+  e.cmp_byte0 (&rate->ui_tick);
+  auto other = e.jcc8 (cc_e);
+  CopyCode (e, site, 3);
+  e.bind8  (other);
+  CopyCode (e, site + 3, len - 3);
+  e.jmp    (site + len);
 
   return stub;
 }
@@ -6828,6 +6958,298 @@ InstallRateFixes (void)
     }
   }
 
+  // Timers outside the enemies' own code that still counted frames (2026-12-22).  A search for every
+  //   place that adds a fixed amount to a value once per frame, or counts it by 1, and then tests it,
+  //     was sorted by running the game's own code for 60 and 120 frames in the frame-rate emulator, and
+  //       by reading it.  These were left: they ran twice as fast at 120 FPS.
+  //
+  //   * Player: gauges, turn and cursor blends, falls that slow down by a share, the wait before a
+  //       weapon skill's blast, the hit stop, the push of a flight unit that has been hit.
+  //   * Weapons, bullets, Pod: fades, the length of a beam that grows, a Pod program's spin and waits.
+  //   * World: the Tower's barriers and transporter, floors that fall, item boxes, dropped items and
+  //       bodies that go away, fish, near fades, NPCs' heads, the lights' blends (which count while the
+  //         world stands still, too).
+  //   * Scripts: waits of phase actions, of a door, of an elevator, and of the loader.
+  //   * Camera, hacking and fades, menus and HUD: they count in real time, also in slow motion and in
+  //       menus (rate_real, ui_tick), as each frame counts there in the original.
+  //
+  //   Left as they are: waits of 1 to 5 frames, which mostly let another part of the game go first, and
+  //     the 120 frames before the start-up screens (exe+82EBFB).
+  //
+  //   Each entry works on its own: one that is not found is skipped.  'other' is a second pattern or a
+  //     second number of matches, for NieRAutomataCompat.exe or the Store build.
+  {
+    static const struct
+    {
+      rate_group_s* group;
+      rate_kind_e   kind;
+      size_t        len;
+      const char*   pattern;
+      int           offset = 0;
+      size_t        gated  = 0;                  // BuildRateTick
+      size_t        rip    = 0;
+      ptrdiff_t     jump   = 0;
+      size_t        count  = 1;
+      const char*   other  = nullptr;
+      size_t        other_count = 1;
+    } list [] = {
+      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 3C 06 01 00 85 C0" }, // exe+42A55C hit-stop delay +1063C
+      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 38 06 01 00 48 8B 07" }, // exe+42A676 hit-stop length +10638
+      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 80 04 01 00 C7 05 ?? ?? ?? ?? 00 00 00 40" }, // exe+42A71E Pl0000 +10480 60
+      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 88 08 01 00 F3 0F 10 87 5C 08 01 00" }, // exe+42CFFD weapon skill blast wait +10888
+      { &rate_plmoves,        rate_step,       5, "F3 41 0F 5C C0 F3 0F 11 87 30 08 01 00" }, // exe+42EA32 cursor blend +10830 -0.1
+      { &rate_plmoves,        rate_step,       5, "F3 41 0F 58 C0 F3 0F 11 87 30 08 01 00" }, // exe+42EACD cursor blend +10830 +0.1
+      { &rate_plmoves,        rate_keep,       8, "F3 0F 59 05 ?? ?? ?? ?? 89 B7 40 07 01 00" }, // exe+4A0968 +1073C x 0.9
+      { &rate_plmoves,        rate_keep,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 8B 94 14 00 00" }, // exe+4A1287 fall speed +1494 x 0.9
+      { &rate_plmoves,        rate_share,      8, "F3 0F 59 3D ?? ?? ?? ?? F3 0F 58 F8 F3 0F 11 BB 94 14 00 00" }, // exe+4A12BB fall speed +1494, 0.1 to 0
+      { &rate_plmoves,        rate_step,       5, "F3 41 0F 5C C4 F3 0F 11 8F 98 14 00 00" }, // exe+4A6C7D state 10h fall speed -0.1
+      { &rate_plmoves,        rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 47 54 39 B7 68 0A 00 00" }, // exe+4B2820 state C0h height +0.4
+      { &rate_plmoves,        rate_step,       5, "89 87 9C 1A 00 00 EB ?? F3 0F 10 8F 74 1A 00 00 83 F8 01 75 ?? F3 0F 10 44 24 70 F3 41 0F 5C C9", 27 }, // exe+4C4D9A turn blend +1A74 -0.1
+      { &rate_plmoves,        rate_step,       5, "F3 41 0F 58 C9 41 0F 2F C8 F3 0F 11 8F 74 1A 00 00", 0, 0, 0, 0, 2 }, // exe+4C4DC4 and exe+4C4EDC, turn blend +1A74 +0.1
+      { &rate_plmoves,        rate_step,       5, "44 89 BF 9C 1A 00 00 EB ?? F3 0F 10 8F 74 1A 00 00 83 F8 01 75 ?? F3 0F 10 44 24 70 F3 41 0F 5C C9", 28 }, // exe+4C4EB2 turn blend +1A74 -0.1
+      { &rate_plmoves,        rate_step,       8, "F3 0F 58 35 ?? ?? ?? ?? 0F 57 C0" }, // exe+4CCC7E state B1h 9S self-hack gauge +0.005
+      { &rate_plmoves,        rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F 74 1A 00 00" }, // exe+4CE69C +1A74, 0.1 to 1
+      { &rate_plmoves,        rate_step,       8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 CA F3 0F 58 81 68 6A 01 00" }, // exe+4DE9AF flight unit push +16A68 +0.75 x +16C18
+      { &rate_plmoves,        rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 58 8B 18 6C 01 00" }, // exe+4DECC4 flight unit push +16A68 +0.75
+      { &rate_plmoves,        rate_tick_cmp,   7, "83 AF 08 6D 01 00 01 0F 89" }, // exe+506A2F +16D08
+      { &rate_plmoves,        rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 BC 74 01 00", 0, 0, 0, 0, 1,
+          "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 86 BC 74 01 00" }, // exe+513B56 state 46h spin 5 degrees
+      { &rate_plmoves,        rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 5F CE" }, // exe+51F09A fade +164C0 -0.02
+      { &rate_plmoves,        rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 83 58 69 01 00" }, // exe+524569 Pl0000 +16958 8
+      { &rate_weapontimers,   rate_tick,       8, "FF C8 89 83 1C 18 00 00 85 C0" }, // exe+59639C Pod +181C 30
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 48 8B CF" }, // exe+5F56F1 bullet +12D4
+      { &rate_weapontimers,   rate_step,       7, "F3 0F 5C C6 0F 2F C7 F3 0F 11 83 6C 43 00 00" }, // exe+5F774C weapon +436C
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 86 54 43 00 00" }, // exe+6741FC weapon +4354 -0.01
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 8F E4 0D 00 00 0F 2F C1 F3 0F 11 87 E8 0D 00 00 76 ?? F3 0F 11 8F E8 0D 00 00 BA 01 00 00 00 89 97 30 0E 00 00" }, // exe+675838 beam length +DE8 +2
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 8F E4 0D 00 00 0F 2F C1 F3 0F 11 87 E8 0D 00 00 76 ?? F3 0F 11 8F E8 0D 00 00 BA 01 00 00 00 F3 0F 10 8F 24 0E 00 00" }, // exe+675915 beam length +DE8 +2
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8F 70 3F 00 00" }, // exe+675F47 weapon +3F70
+      { &rate_weapontimers,   rate_load_step, 12, "F3 0F 10 35 ?? ?? ?? ?? F3 0F 58 C6 0F 2F 05" }, // exe+68F9CC Pod +14C +1
+      { &rate_weapontimers,   rate_step,       5, "F3 41 0F 58 C0 0F 2F 05 ?? ?? ?? ?? F3 0F 11 87 F4 1C 00 00" }, // exe+6D1549 Pod +1CF4 +1
+      { &rate_weapontimers,   rate_step,       8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 87 04 3A 00 00 F3 0F 11 87 04 3A 00 00 E8 ?? ?? ?? ?? 0F 28 DE" }, // exe+6F8F45 Pod spin +3A04
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 8F E0 0B 00 00" }, // exe+41BD5D item box fade +BE0
+      { &rate_worldtimers,    rate_tick,       8, "FF C8 89 83 E8 0B 00 00 85 C0" }, // exe+421DE8 animal wait +BE8
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? 44 0F 28 C0 FF 90 E8 00 00 00 85 C0 74 ?? 44 0F 2F C7" }, // exe+424688 near fade player 0.1
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 81 84 09 00 00" }, // exe+4275B1 Ba3010 +984 20 s
+      { &rate_worldtimers,    rate_step,      12, "F3 0F 5C CA F3 0F 11 89 CC 11 00 00" }, // exe+43D8CA Ba0104 +11CC
+      { &rate_worldtimers,    rate_step,      12, "F3 0F 5C CA F3 0F 11 8F CC 11 00 00" }, // exe+43D9A5 Ba0104 +11CC
+      { &rate_worldtimers,    rate_tick_lea,   5, "8D 4B 01 8B C1 0F 57 C0 F3 48 0F 2A C0" }, // exe+43DAA7 Ba0104 shake +11DC 10
+      { &rate_worldtimers,    rate_tick,       6, "FF 87 F0 09 00 00 81 BF F0 09 00 00 F0 00 00 00" }, // exe+454604 floor +9F0 240
+      { &rate_worldtimers,    rate_tick,       6, "FF 81 F0 09 00 00 81 B9 F0 09 00 00 F0 00 00 00" }, // exe+4547AC floor +9F0 240
+      { &rate_worldtimers,    rate_tick,       6, "FF 83 F0 09 00 00 8B 83 F0 09 00 00" }, // exe+473A3E fade +9F0 60
+      { &rate_worldtimers,    rate_step,      12, "F3 0F 58 D7 F3 0F 11 93 5C 0C 00 00" }, // exe+5026F7 Baa000 +C5C +0.01
+      { &rate_worldtimers,    rate_tick,       8, "FF C2 89 93 80 0B 00 00 83 FA 64" }, // exe+51E06D +B80 up to 100
+      { &rate_worldtimers,    rate_tick,       6, "FF 83 E0 0A 00 00 83 BB E0 0A 00 00 41 7C ?? 8D 42 01" }, // exe+58ADE6 Tower barrier +AE0 65
+      { &rate_worldtimers,    rate_tick,       6, "FF 83 E0 0A 00 00 83 BB E0 0A 00 00 41 7C ?? C7 83 D8 0A 00 00 00 00 00 00" }, // exe+58AE23 Tower barrier +AE0 65
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 58 08 00 00 73" }, // exe+5EB158 item feed +858 420
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8B 58 08 00 00 73 ?? 48 8B CB" }, // exe+5EB6E8 corpse +858 100
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8B 58 08 00 00 73 ?? 48 8B 03" }, // exe+5EBEE9 drop +858 10
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 58 08 00 00 73 ?? 48 8B 03" }, // exe+5EBFB9 drop item +858 10
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 87 58 08 00 00 77" }, // exe+5EC0B8 hacking item +858 30
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 58 08 00 00 73 ?? F6 83 98 05 00 00 01" }, // exe+5EC1BF item +858
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 48 89 BC 24 48 01 00 00" }, // exe+5EC264 corpse +858
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 58 08 00 00 73 ?? 48 8B CB" }, // exe+5EC3EA item feed +858
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 90 E8 00 00 00" }, // exe+5EE60A near fade enemy
+      { &rate_worldtimers,    rate_step,       8, "FF ?? F3 0F 58 35 ?? ?? ?? ?? 0F 28 C6", 2 }, // exe+5F6277 fish
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? E9 ?? ?? ?? ?? F3 0F 58 35" }, // exe+5F62BF fish
+      { &rate_worldtimers,    rate_step,       8, "E9 ?? ?? ?? ?? F3 0F 58 35", 5 }, // exe+5F62CC fish
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? EB ?? F3 0F 58 35" }, // exe+5F6314 fish
+      { &rate_worldtimers,    rate_step,       8, "EB ?? F3 0F 58 35 ?? ?? ?? ?? 0F 28 C6", 2 }, // exe+5F631E fish
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 6C 08 00 00" }, // exe+5F6366 fish
+      { &rate_worldtimers,    rate_tick,       6, "FF 83 DC 0A 00 00 83 BB DC 0A 00 00 2D" }, // exe+604833 Tower barrier +ADC 45
+      { &rate_worldtimers,    rate_tick,       6, "FF 83 DC 0A 00 00 8B 83 DC 0A 00 00" }, // exe+6049D7 Tower barrier +ADC 120
+      { &rate_worldtimers,    rate_tick,       6, "FF 8F 20 0E 00 00 83 BF 20 0E 00 00 00" }, // exe+604CE2 transporter +E20 100
+      { &rate_worldtimers,    rate_keep,       8, "F3 0F 59 15 ?? ?? ?? ?? F3 0F 11 97 98 47 02 00" }, // exe+6FF462 NPC +24798 x 0.9
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? 44 0F 28 C0 FF 90 E8 00 00 00 85 C0 74 ?? 44 0F 2F 05" }, // exe+70632D near fade NPC
+      { &rate_worldtimers,    rate_step,       5, "F3 41 0F 5C F1 EB ?? 0F 2F CE" }, // exe+70FD80 NPC +74 -0.01
+      { &rate_worldtimers,    rate_step,       5, "F3 41 0F 58 F1 F3 0F 11 77 74" }, // exe+70FD8C NPC +74 +0.01
+      { &rate_worldtimers,    rate_step,       7, "F3 0F 5C C7 0F 2F C6 F3 0F 11 87 84 15 02 00" }, // exe+71275B NPC +21584
+      { &rate_worldtimers,    rate_keep,       8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 81 80 00 00 00" }, // exe+7131F4 NPC part +80 x 0.9
+      { &rate_worldtimers,    rate_keep,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 81 80 00 00 00" }, // exe+7131FC NPC part +84 x 0.9
+      { &rate_worldtimers,    rate_tick,       8, "F3 0F 10 81 3C 01 00 00 F3 0F 58 41 14", 0, 0, 0, -6 }, // exe+79795E light parameters over n frames
+      { &rate_worldtimers,    rate_tick,       7, "48 8D 8B 4C BE 08 00 BA 00 02 00 00", 0, 0, 0, -12 }, // exe+797CF4 212 countdowns
+      { &rate_worldtimers,    rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 10 3D" }, // exe+79801F lighting phase
+      { &rate_worldtimers,    rate_real,      12, "F3 0F 58 CF F3 0F 11 8F DC 49 00 00" }, // exe+798430 lighting blend +49DC
+      { &rate_worldtimers,    rate_real,       9, "F3 0F 58 CF F3 41 0F 5E C0 F3 0F 11 87 60 01 00 00" }, // exe+798441 lighting blend +49DC
+      { &rate_worldtimers,    rate_real,      12, "F3 0F 58 CF F3 0F 11 8F E0 49 00 00" }, // exe+79852B lighting blend +49E0
+      { &rate_worldtimers,    rate_real,       9, "F3 0F 58 CF F3 41 0F 5E C0 F3 0F 11 87 64 01 00 00" }, // exe+79853C lighting blend +49E0
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 10 1D ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? F3 0F 10 25 ?? ?? ?? ?? 39 8B 38 01 00 00" }, // exe+84A220 lights of world objects +0.025
+      { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 F8 05 00 00" }, // exe+854A2A texture animation +5F8
+      { &rate_enemymoves,     rate_keep,       8, "F3 0F 59 1D ?? ?? ?? ?? 0F 57 D2 0F 57 C9 F3 0F 11 74 24 20 F3 0F 11 9B C4 75 02 00" }, // exe+544F17 slide +275C4 x 0.96
+      { &rate_enemymoves,     rate_step,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C0 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 83 90 00 00 00" }, // exe+544F38 slide +275C4 / 60
+      { &rate_enemymoves,     rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? EB ?? 83 BF F8 C4 02 00 01" }, // exe+552E4E Em0030 turn -0.5 degree
+      { &rate_enemymoves,     rate_step,       5, "F3 41 0F 5C C0 F3 0F 11 87 94 00 00 00" }, // exe+552E69 Em0030 turn
+      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 83 DC 75 02 00 E9" }, // exe+5A7BA2 +275DC, 30 and 120
+      { &rate_enemymoves,     rate_step,       8, "F3 0F 10 83 6C 1A 00 00 F3 0F 58 05", 8 }, // exe+5BFB25 Em4000Core +1A6C
+      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 28 C3 02 00 F7 87 98 05 00 00 00 02 00 00" }, // exe+689524 +2C328 10
+      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 64 7E 02 00 EB" }, // exe+68AD6F +27E64 90
+      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 5C 7E 02 00 81 BF B8 05 00 00 00 10 02 00" }, // exe+68ADBC +27E5C 30
+      { &rate_enemymoves,     rate_step,      12, "F3 0F 58 C6 F3 0F 11 83 BC 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 93 C0 75 02 00" }, // exe+6A1D84 Em2000 +275BC
+      { &rate_enemymoves,     rate_step,      12, "F3 0F 58 D6 F3 0F 11 83 BC 75 02 00" }, // exe+6A1D9D Em2000 +275C0
+      { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 43 58" }, // exe+2F5AE6 +58
+      { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 BC 00 00 00 73 ?? 89 BB BC 00 00 00" }, // exe+2F74AE +BC
+      { &rate_scriptwaits,    rate_tick,       6, "FF 81 E0 00 00 00 83 B9 E0 00 00 00 1E" }, // exe+348840 BunkerAction +E0 30
+      { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 83 E0 00 00 00 83 F8 1E" }, // exe+348965 bunker action +E0
+      { &rate_scriptwaits,    rate_real,       5, "F3 41 0F 5C C1 F3 0F 11 86 30 33 00 00" }, // exe+399E47 +3330 -0.1
+      { &rate_scriptwaits,    rate_real,       5, "F3 41 0F 58 C1 F3 0F 11 86 30 33 00 00" }, // exe+399E8A +3330 +0.1
+      { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 BC 00 00 00 73 ?? 0F 57 C0" }, // exe+3A23F5 MessageWalkAction +BC
+      { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 BC 00 00 00" }, // exe+3A2468 MessageWalkAction +BC
+      { &rate_scriptwaits,    rate_real,      12, "F3 0F 5C C1 F3 0F 11 87 A0 01 00 00" }, // exe+3A47C9 PhaseEventAction +1A0
+      { &rate_scriptwaits,    rate_real,      12, "F3 0F 5C C1 F3 0F 11 87 B4 01 00 00" }, // exe+3A47EE PhaseEventAction +1B4
+      { &rate_scriptwaits,    rate_tick,       5, "FF C8 89 43 50 85 C0", 0, 0, 0, 0, 2,
+          "FF C8 89 43 50 85 C0", 3 }, // exe+3A6F52 and exe+3B0810, +50 (three in the Store build)
+      { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 05 ?? ?? ?? ?? 3D 08 07 00 00", 0, 0, 4 }, // exe+7A973F load wait 1800
+      { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 05 ?? ?? ?? ?? 83 F8 1E", 0, 0, 4 }, // exe+7A97CD load wait 30 in a row
+      { &rate_scriptwaits,    rate_tick,       6, "FF 87 8C 03 00 00 83 BF 8C 03 00 00 1E" }, // exe+82922F elevator +38C 30
+      { &rate_scriptwaits,    rate_tick,       6, "FF 4B 3C 39 73 3C 0F 8F ?? ?? ?? ?? 48 8B 4B 28", 0, 3 }, // exe+831CCB +3C 10
+      { &rate_scriptwaits,    rate_tick,       5, "FF C8 89 43 3C EB ?? 33 F6" }, // exe+831D46 +3C 5 or 10
+      { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 05 ?? ?? ?? ?? 8B 0D", 0, 0, 4 }, // exe+86A213 cutscene sound F64C9C
+      { &rate_scriptwaits,    rate_tick,       6, "8B 0D ?? ?? ?? ?? 85 C9 7E ?? 8B 05 ?? ?? ?? ?? FF C9", 0, 0, 2, 8 }, // exe+86A21B cutscene sound 13F88C4
+      { &rate_scriptwaits,    rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? F3 0F 11 05" }, // exe+86A6AF sound fade 13F8714
+      { &rate_camtimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 05 ?? ?? ?? ?? 77" }, // exe+725324 G1028FD0
+      { &rate_camtimers,      rate_real,       5, "F3 41 0F 5C C2 41 0F 2F C0" }, // exe+726079 +8404
+      { &rate_camtimers,      rate_tick,       8, "FF C8 89 86 C8 85 00 00 E9" }, // exe+728607 +85C8 60
+      { &rate_camtimers,      rate_grow,       8, "F3 0F 59 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 9C 03 00 00" }, // exe+72EEAF +39C x 1.2
+      { &rate_camtimers,      rate_real,       5, "F3 41 0F 58 C8 F3 0F 58 C2" }, // exe+730225 +3B4 0.02
+      { &rate_camtimers,      rate_real,       7, "F3 0F 58 C7 0F 2F C6 F3 0F 11 86 9C 03 00 00" }, // exe+731918 +39C
+      { &rate_camtimers,      rate_real,       7, "F3 0F 58 C7 0F 2F C6 F3 0F 11 86 A0 03 00 00" }, // exe+731A97 +3A0
+      { &rate_camtimers,      rate_real,       5, "F3 41 0F 58 C2 41 0F 2F C3" }, // exe+731D77 +39C
+      { &rate_camtimers,      rate_real,       5, "F3 41 0F 58 C2 41 0F 2F C0" }, // exe+731F74 +3A0
+      { &rate_camtimers,      rate_real,      14, "F3 0F 5C C6 C7 83 00 04 00 00 01 00 00 00" }, // exe+736C9D +3A8
+      { &rate_camtimers,      rate_tick,       8, "FF C8 89 87 08 8C 00 00 EB" }, // exe+73A3A4 +8C08
+      { &rate_camtimers,      rate_real,       7, "F3 0F 5C C2 0F 2F C1 F3 0F 11 87 20 84 00 00" }, // exe+73A3C9 +8420
+      { &rate_camtimers,      rate_real,       8, "F3 0F 5C C1 41 0F 2F C0 F3 0F 11 87 B4 07 00 00" }, // exe+74242C +7B4
+      { &rate_camtimers,      rate_real,       8, "F3 0F 5C C1 41 0F 2F C0 F3 0F 11 87 C8 07 00 00" }, // exe+742473 +7C8
+      { &rate_camtimers,      rate_real,       8, "F3 0F 5C C1 41 0F 2F C0 F3 0F 11 87 D0 07 00 00" }, // exe+74249D +7D0
+      { &rate_systimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 05 ?? ?? ?? ?? 77" }, // exe+139F27 colour change wait 10
+      { &rate_systimers,      rate_real,       8, "F3 0F 58 0D ?? ?? ?? ?? 0F 2F CE F3 0F 11 0D" }, // exe+139F5B colour blend 30
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 80 E4 08 00" }, // exe+78B10B +8E480
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 E8 01 00 00" }, // exe+7B5428 +1E8
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C7 0F 2F C1 F3 0F 11 81 E4 01 00 00" }, // exe+7B561C +1E4
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C7 0F 2F C1 F3 0F 11 81 E0 01 00 00" }, // exe+7B564A +1E0 60
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C6 0F 2F C7 F3 41 0F 11 87 E0 00 00 00" }, // exe+826B4B +E0
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C6 0F 2F C7 F3 41 0F 11 87 D4 00 00 00" }, // exe+826BB6 +D4
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C6 0F 2F C7 F3 41 0F 11 87 CC 00 00 00" }, // exe+826BE6 +CC
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C6 0F 2F C7 F3 41 0F 11 87 C4 00 00 00" }, // exe+826CF8 +C4
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 F4 01 00 00" }, // exe+8288D2 +1F4
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 43 18" }, // exe+828FD6 +18
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 43 4C 73 ?? 0F 57 C0 89 7B 4C 0F 2F C1 76 ?? F3 0F 11 15" }, // exe+82BD26 +4C
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 43 4C 73 ?? 0F 57 C0 89 7B 4C 0F 2F C1 76 ?? F3 0F 10 53 48" }, // exe+82BDBD +4C
+      { &rate_systimers,      rate_tick,       8, "FF C8 89 83 34 01 00 00 8B 83 B0 01 00 00" }, // exe+82C6EF +134 30
+      { &rate_systimers,      rate_tick,       8, "FF C8 89 83 B0 01 00 00 8B 83 CC 14 00 00" }, // exe+82C701 +1B0
+      { &rate_systimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 05 ?? ?? ?? ?? 73" }, // exe+82D7F9 G13EC814
+      { &rate_systimers,      rate_real,       7, "F3 0F 5C C7 0F 2F C6 F3 0F 11 03" }, // exe+830AE1 +3C
+      { &rate_systimers,      rate_real,       8, "F3 0F 10 0D ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 74" }, // exe+831166 fades +4..+40 0.05
+      { &rate_systimers,      rate_real,       8, "F3 0F 10 87 5C 01 00 00 F3 0F 58 05", 8 }, // exe+83C639 hacking +15C
+      { &rate_systimers,      rate_real,       8, "F3 0F 58 0D ?? ?? ?? ?? 0F 2F CA" }, // exe+83E4A1 pause music 13EC854
+      { &rate_systimers,      rate_tick,       5, "FF C8 89 41 34 E9 ?? ?? ?? ?? 8B 41 38" }, // exe+8405A3 +34 60
+      { &rate_systimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 00 00 00 00" }, // exe+8415DC hacking start 11EA264
+      { &rate_systimers,      rate_tick,       8, "FF C0 89 81 48 02 00 00 E9" }, // exe+8492D1 +248
+      { &rate_systimers,      rate_tick,       8, "FF C8 89 81 48 02 00 00 E9" }, // exe+8492E2 +248
+      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 A8 02 00 00" }, // exe+862FB1 credits +2A8
+      { &rate_menutimers,     rate_tick_cmp,  10, "83 A9 14 04 00 00 01 48 8B D9" }, // exe+891CF6 +414
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 8B C3" }, // exe+8BBE11 13FFEE8
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ?? 48 8D 0D", 0, 0, 0, 0, 2,
+          "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ?? 48 8D 0D", 1 }, // exe+8BBF3D and exe+938AB0 (one in the Store build)
+      { &rate_menutimers,     rate_tick_cmp,  12, "83 A9 20 D3 00 00 01 8B FA" }, // exe+92E54A +D320
+      { &rate_menutimers,     rate_tick,       6, "FF 8F 94 02 00 00 83 BF 94 02 00 00 00" }, // exe+9304B7 +294
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 87 A8 02 00 00" }, // exe+930DD7 +2A8
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 9C 02 00 00 0F 2F 05" }, // exe+931628 +29C
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 48 8B 7C 24 78" }, // exe+938990 HUD blink (not in the Store build)
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 80 00 00 00 E9" }, // exe+939580 +80
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 94 02 00 00 E9 ?? ?? ?? ?? E8" }, // exe+93C240 +294
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 94 02 00 00 E9 ?? ?? ?? ?? 48 83 BB E8 01 00 00 00" }, // exe+93C64B +294
+      { &rate_menutimers,     rate_tick,       5, "FF C8 89 43 30 E9 ?? ?? ?? ?? E8" }, // exe+93F4C3 +30
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 88 01 00 00 85 C0" }, // exe+93FD09 +188
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 43 78" }, // exe+940689 +78
+      { &rate_menutimers,     rate_tick,      10, "66 FF C8 66 89 05 ?? ?? ?? ?? E9", 0, 0, 6 }, // exe+94095C 13FD7CC
+      { &rate_menutimers,     rate_tick,       8, "F3 0F 5C 05 ?? ?? ?? ?? EB ?? F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 90 00 00 00", 0, 0, 4 }, // exe+94437C +90 -1
+      { &rate_menutimers,     rate_tick,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 90 00 00 00", 0, 0, 4 }, // exe+944386 +90 +1
+      { &rate_menutimers,     rate_tick,      15, "F3 0F 5C C6 0F 2E C1 F3 0F 11 81 9C 00 00 00", 0, 0, 0, 15 }, // exe+9444AA option menu +9C
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 3D ?? ?? ?? ?? 41 0F 2F F8" }, // exe+944D3B +298
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 C4 02 00 00 E9" }, // exe+9454A6 +2C4
+      { &rate_menutimers,     rate_tick,       8, "F3 0F 58 8B 98 00 00 00 F3 0F 5C 15" }, // exe+947881 +90
+      { &rate_menutimers,     rate_tick,       8, "F3 0F 5C 15 ?? ?? ?? ?? 0F 2F CE", 0, 0, 4 }, // exe+947889 +A0
+      { &rate_menutimers,     rate_tick,       8, "F3 0F 58 0D ?? ?? ?? ?? EB ?? 0F 28 C8", 0, 0, 4 }, // exe+947D7E weapon list +7A8
+      { &rate_menutimers,     rate_tick_lea,   9, "8D 41 FF 89 83 04 37 00 00" }, // exe+94B0D1 +3704
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 3C B3 00 00" }, // exe+94E28C +B33C
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 F0 25 00 00 E9" }, // exe+94F865 +25F0
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 E9 ?? ?? ?? ?? 8B 87 30 09 00 00" }, // exe+950864 +930
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 E9 ?? ?? ?? ?? 48 C7 07 03 00 00 00" }, // exe+950ADE +930
+      { &rate_menutimers,     rate_tick,       9, "83 E8 01 89 83 90 00 00 00 75", 0, 0, 0, 9 }, // exe+952305 +90
+      { &rate_menutimers,     rate_tick_cmp,   6, "83 6B 60 01 79 ?? F3 0F 10 1D" }, // exe+952FE8 +60
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 B4 00 00 00" }, // exe+95314B +B4
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 85 9C 00 00 00 48 8B 5C 24 68" }, // exe+953479 +9C
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 3C 01 00 00 E8 ?? ?? ?? ?? 85 C0 74 ?? 0F 57 C0 EB ?? BA 07 00 00 00" }, // exe+9555CA item shortcut +13C
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 83 3C 01 00 00 E8 ?? ?? ?? ?? 85 C0 74 ?? 0F 57 C0 EB ?? BA 06 00 00 00" }, // exe+95566A item shortcut +13C
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 E9 ?? ?? ?? ?? 83 BF E8 05 00 00 00" }, // exe+95DA77 +930
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 86 30 09 00 00 E9" }, // exe+964AB4 +930
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 41 0F 11 86 9C 00 00 00" }, // exe+96DCB9 +9C
+      { &rate_menutimers,     rate_tick,       6, "FF C8 41 89 47 50 48 8B 8F C8 00 00 00" }, // exe+97B536 +50
+      { &rate_menutimers,     rate_real,       7, "F3 0F 5C C2 0F 2F C1 F3 0F 11 83 BC 01 00 00" }, // exe+97D162 +1BC
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 48 8B 5C 24 48" }, // exe+98322E +930
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 F8 00 00 00" }, // exe+9852BB +F8
+      { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 EC 00 00 00" }, // exe+9854D1 +EC
+      { &rate_menutimers,     rate_tick,       9, "83 E8 01 89 83 90 00 00 00 0F 85", 0, 0, 0, 9 }, // exe+998080 +90
+      { &rate_menutimers,     rate_tick,       9, "83 E8 01 89 83 94 00 00 00 C7 83 98 00 00 00", 0, 0, 0, 19, 2 }, // exe+998E01 and exe+9991D1, +94
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 83 B4 00 00 00 C7 83 B8 00 00 00 00 00 00 00" }, // exe+999D1C +B4
+      { &rate_menutimers,     rate_tick,       9, "83 E8 01 89 83 E8 03 00 00", 0, 0, 0, 9 }, // exe+99C43D +3E8
+      { &rate_menutimers,     rate_real,       8, "F3 0F 58 0D ?? ?? ?? ?? F3 0F 11 8B 74 0C 00 00" }, // exe+9A17E1 key config +C74
+      { &rate_menutimers,     rate_tick,       7, "41 FF 8D C0 B2 00 00 41 83 BD C0 B2 00 00 00" }, // exe+9B1F45 +B2C0
+      { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 E9 ?? ?? ?? ?? 8B 4F 34" }, // exe+9B49E5 +930
+    };
+
+    uint8_t* chase  = BuildRateChase (e);
+    size_t   places = 0;
+
+    for (size_t i = 0; i < std::size (list); ++i)
+    {
+      const auto& t = list [i];
+
+      auto sites = FindAll (t.group->name, t.pattern, t.offset, t.count);
+
+      if (sites.empty () && t.other != nullptr)
+        sites = FindAll (t.group->name, t.other, t.offset, t.other_count);
+
+      if (t.kind == rate_real && ui_frame_time == nullptr)
+        sites.clear ();
+
+      for (auto* s : sites)
+      {
+        uint8_t* stub = nullptr;
+
+        switch (t.kind)
+        {
+          case rate_tick:      stub = BuildRateTick    (e, s, t.len, t.gated, t.rip, t.jump); break;
+          case rate_tick_cmp:  stub = BuildRateTickSub (e, s, t.len);                         break;
+          case rate_tick_lea:  stub = BuildRateTickLea (e, s, t.len);                         break;
+          case rate_load_step:
+            if (uint8_t* amount = BuildRateOperand (e, chase, s + 8, t.len - 8, rate_step))
+            {
+              stub = e.p;
+              SseRip (e, sse_movss, (s [3] >> 3) & 7, DecodeRipTarget (s, 4, 8));
+              e.jmp  (amount);
+            }
+            break;
+          default:             stub = BuildRateOperand (e, chase, s, t.len, t.kind);          break;
+        }
+
+        if (stub != nullptr)
+          jumps.push_back ({ s, EmitRateProbe (e, mem, *t.group, t.kind, s, stub), t.len });
+
+        else
+          SK_LOGi0 (L"%hs: unexpected instruction (%hs)", t.group->name, t.pattern);
+      }
+
+      if (i + 1 == std::size (list) || list [i + 1].group != t.group)
+      {
+        places += jumps.size ();
+        finish (*t.group, ! jumps.empty ());
+      }
+    }
+
+    SK_LOGi0 (L"Frame-rate fixes: %zu timers outside the enemies' own code", places);
+  }
+
   SK_ReleaseAssert (e.p < mem + rate_mem_size - rate_probe_bytes);
 
   FlushInstructionCache (GetCurrentProcess (), mem, rate_mem_size);
@@ -7046,7 +7468,8 @@ SK_FAR_FPSFixes_Summary (void)
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_routeends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
-                        &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers, &rate_textskip } )
+                        &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers, &rate_textskip,
+                        &rate_plmoves, &rate_weapontimers, &rate_worldtimers, &rate_enemymoves, &rate_scriptwaits, &rate_camtimers, &rate_systimers, &rate_menutimers } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
@@ -7317,7 +7740,8 @@ namespace
   RateKindName (int kind)
   {
     static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
-                                    "before (0)", "before (8)", "after (0)", "past zero", "reload", "share + step" };
+                                    "before (0)", "before (8)", "after (0)", "past zero", "reload", "share + step",
+                                    "real step", "load + step", "tick", "tick (cmp)", "tick (lea)" };
 
     return kind >= 0 && kind < static_cast <int> (std::size (names)) ? names [kind] : "?";
   }
