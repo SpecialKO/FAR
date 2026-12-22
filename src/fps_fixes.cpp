@@ -4880,6 +4880,10 @@ InstallRateFixes (void)
   //   with per-frame constants: share 0.1-0.3 and caps of 1-45 degrees, every frame.  Player and
   //     flight unit turns, enemy body and part turns, camera mode turns.  At 120 FPS they turned
   //       up to twice as fast.  Callers that scale by the entity's time step are left alone.
+  //   Not in the list: the enemy states 8D and 8E (exe+54E650, exe+54C0F0) call it once, on their
+  //     first step, with share 1 and a 30 degree cap: a snap toward the target, not an ease.  FAR
+  //       had them in the list until 2026-12-22, and the cap x step cut the snap to 15 degrees at
+  //         120 FPS and 7.5 at 240 (small and medium bipeds, small flyers).
   {
     std::vector <std::vector <uint8_t*>> sites = {
       FindAll ("Angle ease: Player turn (0.3)", "0F 28 C6 41 0F 28 DD E8 ?? ?? ?? ??", 7),
@@ -4888,7 +4892,6 @@ InstallRateFixes (void)
       FindAll ("Angle ease: Player state turn (0.3)", "F3 0F 10 15 ?? ?? ?? ?? 0F 28 C8 0F 28 C6 E8 ?? ?? ?? ??", 14),
       FindAll ("Angle ease: Shoot 'em up facing (1 deg)", "41 0F 28 C8 F3 0F 10 87 7C 6A 01 00 E8 ?? ?? ?? ??", 12),
       FindAll ("Angle ease: Part turn 546890", "F3 0F 10 15 ?? ?? ?? ?? 0F 28 CF 0F 28 C6 E8 ?? ?? ?? ??", 14),
-      FindAll ("Angle ease: Part turn (30 deg, x2)", "F3 0F 10 1D ?? ?? ?? ?? 0F 28 D6 F3 0F 10 83 94 00 00 00 E8 ?? ?? ?? ??", 19, 2),
       FindAll ("Angle ease: Part turn 552780 (1)", "41 0F 28 D8 F3 0F 10 87 D8 75 02 00 E8 ?? ?? ?? ??", 12),
       FindAll ("Angle ease: Part turn 552780 (2)", "0F 57 C9 F3 0F 10 87 D8 75 02 00 E8 ?? ?? ?? ??", 11),
       FindAll ("Angle ease: Pod turn 597880 (2 deg)", "F3 0F 10 8B 90 0C 00 00 F3 0F 10 83 74 0C 00 00 E8 ?? ?? ?? ??", 16),
