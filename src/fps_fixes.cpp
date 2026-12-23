@@ -183,6 +183,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_podgun    { "Pod gun reload (rounded up to whole frames)" },
              rate_podprogs  { "Pod programs that repeat (Decoy, Gravity Bomb, Spear)" },
              rate_buddyfire { "Partner's Pod bursts (a shot every 0.1 s)" },
+             rate_enrepeats { "Enemy attacks and effects that repeat (every 0.05-0.4 s)" },
+             rate_flyrepeats{ "Flying boss: shots that repeat (every 0.07-0.5 s)" },
+             rate_gunrepeats{ "Guns and bullets that repeat (every 0.08-0.25 s)" },
              rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_heal      { "Em8000 healing (per frame)" },
              rate_bipedspin { "Goliath Biped spinning attack (em004x)" },
@@ -1405,22 +1408,32 @@ BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
 //       at 60 FPS, but 5 instead of 4 at 120.  Above 60 FPS this loads the time less what the last
 //         round ran over, and a hair (frame_eps) less, so that whole frames end where they should.
 //   The time is the one it takes at 60 FPS: 0.25 s is 16 frames there, not 15, for the rounding.
-//   Also for mov [reg+disp],eax (6 bytes), with the time that is in eax given, or the two it can be.
+//   Also for mov [reg+disp],eax (6 bytes), with the time that is in eax given, or the two it can be,
+//     and for movss xmm0,[rip+T] | movss [reg+disp],xmm0 (16 bytes).
 //   Keeps every register and the flags.
 uint8_t*
 BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f, float or_eax = 0.0f)
 {
-  const uint8_t reg = site [1] & 7;
+  const bool     sse = site [0] == 0xF3,                          // movss xmm0,[rip+T] first
+                 rex = site [0] == 0x41;                          // reg is r8-r15
+  uint8_t*       p   = site + (sse ? 11 : rex ? 2 : 1);           // the store's ModRM
+  const uint8_t  reg = *p & 7;
+  const bool     d8  = (*p & 0xF8) == 0x40;                       // [reg+disp8]
 
-  SK_ReleaseAssert (site [0] == (in_eax > 0.0f ? 0x89 : 0xC7) && (site [1] & 0xF8) == 0x80 && reg != 4);
+  SK_ReleaseAssert (p [-1] == (sse ? 0x11 : in_eax > 0.0f ? 0x89 : 0xC7) && (d8 || (*p & 0xF8) == 0x80) && reg != 4 &&
+                   (! sse || (site [2] == 0x10 && site [3] == 0x05 && site [8] == 0xF3)));
 
   int32_t disp;
   float   time, hair = rate->frame_eps / rate->x60;
 
-  memcpy (&disp, site + 2, 4);
+  ++p;
 
-  if (in_eax > 0.0f) time = in_eax;
-  else               memcpy (&time, site + 6, 4);
+  if (d8) { disp = static_cast <int8_t> (*p); p += 1; }
+  else    { memcpy (&disp, p, 4);             p += 4; }
+
+  if      (in_eax > 0.0f) time = in_eax;
+  else if (sse)           memcpy (&time, DecodeRipTarget (site, 4, 8), 4);
+  else                  { memcpy (&time, p, 4); p += 4; }
 
   auto at60fps = [](float seconds)                                // (the game's own rounding)
   {
@@ -1450,10 +1463,12 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f, float or
 
   auto timer = [&](uint8_t op, uint8_t xmm)                       // op xmm,[reg+disp]
   {
-    e.bytes ({ 0xF3, 0x0F, op, static_cast <uint8_t> (0x80 | (xmm << 3) | reg) });
+    e.bytes ({ 0xF3 }); if (rex) e.bytes ({ 0x41 });
+    e.bytes ({ 0x0F, op, static_cast <uint8_t> (0x80 | (xmm << 3) | reg) });
     e.i32   (disp);
   };
 
+  if (sse) SseRip (e, sse_movss, 0, data);                        // movss xmm0,[T]
   e.call  (rate_step_fn);
   e.bytes ({ 0x9C });                                             // pushfq
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
@@ -1489,7 +1504,7 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f, float or
   e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
   e.bytes ({ 0x9D });                                             // popfq
-  e.jmp   (site + (in_eax > 0.0f ? 6 : 10));
+  e.jmp   (p);
 
   return stub;
 }
@@ -2196,6 +2211,7 @@ enum rate_kind_e
   rate_reload,    // BuildRateReloadCarry
   rate_reload_eax, //                     mov [reg+disp],eax with 0.25 s in eax
   rate_reload_eax2, //                    ... with 0.1 or 0.05 s
+  rate_reload_eax3, //                    ... with 0.2 s
   rate_share_step, // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
                   //   x -= x * share + c, as two BuildRateOperand stubs in a row
 
@@ -2665,19 +2681,43 @@ BuildRateRegKeep (emitter_s& e, uint8_t* chase, uint8_t* site, size_t len)
   return stub;
 }
 
-// movss [reg+disp],xmm1 (8 bytes at 'site') | comiss xmm1,<0> | jae | (timer = 0): a countdown, set to
+// movss [reg+disp],xmm1 ('len' bytes at 'site') | comiss xmm1,<0> | jae | (timer = 0): a countdown, set to
 //   0 in the frame it goes below.  Now that happens a frame later (the game tests for it before it
-//     counts down), so that BuildRateReloadCarry finds what it ran over.
+//     counts down), or not at all, so that BuildRateReloadCarry finds what it ran over.  One that was
+//       at 0 already, with nothing to repeat, stays there: it has run over nothing.
+//   Also with the comiss before the store, which leaves the flags alone, and with ja for jae.
 uint8_t*
-BuildRatePastZero (emitter_s& e, uint8_t* site)
+BuildRatePastZero (emitter_s& e, uint8_t* site, size_t len)
 {
-  if (site [8] != 0x0F || site [9] != 0x2F || site [11] != 0x73)
+  uint8_t* jump = site + len;
+
+  if (jump [0] == 0x0F && jump [1] == 0x2F)
+    jump += 3;
+
+  if (jump [0] != 0x73 && jump [0] != 0x77)
+    return nullptr;
+
+  const bool     rex   = site [1] == 0x41;                        // reg is r8-r15
+  const uint8_t* store = site + (rex ? 4 : 3);                    // the store's ModRM, then disp
+
+  if ((*store & 7) == 4)
     return nullptr;
 
   uint8_t* stub = e.p;
 
-  CopyCode (e, site, 8);
-  e.jmp    (site + 13 + static_cast <int8_t> (site [12]));
+  e.bytes  ({ 0x9C });                                            // pushfq
+  if (rex) e.bytes ({ 0x41 });
+  e.bytes  ({ 0x83, static_cast <uint8_t> ((*store & 0xC7) | 0x38) }); // cmp dword [reg+disp],0
+  for (const uint8_t* p = store + 1; p != site + len; ++p)
+    e.bytes ({ *p });
+  e.bytes  ({ 0x00 });
+  auto idle = e.jcc8 (cc_e);
+  e.bytes  ({ 0x9D });                                            // popfq
+  CopyCode (e, site, len);
+  e.jmp    (jump + 2 + static_cast <int8_t> (jump [1]));
+  e.bind8  (idle);
+  e.bytes  ({ 0x9D });                                            // popfq
+  e.jmp    (jump + 2);                                            // (timer = 0)
 
   return stub;
 }
@@ -7910,6 +7950,31 @@ InstallRateFixes (void)
       { &rate_podprogs,   rate_reload_eax, 6, "89 87 08 3A 00 00 41 B8 02 00 04 00" }, // exe+6F42DD A130 Gravity Bomb, a bomb every 0.25 s
       { &rate_buddyfire,  rate_reload,    10, "C7 83 C8 64 01 00 CD CC CC 3D" }, // exe+520318 Pl0000 as a partner, +164C8: the first shot of a burst (1 or 2 s) after 0.1 s
       { &rate_buddyfire,  rate_reload_eax2, 6, "89 83 C8 64 01 00 C7 83 E0 0D 00 00 0A 00 00 00" }, // exe+520399 ... and the next ones every 0.1 s (0.05 when told to attack all out)
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 8B 94 C3 02 00 73 06" }, // exe+67B8A8 Em0000 +2C394, during animation event 22h
+      { &rate_enrepeats,  rate_reload,    10, "C7 83 94 C3 02 00 9A 99 19 3E" }, // exe+67B9A4 ... every 0.15 s
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 8F 9C C4 02 00 73 06" }, // exe+67BD54 Em0010 +2C49C, during animation event 22h
+      { &rate_enrepeats,  rate_reload,    10, "C7 87 9C C4 02 00 9A 99 19 3E" }, // exe+67BF26 ... every 0.15 s
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 8E AC C3 02 00 73 07" }, // exe+67C55C Em0030 +2C3AC, during animation event 21h
+      { &rate_enrepeats,  rate_reload,    10, "C7 86 AC C3 02 00 AB AA AA 3D" }, // exe+67C9E6 ... every 0.0833 s
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 83 A4 CF 02 00 73 0C" }, // exe+67D69B Em0101 +2CFA4
+      { &rate_enrepeats,  rate_reload,    10, "C7 83 A4 CF 02 00 00 00 80 3E" }, // exe+67D6B6 ... every 0.25 s
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 8F 08 AD 02 00 77 0A" }, // exe+6B6FF5 Em0050, Em0060, Em0061 +2AD08
+      { &rate_enrepeats,  rate_reload,    10, "C7 87 08 AD 02 00 CD CC CC 3E" }, // exe+6B74A2 ... every 0.4 s
+      { &rate_enrepeats,  rate_reload,    10, "C7 87 4C AF 02 00 CD CC 4C 3D" }, // exe+6C755E enemies +2AF4C, an effect every 0.05 s
+      { &rate_enrepeats,  rate_past_zero,  8, "F3 0F 11 8F 4C AF 02 00 77 06" }, // exe+6C7588 ...
+      { &rate_enrepeats,  rate_reload,     7, "C7 47 78 CD CC 4C 3D" }, // exe+6C9D06 enemies, one per part +78, an effect every 0.05 s
+      { &rate_enrepeats,  rate_past_zero,  5, "F3 0F 11 4F 78 77 04" }, // exe+6C9D2F ...
+      { &rate_flyrepeats, rate_reload,    10, "C7 83 60 1A 00 00 00 00 00 3F" }, // exe+5BE1B1 Em4000Core +1A60, 10 rounds, every 0.5 s
+      { &rate_flyrepeats, rate_reload,    16, "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 83 60 1A 00 00 48 8D 8D 80" }, // exe+5C04C2 Em4000Core +1A60, over 5 s, every 0.0667 s
+      { &rate_flyrepeats, rate_reload,    16, "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 83 10 0F 00 00 4C 8B BC 24" }, // exe+5C2C47 Em4000Gun +F10, over 2 s, every 0.1333 s
+      { &rate_gunrepeats, rate_past_zero,  9, "F3 41 0F 11 8D 14 09 00 00 73 0D" }, // exe+67A783 Bga100 +914
+      { &rate_gunrepeats, rate_reload,    11, "41 C7 85 14 09 00 00 AB AA AA 3D" }, // exe+67A7EA ... every 0.0833 s
+      { &rate_gunrepeats, rate_reload,    10, "C7 83 28 01 00 00 CD CC CC 3D 48 39" }, // exe+68F933 BehaviorFunnel +128, every 0.1 s
+      { &rate_gunrepeats, rate_reload,    10, "C7 87 08 3A 00 00 00 00 80 3E 41 B8 02 00 04 00" }, // exe+6BC1FA BehaviorFunnel +3A08, every 0.25 s
+      { &rate_gunrepeats, rate_reload,    10, "C7 86 04 3A 00 00 CD CC CC 3D" }, // exe+6BE018 BehaviorFunnel +3A04, every 0.1 s
+      { &rate_gunrepeats, rate_reload,    10, "C7 87 1C 16 00 00 CD CC 4C 3E" }, // exe+6CBDFC BehaviorBullet +161C, every 0.2 s
+      { &rate_gunrepeats, rate_reload,    10, "C7 87 D0 1C 00 00 CD CC CC 3D" }, // exe+6D14D4 BehaviorFunnel +1CD0, every 0.1 s
+      { &rate_gunrepeats, rate_reload_eax3,  6, "89 87 7C 0C 00 00 48 8B 07" }, // exe+7071A8 Pl0013 +C7C, every 0.2 s
       { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
       { &rate_elevwait,   rate_step,       8, "F3 0F 5C C8 F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 14 0F 57 C0 0F 2F C8", 4, 4 }, // exe+829CAA, 829D2D, 82A3C6, 82A445 elevator wait +14 -= step + 1, subss 1.0
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
@@ -7989,6 +8054,7 @@ InstallRateFixes (void)
       { &rate_ensteps,    rate_step,       8, "F3 0F 10 97 E4 AF 02 00 48 8D 55 F7" }, // exe+6D7549 shoot 'em up flyers' side sway +2B000 by +2AFE4
       { &rate_ensteps,    rate_before_0,   8, "F3 0F 58 81 94 00 00 00 F3 0F 11 81 94 00 00 00" }, // exe+6D9EE4 Et0024 spin +94
       { &rate_ensteps,    rate_grow,       8, "F3 0F 59 0D ?? ?? ?? ?? 0F 2F CA F3 0F 11 89 0C 5A 00 00" }, // exe+6D9EF6 Et0024 spin's start +5A0C, mulss 1.2
+      { &rate_ensteps,    rate_grow,       8, "F3 0F 59 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 94 59 00 00", 2 }, // exe+6AC4B8, 6AC5AE Et0022 +5994 grows from 0.1 to 1, mulss 1.2
       { &rate_ensteps,    rate_share,      9, "F3 44 0F 10 25 ?? ?? ?? ?? 0F 1F 84 00 00 00 00 00", 1, 0,
           "F3 44 0F 10 25 ?? ?? ?? ?? 0F 1F 80 00 00 00 00" }, // exe+6579EF Em3000, movss 0.5
       { &rate_ensteps,    rate_step,       5, "F3 0F 10 57 7C 48 8D 54 24 50 F3 0F 10 77 74" }, // exe+70FCBC flying NPC along its route, movss +7C
@@ -8045,10 +8111,11 @@ InstallRateFixes (void)
           case rate_before_8:  stub = BuildRateScaleThenAdd (e, s, len, 8);               break;
           case rate_after_0:   stub = BuildRateLoadScale    (e, s, len, 0);               break;
           case rate_after_2:   stub = BuildRateLoadScale    (e, s, len, 2);               break;
-          case rate_past_zero: stub = BuildRatePastZero     (e, s);                       break;
+          case rate_past_zero: stub = BuildRatePastZero     (e, s, len);                  break;
           case rate_reload:    stub = BuildRateReloadCarry  (e, s);                       break;
           case rate_reload_eax: stub = BuildRateReloadCarry (e, s, 0.25f);                break;
           case rate_reload_eax2: stub = BuildRateReloadCarry (e, s, 0.1f, 0.05f);         break;
+          case rate_reload_eax3: stub = BuildRateReloadCarry (e, s, 0.2f);                break;
           case rate_share_step:
             if (uint8_t* amount = BuildRateOperand (e, chase, s + 4, len - 4, rate_step))
               stub = BuildRateOperand (e, chase, s, 4, rate_share, amount);
@@ -9159,9 +9226,12 @@ namespace
   RateKindName (int kind)
   {
     static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
-                                    "before (0)", "before (1)", "before (8)", "after (0)", "after (2)", "past zero", "reload", "share + step",
+                                    "before (0)", "before (1)", "before (8)", "after (0)", "after (2)", "past zero", "reload", "reload", "reload", "reload",
+                                    "share + step",
                                     "real step", "load + step", "tick", "tick (cmp)", "tick (lea)", "tick (ms)",
                                     "moved (sq)", "moved", "per move", "stairs", "kept time", "unscaled", "tick (far)" };
+
+    static_assert (std::size (names) == rate_tick_far + 1, "a name for each rate_kind_e, in its order");
 
     return kind >= 0 && kind < static_cast <int> (std::size (names)) ? names [kind] : "?";
   }
