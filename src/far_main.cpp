@@ -47,6 +47,7 @@ void            SK_FAR_FrameProbe_Shutdown (void); // the frame probe's calls go
 void            SK_FAR_Jobs_Shutdown (void); // the game's job functions go back to the game's (jobs.cpp)
 void            SK_FAR_EntityProbe_Shutdown (void); // the entity passes' calls go back to the game (entity_probe.cpp)
 void            SK_FAR_RateProbe_Shutdown (void);   // FAR.Debug ratefix stops counting (fps_fixes.cpp)
+void            SK_FAR_FPSFixes_StateTimingShutdown (void); // the player gets their speed back (fps_fixes.cpp)
 void            SK_FAR_EntityRate_Shutdown  (void); // the timer update's end back to the game's (entity_rate.cpp)
 void            SK_FAR_RepeatUploads_Shutdown (void); // the upload check lets go of its buffers (repeat_uploads.cpp)
 void            SK_FAR_BufferReuse_Shutdown (void); // Reuse Identical Buffers lets go of its buffers (buffer_reuse.cpp)
@@ -113,6 +114,7 @@ namespace
     SK_FAR_EntityRate_Shutdown ();
     SK_FAR_EntityProbe_Shutdown ();
     SK_FAR_RateProbe_Shutdown ();
+    SK_FAR_FPSFixes_StateTimingShutdown ();
     SK_FAR_RepeatUploads_Shutdown ();
     SK_FAR_BufferReuse_Shutdown ();
     SK_FAR_AreaLoading_Shutdown ();

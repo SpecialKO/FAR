@@ -7714,7 +7714,9 @@ InstallRateFixes (void)
 constexpr ptrdiff_t PlayerState      = 0x670; // Action state (+674 sub-state)
 constexpr ptrdiff_t Player_Timer     = 0x610; // -> { timer*, name "Player" }
 constexpr ptrdiff_t Timer_Scale      = 0x14;
+constexpr ptrdiff_t Timer_Set        = 0x18; // What +14 goes back to: the two only differ during a hit stop
 constexpr ptrdiff_t Timer_Step       = 0x1C;
+constexpr ptrdiff_t Timer_HitStop    = 0x20;
 
 bool state_timing     = true;  // Set by game.cpp
 bool state_timing_sub = true;  // Also sub-state changes (+674); FAR.Debug statetiming sub on/off
@@ -7730,8 +7732,20 @@ struct state_timing_s
   float    written = 1.0f;    // ... what we wrote
   bool     holding = false;
   uint64_t changes = 0,       // Diagnostics: state changes seen above 60 FPS
-           frames  = 0;       // ... frames held back
+           frames  = 0,       // ... frames held back
+           left    = 0;       // ... timers put right after FAR had left them
 } st_timing;
+
+// A timer FAR slowed must never stay that way: the player on it stands still for good, with everything
+//   attached.  FAR 2.0.0 to 2.0.18 lost it when the game changed the player (2B / 9S in the Prologue) on
+//     a frame that was being held: the old player kept 0.001, and was stuck once they were played again
+//       (scene 2 at 120 FPS, 2 of 6 runs).
+void
+StateTimingLeft (const char* what, float was, float now)
+{
+  if (st_timing.left++ < 20)
+    SK_LOGi0 (L"60 FPS Action Timing: %hs (%f -> %f)", what, was, now);
+}
 
 void
 StateTimingRelease (void)
@@ -7768,12 +7782,30 @@ StateTimingStep (uint8_t* player, float global_step)
   float* scale = reinterpret_cast <float *> (timer + Timer_Scale);
   float  step  = *reinterpret_cast <float *> (timer + Timer_Step);
 
-  if (s.holding && (scale != s.scale || *scale != s.written))
+  if (s.holding && scale != s.scale)
   {
-    // The game changed the scale (or the timer): it owns it again
+    // Another player: the last one gets their speed back first
+    StateTimingLeft    ("the player changed while held back", s.written, s.base);
+    StateTimingRelease ();
+  }
+
+  else if (s.holding && *scale != s.written)
+  {
+    // The game changed the scale: it owns it again
     s.holding = false;
     s.scale   = nullptr;
     s.debt    = 0.0f;
+  }
+
+  if ((! s.holding) && *reinterpret_cast <int32_t *> (timer + Timer_HitStop) == 0)
+  {
+    // Whatever else left it (a copy of FAR unloaded on such a frame)
+    if (const float set = *reinterpret_cast <float *> (timer + Timer_Set); *scale != set && std::isfinite (set) && set > 0.0f)
+    {
+      StateTimingLeft ("the player's timer was left slowed", *scale, set);
+
+      *scale = set;
+    }
   }
 
   const float base = s.holding ? s.base : *scale;
@@ -7957,8 +7989,8 @@ SK_FAR_FPSFixes_SetStateTimingSub (bool enable)
 std::string
 SK_FAR_FPSFixes_StateTimingStatus (void)
 {
-  return std::format ( "player state timing {}{}: {} state changes above 60 FPS, {} frames held back{}",
-                         state_timing ? "on" : "off", state_timing_sub ? " (with sub-states)" : "", st_timing.changes, st_timing.frames,
+  return std::format ( "player state timing {}{}: {} state changes above 60 FPS, {} frames held back, {} timers put right{}",
+                         state_timing ? "on" : "off", state_timing_sub ? " (with sub-states)" : "", st_timing.changes, st_timing.frames, st_timing.left,
                            st_timing.holding ? " (holding now)" : "" );
 }
 
@@ -8030,10 +8062,18 @@ SK_FAR_FPSFixes_StateTimingTick (void)
 
   __except (EXCEPTION_EXECUTE_HANDLER)
   {
-    st_timing.holding = false;
-    st_timing.scale   = nullptr;
-    st_timing.player  = nullptr;
+    StateTimingRelease ();
+
+    st_timing.player = nullptr;
   }
+}
+
+// FAR unloads: the player gets their speed back
+void
+SK_FAR_FPSFixes_StateTimingShutdown (void)
+{
+  if (st_timing.holding)
+    StateTimingRelease ();
 }
 
 bool
