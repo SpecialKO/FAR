@@ -272,6 +272,9 @@ SK_FAR_DXBC_EditProgram ( std::vector <uint8_t>&   blob,
 //         from inside the cone, where the march starts at 0): the GPU stays in the loop until
 //           Windows resets it. FAR's copy exits on lt t,end | breakc_z (a NaN too), also on a
 //             step that is not above 0, and after 1024 steps; anything else stays the game's.
+//
+//   The lights themselves are a loop too, up to the number in the buffer (Num_Far_Step2.x). FAR's
+//     copy takes four at most, all that the buffer has room for (effects.cpp, FAR_ShaftLimits).
 static constexpr uint32_t FAR_SPOT_SHAFT_PS_CRC  = 0x70db2da2;
 static constexpr size_t   FAR_SPOT_SHAFT_PS_SIZE = 7728;
 
@@ -280,6 +283,9 @@ SK_FAR_PatchSpotShaftShader (std::vector <uint8_t>& blob)
 {
   static constexpr uint32_t old_temps [] = { 10 };                     // dcl_temps 10
   static constexpr uint32_t new_temps [] = { 11 };                     // dcl_temps 11 (r10: steps)
+
+  static constexpr uint32_t new_count [] = {                           // (after ftou r0.x, cb8[16].x)
+    0x07000054, 0x00100012, 0, 0x0010000A, 0, 0x00004001, 4 };         // umin r0.x, r0.x, l(4)
 
   static constexpr uint32_t old_loop  [] = { 0x01000030 };             // loop
   static constexpr uint32_t new_loop  [] = { 0x05000036, 0x00100012, 10, 0x00004001, 0,
@@ -301,6 +307,7 @@ SK_FAR_PatchSpotShaftShader (std::vector <uint8_t>& blob)
 
   static constexpr SK_FAR_ShaderEdit edits [] = {
     {  44, old_temps, std::size (old_temps), new_temps, std::size (new_temps) },
+    {  55, old_temps, 0,                     new_count, std::size (new_count) },
     { 983, old_loop,  std::size (old_loop),  new_loop,  std::size (new_loop)  },
     { 984, old_exit,  std::size (old_exit),  new_exit,  std::size (new_exit)  } };
 
@@ -308,7 +315,7 @@ SK_FAR_PatchSpotShaftShader (std::vector <uint8_t>& blob)
        SK_FAR_Crc32c (blob.data (), blob.size ()) != FAR_SPOT_SHAFT_PS_CRC )
     return false;
 
-  return SK_FAR_DXBC_EditProgram (blob, edits, std::size (edits), 6, 11);
+  return SK_FAR_DXBC_EditProgram (blob, edits, std::size (edits), 7, 11);
 }
 
 // The tone mappers' vignette (2021+ code), which all four compute the same way:

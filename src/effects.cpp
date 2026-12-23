@@ -1605,6 +1605,14 @@ SK_FAR_DrawSkinBlur ( ID3D11DeviceContext *pDevCtx, bool indexed,
 //        sun, in the light's colour (orange to red in places), and haze over everything. So the
 //          march ends where it would with the game's own distance, at cb9. FAR.ShaftGameReach.
 static constexpr uint32_t FAR_SUN_SHAFT_PS_CRC        = 0x7deed2c5;
+
+// FAR_ShaftLimits: how many cascades and steps the march has comes from the area's settings, and the
+//   shader's loops trust them: a step length close to 0 or a wrong number of cascades makes a march
+//     that keeps the GPU busy until Windows resets it. The game never means more than 4 cascades (nor
+//       more than one spot light at a time, PS 70db2da2), and its nominal steps are 3 to 15 m long.
+//         A safety limit: on 2026-12-23 a graphics card hung in this draw (FAR.Debug hangwatch), and
+//           settings that slid through 0 between two areas were seen (a mistake in FAR, corrected),
+//             but not the two together.
 static constexpr uint32_t FAR_SUN_SHAFT_SHADOW_PS_CRC = 0x15f4d575;
 
 // How the sun shafts test the shadows (the ray march's variants)
@@ -2009,7 +2017,9 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "  const float2 uv    = uv_in - (0.25 / g_TargetUvParam.zw) * Near_Far_Stepnum [0].w;        \n"
     "  const float  depth = g_Z_Tex.Sample (g_Z_TexSampler, uv).x * g_CameraParam.y              \n"
     "                                                              + g_CameraParam.x;            \n"
-    "  const uint   count = (uint)LightColor [0].w;                                              \n"
+    "                                                                                            \n"
+    "  // The game's cascades: 2 or 4. Never more, whatever is in the buffer (FAR_ShaftLimits)   \n"
+    "  const uint   count = min ((uint)LightColor [0].w, 4);                                     \n"
     "                                                                                            \n"
     "  // With a longer Sun Shadow Distance (g_Reach.x: the last cascade's end without it), the  \n"
     "  //   light ends where the game would end it: there, or at the area's own range if further \n"
@@ -2323,9 +2333,12 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "    // (As the game's: a NaN fails p.w < limit. step.w > 0 too, for the loops below)       \n"
     "    if (p.w < limit && step.w > 0.0)                                                        \n"
     "    {                                                                                       \n"
-    "      // Shadowed steps add nothing; past the edge of the cascade, all are lit              \n"
+    "      // Shadowed steps add nothing; past the edge of the cascade, all are lit. (At most 4096: a\n"
+    "      //   step too short for the distance's precision never gets there)                    \n"
+    "      uint taken = 0;                                                                       \n"
+    "                                                                                            \n"
     "      [loop]                                                                                \n"
-    "      while (p.w < limit && ! outside (p.xy))                                               \n"
+    "      while (p.w < limit && ! outside (p.xy) && taken++ < 4096)                             \n"
     "      {                                                                                     \n"
     "        if (p.z < g_Shadow_Tex.SampleLevel (g_Shadow_TexSampler, p.xy * 0.5 + tile, 0).x)   \n"
     "          sum += particle (p.w);                                                            \n"
@@ -2333,7 +2346,7 @@ SK_FAR_GetSunShaftShader (ID3D11Device* pDev, int steps, int test)
     "      }                                                                                     \n"
     "                                                                                            \n"
     "      [loop]                                                                                \n"
-    "      for (float d = p.w; d < limit; d += step.w)                                           \n"
+    "      for (float d = p.w; d < limit && taken++ < 4096; d += step.w)                         \n"
     "        sum += particle (d);                                                                \n"
     "    }                                                                                       \n"
     "#endif                                                                                      \n"
