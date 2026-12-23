@@ -8540,7 +8540,6 @@ constexpr ptrdiff_t PlayerState      = 0x670; // Action state (+674 sub-state)
 constexpr ptrdiff_t Player_Timer     = 0x610; // -> { timer*, name "Player" }
 constexpr ptrdiff_t Timer_Scale      = 0x14;
 constexpr ptrdiff_t Timer_Set        = 0x18; // What +14 goes back to: the two only differ during a hit stop
-constexpr ptrdiff_t Timer_Step       = 0x1C;
 constexpr ptrdiff_t Timer_HitStop    = 0x20;
 
 bool state_timing     = true;  // Set by game.cpp
@@ -8605,7 +8604,6 @@ StateTimingStep (uint8_t* player, float global_step)
     return StateTimingRelease ();
 
   float* scale = reinterpret_cast <float *> (timer + Timer_Scale);
-  float  step  = *reinterpret_cast <float *> (timer + Timer_Step);
 
   if (s.holding && scale != s.scale)
   {
@@ -8635,10 +8633,13 @@ StateTimingStep (uint8_t* player, float global_step)
 
   const float base = s.holding ? s.base : *scale;
 
-  // Time spent standing still this frame (in 60 FPS frames), against what it should have cost
+  // Time spent standing still this frame (in 60 FPS frames), against what it should have cost.  Not taken
+  //   from the timer's step: that has the move's own speed in it as well (+10, 1.2 while 2B swings), so up
+  //     to 2.0.20 too little was counted, or nothing: at 72, 80 and 144 FPS a swing stayed at 84-88 % of
+  //       its speed for up to 0.75 s, and the next press could come too early for the second one.
   if (s.holding && base > 0.0f)
   {
-    s.debt -= std::max (0.0f, global_step - step / base);
+    s.debt -= std::max (0.0f, global_step * (1.0f - s.written / base));
     ++s.frames;
   }
 
