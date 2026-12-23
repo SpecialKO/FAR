@@ -182,6 +182,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_podburst  { "Pod burst (16 shots, one per frame)" },
              rate_podgun    { "Pod gun reload (rounded up to whole frames)" },
              rate_podprogs  { "Pod programs that repeat (Decoy, Gravity Bomb, Spear)" },
+             rate_buddyfire { "Partner's Pod bursts (a shot every 0.1 s)" },
              rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_heal      { "Em8000 healing (per frame)" },
              rate_bipedspin { "Goliath Biped spinning attack (em004x)" },
@@ -1404,10 +1405,10 @@ BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
 //       at 60 FPS, but 5 instead of 4 at 120.  Above 60 FPS this loads the time less what the last
 //         round ran over, and a hair (frame_eps) less, so that whole frames end where they should.
 //   The time is the one it takes at 60 FPS: 0.25 s is 16 frames there, not 15, for the rounding.
-//   Also for mov [reg+disp],eax (6 bytes), with the time that is in eax given.
+//   Also for mov [reg+disp],eax (6 bytes), with the time that is in eax given, or the two it can be.
 //   Keeps every register and the flags.
 uint8_t*
-BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f)
+BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f, float or_eax = 0.0f)
 {
   const uint8_t reg = site [1] & 7;
 
@@ -1421,20 +1422,29 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f)
   if (in_eax > 0.0f) time = in_eax;
   else               memcpy (&time, site + 6, 4);
 
-  volatile float left  = time;                                    // (the game's own rounding)
-  float          time60 = 0.0f;
-
-  for (int frames = 1; left > 0.0f && frames < 1000; ++frames)
+  auto at60fps = [](float seconds)                                // (the game's own rounding)
   {
-    left   = left - 1.0f / 60.0f;
-    time60 = static_cast <float> (frames) / 60.0f;
-  }
+    volatile float left   = seconds;
+    float          time60 = 0.0f;
+
+    for (int frames = 1; left > 0.0f && frames < 1000; ++frames)
+    {
+      left   = left - 1.0f / 60.0f;
+      time60 = static_cast <float> (frames) / 60.0f;
+    }
+
+    return time60;
+  };
+
+  const float time60 = at60fps (time),
+              or60   = at60fps (or_eax);
 
   uint8_t* data = e.p;
 
   memcpy (e.p, &time,   4); e.p += 4;
   memcpy (e.p, &hair,   4); e.p += 4;
   memcpy (e.p, &time60, 4); e.p += 4;
+  memcpy (e.p, &or60,   4); e.p += 4;
 
   uint8_t* stub = e.p;
 
@@ -1449,11 +1459,26 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f)
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
   e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
   e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
-  SseRip  (e, sse_movss, 0, data);                                // xmm0 = T
+
+  if (or_eax > 0.0f) e.bytes ({ 0x66, 0x0F, 0x6E, 0xC0 });        // movd xmm0,eax
+  else               SseRip  (e, sse_movss, 0, data);             // xmm0 = T
+
   SseRip  (e, sse_movss, 1, &rate->step);
   e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
   auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
   SseRip  (e, sse_movss, 0, data + 8);                            // xmm0 = T at 60 FPS
+
+  if (or_eax > 0.0f)
+  {
+    int32_t bits;
+    memcpy (&bits, &time, 4);
+
+    e.bytes ({ 0x3D }); e.i32 (bits);                             // cmp eax,T
+    auto first = e.jcc8 (cc_e);
+    SseRip  (e, sse_movss, 0, data + 12);                         // ... or the other's
+    e.bind8 (first);
+  }
+
   timer   (sse_movss, 1);
   e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0  (what is left + T)
   SseRip  (e, sse_subss, 0, data + 4);
@@ -2170,6 +2195,7 @@ enum rate_kind_e
   rate_past_zero, // BuildRatePastZero
   rate_reload,    // BuildRateReloadCarry
   rate_reload_eax, //                     mov [reg+disp],eax with 0.25 s in eax
+  rate_reload_eax2, //                    ... with 0.1 or 0.05 s
   rate_share_step, // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
                   //   x -= x * share + c, as two BuildRateOperand stubs in a row
 
@@ -7882,6 +7908,8 @@ InstallRateFixes (void)
       { &rate_podprogs,   rate_reload,    10, "C7 87 0C 3A 00 00 CD CC CC 3D 41 B8 02 00 04 00", 2 }, // exe+6F8871 A100 Decoy, a shot every 0.1 s, and exe+6E6F4D, its twin
       { &rate_podprogs,   rate_reload,    10, "C7 87 04 3A 00 00 CD CC CC 3D" }, // exe+6E945D R050 Spear, the next spear after 0.1 s
       { &rate_podprogs,   rate_reload_eax, 6, "89 87 08 3A 00 00 41 B8 02 00 04 00" }, // exe+6F42DD A130 Gravity Bomb, a bomb every 0.25 s
+      { &rate_buddyfire,  rate_reload,    10, "C7 83 C8 64 01 00 CD CC CC 3D" }, // exe+520318 Pl0000 as a partner, +164C8: the first shot of a burst (1 or 2 s) after 0.1 s
+      { &rate_buddyfire,  rate_reload_eax2, 6, "89 83 C8 64 01 00 C7 83 E0 0D 00 00 0A 00 00 00" }, // exe+520399 ... and the next ones every 0.1 s (0.05 when told to attack all out)
       { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
       { &rate_elevwait,   rate_step,       8, "F3 0F 5C C8 F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 14 0F 57 C0 0F 2F C8", 4, 4 }, // exe+829CAA, 829D2D, 82A3C6, 82A445 elevator wait +14 -= step + 1, subss 1.0
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
@@ -8020,6 +8048,7 @@ InstallRateFixes (void)
           case rate_past_zero: stub = BuildRatePastZero     (e, s);                       break;
           case rate_reload:    stub = BuildRateReloadCarry  (e, s);                       break;
           case rate_reload_eax: stub = BuildRateReloadCarry (e, s, 0.25f);                break;
+          case rate_reload_eax2: stub = BuildRateReloadCarry (e, s, 0.1f, 0.05f);         break;
           case rate_share_step:
             if (uint8_t* amount = BuildRateOperand (e, chase, s + 4, len - 4, rate_step))
               stub = BuildRateOperand (e, chase, s, 4, rate_share, amount);
