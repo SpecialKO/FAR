@@ -257,6 +257,7 @@ namespace
     int                       tries   = 0;      // the steps it has tried
     std::vector <vec_s>       steps;            // ... those that led somewhere
     std::string               stepped;          // ... and each one's length and height change, for the report
+    bool                      pictured = false; // a picture was taken after 30 s of it
     uint64_t                  ticks    = 0;     // the game's time steps ...
     double                    still_at = 0.0;   // ... since when there were no more
     bool                      window   = false; // a window the game waits for is open (a tutorial)
@@ -1354,6 +1355,8 @@ namespace
     ptrdiff_t fighter = 0;                 // the flight unit: 0 in its mobile form ... (exe+4f6a00)
     ptrdiff_t view    = 0;                 // ... and its view: 0 on foot; 1, 2 and 7 - 9 aim all around
     ptrdiff_t facing  = 0;                 // the mobile form's facing, a turn as yaw's (exe+52832a)
+    ptrdiff_t asked   = 0;                 // a Pod program is asked for (its button is down) ... (exe+529209)
+    ptrdiff_t program = 0;                 // ... and its number, 1 to 24 (exe+6e6650)
   };
 
   const player_fields_s&
@@ -1390,10 +1393,69 @@ namespace
           s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 19, a))
         f.facing = a;
 
+      if (const uint8_t* s = SK_FAR_Input_FindPattern ( "Pod program asked for",
+            "44 39 AF ?? ?? ?? ?? 74 ?? 49 63 87 ?? ?? ?? ?? 8B 84 83 ?? ?? ?? ?? 39 87 ?? ?? ?? ?? 0F 85" );
+          s != nullptr && Peek (reinterpret_cast <uintptr_t> (s) + 3, a) && Peek (reinterpret_cast <uintptr_t> (s) + 25, b))
+      {
+        f.asked   = a;
+        f.program = b;
+      }
+
       return f;
     } ();
 
     return fields;
+  }
+
+  // Every Pod program in turn, whichever the Pods carry (scenes pods): the robot never uses one, and each has
+  //   moves of its own that FAR's frame-rate fixes change.  Asked for as the game's button does: held for
+  //     a moment, every second round long enough to charge it
+  struct pods_s
+  {
+    bool     on    = false;
+    int      only  = 0;                    // one program, 0: all of them
+    int      count = 0;                    // asked for so far
+    bool     down  = false;
+    double   at    = 0.0;                  // when the last one was asked for
+  } pods;
+
+  void
+  PodPrograms (double now)
+  {
+    constexpr int    programs = 24;
+    constexpr double every    = 7.0;
+
+    const auto& f      = PlayerFields ();
+    const auto  player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+    if (player == 0 || f.asked == 0 || f.program == 0)
+    {
+      pods.down = false;
+      return;
+    }
+
+    if (pods.down)
+    {
+      if (now - pods.at > (((pods.count - 1) / programs) % 2 == 1 ? 2.0 : 0.25))
+      {
+        Poke (player + f.asked,   0);
+        Poke (player + f.program, 0);
+
+        pods.down = false;
+      }
+
+      return;
+    }
+
+    if (int32_t asked = 1; (! pods.on) || now - pods.at < every || ! Peek (player + f.asked, asked) || asked != 0)
+      return;
+
+    Poke (player + f.program, pods.only != 0 ? pods.only : 1 + pods.count % programs);
+    Poke (player + f.asked,   1);
+
+    pods.count++;
+    pods.down = true;
+    pods.at   = now;
   }
 
   // On foot (the flight unit's view 0), or the unit's form.  Its mobile form is the game's own test
@@ -4269,6 +4331,7 @@ namespace
         runner.tries    = 0;
         runner.steps.clear ();
         runner.stepped.clear ();
+        runner.pictured = false;
       }
 
       // A step is over.  Two in different directions were the stick's: the game moves the player as well,
@@ -4278,7 +4341,7 @@ namespace
         const vec_s step = { robot.pos.x - runner.tried_at.x, 0.0f, robot.pos.z - runner.tried_at.z };
         const float len  = std::hypot (step.x, step.z);
 
-        if (runner.tries < 12)
+        if (runner.tries < 66)
           runner.stepped += std::format ("{}{:.1f}{:+.1f}", runner.stepped.empty () ? "" : ", ", len, robot.pos.y - runner.tried_at.y);
 
         runner.tried_at = robot.pos;
@@ -4298,7 +4361,28 @@ namespace
           runner.steps.push_back (step);
         }
 
-        if (now - runner.trying > 30.0)
+        // Half a minute without a step: a picture of it, and what the game says about the player.  Then as long
+        //   again: a talk that holds the player can go on for that long (30.2 s in scene 218, on a busy PC)
+        if (now - runner.trying > 30.0 && ! runner.pictured)
+        {
+          const auto& f       = PlayerFields ();
+          const auto  player  = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+          int32_t     fighter = -1, view = -1;
+
+          if (player != 0 && f.fighter != 0)
+          {
+            Peek (player + f.fighter, fighter);
+            Peek (player + f.view,    view);
+          }
+
+          runner.pictured = true;
+          SK::SteamAPI::TakeScreenshot (SK_ScreenshotStage::BeforeOSD, false);
+
+          Say (std::format ("the player has not walked for 30 s at {} (view {}, fighter {}): a picture of it is in Special K's Screenshots folder",
+                              Text (robot.pos), view, fighter));
+        }
+
+        if (now - runner.trying > 60.0)
           return EndRun (true, std::format ("the player can not walk after it (steps of 0.9 s and more, m flat and up: {})", runner.stepped));
       }
     }
@@ -4346,10 +4430,13 @@ SK_FAR_SceneRunner_Between (void)
 void
 SK_FAR_SceneRunner_EndFrame (void)
 {
-  if (runner.step == step_e::idle)
+  if (runner.step == step_e::idle && ! (pods.on || pods.down))
     return;
 
   std::scoped_lock lock (runner.lock);
+
+  if (pods.on || pods.down)
+    PodPrograms (Now ());
 
   if (runner.step == step_e::idle)
     return;
@@ -4763,7 +4850,7 @@ SK_FAR_SceneRunner_Command (const std::string& args)
                       " [watch:em<class>[:<s to leave it alone>|:hit] [uneven:<ms>] [hitch:<s>:<ms>] [fields:<offset>,...]]"
                       " [boss[:em<class>][:<s to watch it>] [cut:<s>] [nohit] [quarters:<n>]]"
                       " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes acts [all] | scenes way <x> <y> <z>"
-                      " | scenes ray <x> <y> <z> <x> <y> <z>";
+                      " | scenes ray <x> <y> <z> <x> <y> <z> | scenes pods on|off|<program>";
 
   const auto        words = Split (args, ' ');
   const std::string what  = words.empty () ? "status" : words [0];
@@ -4776,6 +4863,23 @@ SK_FAR_SceneRunner_Command (const std::string& args)
   {
     runner.stop = ! idle;
     return idle ? "No scene is run" : "Stopping";
+  }
+
+  // Pod programs, one after another
+  if (what == "pods")
+  {
+    const auto& f = PlayerFields ();
+
+    if (f.asked == 0 || f.program == 0)
+      return "Not found in this version of the game";
+
+    if (words.size () > 1)
+    {
+      pods.only = std::clamp (atoi (words [1].c_str ()), 0, 24);
+      pods.on   = pods.only != 0 || words [1] == "on";
+    }
+
+    return std::format ("Pod programs: {}, {} asked for", ! pods.on ? "off" : pods.only != 0 ? std::format ("number {}", pods.only) : "all in turn", pods.count);
   }
 
   // Everyone and everything around the player
