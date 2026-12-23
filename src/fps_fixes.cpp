@@ -7904,6 +7904,11 @@ InstallRateFixes (void)
   //   Left as they are: waits of 1 to 5 frames, which mostly let another part of the game go first, and
   //     the 120 frames before the start-up screens (exe+82EBFB).
   //
+  //   Not timers, though they look like one (2.0.19 counted them on 60 FPS frames, too, and so missed
+  //     some): what counts events.  The loot list's lines on the screen (exe+97B536, one fewer as a line
+  //       goes; it stuck at 6, "full", so no more loot was shown until the list was hidden once), and how
+  //         often an animation repeats (animals exe+421DE8, the player exe+506A2F).
+  //
   //   Each entry works on its own: one that is not found is skipped.  'other' is a second pattern or a
   //     second number of matches, for NieRAutomataCompat.exe or the Store build.
   {
@@ -7939,7 +7944,6 @@ InstallRateFixes (void)
       { &rate_plmoves,        rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F 74 1A 00 00" }, // exe+4CE69C +1A74, 0.1 to 1
       { &rate_plmoves,        rate_step,       8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 CA F3 0F 58 81 68 6A 01 00" }, // exe+4DE9AF flight unit push +16A68 +0.75 x +16C18
       { &rate_plmoves,        rate_step,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 0F 58 8B 18 6C 01 00" }, // exe+4DECC4 flight unit push +16A68 +0.75
-      { &rate_plmoves,        rate_tick_cmp,   7, "83 AF 08 6D 01 00 01 0F 89" }, // exe+506A2F +16D08
       { &rate_plmoves,        rate_kept_time,  8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 ?? 48 8D 4D ?? 41 C7 86 24 0E 00 00 00 00 20 41" }, // exe+4B83A3 player state 7Ch (the Kaiju's last scene, 94_60): what +107F8 names moves on by 10 per 60 FPS frame
       { &rate_plmoves,        rate_stairs,    39, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 10 3D ?? ?? ?? ?? 0F 28 F7 F3 0F 5F 05 ?? ?? ?? ?? F3 0F 5D 05 ?? ?? ?? ?? F3 0F 5C F0 0F 84" }, // exe+471F99 height on stairs +10884
       { &rate_plmoves,        rate_moved_sq,   7, "F3 0F 58 C8 0F 2F 0D ?? ?? ?? ?? 0F 86 ?? ?? ?? ?? 4C 8D 87 80 06 01 00", 4 }, // exe+472024 height on stairs, over 1 cm a frame
@@ -7962,7 +7966,6 @@ InstallRateFixes (void)
       { &rate_weapontimers,   rate_step,       8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 87 04 3A 00 00 F3 0F 11 87 04 3A 00 00 E8 ?? ?? ?? ?? 0F 28 DE" }, // exe+6F8F45 Pod spin +3A04
       { &rate_worldtimers,    rate_tick,      10, "FF C0 33 C9 89 83 78 2D 00 00 E8 ?? ?? ?? ??", 0, 2 }, // exe+4182AB Baa020 +2D78, 60 and 80 frames
       { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 8F E0 0B 00 00" }, // exe+41BD5D item box fade +BE0
-      { &rate_worldtimers,    rate_tick,       8, "FF C8 89 83 E8 0B 00 00 85 C0" }, // exe+421DE8 animal wait +BE8
       { &rate_worldtimers,    rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? 44 0F 28 C0 FF 90 E8 00 00 00 85 C0 74 ?? 44 0F 2F C7" }, // exe+424688 near fade player 0.1
       { &rate_worldtimers,    rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 81 84 09 00 00" }, // exe+4275B1 Ba3010 +984 20 s
       { &rate_worldtimers,    rate_step,      12, "F3 0F 5C CA F3 0F 11 89 CC 11 00 00" }, // exe+43D8CA Ba0104 +11CC
@@ -8137,7 +8140,6 @@ InstallRateFixes (void)
       { &rate_menutimers,     rate_tick,       8, "FF C8 89 86 30 09 00 00 E9" }, // exe+964AB4 +930
       { &rate_menutimers,     rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? F3 41 0F 11 86 9C 00 00 00" }, // exe+96DCB9 +9C
       { &rate_menutimers,     rate_real,       9, "F3 41 0F 59 86 98 00 00 00 F3 41 0F 58 C0" }, // exe+96DCCA UIPollutionGauge +A0 += +9C x +98
-      { &rate_menutimers,     rate_tick,       6, "FF C8 41 89 47 50 48 8B 8F C8 00 00 00" }, // exe+97B536 +50
       { &rate_menutimers,     rate_real,       7, "F3 0F 5C C2 0F 2F C1 F3 0F 11 83 BC 01 00 00" }, // exe+97D162 +1BC
       { &rate_menutimers,     rate_tick,       8, "FF C8 89 87 30 09 00 00 48 8B 5C 24 48" }, // exe+98322E +930
       { &rate_menutimers,     rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 83 F8 00 00 00" }, // exe+9852BB +F8
