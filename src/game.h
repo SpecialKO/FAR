@@ -1028,6 +1028,7 @@ extern D3D11_ResolveSubresource_pfn  _D3D11_ResolveSubresource_Original;
 bool SK_FAR_HDR_GameShaderSeen (void); // hdr.cpp
 bool SK_FAR_DrawLog_Active     (void); // draw_log.cpp
 bool SK_FAR_GPUTime_Active     (void); // draw_log.cpp
+bool SK_FAR_HangWatch_Active   (void); // hang_watch.cpp
 bool SK_FAR_Culling_Installed  (void); // culling.cpp
 bool SK_FAR_BufferUploads_Installed (void); // uploads.cpp
 void SK_FAR_InstallBufferUploads    (void); // uploads.cpp: 2021+ code
@@ -1388,6 +1389,8 @@ SK_FAR_GPUTime_Mark (ID3D11DeviceContext*    pDevCtx,
                      ID3D11RenderTargetView* pRTV,
                      ID3D11DepthStencilView* pDSV );
 void SK_FAR_GPUTimeEndFrame (void);
+void SK_FAR_HangWatch_Draw        (ID3D11DeviceContext* pDevCtx, const char* kind, UINT count); // hang_watch.cpp
+void SK_FAR_HangWatch_PresentDone (void);
 void SK_FAR_FrameProbe_EndFrame (void); // frame_probe.cpp: FAR.Debug frameprobe
 
 // frame_probe.cpp: calls FAR's hooks time while the frame probe records (any thread)

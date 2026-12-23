@@ -13420,7 +13420,7 @@ HomeCommand (const std::string& what)
 
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
-  "record on/off | statetiming [on/off] (player state change timing, not saved) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
+  "record on/off | statetiming [on/off] (player state change timing, not saved) | hangwatch [on/off] (names the draw that hangs the graphics card, slower) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump entities/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off (the top bar and its windows) | panel [<name> [on/off]] | "
   "culling [list] [hidden/all/overridden/differs/suspect] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> | culling blocks [area] | culling entries [text] | culling import "
@@ -13765,6 +13765,13 @@ public:
 
         else
           result = SK_FAR_StartGPUTime (n.empty () ? 8 : atoi (n.c_str ()), passes == "passes");
+      }
+
+      // hangwatch [on|off]
+      else if (cmd == "hangwatch")
+      {
+        extern std::string SK_FAR_HangWatch_Command (const std::string& arg);
+        result = SK_FAR_HangWatch_Command (take ());
       }
 
       // jobprobe [<frames>]

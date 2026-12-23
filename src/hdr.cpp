@@ -328,6 +328,9 @@ SK_FAR_Dispatch (
   if (SK_FAR_GPUTime_Active ())
     SK_FAR_GPUTime_Draw (This, "Dispatch", ThreadGroupCountX * ThreadGroupCountY * ThreadGroupCountZ);
 
+  if (SK_FAR_HangWatch_Active ())
+    SK_FAR_HangWatch_Draw (This, "Dispatch", ThreadGroupCountX * ThreadGroupCountY * ThreadGroupCountZ);
+
   auto& state = far_hdr;
 
   SK_ComPtr <ID3D11ComputeShader> pCS;

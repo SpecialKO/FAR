@@ -108,6 +108,7 @@
     <ClCompile Include="src\game_fixes.cpp" />
     <ClCompile Include="src\d3d11_events.cpp" />
     <ClCompile Include="src\draw_log.cpp" />
+    <ClCompile Include="src\hang_watch.cpp" />
     <ClCompile Include="src\uploads.cpp" />
     <ClCompile Include="src\reflections.cpp" />
     <ClCompile Include="src\frame_probe.cpp" />

@@ -43,6 +43,7 @@ void            SK_FAR_EventTimeline_Shutdown (void); // Writes its events to a 
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
 void            SK_FAR_Shadows_Shutdown (void); // The game's code stops calling FAR's (shadows.cpp)
 void            SK_FAR_GPUTime_Shutdown (void); // GPU timings put the context's method table back (draw_log.cpp)
+void            SK_FAR_HangWatch_Shutdown (void); // its queries and what it holds of the frame (hang_watch.cpp)
 void            SK_FAR_FrameProbe_Shutdown (void); // the frame probe's calls go back to the game (frame_probe.cpp)
 void            SK_FAR_Jobs_Shutdown (void); // the game's job functions go back to the game's (jobs.cpp)
 void            SK_FAR_EntityProbe_Shutdown (void); // the entity passes' calls go back to the game (entity_probe.cpp)
@@ -109,6 +110,7 @@ namespace
     SK_FAR_EventTimeline_Shutdown ();
     SK_FAR_DebugTools_Shutdown ();
     SK_FAR_GPUTime_Shutdown    ();
+    SK_FAR_HangWatch_Shutdown  ();
     SK_FAR_FrameProbe_Shutdown ();
     SK_FAR_Jobs_Shutdown ();
     SK_FAR_EntityRate_Shutdown ();

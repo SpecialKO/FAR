@@ -2284,6 +2284,9 @@ SK_FAR_DrawIndexed (
   if (SK_FAR_GPUTime_Active ())
     SK_FAR_GPUTime_Draw (This, "DrawIndexed", IndexCount);
 
+  if (SK_FAR_HangWatch_Active ())
+    SK_FAR_HangWatch_Draw (This, "DrawIndexed", IndexCount);
+
   if (IndexCount == 4 && StartIndexLocation == 0 && BaseVertexLocation == 0)
   {
     cull = SK_FAR_PreDraw (This);
@@ -2370,6 +2373,9 @@ SK_FAR_Draw (
 
   if (SK_FAR_GPUTime_Active ())
     SK_FAR_GPUTime_Draw (This, "Draw", VertexCount);
+
+  if (SK_FAR_HangWatch_Active ())
+    SK_FAR_HangWatch_Draw (This, "Draw", VertexCount);
 
   if (VertexCount == 4 && StartVertexLocation == 0)
     cull = SK_FAR_PreDraw (This);
@@ -3925,6 +3931,8 @@ SK_FAR_InitPlugin (void)
 
         if (SK_FAR_GPUTime_Active ())
           SK_FAR_GPUTime_Mark (nullptr, "Present", 0, nullptr, nullptr);
+
+        SK_FAR_HangWatch_PresentDone ();
       }));
 
 
