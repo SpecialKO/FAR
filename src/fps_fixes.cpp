@@ -7550,7 +7550,12 @@ InstallRateFixes (void)
       { &rate_camtimers,      rate_real,       8, "F3 0F 5C C1 41 0F 2F C0 F3 0F 11 87 D0 07 00 00" }, // exe+74249D +7D0
       { &rate_systimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C6 F3 0F 11 05 ?? ?? ?? ?? 77" }, // exe+139F27 colour change wait 10
       { &rate_systimers,      rate_real,       8, "F3 0F 58 0D ?? ?? ?? ?? 0F 2F CE F3 0F 11 0D" }, // exe+139F5B colour blend 30
-      { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 80 E4 08 00" }, // exe+78B10B +8E480
+      // One area's look (fog, light, shafts, colours) into the next one's: at the start the game divides
+      //   every difference by the number of frames (exe+789420), and then adds that much on each frame, as
+      //     long as the count (+8E480) lasts (exe+78AC43 to 78B149).  Count and amounts belong together: with
+      //       only the count slowed down, all of it went past its target, 2 times as far at 120 FPS and 4
+      //         times at 240, and the steps of the sun's shafts came to nothing or less on the way.
+      { &rate_systimers,      rate_tick,       7, "0F 2F B9 80 E4 08 00 0F 83 ?? ?? ?? ?? 45 33 E4", 0, 0, 0, 7 }, // exe+78AC43 +8E480
       { &rate_systimers,      rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 E8 01 00 00" }, // exe+7B5428 +1E8
       { &rate_systimers,      rate_real,       7, "F3 0F 5C C7 0F 2F C1 F3 0F 11 81 E4 01 00 00" }, // exe+7B561C +1E4
       { &rate_systimers,      rate_real,       7, "F3 0F 5C C7 0F 2F C1 F3 0F 11 81 E0 01 00 00" }, // exe+7B564A +1E0 60
