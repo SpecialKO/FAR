@@ -217,10 +217,10 @@ namespace
     "48 C7 45 D3 10 00 00 00 89 75 DB C7 45 DF 03 00 00 00 48 8D 8F C8 BD 08 00 48 8D 55 C7 E8";
 
   // exe+797cc0, the light's update: call (exe+77c7b0: what new map blocks need) | ... | mov rcx, [Enlighten's
-  //   manager] | ... | lea rcx, [another table of waits]
+  //   manager] | ... | lea rcx, [another table of waits], left open: a frame-rate fix (fps_fixes.cpp, +34h) may jump there
   constexpr const char* light_update_pattern =
     "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B "
-    "0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 01 FF 50 10 48 8D 8B 4C BE 08 00 BA 00 02 00 00";
+    "0D ?? ?? ?? ?? 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 01 FF 50 10 ?? ?? ?? ?? ?? ?? ?? BA 00 02 00 00";
 
   // exe+472270, a map block's update: mov rsi, [its models] | mov ecx, [rdi + rsi + 14h] | and [rdi + rsi
   //   + 10h], ~1 | call (its story's state?) | ... | or [rdi + rsi + 10h], 1 | inc | add rdi, 18h |

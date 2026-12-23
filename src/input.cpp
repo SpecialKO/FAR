@@ -2726,6 +2726,8 @@ uint64_t
 __fastcall
 InputUpdate_Detour (void* a, void* b, void* c, void* d)
 {
+  SK_FAR_FPSFixes_UpdateTick ();
+
   const uint64_t ret =
     InputUpdate_Original (a, b, c, d);
 

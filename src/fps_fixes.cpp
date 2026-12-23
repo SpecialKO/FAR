@@ -2063,7 +2063,8 @@ enum rate_kind_e
                   //   code after uses xmmN too
   rate_tick,      // BuildRateTick
   rate_tick_cmp,  // BuildRateTickSub
-  rate_tick_lea   // BuildRateTickLea
+  rate_tick_lea,  // BuildRateTickLea
+  rate_tick_far   // BuildRateTickFar: an enemy's
 };
 
 // xmm0 -> what 'kind' makes of it, with xmmT free to use.  Keeps the other registers and the flags.
@@ -2241,6 +2242,45 @@ BuildRateTick (emitter_s& e, uint8_t* site, size_t len, size_t gated, size_t rip
     e.bind8 (skip);
 
   CopyCode (e, site + gated, len - gated);
+  e.jmp    (site + len);
+
+  return stub;
+}
+
+// dec eax | mov [rN+disp32],eax (8 bytes, eax > 0) | <the rest of len bytes>, in an enemy's update.  One
+//   that is far away only runs every few frames (entity_rate.cpp), and at 120 FPS each of its runs could
+//     be on a frame that starts no 60 FPS frame, so that the count never ended.  Its runs count all the
+//       60 FPS frames that they make up for (2 at 30 a second), down to 0.
+uint8_t*
+BuildRateTickFar (emitter_s& e, uint8_t* site, size_t len)
+{
+  if (memcmp (site, "\xFF\xC8\x89", 3) != 0 || (site [3] & 0xF8) != 0x80 || len < 8 || (site [3] & 7) == 1 || (site [3] & 7) == 4)
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.bytes  ({ 0x51 });                                            // push rcx
+  e.call   (rate_step_fn);                                        // (and the thread has its slots)
+  RateOp   (e, { 0x8B }, 1, &rate_extra);                         // mov  ecx,[extra]
+  e.bytes  ({ 0x85, 0xC9 });                                      // test ecx,ecx
+  auto here = e.jcc8 (cc_e);
+  RateOp   (e, { 0xF3, 0x0F, 0x2D }, 1, &rate->step);             // cvtss2si ecx,[step]
+  e.bytes  ({ 0x29, 0xC8 });                                      // sub  eax,ecx
+  auto more = e.jcc8 (cc_ns);
+  e.bytes  ({ 0x31, 0xC0 });                                      // xor  eax,eax
+  e.bind8  (more);
+  CopyCode (e, site + 2, 6);                                      // mov  [rN+disp32],eax
+  e.bytes  ({ 0x59 });                                            // pop  rcx
+  CopyCode (e, site + 8, len - 8);
+  e.jmp    (site + len);
+
+  e.bind8  (here);
+  e.bytes  ({ 0x59 });                                            // pop  rcx
+  e.cmp_byte0 (&rate->ui_tick);
+  auto skip = e.jcc8 (cc_e);
+  CopyCode (e, site, 8);
+  e.bind8  (skip);
+  CopyCode (e, site + 8, len - 8);
   e.jmp    (site + len);
 
   return stub;
@@ -7506,11 +7546,11 @@ InstallRateFixes (void)
       { &rate_enemymoves,     rate_step,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C0 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 83 90 00 00 00" }, // exe+544F38 slide +275C4 / 60
       { &rate_enemymoves,     rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? EB ?? 83 BF F8 C4 02 00 01" }, // exe+552E4E Em0030 turn -0.5 degree
       { &rate_enemymoves,     rate_step,       5, "F3 41 0F 5C C0 F3 0F 11 87 94 00 00 00" }, // exe+552E69 Em0030 turn
-      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 83 DC 75 02 00 E9" }, // exe+5A7BA2 +275DC, 30 and 120
+      { &rate_enemymoves,     rate_tick_far,   8, "FF C8 89 83 DC 75 02 00 E9" }, // exe+5A7BA2 +275DC, 30 and 120
       { &rate_enemymoves,     rate_step,       8, "F3 0F 10 83 6C 1A 00 00 F3 0F 58 05", 8 }, // exe+5BFB25 Em4000Core +1A6C
-      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 28 C3 02 00 F7 87 98 05 00 00 00 02 00 00" }, // exe+689524 +2C328 10
-      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 64 7E 02 00 EB" }, // exe+68AD6F +27E64 90
-      { &rate_enemymoves,     rate_tick,       8, "FF C8 89 87 5C 7E 02 00 81 BF B8 05 00 00 00 10 02 00" }, // exe+68ADBC +27E5C 30
+      { &rate_enemymoves,     rate_tick_far,   8, "FF C8 89 87 28 C3 02 00 F7 87 98 05 00 00 00 02 00 00" }, // exe+689524 +2C328 10
+      { &rate_enemymoves,     rate_tick_far,   8, "FF C8 89 87 64 7E 02 00 EB" }, // exe+68AD6F +27E64 90
+      { &rate_enemymoves,     rate_tick_far,   8, "FF C8 89 87 5C 7E 02 00 81 BF B8 05 00 00 00 10 02 00" }, // exe+68ADBC +27E5C 30
       { &rate_enemymoves,     rate_step,      12, "F3 0F 58 C6 F3 0F 11 83 BC 75 02 00 E8 ?? ?? ?? ?? F3 0F 10 93 C0 75 02 00" }, // exe+6A1D84 Em2000 +275BC
       { &rate_enemymoves,     rate_step,      12, "F3 0F 58 D6 F3 0F 11 83 BC 75 02 00" }, // exe+6A1D9D Em2000 +275C0
       { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 43 58" }, // exe+2F5AE6 +58
@@ -7653,6 +7693,7 @@ InstallRateFixes (void)
         switch (t.kind)
         {
           case rate_tick:      stub = BuildRateTick    (e, s, t.len, t.gated, t.rip, t.jump); break;
+          case rate_tick_far:  stub = BuildRateTickFar (e, s, t.len);                         break;
           case rate_tick_cmp:  stub = BuildRateTickSub (e, s, t.len);                         break;
           case rate_tick_lea:  stub = BuildRateTickLea (e, s, t.len);                         break;
           case rate_load_step:
@@ -8007,23 +8048,27 @@ SK_FAR_FPSFixes_PressBufferTick (void)
   input_frame_part = part - std::floor (part);
 }
 
-// Does the next frame start a 60 FPS frame?  In UI time, as text also runs while the world stands still.
-void
-SK_FAR_FPSFixes_UITick (void)
+// Does the next update start a 60 FPS frame?  In UI time, as text also runs while the world stands still.
+static void
+UITick (float step)
 {
   ClothTick ();
 
   if (rate == nullptr)
     return;
 
-  static float part = 0.0f;
+  static float    part   = 0.0f;
+  static LONGLONG ticked = 0;
 
-  const float step = (rate->enabled && ui_frame_time != nullptr) ?
-    *reinterpret_cast <const float *> (ui_frame_time) * rate->x60 : 1.0f;
+  const LONGLONG now = SK_QueryPerf ().QuadPart;
+
+  if (! rate->enabled)
+    step = 1.0f;
 
   // The game's own code at 60 FPS and below (a frame's step jitters around 1)
   if (! (step < rate->step_whole))
   {
+    ticked        = now;
     part          = 0.0f;
     rate->ui_tick = 1;
     return;
@@ -8031,12 +8076,52 @@ SK_FAR_FPSFixes_UITick (void)
 
   part += std::max (step, 0.0f);
 
-  const bool tick = part >= 1.0f - rate->frame_eps;
+  // At least every 1/10 s, should the UI time ever stand still: the game waits for some of what counts on
+  //   these frames (to close, for one), and would lock up
+  const bool tick = part >= 1.0f - rate->frame_eps || static_cast <double> (now - ticked) > 0.1 * static_cast <double> (SK_PerfFreq);
 
   if (tick)
-    part = std::max (part - 1.0f, 0.0f);
+  {
+    ticked = now;
+    part   = std::max (part - 1.0f, 0.0f);
+  }
 
   rate->ui_tick = tick ? 1 : 0;
+}
+
+static std::atomic <bool> frame_drawn = false; // Since the game's last update
+
+void
+SK_FAR_FPSFixes_UITick (void)
+{
+  frame_drawn = true;
+
+  UITick (rate != nullptr && ui_frame_time != nullptr ? *reinterpret_cast <const float *> (ui_frame_time) * rate->x60
+                                                      : 1.0f);
+}
+
+// The game also updates without drawing: from "Exit Game" on, it takes its world down over many
+//   updates and shows none of them.  With the tick only at each drawn frame's end, it stayed what the
+//     last frame left it at: above 60 FPS, that is "no" for most of them, and the map areas' countdown
+//       (exe+831CCB, 10 updates) then never ended.  The game waits for it, so it never closed.
+//
+//   These updates tick by the clock.
+void
+SK_FAR_FPSFixes_UpdateTick (void)
+{
+  static LONGLONG last = 0;
+
+  const LONGLONG now     = SK_QueryPerf ().QuadPart;
+  const double   seconds = static_cast <double> (now - last) / static_cast <double> (SK_PerfFreq);
+
+  last = now;
+
+  if (frame_drawn.exchange (false))
+    return;
+
+  SK_FAR_FPSFixes_PressBufferTick ();
+
+  UITick (static_cast <float> (std::clamp (seconds * 60.0, 0.0, 1.0)));
 }
 
 void
@@ -8204,6 +8289,9 @@ namespace
     int      zeros     = 0;  // frames without a call since the last with
     double   zero_secs = 0.0;
     bool     seen      = false;
+    double   still      = 0.0, // seconds that it ran while the world stood still (step at its least, 0.01),
+             still_now  = 0.0, //   in menus and loads too: a wait on the world's step would hang there
+             still_most = 0.0; //     (this one's time so far, and the longest)
     std::map <int, rate_probe_stats_s> by_rate;
   };
 
@@ -8251,7 +8339,7 @@ namespace
   {
     static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
                                     "before (0)", "before (8)", "after (0)", "past zero", "reload", "share + step",
-                                    "real step", "load + step", "tick", "tick (cmp)", "tick (lea)" };
+                                    "real step", "load + step", "tick", "tick (cmp)", "tick (lea)", "tick (far)" };
 
     return kind >= 0 && kind < static_cast <int> (std::size (names)) ? names [kind] : "?";
   }
@@ -8402,6 +8490,18 @@ namespace
       text += std::format ("  {:<52} {} / {} / {} / {} / {}\n", g->name, c [0], c [1], c [2], c [3], c [4]);
     }
 
+    text += "\nPlaces on the world's clock that ran while it stood still (menus and loads too): seconds in all, the longest\n";
+
+    for (size_t i = 0; i < rate_probe_sites.size (); ++i)
+    {
+      const auto& p = rate_probe_sites [i];
+      const auto& t = rate_probe.sites [i];
+
+      if (t.still > 0.0 && p.kind != rate_real && p.kind != rate_tick && p.kind != rate_tick_cmp && p.kind != rate_tick_lea)
+        text += std::format ("  exe+{:06X} {:<11} {:7.1f} {:7.1f}  {}\n", reinterpret_cast <uintptr_t> (p.site) - base, RateKindName (p.kind),
+                               t.still, t.still_most, p.group->name);
+    }
+
     text += "\n" + lines;
 
     const std::wstring dir = std::wstring (SK_GetConfigPath ()) + LR"(logs\)";
@@ -8456,6 +8556,13 @@ SK_FAR_RateProbe_EndFrame (void)
 
     t.calls = calls;
     t.steps = steps;
+
+    if (dc > 0)
+    {
+      t.still_now  = ds <= dc * 1311 ? t.still_now + dt : 0.0; // a step of 0.02
+      t.still     += ds <= dc * 1311 ? dt               : 0.0;
+      t.still_most = std::max (t.still_most, t.still_now);
+    }
 
     if (! counted)
     {

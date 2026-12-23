@@ -399,6 +399,7 @@ void        SK_FAR_FPSFixes_SetStateTimingSub  (bool enable); // ... also for su
 void        SK_FAR_FPSFixes_PressBufferTick    (void);        // Once per frame, after the game's update
 void        SK_FAR_FPSFixes_StateTimingTick    (void);        // Once per frame, after the game's update
 void        SK_FAR_FPSFixes_UITick             (void);        // Once per frame, after the game's update
+void        SK_FAR_FPSFixes_UpdateTick         (void);        // Before each update of the game: ticks if no frame was drawn since the last
 std::string SK_FAR_FPSFixes_ClothCommand       (const std::string& what); // FAR.Debug cloth: on|off, what it ran
 std::string SK_FAR_FPSFixes_StateTimingStatus  (void);        // On/off, changes seen, frames held back
 
