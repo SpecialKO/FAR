@@ -392,7 +392,7 @@ SseRip (emitter_s& e, uint8_t op, int xmm, const volatile void* target, uint8_t 
 
 constexpr uint8_t sse_movss = 0x10, sse_store = 0x11, sse_addss = 0x58, sse_mulss = 0x59,
                   sse_subss = 0x5C, sse_minss = 0x5D, sse_divss = 0x5E, sse_maxss = 0x5F;
-constexpr uint8_t cc_ae     = 0x3;
+constexpr uint8_t cc_ae     = 0x3, cc_a = 0x7;
 constexpr uint8_t cc_s      = 0x8, cc_ns = 0x9, cc_l = 0xC, cc_ge = 0xD;
 
 void
@@ -2702,49 +2702,189 @@ BuildRateFramesReg (emitter_s& e, uint8_t* site, size_t first, size_t total, int
   return stub;
 }
 
-// movss [reg+disp8],xmmN (no REX) -> stores xmmN / step: a count in 60 FPS frames that the
-//   game counts down by 1.0 per frame.  Keeps xmm0, xmmN and the flags.
-uint8_t*
-BuildRateFramesStoreXmm (emitter_s& e, uint8_t* site)
+// Hit-stops and the slow motion's counts: they go down as each frame begins, and a hit-stop holds the
+//   frame it is set in, but not the one that ends it.  So what a frame takes off is the time of the frame
+//     before, which has been held: with frames of 17 and 2 ms in turns, this frame's own made a hit-stop
+//       of 7 frames last 5.8 to 6.8.  And no count ends early, only up to a frame late.
+struct stop_time_s
 {
-  if (site [0] != 0xF3 || site [1] != 0x0F || site [2] != 0x11 || (site [3] & 0xC0) != 0x40)
+  float   step;   // The last frame's real time (1.0 at 60 FPS, slow motion left out; 1.0 while off), 1.0 at the most
+  int32_t q16;    // ... x 65536, without the limit
+  float   ended;  // A count that has this much left is over (rounding, a limiter's jitter)
+  int32_t unused;
+} *stop_time = nullptr;
+
+constexpr float stop_time_ended = 0.05f;
+
+// The frame timer has measured a new frame; 'last': what it had for the one before
+void
+RateStopStep (float last)
+{
+  if (stop_time == nullptr)
+    return;
+
+  const float step = rate->enabled ? std::clamp (last, rate->step_min, rate->step_max) : 1.0f;
+
+  stop_time->step = std::min (step, 1.0f);
+  stop_time->q16  = static_cast <int32_t> (lrintf (step * 65536.0f));
+}
+
+// ecx = the whole 60 FPS frames that are over now, for a count of them.  eax = the time since the last
+//   one was over (x 65536), before and after; it can be a little below 0.  Changes the flags.
+void
+EmitRateWholeFrames (emitter_s& e)
+{
+  e.bytes ({ 0x03, 0x05 }); e.rip (&stop_time->q16);              // add  eax,[q16]
+  e.bytes ({ 0x8D, 0x88 });                                       // lea  ecx,[rax+0.05]
+  e.i32   (static_cast <int32_t> (stop_time_ended * 65536.0f));
+  e.bytes ({ 0xC1, 0xF9, 0x10 });                                 // sar  ecx,16
+  auto some = e.jcc8 (cc_ns);
+  e.bytes ({ 0x31, 0xC9 });                                       // xor  ecx,ecx
+  e.bind8 (some);
+  e.bytes ({ 0x51 });                                             // push rcx
+  e.bytes ({ 0xC1, 0xE1, 0x10 });                                 // shl  ecx,16
+  e.bytes ({ 0x29, 0xC8 });                                       // sub  eax,ecx
+  e.bytes ({ 0x59 });                                             // pop  rcx
+}
+
+// The countdown of an actor's time node (rdx, r10d = 0), 28 bytes at 'site':
+//     eax = [rdx+28h] (delay) | > 0: dec, speed [rdx+14h] = 1.0, store, jmp | dec [rdx+24h] (length) |
+//       cmp [rdx+24h],r10d
+//   Both go down by the whole 60 FPS frames that are over.  The rest is kept in [rdx+20h] above its
+//     lowest bit: the game sets it to 1 with each new hit-stop, to 0 at its end, and only tests it for 0.
+//       What the delay's last frame had too much is not taken off the length, which would be short.
+uint8_t*
+BuildRateStopNode (emitter_s& e, uint8_t* site)
+{
+  if (memcmp (site, "\x8B\x42\x28\x85\xC0\x7E", 6) != 0 || memcmp (site + 21, "\xFF\x4A\x24\x44\x39\x52\x24", 7) != 0)
     return nullptr;
 
-  uint8_t*      stub = e.p;
-  const uint8_t n    = static_cast <uint8_t> ((site [3] >> 3) & 7);
+  uint8_t* stub = e.p;
 
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
-  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
-  e.call  (rate_step_fn);
-  e.bytes ({ 0x0F, 0x28, static_cast <uint8_t> (0xC0 | n) });     // movaps xmm0,xmmN
-  SseRip  (e, sse_divss, 0, &rate->step);
-  e.bytes ({ 0xF3, 0x0F, 0x11, static_cast <uint8_t> (site [3] & 0xC7), site [4] }); // movss [reg+disp8],xmm0
-  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
+  e.bytes ({ 0x51 });                                             // push rcx
+  e.bytes ({ 0x8B, 0x42, 0x20 });                                 // mov  eax,[rdx+20h]
+  e.bytes ({ 0xD1, 0xF8 });                                       // sar  eax,1
+  EmitRateWholeFrames (e);
+  e.bytes ({ 0x8D, 0x44, 0x00, 0x01 });                           // lea  eax,[rax+rax+1]
+  e.bytes ({ 0x89, 0x42, 0x20 });                                 // mov  [rdx+20h],eax
+  e.bytes ({ 0x8B, 0x42, 0x28 });                                 // mov  eax,[rdx+28h]
+  e.bytes ({ 0x85, 0xC0 });                                       // test eax,eax
+  auto stopped = e.jcc8 (cc_le);
+  e.bytes ({ 0x29, 0xC8 });                                       // sub  eax,ecx
+  auto more = e.jcc8 (cc_g);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor  eax,eax
+  e.bytes ({ 0xC7, 0x42, 0x20, 0x01, 0x00, 0x00, 0x00 });         // mov  dword [rdx+20h],1
+  e.bind8 (more);
+  e.bytes ({ 0x59 });                                             // pop  rcx
+  CopyCode (e, site + 9, 10);                                     // mov  dword [rdx+14h],1.0 | mov [rdx+28h],eax
+  e.jmp   (site + 21 + static_cast <int8_t> (site [20]));
+  e.bind8 (stopped);
+  e.bytes ({ 0x29, 0x4A, 0x24 });                                 // sub  [rdx+24h],ecx
+  e.bytes ({ 0x59 });                                             // pop  rcx
+  CopyCode (e, site + 24, 4);                                     // cmp  [rdx+24h],r10d
+  e.jmp   (site + 28);
+
+  return stub;
+}
+
+// dec eax | mov [rdi+disp8],eax  (5 bytes at 'site', eax > 0): a count of frames of the slow motion
+//   manager, of which there is one.  It goes down by the whole 60 FPS frames that are over.  What is left
+//     of a frame is kept here with the count it belongs to: another count has been set since, and starts
+//       a new one.  Keeps the registers, not the flags.
+uint8_t*
+BuildRateStopCount (emitter_s& e, uint8_t* site)
+{
+  if (memcmp (site, "\xFF\xC8\x89\x47", 4) != 0)
+    return nullptr;
+
+  auto* kept = reinterpret_cast <int32_t *> (e.p);                // The count, and its rest
+  kept [0] = kept [1] = 0;
+  e.p += 16;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x51, 0x52 });                                       // push rcx | push rdx
+  e.bytes ({ 0x89, 0xC2 });                                       // mov  edx,eax
+  e.bytes ({ 0x8B, 0x05 }); e.rip (&kept [1]);                    // mov  eax,[rest]
+  e.bytes ({ 0x3B, 0x15 }); e.rip (&kept [0]);                    // cmp  edx,[count]
+  auto same = e.jcc8 (cc_e);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor  eax,eax
+  e.bind8 (same);
+  EmitRateWholeFrames (e);
+  e.bytes ({ 0x89, 0x05 }); e.rip (&kept [1]);                    // mov  [rest],eax
+  e.bytes ({ 0x89, 0xD0 });                                       // mov  eax,edx
+  e.bytes ({ 0x29, 0xC8 });                                       // sub  eax,ecx
+  auto more = e.jcc8 (cc_ns);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor  eax,eax
+  e.bind8 (more);
+  e.bytes ({ 0x89, 0x05 }); e.rip (&kept [0]);                    // mov  [count],eax
+  e.bytes ({ 0x5A, 0x59 });                                       // pop  rdx | pop rcx
+  CopyCode (e, site + 2, 3);                                      // mov  [rdi+disp8],eax
   e.jmp   (site + 5);
 
   return stub;
 }
 
-// mov dword [rbx+disp32],<float> (10 bytes at 'site') -> stores the float / step: the same kind
-//   of count, set from a constant.  xmm0 must be dead at the site; keeps the rest and the flags.
+// dec eax | mov [rdi+disp32],eax  (8 bytes at 'site', eax > 0): a hit-stop that waits in an enemy or the
+//   player, its delay or its length.  An enemy's own length ends its hit-stop (exe+6FAD95), not the time
+//     node's.  After a hit nothing hurts it for 7 frames ([+5F28]), which only pass once it moves again:
+//       at 60 FPS that is over 12 frames after the hit, and 2B's light attack hits it again in the 13th,
+//         with the blade about to leave it.  So this one must not end late, as the others may: from 2/3
+//           of a frame on, the second hit is lost.  It ends up to a frame early.
+//   The game sets both before the enemy's update in the frame of the hit, which takes 1 off right away.
+//     So does this, and then each frame's own time.  From then on the count is x 65536, with bit 30 set
+//       to tell it from a new one: the game only tests it for 0 by then.
 uint8_t*
-BuildRateFramesStoreRbx (emitter_s& e, uint8_t* site)
+BuildRateStopQueue (emitter_s& e, uint8_t* site)
 {
-  SK_ReleaseAssert (site [0] == 0xC7 && site [1] == 0x83);
-
-  auto* frames = reinterpret_cast <float *> (e.p);
-  memcpy (frames, site + 6, sizeof (float));
-  e.p += 16;
+  if (memcmp (site, "\xFF\xC8\x89\x87", 4) != 0)
+    return nullptr;
 
   uint8_t* stub = e.p;
 
+  e.bytes ({ 0x0F, 0xBA, 0xF0, 0x1E });                           // btr  eax,30
+  auto running = e.jcc8 (cc_b);
+  e.bytes ({ 0xFF, 0xC8 });                                       // dec  eax
+  e.bytes ({ 0xC1, 0xE0, 0x10 });                                 // shl  eax,16
+  e.bytes ({ 0xEB, 0x00 });                                       // jmp  first
+  uint8_t* first = e.p - 1;
+  e.bind8 (running);
   e.call  (rate_step_fn);
-  SseRip  (e, sse_movss, 0, frames);
-  SseRip  (e, sse_divss, 0, &rate->step);
-  e.bytes ({ 0xF3, 0x0F, 0x11, 0x83,
-             site [2], site [3], site [4], site [5] });           // movss [rbx+disp32],xmm0
-  e.jmp   (site + 10);
+  RateOp  (e, { 0x2B }, 0, &rate->step_q16);                      // sub  eax,[step_q16]
+  e.bind8 (first);
+  e.bytes ({ 0x3D });                                             // cmp  eax,0.95: the last frame that fits is over
+  e.i32   (static_cast <int32_t> ((1.0f - stop_time_ended) * 65536.0f));
+  auto over = e.jcc8 (cc_l);
+  e.bytes ({ 0x0F, 0xBA, 0xE8, 0x1E });                           // bts  eax,30
+  e.bytes ({ 0xEB, 0x00 });                                       // jmp  store
+  uint8_t* store = e.p - 1;
+  e.bind8 (over);
+  e.bytes ({ 0x31, 0xC0 });                                       // xor  eax,eax
+  e.bind8 (store);
+  CopyCode (e, site + 2, 6);                                      // mov  [rdi+disp32],eax
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// subss xmm0,<1.0> ('sub' bytes at 'site') | comiss xmm0,<0>  (3 bytes): the same for a count that is a
+//   float.  By no more than 1.0 a frame, as in the game: after a perfect dodge a count of 5 has to end
+//     before one of 8 does (see rate_slowmo), and one long frame must not end both.
+uint8_t*
+BuildRateStopFloat (emitter_s& e, uint8_t* site, size_t sub)
+{
+  if (memcmp (site, "\xF3\x0F\x5C", 3) != 0 || memcmp (site + sub, "\x0F\x2F", 2) != 0)
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0x05 }); e.rip (&stop_time->step); // subss  xmm0,[step]
+  e.bytes ({ 0x0F, 0x2F, 0x05 });       e.rip (&stop_time->ended); // comiss xmm0,[ended]
+  auto more = e.jcc8 (cc_a);
+  e.bytes ({ 0x0F, 0x57, 0xC0 });                                 // xorps  xmm0,xmm0
+  e.bind8 (more);
+  CopyCode (e, site + sub, 3);                                    // comiss xmm0,<0>
+  e.jmp   (site + sub + 3);
 
   return stub;
 }
@@ -4056,7 +4196,11 @@ void
 __fastcall
 FrameTime_Detour (uint8_t* timer, int measure, float fixed)
 {
+  const float last = *reinterpret_cast <const float *> (timer + 0xB0);
+
   FrameTime_Original (timer, measure, fixed);
+
+  RateStopStep (last);
 
   if (measure != 0 && rate != nullptr && rate->enabled && rate_steplock.installed)
   {
@@ -5364,61 +5508,71 @@ InstallRateFixes (void)
 
   // Slow motion and hit-stops (static manager exe+12512E8, updated once per frame by
   //   exe+832550): each time scale it sets lasts a number of frames, counted down by one
-  //     per frame ([+2C], [+38], [+40], [+50], [+60]; the [+68] delay before the main slow
+  //     per frame ([+2C], [+38], [+40], [+50], [+60], [+64]; the [+68] delay before the main slow
   //       motion by 1.0), so they end twice as fast at 120 FPS (measured: 120 frames at x0.5
   //         lasted 2.0 s at 60 FPS, 1.0 s at 120).  The main slow motion [+18] already counts
-  //           with the frame time.  Each setter converts its length from 60 FPS frames.
+  //           with the frame time.
+  //
+  //   The lengths stay as the game sets them, and count down by the real time (RateStopStep; without
+  //     its hook, rate_steplock, by one per frame).  Up to 2.0.20 each length was converted where it was
+  //       set, with that one frame's time: when frames took turns at 17 and 2 ms on a busy PC, a hit-stop
+  //         set in a short one lasted up to 0.64 s instead of 0.12.
   {
-    auto s2c   = FindAll ("Slow motion length [+2C]",     "F3 0F 11 73 28 89 7B 2C 48 8B 5C 24 40",                       0);
-    auto s50   = FindAll ("Slow motion length [+50]",     "F3 0F 11 73 54 89 73 50 C7 43 58 00 00 70 42",                 0);
-    auto s60   = FindAll ("Slow motion length [+60]",     "F3 0F 11 77 5C 89 77 60 83 BF E8 00 00 00 00",                 0);
-    auto s38   = FindAll ("Slow motion length [+38]",     "F3 0F 11 7B 30 F3 0F 11 73 34 89 7B 38",                       5);
-    auto s40   = FindAll ("Slow motion length [+40]",     "F3 0F 11 49 3C 44 89 41 40 C3",                                0);
-    auto s68   = FindAll ("Slow motion delay [+68]",      "F3 0F 11 7B 70 F3 0F 11 73 68 EB",                             5);
-    auto set38 = FindAll ("Slow motion length [+38] set", "66 0F 6E C2 0F 57 C9 0F 5B C0 0F 2F C1 76 10 66 0F 6E 41 38", 0);
+    auto s2c   = FindAll ("Slow motion count [+2C]",        "85 C0 7E ?? FF C8 89 47 2C 66 0F 6E C0 0F 5B C0 0F 2F C6 77",                         4);
+    auto s38   = FindAll ("Slow motion count [+38]",        "85 C0 7E ?? FF C8 89 47 38 66 0F 6E C0 0F 5B C0 0F 2F C6 77",                         4);
+    auto s50   = FindAll ("Slow motion count [+50]",        "85 C0 7E ?? FF C8 89 47 50 85 C0 7F",                                                 4);
+    auto s64   = FindAll ("Slow motion counts [+64] [+60]", "85 C0 7E 05 FF C8 89 47 64 8B 47 60 85 C0 7E 07 FF C8 89 47 60 EB",                   4);
+    auto s40   = FindAll ("Slow motion count [+40]",        "F3 0F 10 4F 3C FF C8 89 47 40 EB",                                                    5);
+    auto s68   = FindAll ("Slow motion delay [+68]",        "0F 2F C6 F3 0F 10 3D ?? ?? ?? ?? 76 ?? F3 0F 5C C7 0F 2F C6 F3 0F 11 47 68 77",      13);
 
     // A perfect dodge slows the player and the enemies 5 frames after it ([+68]), and the player's
     //   own count of 8 frames, set just before (player +16958h, exe+4a3390, down by 1.0 per frame
     //     at exe+524569), then gives the player back their speed ([+F0] = 1).  The manager clears
-    //       [+F0] while nothing is slowed, so the 8 must end after the 5: with the 5 converted
-    //         alone, above 96 FPS the player stayed at 10% and the enemies at 1% of their speed
+    //       [+F0] while nothing is slowed, so the 8 must end after the 5: with only the 5 in real
+    //         time, above 96 FPS the player stayed at 10% and the enemies at 1% of their speed
     //           (the manager's scale counts twice for them then), for all 3 s.
-    auto pl    = FindAll ("Slow motion, player's delay",  "C7 83 ?? ?? ?? ?? 01 00 00 00 48 8D 0D ?? ?? ?? ?? C7 83 ?? ?? ?? ?? 00 00 00 41 E8", 17);
+    auto pl    = FindAll ("Slow motion, player's delay",    "0F 2F C7 76 ?? F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 83 ?? ?? ?? ?? 77 ?? 89 AB", 5);
 
-    // Actor hit-stops: each actor's time node (exe+14BAD0: scale, frames r8d, delay r9d) is
-    //   counted down by one per frame (exe+14C090: delay +28, then frames +24), and enemies
-    //     can queue one behind a delay of their own (exe+62EA10: +6178, counted down per frame
-    //       at exe+600A92).  A hit freezes the struck enemy (and 2B) at 1% for 3 frames: 50 ms
-    //         at 60 FPS, 25 ms at 120.  Em8000 (chapter 17-6) finished its attacks ~0.5 s
-    //           sooner under attack at 120.  Optional: a build without them keeps the rest.
-    auto node  = FindAll ("Entity hit-stop length (time node)", "F3 0F 11 48 14 44 89 40 24 44 89 48 28 C3",                         0);
-    auto queue = FindAll ("Entity hit-stop delay (enemy)",      "F3 0F 11 B1 ?? ?? 00 00 44 89 89 ?? ?? 00 00 89 99 ?? ?? 00 00 48 8B 5C 24 40", 8);
+    // Actor hit-stops: each actor's time node (set at exe+14BAD0: scale, frames, delay) is counted
+    //   down by one per frame (exe+14C090: delay +28, then frames +24).  A hit freezes the struck
+    //     enemy (and 2B) at 1% for 3 frames: 50 ms at 60 FPS, 25 ms at 120.  Em8000 (chapter 17-6)
+    //       finished its attacks ~0.5 s sooner under attack at 120.  The enemies' and the player's
+    //         own queue of one (exe+62EA10, exe+4354B0) has counts of its own: see BuildRateStopQueue.
+    //           Optional: a build without them keeps the rest.
+    auto node  = FindAll ("Entity hit-stop count (time node)", "44 39 52 20 74 ?? 8B 42 28 85 C0 7E ?? FF C8 C7 42 14 00 00 80 3F 89 42 28 EB ?? FF 4A 24 44 39 52 24 7F", 6);
+    const std::vector <uint8_t*> queue [] = {
+      FindAll ("Enemy hit-stop's delay",   "FF C8 89 87 78 61 00 00 85 C0 7F",    0), // exe+600A92 +6178
+      FindAll ("Enemy hit-stop's length",  "FF C8 89 87 74 61 00 00 48 8D 8F",    0), // exe+600AE3 +6174
+      FindAll ("Player hit-stop's delay",  "FF C8 89 87 3C 06 01 00 85 C0",       0), // exe+42A55C +1063C
+      FindAll ("Player hit-stop's length", "FF C8 89 87 38 06 01 00 48 8B 07",    0), // exe+42A676 +10638
+    };
 
-    bool ok = all ({ &s2c, &s50, &s60, &s38, &s40, &s68, &set38, &pl });
-
-    uint8_t* delay = ok ? BuildRateFramesStoreXmm (e, s68 [0]) : nullptr;
-
-    ok = ok && delay != nullptr;
+    bool ok = all ({ &s2c, &s38, &s50, &s64, &s40, &s68, &pl }) && ReadRipFloat (pl [0], 4, 8) == 1.0f;
 
     if (ok)
     {
-      jumps.push_back ({ s2c   [0], BuildRateFramesReg (e, s2c [0], 5, 8, 7), 8 }); // movss [rbx+28h],xmm6 | mov [rbx+2Ch],edi
-      jumps.push_back ({ s50   [0], BuildRateFramesReg (e, s50 [0], 5, 8, 6), 8 }); // movss [rbx+54h],xmm6 | mov [rbx+50h],esi
-      jumps.push_back ({ s60   [0], BuildRateFramesReg (e, s60 [0], 5, 8, 6), 8 }); // movss [rdi+5Ch],xmm6 | mov [rdi+60h],esi
-      jumps.push_back ({ s38   [0], BuildRateFramesReg (e, s38 [0], 5, 8, 7), 8 }); // movss [rbx+34h],xmm6 | mov [rbx+38h],edi
-      jumps.push_back ({ s40   [0], BuildRateFramesReg (e, s40 [0], 5, 9, 8), 9 }); // movss [rcx+3Ch],xmm1 | mov [rcx+40h],r8d
-      jumps.push_back ({ s68   [0], delay,                                     5 }); // movss [rbx+68h],xmm6
-      jumps.push_back ({ pl    [0], BuildRateFramesStoreRbx (e, pl [0]),      10 }); // mov dword [rbx+16958h],8.0
-      jumps.push_back ({ set38 [0], BuildRateFramesEdx (e, set38 [0], 0, 7),   7 }); // edx | movd xmm0,edx | xorps xmm1,xmm1
+      stop_time  = reinterpret_cast <stop_time_s *> (e.p);
+      *stop_time = { 1.0f, 65536, stop_time_ended, 0 };
+      e.p       += sizeof (stop_time_s);
+
+      jumps.push_back ({ s2c [0],      BuildRateStopCount (e, s2c [0]),       5 }); // dec eax | mov [rdi+2Ch],eax
+      jumps.push_back ({ s38 [0],      BuildRateStopCount (e, s38 [0]),       5 });
+      jumps.push_back ({ s50 [0],      BuildRateStopCount (e, s50 [0]),       5 });
+      jumps.push_back ({ s64 [0],      BuildRateStopCount (e, s64 [0]),       5 });
+      jumps.push_back ({ s64 [0] + 12, BuildRateStopCount (e, s64 [0] + 12),  5 }); // ... [rdi+60h]
+      jumps.push_back ({ s40 [0],      BuildRateStopCount (e, s40 [0]),       5 });
+      jumps.push_back ({ s68 [0],      BuildRateStopFloat (e, s68 [0], 4),    7 }); // subss xmm0,xmm7 | comiss xmm0,xmm6
+      jumps.push_back ({ pl  [0],      BuildRateStopFloat (e, pl  [0], 8),   11 }); // subss xmm0,[1.0] | comiss xmm0,xmm7
 
       for (auto* n : node)
-      {
-        jumps.push_back ({ n,     BuildRateFramesReg (e, n,     5, 9, 8), 9 });   // movss [rax+14h],xmm1 | mov [rax+24h],r8d
-        jumps.push_back ({ n + 9, BuildRateFramesReg (e, n + 9, 0, 5, 9), 5 });   // mov [rax+28h],r9d | ret
-      }
+        jumps.push_back ({ n, BuildRateStopNode (e, n), 5 });                                // mov eax,[rdx+28h] | test eax,eax
 
-      for (auto* q : queue)                                                        // mov [rcx+6178h],r9d
-        jumps.push_back ({ q, BuildRateFramesReg (e, q, 0, 7, 9), 7 });
+      for (auto& sites : queue)
+        for (auto* q : sites)
+          jumps.push_back ({ q, BuildRateStopQueue (e, q), 8 });                             // dec eax | mov [rdi+..],eax
+
+      for (auto& j : jumps)
+        ok = ok && j.stub != nullptr;
     }
 
     finish (rate_slowmo, ok);
@@ -7928,8 +8082,6 @@ InstallRateFixes (void)
       const char*   other  = nullptr;
       size_t        other_count = 1;
     } list [] = {
-      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 3C 06 01 00 85 C0" }, // exe+42A55C hit-stop delay +1063C
-      { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 38 06 01 00 48 8B 07" }, // exe+42A676 hit-stop length +10638
       { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 80 04 01 00 C7 05 ?? ?? ?? ?? 00 00 00 40" }, // exe+42A71E Pl0000 +10480 60
       { &rate_plmoves,        rate_tick,       8, "FF C8 89 87 88 08 01 00 F3 0F 10 87 5C 08 01 00" }, // exe+42CFFD weapon skill blast wait +10888
       { &rate_plmoves,        rate_step,       5, "F3 41 0F 5C C0 F3 0F 11 87 30 08 01 00" }, // exe+42EA32 cursor blend +10830 -0.1
