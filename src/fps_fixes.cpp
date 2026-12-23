@@ -181,6 +181,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_corestream{ "Em4000 core rapid stream (one shot per 1/30 s)" },
              rate_podburst  { "Pod burst (16 shots, one per frame)" },
              rate_podgun    { "Pod gun reload (rounded up to whole frames)" },
+             rate_podprogs  { "Pod programs that repeat (Decoy, Gravity Bomb, Spear)" },
              rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_heal      { "Em8000 healing (per frame)" },
              rate_bipedspin { "Goliath Biped spinning attack (em004x)" },
@@ -1403,19 +1404,22 @@ BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
 //       at 60 FPS, but 5 instead of 4 at 120.  Above 60 FPS this loads the time less what the last
 //         round ran over, and a hair (frame_eps) less, so that whole frames end where they should.
 //   The time is the one it takes at 60 FPS: 0.25 s is 16 frames there, not 15, for the rounding.
+//   Also for mov [reg+disp],eax (6 bytes), with the time that is in eax given.
 //   Keeps every register and the flags.
 uint8_t*
-BuildRateReloadCarry (emitter_s& e, uint8_t* site)
+BuildRateReloadCarry (emitter_s& e, uint8_t* site, float in_eax = 0.0f)
 {
   const uint8_t reg = site [1] & 7;
 
-  SK_ReleaseAssert (site [0] == 0xC7 && (site [1] & 0xF8) == 0x80 && reg != 4);
+  SK_ReleaseAssert (site [0] == (in_eax > 0.0f ? 0x89 : 0xC7) && (site [1] & 0xF8) == 0x80 && reg != 4);
 
   int32_t disp;
   float   time, hair = rate->frame_eps / rate->x60;
 
   memcpy (&disp, site + 2, 4);
-  memcpy (&time, site + 6, 4);
+
+  if (in_eax > 0.0f) time = in_eax;
+  else               memcpy (&time, site + 6, 4);
 
   volatile float left  = time;                                    // (the game's own rounding)
   float          time60 = 0.0f;
@@ -1460,7 +1464,7 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site)
   e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
   e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
   e.bytes ({ 0x9D });                                             // popfq
-  e.jmp   (site + 10);
+  e.jmp   (site + (in_eax > 0.0f ? 6 : 10));
 
   return stub;
 }
@@ -2165,6 +2169,7 @@ enum rate_kind_e
   rate_after_2,   //                     xmm2
   rate_past_zero, // BuildRatePastZero
   rate_reload,    // BuildRateReloadCarry
+  rate_reload_eax, //                     mov [reg+disp],eax with 0.25 s in eax
   rate_share_step, // mulss xmmN,xmmK (4 bytes, a share) | <op> xmmN,[rip+c] (an amount x step):
                   //   x -= x * share + c, as two BuildRateOperand stubs in a row
 
@@ -7874,6 +7879,9 @@ InstallRateFixes (void)
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 89 88 08 3E" }, // exe+6836C1 Em3000, 0.1333 s
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 00 00 80 3E" }, // exe+6837CC Em3000, 0.25 s
       { &rate_bosstimers, rate_reload,    10, "C7 87 94 C3 02 00 55 55 D5 3E" }, // exe+6837F9 Em3000, 0.4167 s
+      { &rate_podprogs,   rate_reload,    10, "C7 87 0C 3A 00 00 CD CC CC 3D 41 B8 02 00 04 00", 2 }, // exe+6F8871 A100 Decoy, a shot every 0.1 s, and exe+6E6F4D, its twin
+      { &rate_podprogs,   rate_reload,    10, "C7 87 04 3A 00 00 CD CC CC 3D" }, // exe+6E945D R050 Spear, the next spear after 0.1 s
+      { &rate_podprogs,   rate_reload_eax, 6, "89 87 08 3A 00 00 41 B8 02 00 04 00" }, // exe+6F42DD A130 Gravity Bomb, a bomb every 0.25 s
       { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
       { &rate_elevwait,   rate_step,       8, "F3 0F 5C C8 F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 14 0F 57 C0 0F 2F C8", 4, 4 }, // exe+829CAA, 829D2D, 82A3C6, 82A445 elevator wait +14 -= step + 1, subss 1.0
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
@@ -8011,6 +8019,7 @@ InstallRateFixes (void)
           case rate_after_2:   stub = BuildRateLoadScale    (e, s, len, 2);               break;
           case rate_past_zero: stub = BuildRatePastZero     (e, s);                       break;
           case rate_reload:    stub = BuildRateReloadCarry  (e, s);                       break;
+          case rate_reload_eax: stub = BuildRateReloadCarry (e, s, 0.25f);                break;
           case rate_share_step:
             if (uint8_t* amount = BuildRateOperand (e, chase, s + 4, len - 4, rate_step))
               stub = BuildRateOperand (e, chase, s, 4, rate_share, amount);
@@ -8779,7 +8788,7 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_tankturn,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_podprogs, &rate_tankturn,
                         &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases,  &rate_podglides, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_camheight, &rate_cameases, &rate_uieases, &rate_shotline, &rate_bulletpath, &rate_cloth, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks, &rate_plsteps, &rate_ensteps, &rate_camsteps,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
