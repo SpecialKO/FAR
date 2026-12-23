@@ -180,7 +180,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_empcore   { "Em4000 EMP core turn, spin and bone ease" },
              rate_corestream{ "Em4000 core rapid stream (one shot per 1/30 s)" },
              rate_podburst  { "Pod burst (16 shots, one per frame)" },
-             rate_podgun    { "Pod gun reload (one frame more than its time)" },
+             rate_podgun    { "Pod gun reload (rounded up to whole frames)" },
              rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_heal      { "Em8000 healing (per frame)" },
              rate_bipedspin { "Goliath Biped spinning attack (em004x)" },
@@ -1466,12 +1466,12 @@ BuildRateReloadCarry (emitter_s& e, uint8_t* site)
 }
 
 // movss [rbx+disp],xmm0 (8 bytes): a countdown of xmm0 60 FPS frames (T) reloaded by a shot, whose
-//   next one always comes a whole frame after the countdown is at 0 or below: ceil (T) + 1 frames.
-//     That frame is shorter above 60 FPS, where this adds the rest of it, rounds T up as 60 FPS does
-//       and takes off what the last countdown ran past 0, or else a hair (frame_eps), so that whole
-//         frames end where they should.  Keeps every register and the flags.
+//   next one comes in the frame that finds the countdown at 0 or below: after ceil (T) frames.  Above
+//     60 FPS, this rounds T up as 60 FPS does and takes off what the last countdown ran past 0, or else
+//       a hair (frame_eps), so that whole frames end where they should.  Keeps every register and the
+//         flags.
 uint8_t*
-BuildRateReloadLate (emitter_s& e, uint8_t* site)
+BuildRateReloadWhole (emitter_s& e, uint8_t* site)
 {
   SK_ReleaseAssert (site [0] == 0xF3 && site [1] == 0x0F && site [2] == 0x11 && site [3] == 0x83);
 
@@ -1497,8 +1497,6 @@ BuildRateReloadLate (emitter_s& e, uint8_t* site)
   SseRip  (e, sse_addss, 1, &rate->one);
   e.bind8 (whole);
   e.bytes ({ 0x0F, 0x28, 0xC1 });                                 // movaps xmm0,xmm1      ceil (T)
-  SseRip  (e, sse_addss, 0, &rate->one);
-  SseRip  (e, sse_subss, 0, &rate->step);                         //                     + 1 - step
   e.bytes ({ 0xF3, 0x0F, 0x10, 0x8B }); e.i32 (disp);             // movss xmm1,[rbx+disp]
   e.bytes ({ 0xF3, 0x0F, 0x58, 0xC8 });                           // addss xmm1,xmm0       (with what is left)
   SseRip  (e, sse_subss, 0, &rate->frame_eps);
@@ -5228,16 +5226,20 @@ InstallRateFixes (void)
     finish (rate_podburst, ok);
   }
 
-  // The Pod's gun (exe+628A00): each shot sets the countdown +17D0 to 6 (more while it has been fired
-  //   for long), and the next one comes a frame after that is over.  Measured: a shot every 0.1167 s
-  //     at 60 FPS (7 frames) and every 0.1083 s at 120 (13), so more shots the higher the frame rate.
+  // The Pod's gun (exe+628A00): each shot sets the countdown +17D0 to the gun's reload (4 to 6), and the
+  //   next one comes as soon as that is over.  Measured at 60 FPS: a shot every 4 frames with 4, and
+  //     every 6 with 6.  A reload that is no whole number of the frames it takes would last longer, at
+  //       144 FPS 10 frames instead of 9.6: what it ran over is taken off the next one.
+  //
+  //   (2.0.15 to 2.0.19 added the rest of one more 60 FPS frame, after shots 13 frames apart at 120 FPS
+  //     with a reload of 6: 40 shots in 3 s at 120 FPS then, against 45 at 60.)
   {
     auto reload = FindAll ("Pod gun reload", "F3 0F 59 C6 F3 0F 11 83 D0 17 00 00 85 FF 75 06 FF 8B D4 17 00 00", 4);
 
     const bool ok = all ({ &reload });
 
     if (ok)
-      jumps.push_back ({ reload [0], BuildRateReloadLate (e, reload [0]), 8 }); // movss [rbx+17D0h],xmm0
+      jumps.push_back ({ reload [0], BuildRateReloadWhole (e, reload [0]), 8 }); // movss [rbx+17D0h],xmm0
 
     finish (rate_podgun, ok);
   }
