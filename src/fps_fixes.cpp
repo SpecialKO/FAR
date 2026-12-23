@@ -7914,10 +7914,6 @@ InstallRateFixes (void)
       { &rate_looks,      rate_step,       9, "F3 0F 58 C6 0F 29 7C 24" }, // exe+6A1D3C Em2000 +90
       { &rate_looks,      rate_before_0,   5, "F3 0F 58 43 18 F3 0F 11 43 18 8B 87 90 05 00 00" }, // exe+65CDDC Em5000FloatRubble +18
       { &rate_looks,      rate_step,       9, "F3 0F 5C C1 F3 0F 11 43 18" }, // exe+65CE30 Em5000FloatRubble +18
-      { &rate_looks,      rate_step,       7, "F3 0F 5C CA 0F 2F C8 F3 0F 11 8F 34 6A 01 00" }, // exe+4FE992 +16A34 countdown, subss 0.25
-      { &rate_looks,      rate_step,       7, "F3 0F 5C CA 0F 2F C8 F3 0F 11 8F 3C 6A 01 00" }, // exe+4FE9B6 +16A3C countdown, subss 0.25
-      { &rate_looks,      rate_step,       7, "F3 0F 5C CA 0F 2F C8 F3 0F 11 8F 44 6A 01 00" }, // exe+4FE9DA +16A44 countdown, subss 0.25
-      { &rate_looks,      rate_step,       7, "F3 0F 5C CA 0F 2F C8 F3 0F 11 8F 4C 6A 01 00" }, // exe+4FE9FE +16A4C countdown, subss 0.25
       { &rate_looks,      rate_reg_keep,   7, "F3 0F 5C FE 0F 28 CE", 2 }, // exe+5743D0 air speed blend
       { &rate_looks,      rate_reg_keep,   7, "F3 0F 5C F7 0F 28 C7" }, // exe+68FF5D air speed blend
       { &rate_looks,      rate_after_0,    5, "F3 41 0F 5F C1 F3 0F 58 C1" }, // exe+6BBBF9 Em0120 +80
