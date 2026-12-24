@@ -189,6 +189,9 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_enrepeats { "Enemy attacks and effects that repeat (every 0.05-0.4 s)" },
              rate_flyrepeats{ "Flying boss: shots that repeat (every 0.07-0.5 s)" },
              rate_gunrepeats{ "Guns and bullets that repeat (every 0.08-0.25 s)" },
+             rate_flightgun { "Flight unit's gun (a shot every 3 frames)" },
+             rate_hackdown  { "Destroyed hacking enemies (gone after 5, 12 and 300 frames)" },
+             rate_npcattacks{ "Androids beside or against the player: attacks' length, knockback" },
              rate_tankturn  { "Goliath Tank turning blend (Em0110)" },
              rate_heal      { "Em8000 healing (per frame)" },
              rate_bipedspin { "Goliath Biped spinning attack (em004x)" },
@@ -5301,6 +5304,34 @@ InstallRateFixes (void)
     finish (rate_flyergun, ok);
   }
 
+  // The flight unit's gun in its two forms (exe+4C5E50 [+16C30], exe+5285B0 [+16C30]), and two guns of
+  //   the player built the same way (exe+517030 [+12B74], exe+517370 [+12B70]), which were not seen in
+  //     use.  A shot sets the time to [+15D74] frames, always 2, and the next one comes on the frame after
+  //       it is out, so every 3 frames at 60 FPS: 50 ms.  Measured: 50 ms at 60 FPS, 38 to 42 ms at 190
+  //         to 280.  The whole of it, the counting and the shot, runs on the frames that start a 60 FPS one.
+  {
+    auto form1 = FindAll ("Flight unit gun (1)", "0F 2F BB 30 6C 01 00 73 ?? 48 8B 8B 10 06 00 00", 0);
+    auto form2 = FindAll ("Flight unit gun (2)", "0F 2F BF 30 6C 01 00 73 ?? 48 8B 8F 10 06 00 00", 0);
+    auto left  = FindAll ("Player gun (+12B74)", "0F 2F B1 74 2B 01 00 73 ?? 48 8B 89 10 06 00 00", 0);
+    auto right = FindAll ("Player gun (+12B70)", "0F 2F B1 70 2B 01 00 73 ?? 48 8B 89 10 06 00 00", 0);
+
+    bool ok = all ({ &form1, &form2, &left, &right });
+
+    // comiss 0,[time] | jae shoot | ... | +26h call <frame time> | ... | +47h jmp <end>
+    if (ok)
+      for (auto* s : { form1 [0], form2 [0], left [0], right [0] })
+        ok = ok && s [0x26] == 0xE8 && s [0x47] == 0xE9;
+
+    if (ok)
+      for (auto* s : { form1 [0], form2 [0], left [0], right [0] })
+      {
+        jumps.push_back ({ s,        BuildRateUiTickGate (e, s, 7, DecodeRipTarget (s + 0x47, 1, 5)), 7 });
+        jumps.push_back ({ s + 0x26, BuildRateBeatTime   (e, s + 0x26),                               5 });
+      }
+
+    finish (rate_flightgun, ok);
+  }
+
   // Hacking core parts (update exe+6c7640): two parts turn by [+1504] degrees every frame,
   //   [part+84] += [+1504] x pi/180.  The rbx twin of the spin above.  The degrees-to-radians
   //     factor (mulss xmm0,[rip]) is multiplied by step.
@@ -8201,6 +8232,14 @@ InstallRateFixes (void)
       { &rate_gunrepeats, rate_reload,    10, "C7 87 1C 16 00 00 CD CC 4C 3E" }, // exe+6CBDFC BehaviorBullet +161C, every 0.2 s
       { &rate_gunrepeats, rate_reload,    10, "C7 87 D0 1C 00 00 CD CC CC 3D" }, // exe+6D14D4 BehaviorFunnel +1CD0, every 0.1 s
       { &rate_gunrepeats, rate_reload_eax3,  6, "89 87 7C 0C 00 00 48 8B 07" }, // exe+7071A8 Pl0013 +C7C, every 0.2 s
+
+      // Behavior's slot +20 is "how many frames is this step?", and it is 1 for every class (exe+437F70).
+      //   Only five places ask.  An attack's TIME_<n> (a weapon's or an android's attack table) is one of
+      //     them, for a plunge from the air, which ends after 45 frames; the player's own counts by time
+      { &rate_hackdown,   rate_before_0,   8, "F3 0F 10 8F F8 3E 00 00 F3 0F 5C C8" }, // exe+6B954B a destroyed hacking enemy (+3EF0 its step), +3EF8: 5 frames until it cannot be hit
+      { &rate_hackdown,   rate_before_0,   8, "F3 0F 10 8F F4 3E 00 00 F3 0F 5C C8", 2 }, // exe+6B95D4, 6B960C ... +3EF4: 12 frames until it is hidden, 300 until it is removed
+      { &rate_npcattacks, rate_before_0,  10, "0F 28 C8 48 8D 8B E0 14 00 00 E8 ?? ?? ?? ?? 85 C0" }, // exe+70CF05 AttackStateNPC: TIME_<n>, how long an attack goes on
+      { &rate_npcattacks, rate_before_0,   8, "FF 50 20 0F 28 D0 48 8D 54 24 ??", 1, 3 }, // exe+70EBC9 DamageStateNPC: thrown back 0.4 m a frame
       { &rate_hackprog,   rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? FF 92 00 01 00 00 F3 0F 10 8F 04 65 01 00" }, // exe+42BC1E 9S hacks Eve +16500, movss 0.0001
       { &rate_elevwait,   rate_step,       8, "F3 0F 5C C8 F3 0F 5C 0D ?? ?? ?? ?? F3 0F 11 4F 14 0F 57 C0 0F 2F C8", 4, 4 }, // exe+829CAA, 829D2D, 82A3C6, 82A445 elevator wait +14 -= step + 1, subss 1.0
       { &rate_looks,      rate_share,      5, "F3 41 0F 59 CA F3 0F 58 C8 F3 0F 11 8F BC 75 02 00 F3 0F 10 0D" }, // exe+55BCEB +275BC, mulss 0.1
@@ -9272,7 +9311,8 @@ SK_FAR_FPSFixes_Summary (void)
                         &rate_routemove, &rate_facing, &rate_rumble, &rate_sleep, &rate_signals, &rate_triggers, &rate_sceneends, &rate_routeends, &rate_inputbuf, &rate_rootblend, &rate_dodgeend, &rate_countdown, &rate_steplock, &rate_airhover, &rate_airmove, &rate_flymove, &rate_platpush, &rate_animals, &rate_animaljump, &rate_framemoves, &rate_objtimers, &rate_enemyramp, &rate_eases,
                         &rate_menulist, &rate_marquee, &rate_marqueepp, &rate_uifade, &rate_uitimers, &rate_textskip,
                         &rate_plmoves, &rate_weapontimers, &rate_worldtimers, &rate_enemymoves, &rate_scriptwaits, &rate_camtimers, &rate_systimers, &rate_menutimers, &rate_mapmode, &rate_uirotate,
-                        &rate_fxdebris, &rate_fxribbons, &rate_fxbolts, &rate_fxtint, &rate_fxfades } )
+                        &rate_fxdebris, &rate_fxribbons, &rate_fxbolts, &rate_fxtint, &rate_fxfades,
+                        &rate_podprogs, &rate_buddyfire, &rate_enrepeats, &rate_flyrepeats, &rate_gunrepeats, &rate_flightgun, &rate_hackdown, &rate_npcattacks } )
   {
     summary += group->installed ? "  + " : "  - (not found) ";
     summary += group->name;
