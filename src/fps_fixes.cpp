@@ -165,8 +165,9 @@ std::atomic <bool>              rate_probe_ready = false; // The list is complet
 
 rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_hackpath  { "Hacking enemy patterns (figure-8, sway, spin)" },
-             rate_hackfire  { "Hacking enemy fire cycle (pause timers)" },
-             rate_hackburst { "Hacking enemy gun burst (cooldown)" },
+             rate_hackfire  { "Hacking enemies' guns" },
+             rate_shipgun   { "Ship gun (hacking, Ending E)" },
+             rate_flyergun  { "Enemy guns with a set interval (Em0030, Em3000)" },
              rate_hackspin  { "Hacking core part spin" },
              rate_plship    { "Player ship move (Pl0000, Ending E)" },
              rate_shippush  { "Ship push (knockback, both ships)" },
@@ -1295,112 +1296,53 @@ BuildRateIntAddEbx (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// mov eax,[reg+src] | mov [reg+dst],eax (6 + 6 bytes): a timer of T seconds (re)loaded at the
-//   start of a state.  At 60 FPS the state lasts whole frames, ceil (T x 60), and the changes
-//     of state around it cost whole frames too; above 60 FPS those shrink to the frame time.
-//       Above 60 FPS this loads (ceil (T x 60) + frames - per_step x step) / 60 instead: the
-//         same time as at 60 FPS, less what the changes of state still cost at this rate.
-//   Keeps every register but eax (left as the value stored) and the flags.
+// call <an object's frame time, seconds, in xmm0> (5 bytes), for timers that decide what happens on which
+//   frame: above 60 FPS xmm0 is the time of one 60 FPS frame on frames that start one (ui_tick), and 0 on
+//     the others, so the timers run out after as many 60 FPS frames as they do at 60 FPS.  It is exactly
+//       1/60 then, unless the object is slowed down, as the rounding of the timers depends on it.
+//   Keeps every register but xmm0 and those the call itself changes.
 uint8_t*
-BuildRateWholeFrameTimer (emitter_s& e, uint8_t* site, float frames, float per_step)
+BuildRateBeatTime (emitter_s& e, uint8_t* site)
 {
-  SK_ReleaseAssert (site [0] == 0x8B && (site [1] & 0xC7) == 0x83 &&
-                    site [6] == 0x89 && (site [7] & 0xC7) == 0x83);
+  SK_ReleaseAssert (site [0] == 0xE8);
 
-  uint8_t* stub = e.p;
-  uint8_t* data;
+  static constexpr float sixtieth = 1.0f / 60.0f,
+                         close_sq = 2.8e-8f;                      // (1 % of it) squared
 
-  CopyCode (e, site, 12);                                         // the original load and store
-  e.call  (rate_step_fn);
-  e.bytes ({ 0x9C });                                             // pushfq
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
-  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
-  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
-  SseRip  (e, sse_movss, 1, &rate->step);
-  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
-  auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
-  e.bytes ({ 0x66, 0x0F, 0x6E, 0xC0 });                           // movd xmm0,eax
-  SseRip  (e, sse_mulss, 0, &rate->x60);
-  SseRip  (e, sse_subss, 0, &rate->frame_eps);
-  e.bytes ({ 0x66, 0x0F, 0x3A, 0x0A, 0xC0, 0x0A });               // roundss xmm0,xmm0,0Ah (up)
-  auto k_frames = e.p + 4;                                        // (its disp32, patched below)
-  e.bytes ({ 0xF3, 0x0F, 0x58, 0x05 }); e.i32 (0);                // addss xmm0,[frames]
-  auto k_step   = e.p + 4;
-  e.bytes ({ 0xF3, 0x0F, 0x59, 0x0D }); e.i32 (0);                // mulss xmm1,[per_step]
-  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
-  SseRip  (e, sse_divss, 0, &rate->x60);
-  e.bytes ({ 0x66, 0x0F, 0x7E, 0xC0 });                           // movd eax,xmm0
-  CopyCode (e, site + 6, 6);                                      // mov [reg+dst],eax
-  e.bind8 (at60);
-  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
-  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
-  e.bytes ({ 0x9D });                                             // popfq
-  e.jmp   (site + 12);
-
-  data = e.p;
-  memcpy (e.p, &frames,   4); e.p += 4;
-  memcpy (e.p, &per_step, 4); e.p += 4;
-
-  auto patch = [](uint8_t* disp, const uint8_t* target)
-  {
-    const auto rel = static_cast <int32_t> (target - (disp + 4));
-    memcpy (disp, &rel, 4);
-  };
-  patch (k_frames,     data);
-  patch (k_step,       data + 4);
-
-  return stub;
-}
-
-// <len bytes of the original> | above 60 FPS, if the timer [rbx+disp] > 0 (it was just reloaded):
-//   timer += (frames - per_step x step) / 60, the time that changes of state cost at 60 FPS
-//     on top of the timer, less what they still cost at this rate.
-//   Keeps every register and the flags.
-uint8_t*
-BuildRateAddLostFrames (emitter_s& e, uint8_t* site, size_t len, int32_t disp,
-                        float frames, float per_step)
-{
   uint8_t* data = e.p;
 
-  memcpy (e.p, &frames,   4); e.p += 4;
-  memcpy (e.p, &per_step, 4); e.p += 4;
+  memcpy (e.p, &sixtieth, 4); e.p += 4;
+  memcpy (e.p, &close_sq, 4); e.p += 4;
 
   uint8_t* stub = e.p;
 
-  auto rbx_disp = [&](uint8_t op, uint8_t xmm)                     // op xmm,[rbx+disp]
-  {
-    e.bytes ({ 0xF3, 0x0F, op, static_cast <uint8_t> (0x83 | (xmm << 3)) });
-    e.i32   (disp);
-  };
-
-  CopyCode (e, site, len);
+  e.call  (DecodeRipTarget (site, 1, 5));                         // the original call
   e.call  (rate_step_fn);
   e.bytes ({ 0x9C });                                             // pushfq
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xE0 });                     // lea rsp,[rsp-20h]
-  e.bytes ({ 0x0F, 0x11, 0x04, 0x24 });                           // movups [rsp],xmm0
-  e.bytes ({ 0x0F, 0x11, 0x4C, 0x24, 0x10 });                     // movups [rsp+10h],xmm1
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0xF0 });                     // lea rsp,[rsp-10h]
+  e.bytes ({ 0x0F, 0x11, 0x0C, 0x24 });                           // movups [rsp],xmm1
   SseRip  (e, sse_movss, 1, &rate->step);
   e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (&rate->step_whole);      // comiss xmm1,[step_whole]
   auto at60 = e.jcc8 (cc_ae);                                     // (60 FPS, or the setting off)
-  rbx_disp (sse_movss, 0);                                        // movss xmm0,[rbx+disp]
-  e.bytes ({ 0x0F, 0x57, 0xC9 });                                 // xorps xmm1,xmm1
-  e.bytes ({ 0x0F, 0x2F, 0xC1 });                                 // comiss xmm0,xmm1
-  auto idle = e.jcc8 (cc_be);                                     // (not reloaded: nothing fired)
-  SseRip  (e, sse_movss, 1, &rate->step);
-  SseRip  (e, sse_mulss, 1, data + 4);                            // xmm1 = per_step x step
+  e.cmp_byte0 (&rate->ui_tick);
+  auto tick = e.jcc8 (cc_ne);
+  e.bytes ({ 0x0F, 0x57, 0xC0 });                                 // xorps xmm0,xmm0
+  auto none = e.jcc8 (cc_e);                                      // (still equal)
+  e.bind8 (tick);
+  e.bytes ({ 0xF3, 0x0F, 0x5E, 0xC1 });                           // divss xmm0,xmm1
+  e.bytes ({ 0x0F, 0x28, 0xC8 });                                 // movaps xmm1,xmm0
+  SseRip  (e, sse_subss, 1, data);
+  e.bytes ({ 0xF3, 0x0F, 0x59, 0xC9 });                           // mulss xmm1,xmm1
+  e.bytes ({ 0x0F, 0x2F, 0x0D }); e.rip (data + 4);               // comiss xmm1,[close_sq]
+  auto slowed = e.jcc8 (0x7);                                     // ja
   SseRip  (e, sse_movss, 0, data);
-  e.bytes ({ 0xF3, 0x0F, 0x5C, 0xC1 });                           // subss xmm0,xmm1
-  SseRip  (e, sse_divss, 0, &rate->x60);
-  rbx_disp (sse_addss, 0);                                        // addss xmm0,[rbx+disp]
-  rbx_disp (sse_store, 0);                                        // movss [rbx+disp],xmm0
+  e.bind8 (slowed);
+  e.bind8 (none);
   e.bind8 (at60);
-  e.bind8 (idle);
-  e.bytes ({ 0x0F, 0x10, 0x04, 0x24 });                           // movups xmm0,[rsp]
-  e.bytes ({ 0x0F, 0x10, 0x4C, 0x24, 0x10 });                     // movups xmm1,[rsp+10h]
-  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x20 });                     // lea rsp,[rsp+20h]
+  e.bytes ({ 0x0F, 0x10, 0x0C, 0x24 });                           // movups xmm1,[rsp]
+  e.bytes ({ 0x48, 0x8D, 0x64, 0x24, 0x10 });                     // lea rsp,[rsp+10h]
   e.bytes ({ 0x9D });                                             // popfq
-  e.jmp   (site + len);
+  e.jmp   (site + 5);
 
   return stub;
 }
@@ -5197,57 +5139,166 @@ InstallRateFixes (void)
     finish (rate_hackpath, ok);
   }
 
-  // Hacking enemy fire cycle (the core turrets, same class as the pattern flyers above):
-  //   armed for a window [+3734] of 0.1 s (from +3730), then a pause [+373C] of 0.01 s
-  //     (from +3738), firing whenever armed and the cooldown +36F8 (0.1 s from +3768) is out.
-  //       The timers count the entity delta, but at 60 FPS each state lasts whole frames and
-  //         every change of state costs one: 8-9 frames a volley, against about 0.11 s plus
-  //           a few frame times above 60 FPS.  Measured: 7.1 volleys/s at 60 FPS, 8.9 at 316.
+  // Hacking enemies' guns (the cores' attacks).  Small state machines: armed for a window [+3734], a pause
+  //   [+373C], a cooldown [+36F8] between shots, a second to wind up [+5A24], one time per arm of a spiral
+  //     (exe+6ca3e0), and every change of state is on a frame of its own.  At 60 FPS each of these takes
+  //       whole frames, and one more where rounding leaves a hair over 0: 0.1 s is 7 of them, 0.117 s.
+  //         At 120 FPS that was 0.108 s: more shots in a burst, and the pauses did not fit either
+  //           (0.625-0.633 s from volley to volley instead of 0.617).
   //
-  //   Only the pause is lengthened.  The window must stay as long as the cooldown, or the
-  //     cooldown runs out inside the window and the core fires twice per window.
+  //   So above 60 FPS all of it only runs on frames that start a 60 FPS frame, with the time of one
+  //     (BuildRateBeatTime), while what the same functions move and aim (exe+6ca140, exe+6c8020, the
+  //       turning core parts) still runs on every frame:
   //
-  //   update exe+6c7ec0 (this core): the pause loads on the frame the window runs out and
-  //     counts from the next one; arming waits for the cooldown and returns, firing comes on
-  //       the next frame.  At 60 FPS the cooldown, as long as the window, is often still a
-  //         hair over 0 after 6 frames (float), costing a frame half the time.  60 FPS: fire,
-  //           5 frames, pause loaded, 3.5 frames on average to the next fire.  Above 60 FPS:
-  //             0.1 + pause + one frame time.  Pause = (ceil (P x 60) + 1.5 - step) / 60.
-  //   update exe+6c7640: window and pause both count down on the frame they are loaded, and
-  //     the window again on the frame that arms and fires.  Pause = (ceil + 0.5 - step) / 60.
-  //     (Simulated, 75-500 FPS: 7.1 and 8.0 volleys/s, as at 60 FPS; 8.3-9.0 without.)
+  //     exe+6c7640  core 1: the window and the pause, then, after the turning and the aiming, the gun
+  //     exe+6c7870  core 2: states 0-2 (3 and 4 tilt its parts, over 60 frames)
+  //     exe+6c7dd0  core 3: the pause (state 0), then exe+6c9260: the window (state 1), and by the attack
+  //                   its movement (exe+6c8020) and guns (exe+6c8650, exe+6b81a0)
+  //     exe+6c7ec0  the other cores: all but the aiming
+  //     exe+6ca3e0  the spiral's arms, called by the aiming
   {
-    auto pause1 = FindAll ("Hacking fire pause",        "8B 83 38 37 00 00 89 83 3C 37 00 00 FF 83 EC 3F 00 00 48 8B CB",    0);
-    auto pause2 = FindAll ("Hacking fire pause (alt.)", "89 83 F4 36 00 00 8B 83 38 37 00 00 89 83 3C 37 00 00 48 8B CB E8", 6);
+    auto window1 = FindAll ("Hacking gun time (window 1)",   "E8 ?? ?? ?? ?? F3 0F 10 8B 34 37 00 00 0F 2F CE",       0, 2);
+    auto window2 = FindAll ("Hacking gun time (window 2)",   "E8 ?? ?? ?? ?? F3 0F 10 8B 34 37 00 00 33 C0 0F 2F CE", 0);
+    auto window3 = FindAll ("Hacking gun time (window 3)",   "E8 ?? ?? ?? ?? F3 0F 10 8B 34 37 00 00 33 C9 0F 2F CE", 0);
+    auto pause   = FindAll ("Hacking gun time (pause)",      "E8 ?? ?? ?? ?? F3 0F 10 8B 3C 37 00 00",                0, 4);
+    auto cool1   = FindAll ("Hacking gun time (cooldown 1)", "E8 ?? ?? ?? ?? F3 0F 10 8B F8 36 00 00 F3 0F 5C C8",    0, 4);
+    auto cool2   = FindAll ("Hacking gun time (cooldown 2)", "E8 ?? ?? ?? ?? F3 0F 10 8E F8 36 00 00 F3 0F 5C C8",    0);
+    auto wind1   = FindAll ("Hacking gun time (wind-up 1)",  "E8 ?? ?? ?? ?? F3 0F 10 8B 24 5A 00 00 F3 0F 5C C8",    0);
+    auto wind2   = FindAll ("Hacking gun time (wind-up 2)",  "E8 ?? ?? ?? ?? F3 0F 10 8E 24 5A 00 00 F3 0F 5C C8",    0);
+    auto arms    = FindAll ("Hacking gun time (arms)",       "48 8B CF E8 ?? ?? ?? ?? F3 0F 10 4C 1E 04 F3 0F 5C C8 0F 2F", 3);
 
-    bool ok = all ({ &pause1, &pause2 });
+    auto core1   = FindAll ("Hacking core 1",         "8B 81 E8 3F 00 00 48 89 7C 24 40 0F 29 74 24 20", 0);
+    auto core1b  = FindAll ("Hacking core 1 (gun)",   "48 8B CB E8 ?? ?? ?? ?? F3 0F 10 8B F8 36 00 00 0F 2F CE 48 8B 7C 24 40", 8);
+    auto core2   = FindAll ("Hacking core 2",         "48 8B D9 8B 89 AC 5A 00 00 85 C9 0F 84", 3);
+    auto core3   = FindAll ("Hacking core 3",         "48 8B D9 8B 89 F8 59 00 00 85 C9",       3);
+    auto core3b  = FindAll ("Hacking core 3 (guns)",  "0F 29 74 24 20 8B 89 FC 59 00 00 0F 57 F6", 5);
+    auto others  = FindAll ("Hacking core, others",   "40 53 48 83 EC 30 83 B9 E8 36 00 00 00 48 8B D9 0F 84 ?? ?? ?? ?? 83 B9 F4 36 00 00 00", 0);
+    auto rows    = FindAll ("Hacking core gun rows",  "40 53 48 81 EC C0 00 00 00 48 8B D9 0F 29 B4 24 B0 00 00 00 8B 89 04 5A 00 00", 0);
+    auto fan     = FindAll ("Hacking core gun fan",   "40 56 48 81 EC A0 00 00 00 48 8B F1 44 0F 29 44 24 60 8B 89 04 5A 00 00", 0);
+    auto spiral  = FindAll ("Hacking core gun arms",  "48 8B C4 57 48 81 EC A0 00 00 00 83 B9 F4 36 00 00 00 48 8B F9", 0);
+
+    // The first 'code' after 'from', at most 'most' bytes on
+    auto ahead = [](uint8_t* from, std::initializer_list <uint8_t> code, size_t most) -> uint8_t*
+    {
+      for (uint8_t* p = from; p < from + most; ++p)
+        if (std::equal (code.begin (), code.end (), p))
+          return p;
+
+      return nullptr;
+    };
+
+    bool ok = all ({ &window1, &window2, &window3, &pause, &cool1, &cool2, &wind1, &wind2, &arms,
+                     &core1, &core1b, &core2, &core3, &core3b, &others, &rows, &fan, &spiral });
 
     if (ok)
     {
-      jumps.push_back ({ pause1 [0], BuildRateWholeFrameTimer (e, pause1 [0], 0.5f, 1.0f), 12 });
-      jumps.push_back ({ pause2 [0], BuildRateWholeFrameTimer (e, pause2 [0], 1.5f, 1.0f), 12 });
+      uint8_t *aim   = DecodeRipTarget (core1b [0] - 5, 1, 5),                                            // exe+6ca140
+              *exit1 = ahead (core1b [0], { 0x0F, 0x28, 0x74, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3 }, 0x90),
+              *exit2 = ahead (core2  [0], { 0x48, 0x83, 0xC4, 0x30, 0x5F, 0x5D, 0x5B, 0xC3 }, 0x180),     // add rsp,30h | pop ... | ret
+              *exit3 = ahead (core3  [0], { 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3 }, 0x120),
+              *exit4 = ahead (core3b [0], { 0x0F, 0x28, 0x74, 0x24, 0x20, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3 }, 0x280),
+              *guns  = ahead (core3b [0], { 0x8B, 0x8B, 0x08, 0x5A, 0x00, 0x00, 0x85, 0xC9 }, 0x40);      // which attack: exe+6c9284
+
+      ok = exit1 != nullptr && exit2 != nullptr && exit3 != nullptr && exit4 != nullptr && guns != nullptr;
+
+      if (ok)
+      {
+        for (auto* list : { &window1, &window2, &window3, &pause, &cool1, &cool2, &wind1, &wind2, &arms })
+          for (auto* s : *list)
+            jumps.push_back ({ s, BuildRateBeatTime (e, s), 5 });
+
+        // What runs on the other frames, in place of 'len' bytes at 'site'
+        auto gate = [&](uint8_t* site, size_t len, uint8_t* between)
+        {
+          jumps.push_back ({ site, BuildRateUiTickGate (e, site, len, between), len });
+        };
+
+        auto cmp_rbx = [&](int32_t disp, uint8_t value)                // cmp dword [rbx+disp],value
+        {
+          e.bytes ({ 0x83, 0xBB }); e.i32 (disp); e.bytes ({ value });
+        };
+
+        uint8_t* between = e.p;                                        // mov eax,-1: neither state 0 nor 3
+        e.bytes ({ 0xB8, 0xFF, 0xFF, 0xFF, 0xFF });
+        e.jmp   (core1 [0] + 6);
+        gate    (core1 [0], 6, between);
+
+        between = e.p;                                                 // mov rdi,[rsp+40h], and done
+        e.bytes ({ 0x48, 0x8B, 0x7C, 0x24, 0x40 });
+        e.jmp   (exit1);
+        gate    (core1b [0], 8, between);
+
+        between = e.p;
+        cmp_rbx (0x5AAC, 2);
+        e.jcc   (0x6, exit2);                                          // jbe
+        CopyCode (e, core2 [0], 6);                                    // mov ecx,[rcx+5AACh]
+        e.jmp   (core2 [0] + 6);
+        gate    (core2 [0], 6, between);
+
+        between = e.p;
+        cmp_rbx (0x59F8, 0);
+        e.jcc   (cc_e, exit3);
+        CopyCode (e, core3 [0], 6);                                    // mov ecx,[rcx+59F8h]
+        e.jmp   (core3 [0] + 6);
+        gate    (core3 [0], 6, between);
+
+        between = e.p;
+        cmp_rbx (0x59FC, 0);
+        e.jcc   (cc_e, exit4);
+        e.jmp   (guns);
+        gate    (core3b [0], 6, between);
+
+        uint8_t* done = e.p;
+        e.bytes ({ 0xC3 });                                            // ret
+        gate    (rows   [0],  9, done);
+        gate    (fan    [0],  9, done);
+        gate    (spiral [0], 11, done);
+
+        between = e.p;
+        e.bytes ({ 0x83, 0xB9, 0xE8, 0x36, 0x00, 0x00, 0x00 });        // cmp dword [rcx+36E8h],0
+        e.jcc   (cc_e, done);
+        e.jmp   (aim);
+        gate    (others [0], 6, between);
+      }
     }
 
     finish (rate_hackfire, ok);
   }
 
-  // Hacking enemy gun burst (exe+6c8650, an attack of the AI exe+6c9260): after a 1 s wind-up,
-  //   two rows of three guns fire together whenever the cooldown +36F8 is out; each shot
-  //     reloads it (from +3768, 0.1 s on the core).  Above 0 the cooldown is counted down and
-  //       the function returns, so the frame it runs out on fires nothing: at 60 FPS a burst
-  //         every 7-8 frames (8.06/s), above 60 FPS every 0.1 s plus about a frame (9.6/s at
-  //           316 FPS).  After the guns' loop (only reached having fired, or with every gun
-  //             masked off, when the cooldown is left alone) the cooldown gets
-  //               (1.5 - 1.5 x step) / 60 more.  Simulated, 90-500 FPS: 7.9-8.0 bursts/s.
+  // The ship's gun, in the hacking games and in Ending E: while its cooldown [+128E8] is over 0 it counts
+  //   down, and at 0 a held button fires on the same frame.  0.1 s, so 7 frames at 60 FPS: a shot every
+  //     0.117 s, but every 0.108 s at 120 FPS (measured in 40 of the hacking games).  It counts on the
+  //       frames that start a 60 FPS frame.
   {
-    auto burst = FindAll ("Hacking gun burst", "4C 8D 8B 90 00 00 00 48 8B CB 4C 8D 44 24 40 48 8D 54 24 30 E8 ?? ?? ?? ?? FF C6 83 FE 03 0F 8C ?? ?? ?? ?? 44 0F 28 64 24 50", 36);
+    auto hacking = FindAll ("Hacking ship gun time", "48 8B C8 E8 ?? ?? ?? ?? F3 41 0F 59 C6 F3 0F 10 8F E8 28 01 00", 3);
+    auto ending  = FindAll ("Ending E ship gun time", "48 8B C8 E8 ?? ?? ?? ?? F3 0F 10 8F E8 28 01 00 F3 41 0F 59 C6", 3);
 
-    bool ok = all ({ &burst });
+    const bool ok = all ({ &hacking, &ending });
 
     if (ok)
-      jumps.push_back ({ burst [0], BuildRateAddLostFrames (e, burst [0], 6, 0x36F8, 1.5f, 1.5f), 6 }); // movaps xmm12,[rsp+50h]
+      for (auto* s : { hacking [0], ending [0] })
+        jumps.push_back ({ s, BuildRateBeatTime (e, s), 5 });
 
-    finish (rate_hackburst, ok);
+    finish (rate_shipgun, ok);
+  }
+
+  // Two enemy guns whose interval is a value of the enemy (or of the scene), not one in the code: the
+  //   flyers' (Em0030, exe+6c68e0): the time a burst or the pause after it takes [+2AFBC / +2AFD4] and the
+  //     gap between shots [+2AFC8], and Em3000's (exe+6d7810, +2C484, every 1/3 s).  0.2 s is 13 frames at
+  //       60 FPS, 0.217 s, but was 0.200 at 120 FPS: 8 % too fast.  Their time counts on the frames that
+  //         start a 60 FPS frame, as the hacking guns' does.  0.25 s: 0.267 s, not 0.252.
+  {
+    auto burst = FindAll ("Em0030 gun time (burst, pause)", "E8 ?? ?? ?? ?? 0F 28 D0 85 DB 74 ?? F3 0F 10 8F BC AF 02 00", 0);
+    auto shot  = FindAll ("Em0030 gun time (shots)",        "E8 ?? ?? ?? ?? F3 0F 10 8F C8 AF 02 00 0F 2F CF",             0);
+    auto opera = FindAll ("Em3000 gun time (shots)",        "E8 ?? ?? ?? ?? F3 0F 10 8F 84 C4 02 00",                      0);
+
+    const bool ok = all ({ &burst, &shot, &opera });
+
+    if (ok)
+      for (auto* s : { burst [0], shot [0], opera [0] })
+        jumps.push_back ({ s, BuildRateBeatTime (e, s), 5 });
+
+    finish (rate_flyergun, ok);
   }
 
   // Hacking core parts (update exe+6c7640): two parts turn by [+1504] degrees every frame,
@@ -9199,7 +9250,7 @@ SK_FAR_FPSFixes_Summary (void)
 {
   std::string summary;
 
-  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_hackburst, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_podprogs, &rate_tankturn,
+  for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_shipgun, &rate_flyergun, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_podprogs, &rate_tankturn,
                         &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases,  &rate_podglides, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_cameases, &rate_uieases, &rate_shotline, &rate_bulletpath, &rate_cloth, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks, &rate_plsteps, &rate_ensteps, &rate_camsteps,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
