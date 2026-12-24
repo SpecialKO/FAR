@@ -8551,6 +8551,16 @@ InstallRateFixes (void)
       { &rate_camtimers,      rate_turn_sound, 8, "F3 0F 10 05 ?? ?? ?? ?? 0F 2F C6 73 0E F3 0F 58 C6 F3 0F 59 05 ?? ?? ?? ?? EB 14 F3 0F 59 05" }, // exe+869C18 sounds: how fast the camera turns, degrees a frame
       { &rate_camtimers,      rate_per_move,   8, "F3 0F 10 97 A4 83 00 00" }, // exe+742118 a script's camera leads ahead of her by how far she moved in this frame, x +83A4 (the same at exe+743973, +8A9C, is never switched on)
       { &rate_camtimers,      rate_moved,      5, "E8 ?? ?? ?? ?? 41 0F 2F C1 76 08 F3 0F 10 B7 A8 83 00 00" }, // exe+74214A and how fast it does, if she moved over 1 cm
+      { &rate_camtimers,      rate_moved,      5, "E8 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? 0F 86 ?? ?? ?? ?? 48 8B 83 E8 00 00 00" }, // exe+83C222 the Bunker's ring turns under the player, if they moved over 1 cm (stood still under a walk)
+      { &rate_camtimers,      rate_share,      5, "F3 41 0F 59 F3 F3 41 0F 5D F4 F3 41 0F 5F F5" }, // exe+83C49E by this share of the angle, mulss 0.05 (in a register)
+      { &rate_camtimers,      rate_step,       9, "F3 44 0F 10 25 ?? ?? ?? ?? 44 0F 29 AC 24 ?? ?? ?? ?? F3 44 0F 10 2D ?? ?? ?? ?? 44 0F 29 B4 24 ?? ?? ?? ?? F3 44 0F 10 35 ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 48 8B D3 48 8D 4C 24", 0, 0, 0, 0, 1,
+          "F3 44 0F 10 25 ?? ?? ?? ?? 44 0F 29 AC 24 ?? ?? ?? ?? F3 44 0F 10 2D ?? ?? ?? ?? 44 0F 29 B4 24 ?? ?? ?? ?? F3 44 0F 10 35 ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 0F 1F 40 00 66 66 0F 1F 84 00 00 00 00 00 48 8B D3 48 8D 8D" }, // exe+83C37B but at most 2 degrees, movss 0.0349066
+      { &rate_camtimers,      rate_step,       9, "F3 44 0F 10 2D ?? ?? ?? ?? 44 0F 29 B4 24 ?? ?? ?? ?? F3 44 0F 10 35 ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 48 8B D3 48 8D 4C 24", 0, 0, 0, 0, 1,
+          "F3 44 0F 10 2D ?? ?? ?? ?? 44 0F 29 B4 24 ?? ?? ?? ?? F3 44 0F 10 35 ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 0F 1F 40 00 66 66 0F 1F 84 00 00 00 00 00 48 8B D3 48 8D 8D" }, // exe+83C38D and at least 0.01 degrees, movss 0.0002
+      { &rate_camtimers,      rate_share,      9, "F3 44 0F 59 0D ?? ?? ?? ?? F3 45 0F 5D CB" }, // exe+838F31 and at a room's door, mulss 0.1
+      { &rate_camtimers,      rate_moved,      5, "E8 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? 76 6A 4C 8D 43 50" }, // exe+3A2E4F PathCameraAction pulls the player to the middle of a side-view corridor, if they moved over 1 cm
+      { &rate_camtimers,      rate_share,      8, "0F 2F 05 ?? ?? ?? ?? 76 6A 4C 8D 43 50 48 8D 54 24 30 48 8D 4D ?? E8 ?? ?? ?? ?? F3 0F 10 15", 27 }, // exe+3A2E6F by this share of the way, movss 0.02
+      { &rate_camtimers,      rate_moved,      5, "E8 ?? ?? ?? ?? 0F 2F 05 ?? ?? ?? ?? 73 ?? 48 8D 4C 24 ?? E8" }, // exe+7320E2 mode 3 goes along with what it looks at, if that moved over 1 cm
       { &rate_camtimers,      rate_real,       8, "F3 0F 58 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 05 ?? ?? ?? ?? 77" }, // exe+725324 G1028FD0
       { &rate_camtimers,      rate_real,       5, "F3 41 0F 5C C2 41 0F 2F C0" }, // exe+726079 +8404
       { &rate_camtimers,      rate_tick,       8, "FF C8 89 86 C8 85 00 00 E9" }, // exe+728607 +85C8 60
