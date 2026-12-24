@@ -72,7 +72,7 @@ namespace
 
     explicit file_log_s (const std::wstring& path)
     {
-      Open (path, false);
+      Open (path, false, false);
     }
 
     ~file_log_s (void) override
@@ -82,12 +82,14 @@ namespace
 
     // A fresh file, or (append) the end of the one there.  Held by another (an earlier copy of
     //   FAR that kept it open, or another copy of the game on the same profile): name-1.log,
-    //   name-2.log ... instead
-    bool Open (const std::wstring& path, bool append)
+    //   name-2.log ... instead.  Each line goes to Windows at once, so it outlives a crash of the game;
+    //     commit: to the disk itself, so also one of the PC, but that takes milliseconds a line
+    bool Open (const std::wstring& path, bool append, bool commit)
     {
       std::scoped_lock lock (mutex);
 
-      const wchar_t* mode = append ? L"atc,ccs=UTF-8" : L"wtc,ccs=UTF-8";
+      const wchar_t* mode = append ? (commit ? L"atc,ccs=UTF-8" : L"at,ccs=UTF-8")
+                                   : (commit ? L"wtc,ccs=UTF-8" : L"wt,ccs=UTF-8");
 
       fp     = _wfsopen (path.c_str (), mode, _SH_DENYWR);
       opened = path;
@@ -201,7 +203,7 @@ SK_PlugIn_OpenLog (bool reload)
     return;
 
   // A reload goes on where the copy before it stopped
-  if (far_log.file.Open (ProfilePath (LR"(logs\FAR.log)"), reload))
+  if (far_log.file.Open (ProfilePath (LR"(logs\FAR.log)"), reload, true))
     sk_log.Log (L"FAR's log: %ws", far_log.file.opened.c_str ());
   else
     sk_log.Log (L"FAR's log could not be opened: FAR's lines are here");

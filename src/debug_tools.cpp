@@ -299,6 +299,7 @@ struct tracker_s
 
   iSK_Logger* log       = nullptr;
   FILE*       csv       = nullptr;
+  std::string csv_tag;               // logs\far_entity_track_<tag>.csv, "": without
 
   bool        hooked    = false;     // registration hook installed
 
@@ -761,8 +762,16 @@ StartRecording (void)
   if (tracker.csv != nullptr)
     return;
 
+  // The name comes from the console, and goes into a file name
+  std::string tag;
+
+  for (const char c : tracker.csv_tag)
+    if (isalnum (static_cast <unsigned char> (c)) || c == '_' || c == '-')
+      tag += c;
+
+  const std::string  name = "far_entity_track" + (tag.empty () ? tag : "_" + tag) + ".csv";
   const std::wstring path =
-    std::wstring (SK_GetConfigPath ()) + LR"(logs\far_entity_track.csv)";
+    std::wstring (SK_GetConfigPath ()) + LR"(logs\)" + std::wstring (name.begin (), name.end ());
 
   tracker.csv = _wfsopen (path.c_str (), L"w", _SH_DENYWR);
 
@@ -775,7 +784,7 @@ StartRecording (void)
 
     fputs ("\n", tracker.csv);
 
-    AddEvent ("Recording to logs\\far_entity_track.csv");
+    AddEvent ("Recording to logs\\" + name);
   }
 }
 
@@ -11519,6 +11528,9 @@ SetInvulnerable (bool on)
 void
 SetTargetFPS (int fps)
 {
+  // (What FAR puts back after a load, else 60 again as soon as a hacking game starts)
+  config.render.framerate.target_fps = static_cast <float> (fps);
+
   SK_GetCommandProcessor ()->ProcessCommandLine (std::format ("TargetFPS {}", fps).c_str ());
 }
 
@@ -12949,7 +12961,7 @@ ArcadeCommand (const std::string& what, const std::string& x, const std::string&
   return "arcade sweep <first> <last> [seconds] | arcade stop | arcade status";
 }
 
-// FAR.Debug hack <n> [arcade]
+// FAR.Debug hack <n> [arcade] | hack stop
 //
 //   Starts Arcade hacking game n (1-48) in gameplay, without an access point: the Arcade's own
 //     start call (exe+807C40) with the game's stage id. "arcade" also sets the flag the Arcade
@@ -12958,12 +12970,18 @@ const char* hack_start_pattern =
   "48 89 5C 24 10 48 89 6C 24 18 56 41 56 41 57 48 83 EC 40 8B 05 ?? ?? ?? ?? "
   "41 8B E9 45 8B F0 44 8B FA 8B F1 85 C0 74 ?? 83 F8 0A";
 
+// Ends the hacking game (exe+8069B0), here as lost
+const char* hack_end_pattern =
+  "48 83 EC 38 83 3D ?? ?? ?? ?? 00 0F 85 ?? ?? ?? ?? 83 3D ?? ?? ?? ?? 01 8B 05";
+
 using HackStart_pfn = void (__fastcall *)(uint32_t id, uint32_t a, uint32_t b, uint32_t c, uint32_t d, float e);
+using HackEnd_pfn   = void (__fastcall *)(uint32_t won, uint32_t normal, uint32_t c, uint32_t d);
 
 struct hack_start_s
 {
   bool                   searched = false;
   HackStart_pfn          start    = nullptr;
+  HackEnd_pfn            end      = nullptr;
   const volatile uint32_t* mode   = nullptr; // exe+11EA248: 0 or 10 to start
   std::atomic <uint32_t> id       = 0;
   std::atomic <bool>     arcade   = false;
@@ -12993,7 +13011,15 @@ HackStartOnGameThread (void)
     flags [-32] &= 0x7FFFFFFF;          // exe+1029B00
   }
 
-  hack.start (hack.id, 1, 1, 1, 1, 0.0f);
+  // (The third: the game's end waits for the Arcade's result page)
+  hack.start (hack.id, 1, hack.arcade ? 1 : 0, 1, 1, 0.0f);
+}
+
+void
+HackEndOnGameThread (void)
+{
+  if (StageAlive ())
+    hack.end (0, 1, 0, 0);
 }
 
 std::string
@@ -13010,6 +13036,16 @@ HackCommand (const std::string& which, const std::string& option)
       hack.start = reinterpret_cast <HackStart_pfn> (site);
       hack.mode  = reinterpret_cast <const volatile uint32_t *> (site + 25 + *reinterpret_cast <int32_t *> (site + 21));
     }
+
+    hack.end = reinterpret_cast <HackEnd_pfn> (SK_FAR_Input_FindPattern ("Hacking game end", hack_end_pattern));
+  }
+
+  if (which == "stop")
+  {
+    if (hack.end == nullptr)
+      return "The hacking game's end was not found in this build";
+
+    return SK_FAR_Input_RunOnGameThread (HackEndOnGameThread) ? "Ending the hacking game, as lost" : "The game's input update is not hooked";
   }
 
   if (! arcade.searched)
@@ -13018,7 +13054,7 @@ HackCommand (const std::string& which, const std::string& option)
   const int n = atoi (which.c_str ());
 
   if (n < 1 || n > 48)
-    return "hack <1-48> [arcade]";
+    return "hack <1-48> [arcade] | hack stop";
 
   if (hack.start == nullptr)
     return "The hacking game start was not found in this build";
@@ -13494,7 +13530,7 @@ HomeCommand (const std::string& what)
 
 constexpr const char* debug_help =
   "FAR.Debug <command>: status | track on/off | filter <text> | only on/off | watch <off:type ...> | fast <u/s> | "
-  "record on/off | statetiming [on/off] (player state change timing, not saved) | hangwatch [on/off] (names the draw that hangs the graphics card, slower) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
+  "record on [<tag>]/off (logs\\far_entity_track_<tag>.csv) | fps <n> (Special K's frame rate limit) | statetiming [on/off] (player state change timing, not saved) | hangwatch [on/off] (names the draw that hangs the graphics card, slower) | log game/scripts/signals on/off | capture A/B [on <event>] [until <event>] [for <s>] (event: script/signal/spawn <name>, loaded) | "
   "capture stop/disarm | pause [on/off] | step [n] | scripts hold/run | dump entities/sources/compare | writes <handle> [<offset>] [for <s>] [reads] (hardware write or access breakpoint) / writes exe <rva> (a static in the exe) | writes stop | motionlog <blend> [<s>] (root motion per layer) | "
   "chapter list | chapter <n> [2b/9s/a2] (start a Chapter Select entry) | clear events/sources/signals | reset peaks | windows on/off (the top bar and its windows) | panel [<name> [on/off]] | "
   "culling [list] [hidden/all/overridden/differs/suspect] | culling draw/hide/auto/game <model> [trigger/cell/everywhere] | culling blink <model>/off | culling where <model> | culling blocks [area] | culling entries [text] | culling import "
@@ -13531,7 +13567,7 @@ constexpr const char* debug_help =
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] (start an Arcade hacking game in gameplay) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] / hack stop (start an Arcade hacking game in gameplay, end it as lost) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -13597,8 +13633,22 @@ public:
       else if (cmd == "fast")
         tracker.fast_speed = std::max (0.0f, static_cast <float> (atof (rest ().c_str ())));
 
-      else if (cmd == "record")
-        SetRecording (ParseOnOff (take (), tracker.recording));
+      // record on [<tag>] | off   (rec in test scripts, where record records the input)
+      else if (cmd == "record" || cmd == "rec")
+      {
+        const bool enable = ParseOnOff (take (), tracker.recording);
+
+        tracker.csv_tag = take ();
+        SetRecording (enable);
+      }
+
+      else if (cmd == "fps")
+      {
+        const int fps = atoi (take ().c_str ());
+
+        SetTargetFPS (fps);
+        result = std::format ("Special K's frame rate limit is {} now", fps);
+      }
 
       else if (cmd == "statetiming")
       {
@@ -14714,6 +14764,9 @@ SK_FAR_DebugTools_KeepHealth (bool on)
 void
 SK_FAR_DebugTools_Shutdown (void)
 {
+  // A test script goes on in its own thread, and its commands would reach the next copy of FAR (a reload)
+  autoplay.stop = true;
+
   delete std::exchange (tracker.log, nullptr);
 
   if (tracker.csv    != nullptr) { fclose (tracker.csv);    tracker.csv    = nullptr; }
