@@ -292,10 +292,20 @@ namespace
   using Damage_pfn = uint64_t (__fastcall *)(uintptr_t player, int damage, int a3, float a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8);
         Damage_pfn Damage_Original = nullptr;
 
+  // ... and those of whoever else asks
+  std::atomic <uintptr_t> asked_player = 0;
+  std::atomic <int>       asked_hits   = 0, asked_damage = 0;
+
   uint64_t
   __fastcall
   Damage_Detour (uintptr_t player, int damage, int a3, float a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
   {
+    if (player == asked_player.load (std::memory_order_relaxed) && damage > 0)
+    {
+      asked_hits   ++;
+      asked_damage += damage;
+    }
+
     if (player == fight.player.load (std::memory_order_relaxed) && damage > 0)
     {
       fight.hits  ++;
@@ -1070,6 +1080,20 @@ std::string
 SK_FAR_FightLog_Motion (uintptr_t obj)
 {
   return Motion (obj);
+}
+
+void
+SK_FAR_FightLog_Damage (uintptr_t player, int& hits, int& damage)
+{
+  HookDamage ();
+
+  const bool same = asked_player.exchange (player) == player;
+
+  hits   = asked_hits  .exchange (0);
+  damage = asked_damage.exchange (0);
+
+  if (! same)
+    hits = damage = 0;
 }
 
 void

@@ -974,6 +974,12 @@ namespace
   }
 }
 
+bool
+SK_FAR_MoveTest_UseItem (int id)
+{
+  return UseItem (id);
+}
+
 // On the game's thread as each of its time steps begins: what the last one did is there to read, and what
 //   the gamepad says now is what the next one gets
 void

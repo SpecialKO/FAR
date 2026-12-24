@@ -14621,6 +14621,18 @@ SK_FAR_DebugTools_PlayerLevel (void)
   return level > 0 && level < 1000 ? level : 0;
 }
 
+int
+SK_FAR_DebugTools_ItemCount (int id)
+{
+  return FindSaveEditor () ? ItemCount (id) : 0;
+}
+
+void
+SK_FAR_DebugTools_TakeItem (int id)
+{
+  QueueItem (id, -1, false);
+}
+
 void
 SK_FAR_DebugTools_RaisePlayer (int level)
 {
@@ -14635,6 +14647,12 @@ SK_FAR_DebugTools_RobotPad (uint32_t buttons, float x, float y, float turn, floa
   autoplay.ly      = AutoplayAxis (y);
   autoplay.rx      = AutoplayAxis (turn);
   autoplay.ry      = AutoplayAxis (tilt);
+}
+
+void
+SK_FAR_DebugTools_Screenshot (void)
+{
+  Screenshot ("clean");
 }
 
 bool
@@ -14688,6 +14706,37 @@ SK_FAR_DebugTools_PutPlayer (const float pos [3], float heading)
     if (void* player = SK_FAR_Game_Player (); player != nullptr)
       WarpPlayer (player, to, rot);
   });
+}
+
+// The save of a game just begun, from the game's own two functions for it: level 1, 15 small, 5 medium
+//   and 1 large recovery items, the empty places of the lists marked as such (exe+9c37c0), and the first
+//     two weapons, in both sets (exe+9c36b0)
+using NewGameImage_pfn = void* (*)(uint8_t* image);
+
+static bool
+CallNewGameImage (NewGameImage_pfn make, NewGameImage_pfn arm, uint8_t* image)
+{
+  __try                                { make (image); arm (image); return true; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+std::string
+SK_FAR_DebugTools_NewGameImage (void)
+{
+  static uint8_t* const site = SK_FAR_Input_FindPattern ( "New game's save",
+    "48 89 5C 24 08 57 48 83 EC 20 33 C0 48 8B D9 48 89 01 33 D2 48 89 41 08 41 B8 00 00 03 00 48 83 C1 70" );
+
+  static uint8_t* const arms = SK_FAR_Input_FindPattern ( "New game's weapons",
+    "40 53 48 83 EC 20 48 8D 99 60 05 03 00 33 C0 48 8D 0D ?? ?? ?? ?? C7 83 88 81 00 00" );
+
+  // (The file has 12 bytes before what the game keeps in memory)
+  std::string file (save_file_size, '\0');
+
+  if (site == nullptr || arms == nullptr ||
+        ! CallNewGameImage (reinterpret_cast <NewGameImage_pfn> (site), reinterpret_cast <NewGameImage_pfn> (arms), reinterpret_cast <uint8_t *> (file.data ()) + 12))
+    return "";
+
+  return file;
 }
 
 // A whole save (SlotData_#.dat) into the live save image on the next time step, before the world's

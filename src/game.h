@@ -495,11 +495,24 @@ double      SK_FAR_FightLog_News     (void);                                    
 std::string SK_FAR_FightLog_Report   (void);
 bool        SK_FAR_FightLog_Write    (const std::wstring& path);
 std::string SK_FAR_FightLog_Motion   (uintptr_t obj);                           // The animation with the most weight, "": none
+void        SK_FAR_FightLog_Damage   (uintptr_t player, int& hits, int& damage); // What the player took since the last question
+
+// How the scene runner's robot keeps out of the way of attacks, a debugging aid (robot_dodge.cpp)
+void        SK_FAR_RobotDodge_Frame  (double now, const float pos [3], const char* doing);
+double      SK_FAR_RobotDodge_Blade  (uint32_t owner, float pos [3]);
+void        SK_FAR_RobotDodge_Pad    (uint32_t buttons, float x, float y);
+bool        SK_FAR_RobotDodge_Way    (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut);
+bool        SK_FAR_RobotDodge_Soft   (float reach, bool (*aims) (const float at [3], void* user), void* user); // Is a shot near that can be destroyed, and that the caller aims at?
+bool        SK_FAR_RobotDodge_Ball   (float reach, float at [3], float& in); // The first shot to get here of those that can be destroyed, in seconds
+int         SK_FAR_RobotDodge_Worst  (void); // The most damage of one hit in the last 90 s
+std::string SK_FAR_RobotDodge_Report (bool anew);
+std::string SK_FAR_RobotDodge_List   (void);
 
 // The move test, a debugging aid (move_test.cpp): what the same button presses do at several frame rates
 void        SK_FAR_MoveTest_Step     (void);                                    // The debug tools' time step hook
 void        SK_FAR_MoveTest_Shutdown (void);
 std::string SK_FAR_MoveTest_Command  (const std::string& args);                 // FAR.Debug moves
+bool        SK_FAR_MoveTest_UseItem  (int id);                                  // As from the item menu: the player uses one
 void        SK_FAR_HackPlayer_Step     (void);                                  // The debug tools' time step hook
 void        SK_FAR_HackPlayer_Shutdown (void);
 std::string SK_FAR_HackPlayer_Command  (const std::string& args);               // FAR.Debug hackplay
@@ -542,13 +555,17 @@ std::string SK_FAR_MoviePlayer_Command      (const std::string& args);     // FA
 // ... and what it uses of the debug tools
 bool        SK_FAR_DebugTools_Robot        (bool on);                         // The virtual gamepad; false: a test script has it
 void        SK_FAR_DebugTools_RobotPad     (uint32_t buttons, float x, float y, float turn, float tilt = 0.0f); // XINPUT_GAMEPAD_*, LT 10000h, RT 20000h; the sticks
+void        SK_FAR_DebugTools_Screenshot   (void);                                         // As FAR.Debug screenshot clean
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 int         SK_FAR_DebugTools_PlayerLevel  (void);                            // The controlled player's level, 0: no player or not known
+int         SK_FAR_DebugTools_ItemCount    (int id);                          // How many of an item the player carries
+void        SK_FAR_DebugTools_TakeItem     (int id);                          // ... one less, on the next frame
 void        SK_FAR_DebugTools_RaisePlayer  (int level);                       // ... raised to it on the next time step, as the game's level-up does
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
 uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            // The game's time steps so far: they stop while a tutorial window waits
 bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file);       // A whole SlotData_#.dat into the live save image, before the next phase
+std::string SK_FAR_DebugTools_NewGameImage   (void);                          // ... as a new game has it; empty when the game's function was not found
 bool        SK_FAR_DebugTools_DebugRoomWith  (const std::string& file);       // ... and the Debug Room with it, on the next time step
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
 std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
