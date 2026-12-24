@@ -500,6 +500,9 @@ std::string SK_FAR_FightLog_Motion   (uintptr_t obj);                           
 void        SK_FAR_MoveTest_Step     (void);                                    // The debug tools' time step hook
 void        SK_FAR_MoveTest_Shutdown (void);
 std::string SK_FAR_MoveTest_Command  (const std::string& args);                 // FAR.Debug moves
+void        SK_FAR_HackPlayer_Step     (void);                                  // The debug tools' time step hook
+void        SK_FAR_HackPlayer_Shutdown (void);
+std::string SK_FAR_HackPlayer_Command  (const std::string& args);               // FAR.Debug hackplay
 
 // The UI trace, a debugging aid (ui_trace.cpp): how the UI's parts move, frame by frame
 void        SK_FAR_UITrace_EndFrame  (void);
@@ -507,6 +510,26 @@ void        SK_FAR_UITrace_Shutdown  (void);
 std::string SK_FAR_UITrace_Command   (const std::string& what, const std::string& arg); // FAR.Debug uitrace
 void        SK_FAR_SceneRunner_PodProgram (int program);                        // Asks for one as the game's button does, 0: lets it go
 void        SK_FAR_SceneRunner_Each  (void (*each) (uint32_t handle, uintptr_t obj, uint32_t id, void* user), void* user); // Every entity there is
+
+struct SK_FAR_Entity
+{
+  uint32_t    handle, id;
+  uintptr_t   obj;
+  const char* type;       // Its class as RTTI names it: .?AVHackingEnemy@@
+  char        name [32];
+};
+
+void        SK_FAR_SceneRunner_EachEntity (void (*each) (const SK_FAR_Entity& e, void* user), void* user);
+bool        SK_FAR_SceneRunner_Hacking    (void);                               // A hacking game runs
+
+// The story's digital worlds: the scene runner's robot leaves them to the hacking player
+bool        SK_FAR_HackPlayer_World      (bool person, uint32_t& buttons, float& x, float& y, float& aim_x, float& aim_y);
+std::string SK_FAR_HackPlayer_WorldState (void);
+void        SK_FAR_HackPlayer_WorldLeft  (void);
+bool        SK_FAR_SceneRunner_Ray       (const float from [3], const float to [3], float hit [3], float normal [3]);
+void        SK_FAR_SceneRunner_Zones     (void (*each) (const float pos [3], uint32_t id, void* user), void* user);
+void        SK_FAR_SceneRunner_Say       (const std::string& line);             // A line for the run's report
+void        SK_FAR_SceneRunner_Run       (int& scene, int& run, float& rate);   // The one that plays
 
 // The movie player, a debugging aid (movie_player.cpp): plays any movie from the title screen
 struct      SK_FAR_CodeScan;
@@ -529,6 +552,7 @@ bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file);       //
 bool        SK_FAR_DebugTools_DebugRoomWith  (const std::string& file);       // ... and the Debug Room with it, on the next time step
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
 std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
+std::string SK_FAR_DebugTools_Hack         (int game);                        // Starts an Arcade hacking game (1-48), 0: ends it as lost
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
 bool        SK_FAR_DebugTools_SetToken     (const char* name);                // One of the story's marks
 bool        SK_FAR_DebugTools_KeepHealth   (bool on);                         // Hit, but losing no health; what it was

@@ -239,6 +239,7 @@ namespace
     double                    leave = 0.0;      // ... and to leave alone for so long
     bool                      hunt  = false;    // ... or to attack before it is in battle
     int                       uneven = 0;       // while one is there, each frame takes up to this much longer (ms)
+    int                       save   = 0;       // the save slot the runs start with, 1-3 (0: the newest save)
     double                    still  = 0.0;     // the robot does nothing for so long at the start of each run (s)
     std::vector <std::pair <double, uint32_t>> presses; // ... but press a button then (s), as at a prompt
     std::vector <std::pair <double, int>> hitches; // ... or single ones do: when, how much (ms)
@@ -357,9 +358,8 @@ namespace
     double   talk_wait = 0.0;              // since when a talk's line waits for a button (TalkWaits)
     bool     talk_told = false;            // ... said once a run
 
-    uint32_t hacked    = 0;                // what it shoots at in a hacking game
-    int      hack_left = 0;                // ... what is left of everything there
-    double   hack_at   = 0.0;              // ... since when nothing got less
+    bool     digital    = false;           // on the platforms of a digital world
+    double   digital_at = 0.0;             // when hack_player.cpp last played there
 
     struct walk_s { vec_s pos; double at = 0.0, since = 0.0; float along = 0.0f; };
     std::map <uint32_t, walk_s>                    walks;  // who is on their way somewhere
@@ -1256,6 +1256,9 @@ namespace
       if (id == 0xF1200)
         bunker = obj;
 
+      if (id == 0xC510E || id == 0xC510F)
+        robot.digital = true;
+
       if (! (Peek (obj + obj_name, name) && Peek (obj + obj_pos, p)) || ! std::isfinite (p.x + p.y + p.z))
         return;
 
@@ -1309,6 +1312,7 @@ namespace
   Scan (void)
   {
     robot.goals.clear (); robot.people.clear (); robot.zones.clear (); robot.enemies.clear ();
+    robot.digital = false;
 
     static SK_FAR_ScriptTrigger triggers [1024];
     const size_t                n = std::min (SK_FAR_FPSFixes_ScriptTriggers (triggers, std::size (triggers)), std::size (triggers));
@@ -2264,76 +2268,6 @@ namespace
     return true;
   }
 
-  // A hacking game: shoots at what is nearest, the solid blocks (F5xxxh) last, from a few metres away
-  void
-  Hack (double now, float& x, float& y, float& aim_x, float& aim_y)
-  {
-    constexpr float from = 2.5f;
-
-    aim_s best;
-    float dist = 1e9f;
-    int   left = 0;
-
-    Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
-    {
-      int   hp = 0;
-      vec_s p;
-
-      if (ClassOf (obj) != ".?AVHackingEnemy@@" || ! (Peek (obj + obj_hp, hp) && hp > 0 && Peek (obj + obj_pos, p)))
-        return;
-
-      const auto  skip  = robot.skip.find (obj);
-      const float d     = Flat (p, robot.pos) + ((id >> 12) == 0xF5 ? 1000.0f : 0.0f) + (skip != robot.skip.end () && skip->second > now ? 500.0f : 0.0f);
-
-      left += hp;
-
-      if (d < dist)
-      {
-        best = { aim_e::enemy, handle, p, obj, hp };
-        dist = d;
-      }
-    });
-
-    if (best.kind == aim_e::none)
-      return;
-
-    if (robot.hack_left != left)
-    {
-      robot.hack_left = left;
-      robot.hack_at   = runner.moved = now;
-    }
-
-    if (robot.hacked != best.id)
-    {
-      robot.hacked  = best.id;
-      robot.hack_at = now;
-    }
-
-    float turn = 0.0f;
-
-    Steer (best.pos, aim_x, aim_y, turn);
-
-    const float away = Flat (best.pos, robot.pos);
-
-    // Nothing gets through for three seconds: from somewhere else, then at something else
-    const double idle = now - robot.hack_at;
-
-    if (idle > 6.0)
-      robot.skip [best.obj] = now + 8.0;
-
-    if (idle > 3.0)
-    {
-      x =  aim_y;
-      y = -aim_x;
-    }
-
-    else if (away > from + 0.5f || away < from - 1.0f)
-    {
-      x = away > from ? aim_x : -aim_x;
-      y = away > from ? aim_y : -aim_y;
-    }
-  }
-
   // Each frame: what the gamepad does
   void
   Robot (double now, const SK_FAR_TimelineState& s)
@@ -2453,6 +2387,11 @@ namespace
 
         tap (pad_b, 1.5);
       }
+
+      // "Items Obtained" closes with confirm only, and counts as part of the cutscene before it (the Ocean
+      //   Access Key at the end of scene 211).  Confirm does nothing to a cutscene
+      if (cutscene && now - robot.blind > 40.0)
+        tap (pad_a, 5.0);
 
       robot.stuck_at = robot.near_since = 0.0;
       return;
@@ -2642,14 +2581,31 @@ namespace
         robot.put_check = 0.0;
     }
 
-    // A hacking game: a little world of its own, with things to shoot
+    // As the ship: a hacking game, a little world of its own with things to shoot, or the platforms of a
+    //   digital world (hack_player.cpp plays both)
+    const auto digital = [&](bool person)
+    {
+      float aim [2] = { };
+
+      if (SK_FAR_HackPlayer_World (person, pad.buttons, pad.x, pad.y, aim [0], aim [1]))
+        runner.moved = now;
+
+      pad.aim (aim [0], aim [1]);
+
+      robot.stuck_at   = 0.0;
+      robot.digital_at = now;
+    };
+
     if (Hacking ())
     {
-      Hack (now, pad.x, pad.y, pad.turn, pad.tilt);
+      if (now - robot.scanned > 0.5)
+      {
+        robot.scanned = now;
+        Scan ();
+      }
 
-      pad.buttons    = pad_rb;
-      robot.stuck_at = 0.0;
-      boss.last      = now;
+      digital (false);
+      boss.last = now;
       return;
     }
 
@@ -2743,6 +2699,11 @@ namespace
       else
         pad.aim (0.0f, 0.0f);
     }
+
+    // In a digital world, on foot: along its platforms, to the markers and zones too.  (Walked to from
+    //   here, the marker at the start took A2 back to it each time she got to the bridge: scene 242)
+    if (robot.digital && robot.form == form_e::foot && robot.aim.kind != aim_e::enemy && robot.aim.kind != aim_e::person)
+      return digital (true);
 
     if (robot.aim.kind == aim_e::none)
       return;
@@ -3887,8 +3848,8 @@ namespace
     return data;
   }
 
-  // The world's memory in the newest save (text, 7Ch into the file), the same for every run whatever
-  //   the game has loaded or done since
+  // The world's memory in the newest save, or the one asked for (text, 7Ch into the file), the same for
+  //   every run whatever the game has loaded or done since
   std::string
   NewestWorld (void)
   {
@@ -3904,7 +3865,7 @@ namespace
       const auto t = std::filesystem::last_write_time (it->path (), e2);
 
       if ((! e2) && it->path ().filename ().wstring ().starts_with (L"SlotData_") && it->path ().extension () == L".dat" &&
-           (newest.empty () || t > time))
+           (runner.save == 0 ? newest.empty () || t > time : it->path ().stem ().wstring () == std::format (L"SlotData_{}", runner.save - 1)))
       {
         newest = it->path ();
         time   = t;
@@ -4215,6 +4176,8 @@ namespace
   void
   EndRun (bool finished, const std::string& why)
   {
+    SK_FAR_HackPlayer_WorldLeft ();
+
     scene_s& scene = runner.scenes [runner.scene];
     run_s&   run   = scene.runs [runner.run];
 
@@ -4297,6 +4260,12 @@ namespace
 
     Watch (now - runner.since);
     Robot (now, state);
+
+    if (robot.digital_at != 0.0 && now - robot.digital_at > 2.0)
+    {
+      robot.digital_at = 0.0;
+      SK_FAR_HackPlayer_WorldLeft ();
+    }
 
     if (state.place != runner.place && ! (state.place.empty () || state.loading))
     {
@@ -4656,6 +4625,76 @@ SK_FAR_SceneRunner_Each (void (*each) (uint32_t handle, uintptr_t obj, uint32_t 
   Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id) { each (handle, obj, id, user); });
 }
 
+// ... with its name and class, for the hacking player
+void
+SK_FAR_SceneRunner_EachEntity (void (*each) (const SK_FAR_Entity& e, void* user), void* user)
+{
+  Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id, uintptr_t info)
+  {
+    SK_FAR_Entity e = { handle, id, obj, ClassOf (obj).c_str (), { } };
+
+    PeekBytes (info + 8, e.name, sizeof (e.name) - 1);
+
+    each (e, user);
+  });
+}
+
+bool
+SK_FAR_SceneRunner_Hacking (void)
+{
+  return Hacking ();
+}
+
+// For the robot in a digital world: the first thing in the way from one place to another
+bool
+SK_FAR_SceneRunner_Ray (const float from [3], const float to [3], float hit [3], float normal [3])
+{
+  vec_s h, n;
+
+  if (RayFunction () == nullptr || ! Ray ({ from [0], from [1], from [2] }, { to [0], to [1], to [2] }, &h, &n))
+    return false;
+
+  hit    [0] = h.x; hit    [1] = h.y; hit    [2] = h.z;
+  normal [0] = n.x; normal [1] = n.y; normal [2] = n.z;
+
+  return true;
+}
+
+// ... the markers and the zones the story waits for
+void
+SK_FAR_SceneRunner_Zones (void (*each) (const float pos [3], uint32_t id, void* user), void* user)
+{
+  for ( const auto* list : { &robot.zones, &robot.goals } )
+  {
+    for ( const auto& a : *list )
+    {
+      const float pos [3] = { a.pos.x, a.pos.y, a.pos.z };
+      each (pos, a.id, user);
+    }
+  }
+}
+
+// ... a line for the report
+void
+SK_FAR_SceneRunner_Say (const std::string& line)
+{
+  Say (line);
+}
+
+// ... which run this is
+void
+SK_FAR_SceneRunner_Run (int& scene, int& run, float& rate)
+{
+  if (runner.scene >= runner.scenes.size () || runner.run >= runner.scenes [runner.scene].runs.size ())
+    return;
+
+  const auto& s = runner.scenes [runner.scene];
+
+  scene = s.index;
+  run   = static_cast <int> (runner.run) + 1;
+  rate  = static_cast <float> (s.runs [runner.run].rate);
+}
+
 // FAR is unloading
 void
 SK_FAR_SceneRunner_Shutdown (void)
@@ -4683,6 +4722,8 @@ namespace
     out += std::format ( "The player at {}, {}, goes for {} at {}\nWaits: {}\n", Text (robot.pos),
                            SK_FAR_Game_Player () != nullptr ? "in control" : "not in control", KindName (robot.aim.kind),
                              Text (robot.aim.pos), SK_FAR_EventTimeline_Waits () );
+
+    out += SK_FAR_HackPlayer_WorldState ();
 
     if (runner.scene < runner.scenes.size () && runner.run < runner.scenes [runner.scene].runs.size ())
     {
@@ -4739,6 +4780,7 @@ namespace
 
     runner.uneven = 0;
     runner.still  = 0.0;
+    runner.save   = 0;
     runner.presses.clear ();
     runner.hitches.clear ();
     runner.fields .clear ();
@@ -4763,6 +4805,8 @@ namespace
       else if (w.starts_with ("off:"))   runner.off   = Split (w.substr (4), ',');
       else if (w.starts_with ("parts:")) runner.parts = std::max (1,    atoi (w.c_str () + 6));
       else if (w.starts_with ("limit:")) runner.limit = std::max (10.0, atof (w.c_str () + 6));
+      // slot:1 (the first save slot's world, player and buttons: each slot has its own gamepad layout)
+      else if (w.starts_with ("slot:"))  runner.save  = std::clamp (atoi (w.c_str () + 5), 0, 3);
       // still:120 (the robot stands and presses nothing for the first 120 s of each run: what the scene
       //   does on its own, as when a player waits.  The Bunker's radio talk at 120 FPS)
       else if (w.starts_with ("still:")) runner.still = std::clamp (atof (w.c_str () + 6), 0.0, 3600.0);
@@ -4866,7 +4910,7 @@ namespace
 std::string
 SK_FAR_SceneRunner_Command (const std::string& args)
 {
-  const char* usage = "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends,all] [parts:<n>] [limit:<s>] [quiet:<s>]"
+  const char* usage = "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends,all] [parts:<n>] [limit:<s>] [quiet:<s>] [slot:<1-3>]"
                       " [watch:em<class>[:<s to leave it alone>|:hit] [uneven:<ms>] [hitch:<s>:<ms>] [fields:<offset>,...]]"
                       " [boss[:em<class>][:<s to watch it>] [cut:<s>] [nohit] [quarters:<n>]]"
                       " | scenes stop | scenes status | scenes look | scenes things [<m>] | scenes acts [all] | scenes way <x> <y> <z>"

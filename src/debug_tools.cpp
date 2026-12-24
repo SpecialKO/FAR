@@ -9676,6 +9676,7 @@ TimeStep_Detour (void* time)
 
   AutoplayFrame ();
   SK_FAR_MoveTest_Step ();
+  SK_FAR_HackPlayer_Step ();
 
   if (debug_room.pending.exchange (false))
     StartDebugRoom ();
@@ -13549,7 +13550,8 @@ constexpr const char* debug_help =
   "scripts (Faster Script Lookups: its table, and every function looked up both ways) | "
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
-  "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] [boss[:em<class>][:<s>]] [cut:<s>] [nohit] [quarters:<n>] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; boss: watch the boss's attacks and compare each of them; cut: after this many seconds of blows FAR takes the rest of the boss's quarter; nohit: never hurts the boss (does a part end in time?); quarters: stops hurting it after this many quarters; the saves are put back) | scenes look | scenes things [<m>] (the enemies and objects around the player: logs\\far_things.txt) | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
+  "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] [slot:<1-3>] [boss[:em<class>][:<s>]] [cut:<s>] [nohit] [quarters:<n>] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; boss: watch the boss's attacks and compare each of them; cut: after this many seconds of blows FAR takes the rest of the boss's quarter; nohit: never hurts the boss (does a part end in time?); quarters: stops hurting it after this many quarters; the saves are put back) | scenes look | scenes things [<m>] (the enemies and objects around the player: logs\\far_things.txt) | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
+  "hackplay <games: 1-48> [fps:60,120,60] [tries:<n>] [tag:<text>] [rec] / hackplay stop / hackplay status (a robot plays them, at each frame rate) | "
   "moves run <file> [char:2B|9S|A2] [weapons:<light>,<heavy>[,<light>,<heavy>]] [rates:60,120] [reps:<n>] [foe:<m>] [tag:<text>] | moves stop | moves status (the same button presses at each frame rate in the Debug Room, from <profile>\\FAR Tests\\<file>.txt; where they take the player each frame: logs\\far_moves_<tag>.tsv; foe: puts the nearest enemy so far ahead before each move) | "
   "uitrace start | mark <text> | stop [<tag>] (how the UI's parts move, frame by frame: logs\\far_uitrace_<tag>.bin) | "
   "movie <name>|next|previous|stop|list|then menu/next/again|status / movie window [on|off] (plays any of the game's movies, from the title screen or the main menu: movie ev0240; list: their names; then: what follows) | "
@@ -14211,6 +14213,9 @@ public:
       else if (cmd == "moves")
         result = SK_FAR_MoveTest_Command (rest ());
 
+      else if (cmd == "hackplay")
+        result = SK_FAR_HackPlayer_Command (rest ());
+
       // uitrace start | mark <text> | stop [<tag>]
       else if (cmd == "uitrace")
       {
@@ -14571,6 +14576,12 @@ SK_FAR_DebugTools_Robot (bool on)
   ours = on;
 
   return true;
+}
+
+std::string
+SK_FAR_DebugTools_Hack (int game)
+{
+  return HackCommand (game > 0 ? std::to_string (game) : "stop", "");
 }
 
 int
