@@ -1960,8 +1960,8 @@ struct far_shadow_mask_s {
   SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
 
   // FAR's mask, then its overlay, with each rule (FAR_ShadowCascades_*): [overlay * 3 + rule]
-  SK_ComPtr <ID3D11PixelShader> ps     [6];
-  bool                          failed [6] = { };
+  SK_ComPtr <ID3D11PixelShader> ps       [6];
+  SK_FAR_Attempts               attempts [6];
 
   // The overlay: drawn into this at the mask's draw, onto the screen by ImGui
   SK_ComPtr <ID3D11Texture2D>          overlay_tex;
@@ -1991,15 +1991,13 @@ SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int rule, bool overlay = false)
 
     for ( int i = 0 ; i < 6 ; ++i )
     {
-      state.ps     [i] = nullptr;
-      state.failed [i] = false;
+      state.ps       [i] = nullptr;
+      state.attempts [i] = { };
     }
   }
 
-  if (state.ps [variant].p != nullptr || state.failed [variant])
+  if (state.ps [variant].p != nullptr || (! state.attempts [variant].begin (SK_GetFramesDrawn ())))
     return state.ps [variant].p;
-
-  state.failed [variant] = true;
 
   static constexpr const char* rules [] = { "0", "1", "2" };
 
@@ -2021,16 +2019,18 @@ SK_FAR_GetShadowMaskShader (ID3D11Device* pDev, int rule, bool overlay = false)
     SK_LOG0 ( ( L"Could not compile the shadow mask shader (%d): %hs", variant,
                   errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
                                       : "no compiler" ), L"FAR PlugIn" );
+
+    state.attempts [variant].failed = true;
     return nullptr;
   }
 
   if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.ps [variant].p)))
   {
     SK_LOG0 ( ( L"Could not create the shadow mask shader (%d)", variant ), L"FAR PlugIn" );
+
+    state.attempts [variant].failed = true;
     return nullptr;
   }
-
-  state.failed [variant] = false;
 
   return state.ps [variant].p;
 }
@@ -2071,7 +2071,7 @@ SK_FAR_UseShadowMaskShader ( ID3D11DeviceContext     *pDevCtx,
 
   const int rule = SK_FAR_ShadowCascadesUsed ();
 
-  if (rule == FAR_ShadowCascades_Game || state.failed [rule])
+  if (rule == FAR_ShadowCascades_Game || state.attempts [rule].failed)
     return;
 
   SK_ComPtr <ID3D11PixelShader> pPS;

@@ -1631,7 +1631,7 @@ struct far_sun_shafts_s {
   bool                           cmp_failed = false;
 
   SK_ComPtr <ID3D11PixelShader> min_ps;     // the shadow atlas copy
-  bool                          min_failed = false;
+  SK_FAR_Attempts               min_attempts;
 
   // Steady Sun Shafts: the shadow atlas, as bound for the game's copy (kept for the frame)
   SK_ComPtr <ID3D11ShaderResourceView> atlas_srv;
@@ -1691,10 +1691,9 @@ SK_FAR_GetShaftShadowMinShader (ID3D11Device* pDev)
 {
   auto& state = far_sun_shafts;
 
-  if (state.min_ps.p != nullptr || state.min_failed)
+  // Without it the game's copies only part of a larger atlas: the shafts of the wrong shadows
+  if (state.min_ps.p != nullptr || (! state.min_attempts.begin (SK_GetFramesDrawn ())))
     return state.min_ps.p;
-
-  state.min_failed = true;
 
   static constexpr char hlsl [] =
     "cbuffer HPixel_Buffer : register (b12) { float4 g_TargetUvParam; }                      \n"
@@ -1726,16 +1725,18 @@ SK_FAR_GetShaftShadowMinShader (ID3D11Device* pDev)
     SK_LOG0 ( ( L"Could not compile the sun shaft shadow shader: %hs",
                   errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
                                       : "no compiler" ), L"FAR PlugIn" );
+
+    state.min_attempts.failed = true;
     return nullptr;
   }
 
   if (FAILED (pDev->CreatePixelShader (code->GetBufferPointer (), code->GetBufferSize (), nullptr, &state.min_ps.p)))
   {
     SK_LOG0 ( ( L"Could not create the sun shaft shadow shader" ), L"FAR PlugIn" );
+
+    state.min_attempts.failed = true;
     return nullptr;
   }
-
-  state.min_failed = false;
 
   return state.min_ps.p;
 }
@@ -3185,7 +3186,7 @@ struct far_sk_shader_desc_s {
 struct far_spot_shafts_s {
   SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
   SK_ComPtr <ID3D11PixelShader> ps;
-  bool                          failed = false;
+  SK_FAR_Attempts               attempts;
 } static far_spot_shafts;
 
 // The bytecode Special K kept of a shader, if its record is that shader's with a bytecode of
@@ -3262,10 +3263,8 @@ SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
 {
   auto& state = far_spot_shafts;
 
-  if (state.ps.p != nullptr || state.failed)
+  if (state.ps.p != nullptr || (! state.attempts.begin (SK_GetFramesDrawn ())))
     return state.ps.p;
-
-  state.failed = true;
 
   uintptr_t desc = 0;
   UINT      size = sizeof (desc);
@@ -3279,25 +3278,29 @@ SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
   {
     SK_LOG0 ( ( L"Spot light shafts: no bytecode of the game's shader %08x from Special K; "
                 L"drawn as the game draws them", FAR_SPOT_SHAFT_PS_CRC ), L"FAR PlugIn" );
+
+    state.attempts.failed = true;
     return nullptr;
   }
 
   if (! SK_FAR_PatchSpotShaftShader (code))
   {
     SK_LOG0 ( ( L"Spot light shafts: the game's shader is not the one FAR corrects" ), L"FAR PlugIn" );
+
+    state.attempts.failed = true;
     return nullptr;
   }
 
   if (FAILED (pDev->CreatePixelShader (code.data (), code.size (), nullptr, &state.ps.p)))
   {
     SK_LOG0 ( ( L"Could not create the spot light shaft shader" ), L"FAR PlugIn" );
+
+    state.attempts.failed = true;
     return nullptr;
   }
 
   SK_LOG0 ( ( L"Spot light shafts: drawn with FAR's copy of the game's shader, whose march "
               L"always ends" ), L"FAR PlugIn" );
-
-  state.failed = false;
 
   return state.ps.p;
 }
@@ -3310,7 +3313,7 @@ SK_FAR_UseSpotShaftShader ( ID3D11DeviceContext     *pDevCtx,
 {
   auto& state = far_spot_shafts;
 
-  if (state.failed || (! __FAR_SpotShaftGuard))
+  if (state.attempts.failed || (! __FAR_SpotShaftGuard))
     return;
 
   SK_ComPtr <ID3D11PixelShader> pPS;

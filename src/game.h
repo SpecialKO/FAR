@@ -1291,6 +1291,25 @@ void SK_FAR_InstallShadowSquareFit  (void);
 void SK_FAR_Shadows_Shutdown        (void); // before a reload
 void SK_FAR_SetShadowCascadeCasters (void);
 
+// Making one of FAR's shaders at a draw: not again once it failed.  What was broken off by an error in
+//   it (d3d11_events.cpp) is tried again after 60 frames, a few times
+struct SK_FAR_Attempts {
+  bool    failed = false;
+  UINT    count  = 0;
+  ULONG64 next   = 0; // The first frame to try again in
+
+  bool begin (ULONG64 frame)
+  {
+    if (failed || count >= 5 || frame < next)
+      return false;
+
+    ++count;
+    next = frame + 60;
+
+    return true;
+  }
+};
+
 // shadows.cpp
 
 // Puts the game's pixel shader back after a draw that FAR drew with its own

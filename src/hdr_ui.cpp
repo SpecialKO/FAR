@@ -127,31 +127,12 @@ struct far_hdr_ui_s {
 
   std::mutex lock; // All below
 
-  // Making one of FAR's shaders: not again once it failed.  What was broken off by an error in it is
-  //   tried again after a second or so, a few times
-  struct attempts_s {
-    bool  failed = false;
-    UINT  count  = 0;
-    ULONG next   = 0; // The first frame to try again in
-
-    bool begin (ULONG frame_now)
-    {
-      if (failed || count >= 5 || frame_now < next)
-        return false;
-
-      ++count;
-      next = frame_now + 60;
-
-      return true;
-    }
-  };
-
   struct shader_s {
     SK_ComPtr <ID3D11PixelShader> game_ps;
     const far_hdr_ui_shader_s*    info   = nullptr; // none: not one of far_hdr_ui_shaders
     uint32_t                      crc    = 0;
     SK_ComPtr <ID3D11PixelShader> ps;               // FAR's copy
-    attempts_s                    attempts;
+    SK_FAR_Attempts               attempts;
     bool                          behind_logged = false;
   };
 
@@ -178,7 +159,7 @@ struct far_hdr_ui_s {
   SK_ComPtr <ID3D11Buffer>      cb;
   float                         cb_scale       = 0.0f;
   SK_ComPtr <ID3D11PixelShader> copy_ps;
-  attempts_s                    copy_ps_attempts;
+  SK_FAR_Attempts               copy_ps_attempts;
   UINT                          behind_logged  = 0;
 
   std::map <std::string, UINT> seen;
