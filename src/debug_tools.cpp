@@ -64,6 +64,8 @@
 
 // (__target_fps: Special K's frame rate limit, through the plug-in API)
 
+bool SK_FAR_Game_Camera (float cam [3], float look [3]); // below
+
 namespace
 {
 
@@ -1800,6 +1802,20 @@ Tick (void)
 
   if (tracker.hooked)
     ReportShortLived ();
+
+  // Where the camera is and looks: yaw as the entities', speed is how far up in radians
+  if (float cam [3], look [3]; tracker.csv != nullptr && SK_FAR_Game_Camera (cam, look))
+  {
+    const float x = look [0] - cam [0], y = look [1] - cam [1], z = look [2] - cam [2];
+
+    fprintf ( tracker.csv, "%llu,%.5f,0,Camera,Camera,0,%.4f,%.4f,%.4f,%.4f,%.4f", tracker.frame, tracker.time,
+                cam [0], cam [1], cam [2], std::atan2 (x, z), std::atan2 (y, std::hypot (x, z)) );
+
+    for (size_t i = 0; i < tracker.watch_fields.size (); ++i)
+      fputs (",", tracker.csv);
+
+    fputs ("\n", tracker.csv);
+  }
 
   // Timeline: frames that game time moved in (all of them if the game state is unknown)
   if ((! tracker.game.have) || tracker.game.time_step > 0.0f)
