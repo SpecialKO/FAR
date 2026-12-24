@@ -9002,6 +9002,10 @@ InstallRateFixes (void)
 //        other half: 9S ends ~0.2 m farther and 0.025 s later (the holds stop his dodge countdown
 //          +1A80).  Not holding on such changes fixes the time but not the distance, and makes
 //            2B's dodge 0.2 m longer (tried 2026-12-10), so it stays as it is.
+//
+//  Not in a flight unit: its actions last as long at 120 FPS as at 60 without this, and it moves on
+//    during a change, so holding it only took distance away (measured 2026-12-24, scenes 92_AB and
+//      160_B: a dodge 9-13 % short, the free form's moves 2-3 %; without it both are as at 60).
 //////////////////////////////////////////////////////////////////////////////
 constexpr ptrdiff_t PlayerState      = 0x670; // Action state (+674 sub-state)
 constexpr ptrdiff_t Player_Timer     = 0x610; // -> { timer*, name "Player" }
@@ -9401,7 +9405,15 @@ SK_FAR_FPSFixes_StateTimingTick (void)
 
   __try
   {
-    StateTimingStep (player, g.timer_get (g.timer));
+    if (SK_FAR_EntityRate_PlayerFlies (player))
+    {
+      StateTimingRelease ();
+
+      st_timing.player = nullptr;
+    }
+
+    else
+      StateTimingStep (player, g.timer_get (g.timer));
   }
 
   __except (EXCEPTION_EXECUTE_HANDLER)

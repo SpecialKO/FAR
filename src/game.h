@@ -1449,6 +1449,7 @@ bool        SK_FAR_EntityPasses_Found   (void); // entity_probe.cpp: the update'
 // entity_rate.cpp: Far Enemy Updates (FAR.FarEnemyRate; FAR.Debug farrate)
 bool        SK_FAR_EntityRate_Found    (void);
 bool        SK_FAR_EntityRate_IsBoss   (uint32_t objid);                    // a boss or one of its parts (not the machines of a wave fight)
+bool        SK_FAR_EntityRate_PlayerFlies (const uint8_t* player);          // in a flight unit
 bool        SK_FAR_EntityRate_Skip     (const uint8_t* obj, uint32_t slot, float& extra); // entity_probe.cpp's stubs: skip this call, or what it makes up for
 bool        SK_FAR_EntityRate_Wants    (void);                              // keep the entity passes patched
 void        SK_FAR_EntityRate_EndFrame (void);

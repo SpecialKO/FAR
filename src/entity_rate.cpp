@@ -633,12 +633,12 @@ namespace
 
   // Does a player fly a flight unit
   bool
-  Flies (const ent_s& e)
+  Flies (const uint8_t* obj)
   {
-    const void* const* vt = *reinterpret_cast <const void* const* const *> (e.obj);
+    const void* const* vt = *reinterpret_cast <const void* const* const *> (obj);
 
     return memcmp (vt [vt_player], player_method, sizeof (player_method)) == 0 &&
-           *reinterpret_cast <const uint32_t *> (e.obj + player_unit) != 0;
+           *reinterpret_cast <const uint32_t *> (obj + player_unit) != 0;
   }
 
   // Why an enemy runs every frame whatever its distance (capped: it may wait)
@@ -851,7 +851,7 @@ namespace
         memcpy (players [np_pos++], e.obj + obj_pos, sizeof (float) * 3);
         ++stats.players;
 
-        flies |= Flies (e);
+        flies |= Flies (e.obj);
       }
 
       if (e.timer != nullptr)
@@ -1365,6 +1365,13 @@ SK_FAR_EntityRate_IsBoss (uint32_t objid)
   Find ();
 
   return Kind (objid) == kind_e::boss;
+}
+
+// The player (2021+ code) is in a flight unit
+bool
+SK_FAR_EntityRate_PlayerFlies (const uint8_t* player)
+{
+  return Flies (player);
 }
 
 // The setting: the build has the timer update and the entity passes' calls
