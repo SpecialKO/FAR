@@ -1413,6 +1413,7 @@ bool        SK_FAR_HDRUI_Draw     (ID3D11DeviceContext *pDevCtx, bool indexed, U
 void        SK_FAR_HDRUI_ToneMap  (ID3D11DeviceContext *pDevCtx);    // The tone mapper is about to draw
 bool        SK_FAR_HDRUI_Active   (void);
 void        SK_FAR_HDRUI_EndFrame (void);
+void        SK_FAR_HDRUI_DrawLost (void);                            // An error broke off one of FAR's draws
 std::string SK_FAR_HDRUI_Status   (const std::string& what);         // FAR.Debug hdrui
 
 // subtitles.cpp: Subtitle Background

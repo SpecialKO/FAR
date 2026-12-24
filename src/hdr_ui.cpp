@@ -51,6 +51,12 @@
 //               The HDR image is no source for it: the UI is blended in linear light there, which
 //                 looks different.
 //
+//   When a draw to the game's copy was not repeated in FAR's (its shader could not be made, or is
+//     not known), FAR's is behind, and the screen is drawn from the game's until FAR's holds the
+//       same again.  Drawn from one that is behind, the menus' last draw covered them with an old
+//         picture (the pause menu became four flat colours, each frame blurring the last).  From
+//           the game's, the UI is cut off at its 200 nits, but it is all there.
+//
 //   At the game's 200 nits nothing here runs.  FAR.Debug hdrui: what the UI's draws were.
 //
 
@@ -59,6 +65,7 @@
 #include "game.h"
 #include "dxbc.h"
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -116,14 +123,36 @@ struct far_hdr_ui_s {
   bool  drawn             = false; // The images hold scaled UI, not only the world
   ULONG frame             = 0;
 
+  std::atomic <bool> behind = false; // All of FAR's copies are (SK_FAR_HDRUI_DrawLost)
+
   std::mutex lock; // All below
+
+  // Making one of FAR's shaders: not again once it failed.  What was broken off by an error in it is
+  //   tried again after a second or so, a few times
+  struct attempts_s {
+    bool  failed = false;
+    UINT  count  = 0;
+    ULONG next   = 0; // The first frame to try again in
+
+    bool begin (ULONG frame_now)
+    {
+      if (failed || count >= 5 || frame_now < next)
+        return false;
+
+      ++count;
+      next = frame_now + 60;
+
+      return true;
+    }
+  };
 
   struct shader_s {
     SK_ComPtr <ID3D11PixelShader> game_ps;
     const far_hdr_ui_shader_s*    info   = nullptr; // none: not one of far_hdr_ui_shaders
     uint32_t                      crc    = 0;
     SK_ComPtr <ID3D11PixelShader> ps;               // FAR's copy
-    bool                          failed = false;
+    attempts_s                    attempts;
+    bool                          behind_logged = false;
   };
 
   std::unordered_map <ID3D11PixelShader *, shader_s> shaders;
@@ -142,13 +171,15 @@ struct far_hdr_ui_s {
     SK_ComPtr <ID3D11ShaderResourceView> srv;
     UINT                                 w = 0, h = 0;
     ULONG                                used = 0;
-    bool                                 ui   = false; // It holds scaled UI, not only the world
+    bool                                 ui    = false; // It holds scaled UI, not only the world
+    bool                                 valid = false; // FAR's holds what the game's does
   } copies [4];
 
   SK_ComPtr <ID3D11Buffer>      cb;
   float                         cb_scale       = 0.0f;
   SK_ComPtr <ID3D11PixelShader> copy_ps;
-  bool                          copy_ps_failed = false;
+  attempts_s                    copy_ps_attempts;
+  UINT                          behind_logged  = 0;
 
   std::map <std::string, UINT> seen;
   ULONG                        seen_frames = 0;
@@ -170,8 +201,13 @@ SK_FAR_HDRUI_EndFrame (void)
   auto& state = far_hdr_ui;
 
   const float white = game_state.is2017 () ? 0.0f : SK_FAR_HDRGameWhiteNits ();
+  const float scale = white > 0.0f ? SK_FAR_HDRUIWhiteNits () / white : 1.0f;
 
-  state.scale             = white > 0.0f ? SK_FAR_HDRUIWhiteNits () / white : 1.0f;
+  // At the game's brightness, nothing is repeated in FAR's copies
+  if (scale == 1.0f && state.scale != 1.0f)
+    state.behind = true;
+
+  state.scale             = scale;
   state.tonemapped_before = state.tonemapped;
   state.tonemapped        = false;
   state.draws             = 0;
@@ -194,6 +230,14 @@ SK_FAR_HDRUI_EndFrame (void)
   }
 }
 
+// An error broke off one of FAR's draws, any of them: the game's was made without FAR, so what
+//   FAR's copies of the screen hold is not known (d3d11_events.cpp)
+void
+SK_FAR_HDRUI_DrawLost (void)
+{
+  far_hdr_ui.behind = true;
+}
+
 static far_hdr_ui_s::shader_s&
 SK_FAR_HDRUI_Find (ID3D11PixelShader* pPS)
 {
@@ -203,23 +247,27 @@ SK_FAR_HDRUI_Find (ID3D11PixelShader* pPS)
   if (it != state.shaders.end ())
     return it->second;
 
+  uint32_t crc  = 0;
+  UINT     size = sizeof (crc);
+
+  // Without a checksum (Special K notes it once the shader is made): looked at again the next time
+  if ( FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
+       size != sizeof (crc) || crc == 0 )
+  {
+    static far_hdr_ui_s::shader_s unknown;
+    return unknown;
+  }
+
   if (state.shaders.size () >= 1024)
       state.shaders.clear ();
 
-  auto&    shader = state.shaders [pPS];
-  uint32_t crc    = 0;
-  UINT     size   = sizeof (crc);
+  auto& shader = state.shaders [pPS];
 
   shader.game_ps = pPS; // Kept, so no other shader gets its address
+  shader.crc     = crc;
 
-  if ( SUCCEEDED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) &&
-       size == sizeof (crc) )
-  {
-    shader.crc = crc;
-
-    for (const auto& known : far_hdr_ui_shaders)
-      if (known.crc == crc) shader.info = &known;
-  }
+  for (const auto& known : far_hdr_ui_shaders)
+    if (known.crc == crc) shader.info = &known;
 
   return shader;
 }
@@ -358,10 +406,8 @@ SK_FAR_HDRUI_BindScale (ID3D11DeviceContext* pDevCtx, ID3D11Device* pDev)
 static ID3D11PixelShader*
 SK_FAR_HDRUI_GetShader (ID3D11Device* pDev, far_hdr_ui_s::shader_s& shader)
 {
-  if (shader.ps.p != nullptr || shader.failed)
+  if (shader.ps.p != nullptr || (! shader.attempts.begin (far_hdr_ui.frame)))
     return shader.ps.p;
-
-  shader.failed = true;
 
   std::vector <uint8_t> code = SK_FAR_GetShaderBytecode (shader.game_ps.p, shader.crc);
 
@@ -370,10 +416,10 @@ SK_FAR_HDRUI_GetShader (ID3D11Device* pDev, far_hdr_ui_s::shader_s& shader)
   {
     SK_LOG0 ( ( L"UI Brightness: no copy of the game's shader %08x (%hs, %zu bytes): drawn as the game draws it",
                   shader.crc, shader.info->name, code.size () ), L"FAR PlugIn" );
+
+    shader.attempts.failed = true;
     return nullptr;
   }
-
-  shader.failed = false;
 
   return shader.ps.p;
 }
@@ -383,10 +429,8 @@ SK_FAR_HDRUI_GetCopyShader (ID3D11Device* pDev)
 {
   auto& state = far_hdr_ui;
 
-  if (state.copy_ps.p != nullptr || state.copy_ps_failed)
+  if (state.copy_ps.p != nullptr || (! state.copy_ps_attempts.begin (state.frame)))
     return state.copy_ps.p;
-
-  state.copy_ps_failed = true;
 
   // The game's (HwResolveCopyTex), but cut off at the UI's white if that is above 1.0
   static constexpr char hlsl [] =
@@ -408,10 +452,10 @@ SK_FAR_HDRUI_GetCopyShader (ID3D11Device* pDev)
     SK_LOG0 ( ( L"UI Brightness: no shader for the copy of the screen: %hs",
                   errors.p != nullptr ? static_cast <const char *> (errors->GetBufferPointer ())
                                       : "not created" ), L"FAR PlugIn" );
+
+    state.copy_ps_attempts.failed = true;
     return nullptr;
   }
-
-  state.copy_ps_failed = false;
 
   return state.copy_ps.p;
 }
@@ -473,7 +517,8 @@ SK_FAR_HDRUI_FindCopy (ID3D11Resource* pGame)
   return nullptr;
 }
 
-// The same, made if it has none
+// The same, made if it has none.  If that fails, the game's is noted all the same: it holds the
+//   screen, so what draws from it is not scaled again
 static far_hdr_ui_s::copy_s*
 SK_FAR_HDRUI_GetCopy (ID3D11Device* pDev, ID3D11Resource* pGame)
 {
@@ -513,7 +558,10 @@ SK_FAR_HDRUI_GetCopy (ID3D11Device* pDev, ID3D11Resource* pGame)
          FAILED (pDev->CreateRenderTargetView   (copy->tex.p, nullptr, &copy->rtv.p)) ||
          FAILED (pDev->CreateShaderResourceView (copy->tex.p, nullptr, &copy->srv.p)) )
     {
-      *copy = { };
+      *copy      = { };
+      copy->game = pGame;
+      copy->used = state.frame;
+
       return nullptr;
     }
 
@@ -521,10 +569,50 @@ SK_FAR_HDRUI_GetCopy (ID3D11Device* pDev, ID3D11Resource* pGame)
     copy->h = desc.Height;
   }
 
+  // Its place was another's
+  if (copy->game.p != pGame)
+    copy->valid = false;
+
   copy->game = pGame;
   copy->used = state.frame;
 
   return copy;
+}
+
+// The game makes this draw alone: if it draws to a texture FAR has a copy of, FAR's is behind now
+static void
+SK_FAR_HDRUI_NotRepeated (ID3D11DeviceContext* pDevCtx, far_hdr_ui_s::shader_s& shader)
+{
+  auto& state = far_hdr_ui;
+
+  if (std::none_of (std::begin (state.copies), std::end (state.copies), [](const auto& it) { return it.valid; }))
+    return;
+
+  SK_ComPtr <ID3D11RenderTargetView> game_rtv;
+  pDevCtx->OMGetRenderTargets (1, &game_rtv.p, nullptr);
+
+  if (game_rtv.p == nullptr)
+    return;
+
+  SK_ComPtr <ID3D11Resource> to;
+  game_rtv->GetResource (&to.p);
+
+  auto* copy = SK_FAR_HDRUI_FindCopy (to.p);
+
+  if (copy == nullptr || (! copy->valid))
+    return;
+
+  copy->valid = false;
+
+  if (state.behind_logged < 8 && (! shader.behind_logged))
+  {
+    shader.behind_logged = true;
+    ++state.behind_logged;
+
+    SK_LOG0 ( ( L"UI Brightness: the game drew to its copy of the screen, and FAR did not to its own (shader %08x, %hs): "
+                L"the menu is drawn from the game's, no brighter than %d nits",
+                  shader.crc, shader.info != nullptr ? shader.info->name : "not known", FAR_HDR_UI_GAME ), L"FAR PlugIn" );
+  }
 }
 
 // The game copies the SDR image to a texture: the same to FAR's
@@ -553,17 +641,17 @@ SK_FAR_HDRUI_DrawCopy (const far_hdr_ui_call_s& call, ID3D11Device* pDev, const 
   SK_ComPtr <ID3D11Resource> to;
   targets.rtv [0]->GetResource (&to.p);
 
-  auto* copy_ps = SK_FAR_HDRUI_GetCopyShader (pDev);
-
-  if (copy_ps == nullptr || (! SK_FAR_HDRUI_BindScale (pDevCtx, pDev)))
-    return false;
-
   auto* copy = SK_FAR_HDRUI_GetCopy (pDev, to.p);
 
   if (copy == nullptr)
     return false;
 
   copy->ui = far_hdr_ui.drawn;
+
+  auto* copy_ps = SK_FAR_HDRUI_GetCopyShader (pDev);
+
+  if (copy_ps == nullptr || (! SK_FAR_HDRUI_BindScale (pDevCtx, pDev)))
+    return false;
 
   SK_FAR_HDRUI_Seen ("screen copied", shader);
 
@@ -573,6 +661,8 @@ SK_FAR_HDRUI_DrawCopy (const far_hdr_ui_call_s& call, ID3D11Device* pDev, const 
   pDevCtx->PSSetShader        (copy_ps, nullptr, 0);
 
   call ();
+
+  copy->valid = true;
 
   pDevCtx->PSSetShader        (shader.game_ps.p, nullptr, 0);
 
@@ -617,6 +707,10 @@ SK_FAR_HDRUI_DrawToCopy (const far_hdr_ui_call_s& call, ID3D11Device* pDev, far_
   if (copy == nullptr || copy == from)
     return false;
 
+  // More of the UI over a copy that is behind does not make it whole
+  if ((! screen) && (! copy->valid))
+    return false;
+
   ID3D11PixelShader* pPS = shader.game_ps.p;
 
   if ((! screen) && SK_FAR_HDRUI_BlendScales (pDevCtx, 0))
@@ -640,12 +734,16 @@ SK_FAR_HDRUI_DrawToCopy (const far_hdr_ui_call_s& call, ID3D11Device* pDev, far_
   pDevCtx->OMSetRenderTargets     (1, &copy->rtv.p, nullptr);
   pDevCtx->PSSetShader            (pPS, nullptr, 0);
 
-  if (from != nullptr)
+  const bool from_ours = from != nullptr && from->valid;
+
+  if (from_ours)
     pDevCtx->PSSetShaderResources (0, 1, &from->srv.p);
 
   call ();
 
-  if (from != nullptr)
+  copy->valid = true;
+
+  if (from_ours)
     pDevCtx->PSSetShaderResources (0, 1, &game_srv.p);
 
   pDevCtx->PSSetShader            (shader.game_ps.p, nullptr, 0);
@@ -704,10 +802,18 @@ SK_FAR_HDRUI_Draw ( ID3D11DeviceContext     *pDevCtx,
 
   std::scoped_lock <std::mutex> guard (state.lock);
 
+  if (state.behind.load () && state.behind.exchange (false))
+  {
+    for (auto& it : state.copies)
+      it.valid = false;
+  }
+
   auto& shader = SK_FAR_HDRUI_Find (pPS.p);
 
   if (shader.info == nullptr)
   {
+    SK_FAR_HDRUI_NotRepeated (pDevCtx, shader);
+
     // A shader that writes the HDR image, not known here
     if (state.watch && state.tonemapped && SK_FAR_HDRUI_NoteImages (pDevCtx))
       SK_FAR_HDRUI_Seen ("not known", shader);
@@ -725,7 +831,11 @@ SK_FAR_HDRUI_Draw ( ID3D11DeviceContext     *pDevCtx,
     SK_ComPtr <ID3D11Device> pDev;
     pDevCtx->GetDevice (&pDev.p);
 
-    return SK_FAR_HDRUI_DrawCopy ({ pDevCtx, indexed, count, start, base }, pDev.p, shader);
+    if (SK_FAR_HDRUI_DrawCopy ({ pDevCtx, indexed, count, start, base }, pDev.p, shader))
+      return true;
+
+    SK_FAR_HDRUI_NotRepeated (pDevCtx, shader);
+    return false;
   }
 
   if (! SK_FAR_HDRUI_NoteImages (pDevCtx))
@@ -739,7 +849,8 @@ SK_FAR_HDRUI_Draw ( ID3D11DeviceContext     *pDevCtx,
         return true;
     }
 
-    SK_FAR_HDRUI_Seen ("one image only", shader);
+    SK_FAR_HDRUI_NotRepeated (pDevCtx, shader);
+    SK_FAR_HDRUI_Seen        ("one image only", shader);
     return false;
   }
 
@@ -786,8 +897,9 @@ SK_FAR_HDRUI_Draw ( ID3D11DeviceContext     *pDevCtx,
 
       state.drawn |= copy->ui || pMapPS != nullptr;
 
-      // The same draw, from FAR's copy
-      pDevCtx->PSSetShaderResources (0, 1, &copy->srv.p);
+      // The same draw, from FAR's copy (from the game's, if that is behind)
+      if (copy->valid)
+        pDevCtx->PSSetShaderResources (0, 1, &copy->srv.p);
 
       if (pMapPS != nullptr)
         pDevCtx->PSSetShader (pMapPS, nullptr, 0);

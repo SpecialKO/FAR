@@ -28,6 +28,7 @@
 
 #include "game.h"
 
+#include <atomic>
 #include <intrin.h>
 
 
@@ -218,7 +219,7 @@ namespace far_d3d11
     return bytes * std::max (1U, d.ArraySize);
   }
 
-  void SK_PLUGIN_CALL OnEvent (SK_D3D11_Event ev, SK_D3D11_EventHeader* hdr, void*)
+  void HandleEvent (SK_D3D11_Event ev, SK_D3D11_EventHeader* hdr)
   {
     if (hdr->phase != SK_D3D11_PHASE_BEFORE || in_original != 0)
       return;
@@ -356,6 +357,77 @@ namespace far_d3d11
     }
 
     hdr->skip = true; // FAR's detour made the call
+  }
+
+  // What went wrong in one of FAR's hooks
+  struct error_s {
+    DWORD     code    = 0;
+    void*     at      = nullptr;
+    ULONG_PTR access  = 0; // An access violation: 0 read, 1 write, 8 execute
+    ULONG_PTR address = 0;
+  };
+
+  int NoteError (const EXCEPTION_POINTERS* pointers, error_s* error) noexcept
+  {
+    const auto& record = *pointers->ExceptionRecord;
+
+    error->code = record.ExceptionCode;
+    error->at   = record.ExceptionAddress;
+
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2)
+    {
+      error->access  = record.ExceptionInformation [0];
+      error->address = record.ExceptionInformation [1];
+    }
+
+    return EXCEPTION_EXECUTE_HANDLER;
+  }
+
+  void LogError (SK_D3D11_Event ev, const error_s& error)
+  {
+    static constexpr const char* names [] =
+      { "CreateBuffer", "CreateTexture2D", "CreateShaderResourceView", "Draw", "DrawIndexed", "Dispatch",
+        "RSSetViewports", "OMSetRenderTargets", "ResolveSubresource" };
+
+    static std::atomic <UINT> logged = 0;
+
+    if (logged >= 20 || logged++ >= 20)
+      return;
+
+    HMODULE hModule              = nullptr;
+    wchar_t wszPath [MAX_PATH+2] = { };
+
+    if (GetModuleHandleExW ( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast <LPCWSTR> (error.at), &hModule ))
+      GetModuleFileNameW (hModule, wszPath, MAX_PATH);
+
+    const wchar_t* wszName = wcsrchr (wszPath, L'\\');
+
+    const auto idx = static_cast <size_t> (ev);
+
+    SK_LOG0 ( ( L"Error %08x at %ws+%llx in FAR's %hs (access %llu, address %llx): the game's call is made without FAR",
+                  error.code, wszName != nullptr ? wszName + 1 : L"?",
+                    reinterpret_cast <uintptr_t> (error.at) - reinterpret_cast <uintptr_t> (hModule),
+                      idx < std::size (names) ? names [idx] : "event",
+                        static_cast <uint64_t> (error.access), static_cast <uint64_t> (error.address) ), L"FAR PlugIn" );
+  }
+
+  // Special K catches an error in a plug-in's listener and makes the call itself, without a word in
+  //   any log.  The same here (skip stays false), but FAR says so, and forgets what it kept of the
+  //     draws before
+  void SK_PLUGIN_CALL OnEvent (SK_D3D11_Event ev, SK_D3D11_EventHeader* hdr, void*)
+  {
+    error_s error;
+
+    __try {
+      HandleEvent (ev, hdr);
+      return;
+    }
+    __except (NoteError (GetExceptionInformation (), &error)) {
+    }
+
+    SK_FAR_HDRUI_DrawLost ();
+    LogError              (ev, error);
   }
 }
 
