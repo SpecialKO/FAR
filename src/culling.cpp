@@ -969,6 +969,23 @@ SK_FAR_GetCullingCamera (float view [16], float view_proj [16], float eye [3])
   return true;
 }
 
+// Whether the current camera shows a place, or one at most 'margin' (a share of half the picture's
+//   width and height) past its edge.  What is in front of it doesn't matter.  True if it can't tell
+bool
+SK_FAR_Culling_OnScreen (const float pos [3], float margin)
+{
+  float view [16], vp [16], eye [3];
+
+  if (! SK_FAR_GetCullingCamera (view, vp, eye))
+    return true;
+
+  const auto clip = [&](int i) { return pos [0] * vp [i] + pos [1] * vp [4 + i] + pos [2] * vp [8 + i] + vp [12 + i]; };
+
+  const float w = clip (3), edge = w * (1.0f + margin);
+
+  return w > 0.0f && std::abs (clip (0)) <= edge && std::abs (clip (1)) <= edge;
+}
+
 // Reads every loaded map block: its models' boxes (up to max_boxes) and the block itself (up to
 //   max_blocks). Guarded, since blocks come and go; no C++ objects here for __try.
 struct far_cull_box_entry_s { const char* name; far_culling_s::box_s box; };

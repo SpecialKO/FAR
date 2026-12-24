@@ -157,6 +157,9 @@ namespace
     std::vector <std::string> hits;
     uintptr_t             ship = 0;
     vec_s                 pos, half, dir, aim;     // half: the stage's size from its middle
+    float                 heading = 0.0f;         // where the ship faces: its shots go there
+    bool                  fire    = false;        // what it faces is worth a shot (see Decide)
+    uint64_t              firing  = 0;            // the frames it fired in
     double                begun = 0.0, now = 0.0, decided = 0.0, played = 0.0;
     double                last_kill = 0.0, core_died = -1.0;
     uint64_t              steps = 0, frames = 0;
@@ -571,6 +574,7 @@ namespace
     {
       play.pos = { p [0], p [2] };
       world.y  = p [1];
+      Peek (who + obj_yaw, play.heading);
     }
 
     // What is nearest
@@ -914,7 +918,72 @@ namespace
     return way;
   }
 
-  // What to press now
+  // Where it will be when a shot gets there
+  vec_s
+  Lead (const thing_s& t)
+  {
+    vec_s at = t.pos;
+
+    for (int i = 0; i < 3; ++i)
+      at = t.pos + t.vel * std::min ((at - play.pos).length () / shot_speed, 0.8f);
+
+    return at;
+  }
+
+  // Whether the screen shows it
+  bool
+  Shows (const vec_s& p)
+  {
+    const float at [3] = { p.x, world.y, p.z };
+    return SK_FAR_Culling_OnScreen (at, 0.05f);
+  }
+
+  // Whether the ship faces something of this size there, or nearly (15 degrees, what it turns in 1/60 s: the
+  //   gun is ready by the time it does.  Only at what it would hit, it won game 46, with 50 enemies in quick
+  //     waves, 1 time in 10, with the button held 7 in 9).  (In person, the Pod fires where the camera
+  //       looks: see Press)
+  bool
+  LinedUp (const vec_s& at, float size = 0.7f)
+  {
+    if (world.person && world.on)
+      return true;
+
+    const vec_s d    = at - play.pos;
+    const float away = d.length ();
+    const float off  = std::abs (std::remainder (play.heading - std::atan2 (d.x, d.z), 6.2831853f));
+
+    return away < 0.1f || off < 0.26f || (off < 1.5f && away * std::sin (off) < size);
+  }
+
+  // Whether to fire at the target it sees, or at any other enemy that happens to be on the line.  (The
+  //   target with a shield too, if nothing else is left: the core of game 14 has one, and shots hurt it)
+  bool
+  Hits (const thing_s* target, bool sees)
+  {
+    if (target != nullptr && sees && Shows (target->pos) && LinedUp (Lead (*target)))
+      return true;
+
+    if (world.person && world.on)
+      return false;
+
+    for (const auto& [handle, t] : play.things)
+    {
+      if (t.seen != play.steps || t.live || t.block () || t.id == 1 || t.id == id_bullet || t.shield)
+        continue;
+
+      // (In a digital world, those near, as in Choose: the machines of the real world are still there)
+      if (world.on && ((t.pos - play.pos).length () > 15.0f || t.skip > play.now))
+        continue;
+
+      if (LinedUp (Lead (t)) && Shows (t.pos) && Sees (play.pos, t.pos))
+        return true;
+    }
+
+    return false;
+  }
+
+  // What to press now.  It fires only at what the screen shows and it faces.  (It fired all the while,
+  //   without an enemy at the middle of the stage)
   void
   Decide (void)
   {
@@ -927,7 +996,9 @@ namespace
       play.target_at = play.now;
     }
 
-    vec_s at;
+    vec_s at; // (without a target: the middle of the stage, where most of them come from)
+
+    play.fire = Hits (target, sees);
 
     if (target != nullptr)
     {
@@ -936,20 +1007,27 @@ namespace
       if (! sees)
       {
         const thing_s* block = nullptr;
+        const bool     way   = FindWay (*target);
 
-        // Nothing sees it: through the walls
-        if (! FindWay (*target) || Sees (play.pos, target->pos, &block))
-          if (Sees (play.pos, target->pos, &block); block != nullptr)
+        Sees (play.pos, target->pos, &block);
+
+        if (block != nullptr)
+        {
+          // Nothing sees it: through the walls
+          if (! way)
             at = block->pos;
+
+          // (On its way around, only at a wall that shots take away)
+          if ((! way || ! block->harms ()) && Shows (target->pos) && LinedUp (at))
+            play.fire = true;
+        }
 
         play.target_at = play.now;
       }
 
       else
       {
-        // Where it will be when the shot gets there
-        for (int i = 0; i < 3; ++i)
-          at = target->pos + target->vel * std::min ((at - play.pos).length () / shot_speed, 0.8f);
+        at = Lead (*target);
 
         // It takes no damage: another one, for a while
         if (play.now - play.target_at > 2.5)
@@ -1366,8 +1444,9 @@ namespace
     for (const auto& h : play.hits)
       hits += (hits.empty () ? "" : " | ") + h;
 
-    SK_FAR_SceneRunner_Say (std::format ( "digital world: left after {:.1f} s: {} nodes read, {} of {} enemies and {} walls shot, {} hits taken, {:.0f} m of way{}{}",
-      secs, world.read, play.killed, enemies, play.blocks, play.hits.size (), world.way, hits.empty () ? "" : "; ", hits ));
+    SK_FAR_SceneRunner_Say (std::format ( "digital world: left after {:.1f} s: {} nodes read, {} of {} enemies and {} walls shot, fired {:.0f} % of the time, {} hits taken, {:.0f} m of way{}{}",
+      secs, world.read, play.killed, enemies, play.blocks, 100.0 * static_cast <double> (play.firing) / std::max <double> (static_cast <double> (play.frames), 1.0),
+      play.hits.size (), world.way, hits.empty () ? "" : "; ", hits ));
 
     int scene = 0, run = 0;
     float rate = 0.0f;
@@ -1415,6 +1494,8 @@ namespace
   DecideWorld (void)
   {
     using goal_e = world_s::goal_e;
+
+    play.fire = false;
 
     if (world.map.spots.empty ())
     {
@@ -1500,12 +1581,11 @@ namespace
         BeenAt (world.goal_id);
     }
 
+    play.fire = Hits (target, sees);
+
     if (target != nullptr && sees)
     {
-      at = target->pos;
-
-      for (int i = 0; i < 3; ++i)
-        at = target->pos + target->vel * std::min ((at - play.pos).length () / shot_speed, 0.8f);
+      at = Lead (*target);
 
       if (play.now - play.target_at > 3.0)
       {
@@ -1536,6 +1616,9 @@ namespace
         }
 
         at = wall->pos;
+
+        if (Shows (at) && LinedUp (at))
+          play.fire = true;
       }
     }
 
@@ -1557,6 +1640,8 @@ namespace
     play.close .clear ();
 
     play.dir       = play.aim  = { };
+    play.fire      = false;
+    play.firing    = 0;
     play.begun     = play.played = world.since = play.now;
     play.decided   = 0.0;
     play.last_kill = 0.0;
@@ -1587,10 +1672,35 @@ namespace
     const float a  = play.aim.length ();
     const vec_s to = a > 0.05f ? stick (play.aim * (1.0f / a)) : vec_s { };
 
-    buttons = world.on && world.pressed != 0.0 ? XINPUT_GAMEPAD_Y : a > 0.05f ? XINPUT_GAMEPAD_RIGHT_SHOULDER : 0;
+    bool fire = play.fire && a > 0.05f;
+
+    buttons = 0;
 
     x     = go.x; y     = go.z;
     aim_x = to.x; aim_y = to.z;
+
+    // The ship: the game turns both sticks as the camera is turned, its tilt too, and drops what then points
+    //   up or down.  From 65 degrees above, a stick's up and down count for 0.42: pushed 34 degrees to the
+    //     side, the ship faced 57, and moved at 113 for 135 (measured).  So that much further up or down.
+    //       (It faced past its enemy all the while, and hit it by firing all the while)
+    if (const float dx = look [0] - cam [0], dy = look [1] - cam [1], dz = look [2] - cam [2],
+                    flat = std::hypot (dx, dz) / std::max (std::hypot (dx, dy, dz), 1e-3f);
+        ! (world.on && world.person) && flat > 0.05f)
+    {
+      const auto tilt = [&](const vec_s& s, float& sx, float& sy)
+      {
+        const float l = std::hypot (s.x, s.z / flat);
+
+        if (l < 1e-3f)
+          return;
+
+        sx = s.x / l        * s.length ();
+        sy = s.z / flat / l * s.length ();
+      };
+
+      tilt (go, x,     y);
+      tilt (to, aim_x, aim_y);
+    }
 
     // The game's usual camera, close behind the player (a digital world looks down from high up, but not
     //   everywhere): the right stick turns it, and the Pod fires where it looks
@@ -1605,6 +1715,18 @@ namespace
 
       if (a > 0.05f && to.z > 0.9f)
         buttons |= 0x10000; // the left trigger: locks on
+
+      // (Within 20 degrees: the camera keeps what it is locked on a little off its middle)
+      fire = fire && to.z > 0.94f;
+    }
+
+    if (world.on && world.pressed != 0.0)
+      buttons |= XINPUT_GAMEPAD_Y;
+
+    else if (fire)
+    {
+      buttons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+      play.firing++;
     }
   }
 
@@ -1658,9 +1780,10 @@ namespace
     for (const auto& h : play.hits)
       hits += (hits.empty () ? "" : " | ") + h;
 
-    fprintf ( play.out, "%d\t%.0f\t%.1f\t%d\t%s\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.2f\t%s\n", play.games [play.game], play.rates [play.rate],
+    fprintf ( play.out, "%d\t%.0f\t%.1f\t%d\t%s\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%.2f\t%s\t%.2f\n", play.games [play.game], play.rates [play.rate],
                 static_cast <double> (play.frames) / std::max (secs, 0.1), play.attempt, how, secs, static_cast <int> (play.hits.size ()), enemies, play.killed,
-                  play.blocks, play.bullets, play.shots, play.last_kill, play.core_died, hits.c_str () );
+                  play.blocks, play.bullets, play.shots, play.last_kill, play.core_died, hits.c_str (),
+                    static_cast <double> (play.firing) / std::max <double> (static_cast <double> (play.frames), 1.0) );
 
     fflush (play.out);
     fflush (play.enemies);
@@ -1704,6 +1827,8 @@ namespace
 
     play.half      = { 8.5f, 7.0f };
     play.dir       = play.aim = { };
+    play.fire      = false;
+    play.firing    = 0;
     play.begun     = play.played = play.now;
     play.decided   = 0.0;
     play.last_kill = 0.0;
@@ -2032,7 +2157,7 @@ SK_FAR_HackPlayer_Command (const std::string& args)
     return "Cannot write " + SK_WideCharToUTF8 (path);
   }
 
-  fputs ("game\trate\tfps\ttry\tresult\tsecs\thits\tenemies\tkilled\tblocks\tbullets\tshots\tlast_kill\tcore_died\twhat_hit\n", play.out);
+  fputs ("game\trate\tfps\ttry\tresult\tsecs\thits\tenemies\tkilled\tblocks\tbullets\tshots\tlast_kill\tcore_died\twhat_hit\tfire\n", play.out);
   fputs ("game\trate\ttry\tid\tborn\tdied\thp\tfired\tway\tx\tz\tlast_x\tlast_z\n", play.enemies);
 
   play.games = std::move (games);

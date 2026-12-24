@@ -575,6 +575,7 @@ std::wstring SK_FAR_DebugTools_SaveFolder (void); // The game's save folder, wit
 bool SK_FAR_Culling_DrawSettings (void);
 bool SK_FAR_Culling_DrawControls (bool in_window); // its settings, also atop the Manual Culling window
 bool SK_FAR_Culling_Available  (void);
+bool SK_FAR_Culling_OnScreen   (const float pos [3], float margin = 0.0f); // Whether the camera shows a place; true if the camera is not known
 void SK_FAR_Culling_DrawWindow (void);
 std::string SK_FAR_Culling_Command (const std::string& what, const std::string& arg1, const std::string& arg2); // FAR.Debug culling
 
