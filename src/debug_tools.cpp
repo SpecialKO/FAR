@@ -13517,11 +13517,21 @@ HomeCommand (const std::string& what)
     return std::format ("Home: {} at ({:.2f} {:.2f} {:.2f}), heading {:.3f}", target, home.pos [0], home.pos [1], home.pos [2], home.yaw);
   }
 
-  if (! what.empty ())
-    return "home set [<x> <y> <z> <heading>] | home";
+  if (! what.empty () && what != "warp")
+    return "home set [<x> <y> <z> <heading>] | home [warp]";
 
   if (! home.set)
     return "No home yet: home set";
+
+  // home warp: through walls too, with the partner, as the scripts do it
+  if (what == "warp")
+  {
+    const float to [3] = { home.pos [0], home.pos [1], home.pos [2] };
+
+    SK_FAR_DebugTools_PutPlayer (to, home.yaw);
+
+    return std::format ("Warped to ({:.2f} {:.2f} {:.2f}), heading {:.3f}", to [0], to [1], to [2], home.yaw);
+  }
 
   if (! SK_FAR_Input_RunOnGameThread (HomeApply))
     return "The game's input update is not hooked";
@@ -13569,7 +13579,7 @@ constexpr const char* debug_help =
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] / hack stop (start an Arcade hacking game in gameplay, end it as lost) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home (test start point: the player, or the animal ridden) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] / hack stop (start an Arcade hacking game in gameplay, end it as lost) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home [warp] (test start point: the player, or the animal ridden; warp: through walls, with the partner) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
