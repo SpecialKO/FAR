@@ -2132,6 +2132,14 @@ struct menu_debug_s
     int      delay  = 0;     // frames before the press (after a move, so the menu hovers first)
     int      phase  = 0;     // 0 idle, 1 press, 2-3 held, 4 release
     int      clicks = 0;     // clicks finished
+
+    // A drag at a steady speed, as whole counts in 'reports' a second, whatever the frame rate
+    uint32_t drag    = 0;    // the button (0: none)
+    bool     pressed = false;
+    double   since   = 0.0,  seconds = 0.0,  reports = 0.0;
+    double   per_x   = 0.0,  per_y   = 0.0;  // counts a second
+    double   sent_x  = 0.0,  sent_y  = 0.0;  // counts so far
+    int      wheel   = 0;    // notches to report in the next frame
   } inject;
 } menu_dbg;
 
@@ -2245,6 +2253,41 @@ MouseFill_Detour (mouse_block_s* block)
       inj.phase = 0;
       inj.clicks++;
     }
+  }
+
+  if (inj.drag != 0)
+  {
+    const double t    = std::min (Now () - inj.since, inj.seconds),
+                 at   = std::floor (t * inj.reports) / inj.reports,
+                 x    = std::round (at * inj.per_x),
+                 y    = std::round (at * inj.per_y);
+
+    if (! inj.pressed)
+    {
+      block->pressed |= inj.drag;
+      block->repeat  |= inj.drag;
+      inj.pressed     = true;
+    }
+
+    block->dx  = static_cast <float> (x - inj.sent_x);
+    block->dy  = static_cast <float> (y - inj.sent_y);
+    inj.sent_x = x;
+    inj.sent_y = y;
+
+    if (t < inj.seconds)
+      block->held |= inj.drag;
+
+    else
+    {
+      block->released |= inj.drag;
+      inj.drag         = 0;
+    }
+  }
+
+  if (inj.wheel != 0)
+  {
+    block->wheel = inj.wheel * 120;
+    inj.wheel    = 0;
   }
 }
 
@@ -2631,6 +2674,36 @@ MenuClick (std::vector <std::string> args)
 
   return std::format ("{} click{}", button == 1 ? "Left" : button == 2 ? "Right" : "Middle",
                         moved.empty () ? " at the cursor" : " after: " + moved);
+}
+
+// FAR.Debug drag left|right|middle <x> <y> <seconds> [<reports>] | wheel <notches>
+std::string
+MenuDrag (const std::vector <std::string>& args)
+{
+  if (! menu_dbg.hooked_mouse)
+    return "The menu mouse block was not found in this build";
+
+  const uint32_t button = args.empty ()       ? 0 :
+                          args [0] == "left"  ? 1 :
+                          args [0] == "right" ? 2 : args [0] == "middle" ? 4 : 0;
+
+  if (button == 0 || args.size () < 4)
+    return "drag left|right|middle <x> <y> <seconds> [<reports>] (x, y: counts a second; reports a second, 1000)";
+
+  std::scoped_lock lock (menu_dbg.lock);
+
+  auto& inj = menu_dbg.inject;
+
+  inj.per_x   = atof (args [1].c_str ());
+  inj.per_y   = atof (args [2].c_str ());
+  inj.seconds = std::clamp (atof (args [3].c_str ()), 0.0, 60.0);
+  inj.reports = args.size () > 4 ? std::clamp (atof (args [4].c_str ()), 1.0, 8000.0) : 1000.0;
+  inj.sent_x  = inj.sent_y = 0.0;
+  inj.pressed = false;
+  inj.since   = Now ();
+  inj.drag    = button;
+
+  return std::format ("Dragging {}, {} counts a second for {} s, {} reports a second", inj.per_x, inj.per_y, inj.seconds, inj.reports);
 }
 
 // FAR.Debug screenshot [clean] | screenshot last
@@ -9593,6 +9666,7 @@ TimeStep_Detour (void* time)
   time_steps.fetch_add (1, std::memory_order_relaxed);
 
   AutoplayFrame ();
+  SK_FAR_MoveTest_Step ();
 
   if (debug_room.pending.exchange (false))
     StartDebugRoom ();
@@ -13427,6 +13501,7 @@ constexpr const char* debug_help =
   "(map models checked here, and FAR_Culling.ini overrides) | "
   "hitboxes on/off (draw the menus' mouse hit boxes) | hits [on/off] (the last frame's hit tests as text) | "
   "mouse [<x> <y> | off] (hold the menu cursor, UI units) | click [left/right/middle] [<x> <y>] | "
+  "drag left/right/middle <x> <y> <seconds> [<reports>] (counts a second, for the map) | wheel <notches> | "
   "screenshot [clean] (Special K's capture, works with the desktop locked) | screenshot last (its file) | "
   "gputime [<frames>] [passes] (the GPU's time for each draw and dispatch, or each pass, logs\\far_gputime.csv) | "
   "gputime skipvs <vs crc> [<quarter 0-3>] / gputime skipvs off (the timed frames skip the game's instanced draws with that vertex shader, in one quarter of the target only if given: what they cost) | "
@@ -13439,6 +13514,8 @@ constexpr const char* debug_help =
   "hdrui [watch|stop] (UI Brightness in HDR; watch: counts the draws to the HDR image by shader, until stop) | "
   "timeline [on|off|save|clear|list [<n>]|issues|waits|times [<text>]|forget|<seconds>] (Show Event Timeline; save: logs\\far_event_timeline.tsv; list: its newest n events; issues: what may have gone wrong; waits: the signals scripts wait for now; times: how long scripts and cutscenes take at 60 FPS and at others; seconds: how much it shows) | "
   "scenes run <n>[,<n>...] [rates:60,60,120] [off:routeends,sceneends] [parts:<n>] [limit:<s>] [quiet:<s>] [boss[:em<class>][:<s>]] [cut:<s>] [nohit] [quarters:<n>] | scenes stop | scenes status (a robot plays story scenes by the phase list's index at each frame rate, FAR compares what happened: logs\\far_scene_runner.txt; off: without those fixes; parts: story parts to get through; boss: watch the boss's attacks and compare each of them; cut: after this many seconds of blows FAR takes the rest of the boss's quarter; nohit: never hurts the boss (does a part end in time?); quarters: stops hurting it after this many quarters; the saves are put back) | scenes look | scenes things [<m>] (the enemies and objects around the player: logs\\far_things.txt) | scenes way <x> <y> <z> | scenes ray <x> <y> <z> <x> <y> <z> (what the robot sees around the player; its way to a place; what is between two places) | "
+  "moves run <file> [char:2B|9S|A2] [weapons:<light>,<heavy>[,<light>,<heavy>]] [rates:60,120] [reps:<n>] [foe:<m>] [tag:<text>] | moves stop | moves status (the same button presses at each frame rate in the Debug Room, from <profile>\\FAR Tests\\<file>.txt; where they take the player each frame: logs\\far_moves_<tag>.tsv; foe: puts the nearest enemy so far ahead before each move) | "
+  "uitrace start | mark <text> | stop [<tag>] (how the UI's parts move, frame by frame: logs\\far_uitrace_<tag>.bin) | "
   "movie <name>|next|previous|stop|list|then menu/next/again|status / movie window [on|off] (plays any of the game's movies, from the title screen or the main menu: movie ev0240; list: their names; then: what follows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
@@ -13448,7 +13525,7 @@ constexpr const char* debug_help =
   "uploadcheck [<frames>] (reads back the buffers whose uploads Skip Repeated Uploads skipped, compares with what the game sent; the result in the log) | "
   "jobprobe [<frames>] (the game's parallel jobs: forks, wakes, waits; logs\\far_jobprobe.txt) | "
   "entityprobe [<frames>] (the update's entity passes: each class's time and world queries; logs\\far_entityprobe.txt) | "
-  "ratefix on|off|reset|report (the frame-rate fixes' calls and steps, filed by frame rate: is each right at every rate; logs\\far_ratefix.txt) | "
+  "ratefix on [all]|off|reset|report (the frame-rate fixes' calls and steps, filed by frame rate: is each right at every rate; all = in menus and loads too; logs\\far_ratefix.txt) | "
   "cloth [on|off] (cloth and hair in steps of 1/60 s; off: the game's own calls; its steps, calls and time since the last cloth) | "
   "farrate [<hz>|off|reset|all [<near m> [<in view m>]]] (Far Enemy Updates: idle ordinary enemies far from the players and the camera, and out of view unless farther still, updated <hz> times a second this session; the distances; all: whatever the enemy and the scene, a test; none: its counts) | farrate list (each enemy and why it is updated every frame or not, to logs\\far_farrate.txt) | "
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
@@ -13790,9 +13867,13 @@ public:
         result = SK_FAR_StartEntityProbe (n.empty () ? 200 : atoi (n.c_str ()));
       }
 
-      // ratefix on|off|reset|report
+      // ratefix on [all]|off|reset|report
       else if (cmd == "ratefix")
-        result = SK_FAR_RateProbe_Command (take ());
+      {
+        const std::string a = take ();
+        const std::string b = take ();
+        result = SK_FAR_RateProbe_Command (b.empty () ? a : a + " " + b);
+      }
 
       // cloth [on|off]
       else if (cmd == "cloth")
@@ -14077,6 +14158,16 @@ public:
       else if (cmd == "scenes")
         result = SK_FAR_SceneRunner_Command (rest ());
 
+      else if (cmd == "moves")
+        result = SK_FAR_MoveTest_Command (rest ());
+
+      // uitrace start | mark <text> | stop [<tag>]
+      else if (cmd == "uitrace")
+      {
+        const std::string what = take ();
+        result = SK_FAR_UITrace_Command (what, rest ());
+      }
+
       // movie <name>|next|previous|stop|list|then menu/next/again|status | movie window [on|off]
       else if (cmd == "movie")
       {
@@ -14269,6 +14360,24 @@ public:
           words.push_back (word);
 
         result = MenuClick (words);
+      }
+
+      else if (cmd == "drag")
+      {
+        std::vector <std::string> words;
+
+        for (std::string word = take (); ! word.empty (); word = take ())
+          words.push_back (word);
+
+        result = MenuDrag (words);
+      }
+
+      else if (cmd == "wheel")
+      {
+        std::scoped_lock lock (menu_dbg.lock);
+
+        menu_dbg.inject.wheel = atoi (take ().c_str ());
+        result = std::format ("The mouse wheel turns by {} notches in the next frame", menu_dbg.inject.wheel);
       }
 
       else if (cmd == "screenshot")
@@ -14513,6 +14622,18 @@ SK_FAR_DebugTools_QueueSaveImage (const std::string& file)
   return true;
 }
 
+bool
+SK_FAR_DebugTools_DebugRoomWith (const std::string& file)
+{
+  if (! FindPhaseRequest () || ! SK_FAR_DebugTools_QueueSaveImage (file))
+    return false;
+
+  debug_room.image_pending = false; // (The Debug Room's start takes it)
+  debug_room.pending       = true;
+
+  return true;
+}
+
 // The game's time steps so far (0: the time step was not found).  They stop while a window the game
 //   waits for is open (a tutorial: the confirm button closes it), and FAR's phase jumps wait with them
 uint64_t
@@ -14554,6 +14675,12 @@ SK_FAR_DebugTools_StartPhase (int index, std::string& label)
   RequestPhase (index);
 
   return { };
+}
+
+bool
+SK_FAR_DebugTools_SetToken (const char* name)
+{
+  return SetHapToken (name);
 }
 
 bool

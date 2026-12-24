@@ -533,6 +533,12 @@ namespace
   }
 }
 
+void**
+SK_FAR_Subtitles_DrawingObject (void)
+{
+  return owner;
+}
+
 // The setting: the build has the game's UI text
 bool
 SK_FAR_Subtitles_Found (void)

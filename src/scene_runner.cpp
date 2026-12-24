@@ -4636,6 +4636,26 @@ SK_FAR_SceneRunner_EndFrame (void)
   }
 }
 
+void
+SK_FAR_SceneRunner_PodProgram (int program)
+{
+  const auto& f      = PlayerFields ();
+  const auto  player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+  if (player == 0 || f.asked == 0 || f.program == 0)
+    return;
+
+  Poke (player + f.program, program);
+  Poke (player + f.asked,   program != 0 ? 1 : 0);
+}
+
+// Every entity there is, for the move test
+void
+SK_FAR_SceneRunner_Each (void (*each) (uint32_t handle, uintptr_t obj, uint32_t id, void* user), void* user)
+{
+  Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id) { each (handle, obj, id, user); });
+}
+
 // FAR is unloading
 void
 SK_FAR_SceneRunner_Shutdown (void)

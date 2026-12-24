@@ -494,6 +494,19 @@ void        SK_FAR_FightLog_Spell    (void);                                    
 double      SK_FAR_FightLog_News     (void);                                    // ... and when it last did something for the first or second time
 std::string SK_FAR_FightLog_Report   (void);
 bool        SK_FAR_FightLog_Write    (const std::wstring& path);
+std::string SK_FAR_FightLog_Motion   (uintptr_t obj);                           // The animation with the most weight, "": none
+
+// The move test, a debugging aid (move_test.cpp): what the same button presses do at several frame rates
+void        SK_FAR_MoveTest_Step     (void);                                    // The debug tools' time step hook
+void        SK_FAR_MoveTest_Shutdown (void);
+std::string SK_FAR_MoveTest_Command  (const std::string& args);                 // FAR.Debug moves
+
+// The UI trace, a debugging aid (ui_trace.cpp): how the UI's parts move, frame by frame
+void        SK_FAR_UITrace_EndFrame  (void);
+void        SK_FAR_UITrace_Shutdown  (void);
+std::string SK_FAR_UITrace_Command   (const std::string& what, const std::string& arg); // FAR.Debug uitrace
+void        SK_FAR_SceneRunner_PodProgram (int program);                        // Asks for one as the game's button does, 0: lets it go
+void        SK_FAR_SceneRunner_Each  (void (*each) (uint32_t handle, uintptr_t obj, uint32_t id, void* user), void* user); // Every entity there is
 
 // The movie player, a debugging aid (movie_player.cpp): plays any movie from the title screen
 struct      SK_FAR_CodeScan;
@@ -513,9 +526,11 @@ void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
 uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            // The game's time steps so far: they stop while a tutorial window waits
 bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file);       // A whole SlotData_#.dat into the live save image, before the next phase
+bool        SK_FAR_DebugTools_DebugRoomWith  (const std::string& file);       // ... and the Debug Room with it, on the next time step
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase
 std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   // "" if it starts
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
+bool        SK_FAR_DebugTools_SetToken     (const char* name);                // One of the story's marks
 bool        SK_FAR_DebugTools_KeepHealth   (bool on);                         // Hit, but losing no health; what it was
 bool        SK_FAR_FPSFixes_TestOff        (const std::string& fix, bool off); // One fix off, to see if a test finds what it fixes
 void        SK_FAR_Input_HoldPartnerPrompt (bool off);                        // No prompt on 2B / 9S, whatever the setting says
@@ -1362,6 +1377,7 @@ std::string SK_FAR_HDRUI_Status   (const std::string& what);         // FAR.Debu
 bool        SK_FAR_Subtitles_Found        (void);
 void        SK_FAR_Subtitles_EndFrame     (void);
 bool        SK_FAR_Subtitles_DrawSettings (void);
+void**      SK_FAR_Subtitles_DrawingObject (void);                  // The UI object that draws now, on this thread
 std::string SK_FAR_Subtitles_Status       (const std::string& what); // FAR.Debug subtitles
 
 // draw_log.cpp
