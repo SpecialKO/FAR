@@ -217,6 +217,7 @@ rate_group_s rate_hacking   { "Hacking (ship, enemies, walls, enemy fire)" },
              rate_cloth     { "Cloth and hair (60 steps a second)" },
              rate_sway2     { "Shoot 'em up flyers' side sway (second copy)" },
              rate_flypoint  { "Small flyer's move to a point (state 5E)" },
+             rate_flypush   { "Flying machines' speed (remote-controlled too)" },
              rate_airpull   { "Enemies pulled to the player (hits in the air)" },
              rate_gravity   { "Pod program Gravity's pull on bullets" },
              rate_placed    { "Placed enemies' fall and pull (setRtn 59, 24)" },
@@ -8159,6 +8160,11 @@ InstallRateFixes (void)
       { &rate_sway2,      rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8F E4 AF 02 00", 2 }, // exe+6D74E2 +2AFE4, mulss 0.1
       { &rate_sway2,      rate_step,       8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 11 8F 9C AF 02 00" }, // exe+6D76B1 +2AF94, mulss 0.1
       { &rate_flypoint,   rate_step,       7, "0F 28 D7 48 8D 55 ?? 48 8D 4D ?? E8 ?? ?? ?? ?? 48 8D 55 ?? 48 8B CB" }, // exe+55F0BF state 5E, a tenth of the way, movaps 0.1
+      { &rate_flypush,    rate_step,       9, "41 0F 28 D0 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? F3 41 0F 10 86 84 0C 00 00" }, // exe+53BD91 state B4 (remote-controlled), the push on +27600, movaps 0.1; the brake after it already goes by the frame time
+      { &rate_flypush,    rate_step,       9, "41 0F 28 D0 48 8D 54 24 50 48 8D 4D ?? E8 ?? ?? ?? ?? F3 0F 10 86 84 0C 00 00 48 8D 9E 00 76 02 00", 2 }, // exe+53CDE6 state B3 (remote-controlled, fast), exe+5436B8 state 35
+      { &rate_flypush,    rate_step,       9, "41 0F 28 D0 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? F3 41 0F 10 87 84 0C 00 00" }, // exe+558D52 state E
+      { &rate_flypush,    rate_step,       8, "0F 28 D7 48 8D 54 24 50 48 8D 4C 24 60 E8 ?? ?? ?? ?? F3 0F 10 87 84 0C 00 00 48 8D 9F 00 76 02 00", 2 }, // exe+5424AC state 34, exe+5B6397 Em1090
+      { &rate_flypush,    rate_step,       7, "0F 28 D7 48 8D 55 B7 48 8D 4D C7 E8 ?? ?? ?? ?? F3 0F 10 83 84 0C 00 00" }, // exe+5B9ECF Em2001
       { &rate_airpull,    rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? 48 8B CF F3 0F 10 4C 24" }, // exe+600CA7 x share, mulss 0.01
       { &rate_airpull,    rate_share,      8, "F3 0F 59 8F 1C BE 02 00" }, // exe+600CB8 y share (+2BE1C)
       { &rate_airpull,    rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 4C 24 ?? F3 0F 11 44 24" }, // exe+600CCC z share, mulss 0.01
@@ -9304,7 +9310,7 @@ SK_FAR_FPSFixes_Summary (void)
   std::string summary;
 
   for ( auto* group : { &rate_hacking,   &rate_hackpath, &rate_hackfire, &rate_shipgun, &rate_flyergun, &rate_hackspin, &rate_plship, &rate_shippush, &rate_hackpush, &rate_hackhoming, &rate_hackease, &rate_pushapart, &rate_camramp, &rate_water,  &rate_flyers, &rate_bossgun, &rate_em4laser, &rate_empcore, &rate_corestream, &rate_podburst, &rate_podgun, &rate_podprogs, &rate_tankturn,
-                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases,  &rate_podglides, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_cameases, &rate_uieases, &rate_shotline, &rate_bulletpath, &rate_cloth, &rate_sway2, &rate_flypoint, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks, &rate_plsteps, &rate_ensteps, &rate_camsteps,
+                        &rate_heal,      &rate_bipedspin, &rate_tankmove, &rate_lobbed, &rate_shellbrake, &rate_lunge, &rate_stagelight, &rate_pleases, &rate_podeases,  &rate_podglides, &rate_enemyeases, &rate_npceases, &rate_hapeases, &rate_blockease, &rate_cameases, &rate_uieases, &rate_shotline, &rate_bulletpath, &rate_cloth, &rate_sway2, &rate_flypoint, &rate_flypush, &rate_airpull, &rate_gravity, &rate_placed, &rate_multitier, &rate_redgirls, &rate_engelsaim, &rate_shock, &rate_bosstimers, &rate_hackprog, &rate_holdend, &rate_eveheal, &rate_elevwait, &rate_handstay, &rate_looks, &rate_plsteps, &rate_ensteps, &rate_camsteps,
                         &rate_em2000, &rate_dropgate, &rate_adampull, &rate_fxcache, &rate_slowmo, &rate_slowend, &rate_shell, &rate_camsway, &rate_cannonseat, &rate_camsnap, &rate_turnsnap, &rate_crossfade, &rate_shmup,
                         &rate_route,     &rate_laser,  &rate_beam,   &rate_sway,   &rate_stgturn, &rate_stgslide, &rate_angleease, &rate_fxlist,
                         &rate_stop,      &rate_chase,
