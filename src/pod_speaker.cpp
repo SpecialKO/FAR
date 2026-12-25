@@ -38,6 +38,10 @@
 //     window tells them apart: core_pod_window_open plays as it comes up for a call, core_pod_window_close
 //       as it goes.  In between, any line that is not 2B's, 9S's or A2's is the other end of the call.
 //
+//   2B and 9S call each other too, and stand next to each other in calls of 6O's.  The scripts say who is
+//     in the window (comumess_ex ..., [:a9s]), and the game keeps up to two of them, as numbers (exe+1415CD0,
+//       exe+8A3230 makes them of the names).  One of the three who is in the window is far away.
+//
 //   The sound itself is taken where the engine decodes it: a Vorbis source's GetBuffer (exe+B5DDE0 from
 //     a file, exe+B5D130 from memory), whose context (+18h) has the playing ID (+30h).  FAR copies what
 //       was decoded, then silences it.  So for the game the line still plays: subtitles, waits and what
@@ -124,6 +128,11 @@ namespace
     "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 30 66 83 79 54 01 48 8B FA 8B 81 80 01 00 00 "
     "48 8B D9 75 05 03 41 30 EB 0C 03 81 44 01 00 00 03 81 3C 01 00 00 2B 81 78 01 00 00 4C 8D 89 20 01 00 00", 0 };
 
+  // Who is in the Pod's window, asked as a line of theirs starts: lea rcx, [the two numbers]
+  patch_site_s site_callers { "Callers in the window",
+    "83 3D ?? ?? ?? ?? FF 0F 85 ?? ?? ?? ?? 41 8B D6 8B 05 ?? ?? ?? ?? 85 C0 7E ?? 48 8D 0D ?? ?? ?? ?? 39 39 74 ?? "
+    "FF C2 48 83 C1 04 3B D0 7C F2 83 FF 01 76 ?? 83 FF 06", 0x1A };
+
   // What a source hands on (AkVPLState): 32-bit float, one channel after the other
   struct buffer_s
   {
@@ -190,9 +199,23 @@ namespace
 
   static_assert (window_open == 0xCE518CAA && window_close == 0x63A5A86E);
 
-  enum class sound_e : uint8_t { other, pod, window, player, voice };
+  enum class sound_e : uint8_t { other, pod, window, voice, a2b, a9s, a2 };
 
-  constexpr const char* sound_names [] = { "other", "Pod", "window", "player", "voice" };
+  constexpr const char* sound_names [] = { "other", "Pod", "window", "voice", "2B", "9S", "A2" };
+
+  // The two who are in the Pod's window (-1: nobody).  Set anew whenever it opens
+  const volatile int32_t* callers = nullptr;
+
+  bool
+  InWindow (sound_e kind)
+  {
+    const int32_t number = kind == sound_e::a2b ? 0
+                         : kind == sound_e::a9s ? 1
+                         : kind == sound_e::a2  ? 6
+                                                : -1;
+
+    return number != -1 && callers != nullptr && (callers [0] == number || callers [1] == number);
+  }
 
   // The voices' names the game has hashed: event ID -> who speaks.  Filled once each, never emptied
   constexpr size_t voices_size = 1 << 15;
@@ -243,9 +266,11 @@ namespace
 
     const std::string_view who = name.substr (name.rfind ('_') + 1);
 
-    return who == "pod042" || who == "pod153"          ? sound_e::pod
-         : who == "a2b" || who == "a9s" || who == "a2" ? sound_e::player
-                                                       : sound_e::voice;
+    return who == "pod042" || who == "pod153" ? sound_e::pod
+         : who == "a2b"                       ? sound_e::a2b
+         : who == "a9s"                       ? sound_e::a9s
+         : who == "a2"                        ? sound_e::a2
+                                              : sound_e::voice;
   }
 
   // The playing IDs whose sound FAR takes.  A line's sources ask for theirs with every buffer
@@ -488,7 +513,7 @@ namespace
     if (call && kind != sound_e::pod)
       call_since = now;
 
-    const bool ours = kind == sound_e::pod || kind == sound_e::window || (kind == sound_e::voice && call);
+    const bool ours = kind == sound_e::pod || kind == sound_e::window || (call && (kind == sound_e::voice || InWindow (kind)));
 
     if (ours && id != 0)
       chosen [chosen_next++ % std::size (chosen)] = id;
@@ -504,7 +529,11 @@ namespace
 
       notes_posts.push_back (
         std::format ( "{:08x} {} = {}: {}{}{}", event, name != notes_names.end () ? name->second : "(a name from before)",
-                        id, sound_names [static_cast <int> (kind)], call ? ", in a call" : "",
+                        id, sound_names [static_cast <int> (kind)],
+                          ! call             ? ""
+                        : callers == nullptr ? ", in a call"
+                                             : std::format (", in a call with {} {}", static_cast <int> (callers [0]),
+                                                                                      static_cast <int> (callers [1])),
                           ours ? " -> the controller" : "" ) );
 
       if (notes_posts.size () > 60)
@@ -524,6 +553,10 @@ namespace
 
     found = (! game_state.is2017 ()) && FindSite (site_hash) && FindSite (site_scene) && FindSite (site_post) &&
                                         FindSite (site_file) && FindSite (site_bank);
+
+    // Without it, 2B, 9S and A2 always stay on the normal speakers
+    if (found && FindSite (site_callers))
+      callers = reinterpret_cast <const volatile int32_t *> (DecodeRipTarget (site_callers.addr, 3, 7));
 
     return found;
   }
@@ -1414,8 +1447,8 @@ SK_FAR_PodSpeaker_DrawSettings (void)
   }
 
   if (ImGui::IsItemHovered ())
-    SK_FAR_SetTooltip ( "The Pod's voice, the sounds of its window and radio calls (6O, 21O and others) come out of the "
-                        "speaker in your DualSense or DualShock 4.\n\n"
+    SK_FAR_SetTooltip ( "The Pod's voice, the sounds of its window and radio calls come out of the speaker in your DualSense "
+                        "or DualShock 4: 6O, 21O and others, and 2B or 9S when they call from somewhere else.\n\n"
                         "The controller has to be connected with a USB cable, or with Sony's wireless adaptor. If none is, "
                         "or if headphones are plugged into it, you hear everything on your normal speakers.\n\n"
                         "Movies always play on your normal speakers." );
