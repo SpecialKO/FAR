@@ -310,7 +310,8 @@ D3D11_Draw_Override (
 // Keyboard & Mouse input fixes (input.cpp)
 void SK_FAR_Input_Init         (void);
 bool SK_FAR_Input_ControlPanel (void);
-bool SK_FAR_Input_FixesControlPanel (void); // Gameplay Fixes, under Debug Tools
+bool SK_FAR_Input_TweaksControlPanel (void); // Gameplay Tweaks, under Debug Tools
+bool SK_FAR_Input_CursorFixCheckbox (void); // One of the Game Bug Fixes (bug_fixes.cpp)
 bool SK_FAR_Input_MenuRepeatFixed (void); // Menu key repeat follows the time step
 bool SK_FAR_Input_DebugMenuOpen    (void); // The game's debug menu is open
 void SK_FAR_Input_DrawCursor       (bool control_panel_open); // Software mouse cursor, every frame
@@ -414,7 +415,7 @@ bool        SK_FAR_DebugTools_ReplayKeyHeld    (int vKey);    // ... and this vi
 // Actor tracker, a debugging aid (debug_tools.cpp)
 void SK_FAR_DebugTools_Init         (void);
 void SK_FAR_DebugTools_Tick         (void); // Once per frame
-bool SK_FAR_DebugTools_ControlPanel (void); // The overlays, "Open Debug Tools", Frame Rate, Gameplay Fixes, LOD Culling
+bool SK_FAR_DebugTools_ControlPanel (void); // The overlays, "Open Debug Tools", Frame Rate, Game Bug Fixes, Gameplay Tweaks, LOD Culling
 void SK_FAR_DebugTools_DrawWindows  (bool control_panel_open); // The debug tools' own windows, every frame
 void SK_FAR_DebugTools_RegisterCommands (void); // FAR.Debug console command
 void SK_FAR_DebugTools_Shutdown         (void); // Unloading: close the debug logs
@@ -875,6 +876,9 @@ extern bool                                   __FAR_FixRates;
 extern bool                                   __FAR_ForeignSaves;
 extern bool                                   __FAR_ReserveLessMemory;
 extern bool                                   __FAR_FixBossStream;
+extern bool                                   __FAR_FixNotices;     // bug_fixes.cpp
+extern bool                                   __FAR_FixHangarLifts;
+extern bool                                   __FAR_FixCommandLift;
 #if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
 extern bool                                   __FAR_PlayTimePast99;         // the play time counts on past 99:59:59
 #endif
@@ -1131,6 +1135,11 @@ std::string SK_FAR_Scripts_Status       (void);       // FAR.Debug scripts
 bool        SK_FAR_SmallJobs_Found      (void);
 void        SK_FAR_SmallJobs_EndFrame   (void);
 std::string SK_FAR_SmallJobs_Status     (bool reset); // FAR.Debug smalljobs [reset]
+
+// bug_fixes.cpp: Game Bug Fixes (2021+ code)
+void        SK_FAR_BugFixes_Init         (void);
+void        SK_FAR_BugFixes_EndFrame     (void);
+bool        SK_FAR_BugFixes_ControlPanel (void);     // Game Bug Fixes, under Debug Tools
 
 // shadow_culling.cpp: Faster Sun Shadows (2021+ code)
 bool        SK_FAR_SunShadows_Found     (void);

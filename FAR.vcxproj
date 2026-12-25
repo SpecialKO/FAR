@@ -130,6 +130,7 @@
     <ClCompile Include="src\collision_rays.cpp" />
     <ClCompile Include="src\script_lookup.cpp" />
     <ClCompile Include="src\small_jobs.cpp" />
+    <ClCompile Include="src\bug_fixes.cpp" />
     <ClCompile Include="src\steam_calls.cpp" />
     <ClCompile Include="src\memory_pools.cpp" />
     <ClCompile Include="src\startup_error.cpp" />

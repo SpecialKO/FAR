@@ -5132,9 +5132,36 @@ SK_FAR_Input_ControlPanel (void)
   return changed;
 }
 
-// The Gameplay Fixes section, under Debug Tools (debug_tools.cpp); true if a setting changed
+// One of the Game Bug Fixes (bug_fixes.cpp); true if it changed
 bool
-SK_FAR_Input_FixesControlPanel (void)
+SK_FAR_Input_CursorFixCheckbox (void)
+{
+  if (! ready)
+    return false;
+
+  bool changed = false;
+
+  ImGui::BeginDisabled (! has_lockpos);
+  if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
+  {
+    changed = true;
+    settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
+  }
+  ImGui::EndDisabled ();
+  if (ImGui::IsItemHovered ())
+    SK_FAR_SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
+                        "window (shown for a moment in its bottom-right corner) instead of to its middle." );
+  Unavailable (has_lockpos);
+
+  if (changed)
+    ApplySettings ();
+
+  return changed;
+}
+
+// The Gameplay Tweaks section, under Debug Tools (debug_tools.cpp); true if a setting changed
+bool
+SK_FAR_Input_TweaksControlPanel (void)
 {
   if (! ready)
     return false;
@@ -5142,7 +5169,7 @@ SK_FAR_Input_FixesControlPanel (void)
   bool changed = false;
 
   // Changes to how the game itself behaves
-  if (SK_FAR_SubHeader ("Gameplay Fixes"))
+  if (SK_FAR_SubHeader ("Gameplay Tweaks"))
   {
     ImGui::TreePush ("");
 
@@ -5216,18 +5243,6 @@ SK_FAR_Input_FixesControlPanel (void)
                           "in the middle of the game window instead of the top-left corner." );
     Unavailable (has_cursor);
 
-    ImGui::BeginDisabled (! has_lockpos);
-    if (ImGui::Checkbox ("Fix the Cursor Flashing in a Corner", &settings.fix_lock_cursor))
-    {
-      changed = true;
-      settings.ini.fix_lock_cursor->store (settings.fix_lock_cursor);
-    }
-    ImGui::EndDisabled ();
-    if (ImGui::IsItemHovered ())
-      SK_FAR_SetTooltip ( "When a menu closes and the mouse locks, the game moves the cursor outside the "
-                          "window (shown for a moment in its bottom-right corner) instead of to its middle." );
-    Unavailable (has_lockpos);
-
     ImGui::BeginDisabled (! has_podorder);
     if (ImGui::Checkbox ("Consistent Pod Program Selection", &settings.pod_order))
     {
@@ -5253,23 +5268,6 @@ SK_FAR_Input_FixesControlPanel (void)
       SK_FAR_SetTooltip ( "Holding a key or button in menus repeats it at the same speed at any frame rate, "
                           "so menus no longer need the 60 FPS limit." );
     Unavailable (has_repeat);
-
-    // Not an input fix: game_fixes.cpp's
-    const bool has_stream = SK_FAR_BossStreamFound ();
-
-    ImGui::BeginDisabled (! has_stream);
-    if (ImGui::Checkbox ("Fix the Flooded City Boss's Missing Attack", &__FAR_FixBossStream))
-    {
-      changed = true;
-      far_fix_boss_stream->store  (__FAR_FixBossStream);
-      SK_FAR_ApplyBossStreamPatch ();
-    }
-    ImGui::EndDisabled ();
-    if (ImGui::IsItemHovered ())
-      SK_FAR_SetTooltip ( "In the flying fight, the core's rapid stream of bullets was heard but never seen: a "
-                          "mistake in the game made the bullets appear far below, at the height of the sea.\n\n"
-                          "With the fix they come out of the core at you, so the fight is a little harder." );
-    Unavailable (has_stream);
 
     ImGui::TreePop ();
   }

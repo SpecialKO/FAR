@@ -722,6 +722,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Rays_EndFrame ();
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
+  SK_FAR_BugFixes_EndFrame ();
   SK_FAR_SunShadows_EndFrame ();
   SK_FAR_HDRUI_EndFrame ();
   SK_FAR_Subtitles_EndFrame ();
@@ -2993,6 +2994,9 @@ SK_FAR_InitPlugin (void)
     SK_FAR_FindBossStream       (SK_FAR_CodeScan { });
     SK_FAR_ApplyBossStreamPatch ();
 
+    // The other Game Bug Fixes
+    SK_FAR_BugFixes_Init ();
+
     far_skip_logos =
         dynamic_cast <sk::ParameterBool *>
           (far_factory->create_parameter <bool> (
@@ -3975,6 +3979,9 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastScripts",       SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastScripts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SmallJobs",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_SmallJobs));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FastSunShadows",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FastSunShadows));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FixNotices",        SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixNotices));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FixHangarLifts",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixHangarLifts));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FixCommandLift",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixCommandLift));
     SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",
@@ -4565,7 +4572,7 @@ SK_FAR_FrameRate_DrawSettings (void)
         else
         {
           ImGui::Bullet          ();
-          ImGui::TextUnformatted ("Menus stay capped to 60 FPS: their key repeat counts frames (see Gameplay Fixes > "
+          ImGui::TextUnformatted ("Menus stay capped to 60 FPS: their key repeat counts frames (see Gameplay Tweaks > "
                                   "Menu Key Repeat Independent of Frame Rate)");
         }
       }
