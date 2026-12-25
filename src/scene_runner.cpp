@@ -4254,12 +4254,11 @@ namespace
           {
             robot.heals++;
 
-            const bool used = SK_FAR_MoveTest_UseItem (id);
+            // (The game takes it out of the bag as it is used)
+            const int  had  = SK_FAR_DebugTools_ItemCount (id);
+            const bool used = SK_FAR_MoveTest_UseItem     (id);
 
-            Say (std::format ("{} a recovery item ({}) at {} of {} health, had {}", used ? "uses" : "can not use", id, hp, most, SK_FAR_DebugTools_ItemCount (id)));
-
-            if (used)
-              SK_FAR_DebugTools_TakeItem (id);
+            Say (std::format ("{} a recovery item ({}) at {} of {} health, had {}, has {}", used ? "uses" : "can not use", id, hp, most, had, SK_FAR_DebugTools_ItemCount (id)));
           }
 
           else

@@ -559,7 +559,6 @@ void        SK_FAR_DebugTools_Screenshot   (void);                              
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 int         SK_FAR_DebugTools_PlayerLevel  (void);                            // The controlled player's level, 0: no player or not known
 int         SK_FAR_DebugTools_ItemCount    (int id);                          // How many of an item the player carries
-void        SK_FAR_DebugTools_TakeItem     (int id);                          // ... one less, on the next frame
 void        SK_FAR_DebugTools_RaisePlayer  (int level);                       // ... raised to it on the next time step, as the game's level-up does
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene

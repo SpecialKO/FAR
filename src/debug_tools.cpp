@@ -14628,12 +14628,6 @@ SK_FAR_DebugTools_ItemCount (int id)
 }
 
 void
-SK_FAR_DebugTools_TakeItem (int id)
-{
-  QueueItem (id, -1, false);
-}
-
-void
 SK_FAR_DebugTools_RaisePlayer (int level)
 {
   player_level.wish = level;

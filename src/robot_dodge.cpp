@@ -135,6 +135,9 @@ namespace
     bool     shot = false;
     bool     soft = false;                    // a shot that a blow or the guns destroy (see bullet_tough)
     double   born = 0.0, seen = 0.0;
+    float    from = 0.0f, until = 1e9f;       // it hurts from then to then only, in seconds from now ...
+    bool     beam = false;                    // ... the great laser (see Beams)
+    float    nearest = 1e9f;                  // ... and how close the player was to it while it did
   };
 
   struct foe_s
@@ -175,6 +178,12 @@ namespace
     std::unordered_map <uint32_t,  foe_s>                   foes;
     std::unordered_map <uint32_t,  std::pair <uint32_t, vec_s>> others;   // everyone's class and place
     std::unordered_set <uint32_t>                 soft;           // the shots that can be destroyed
+    std::vector <std::pair <uint32_t, uintptr_t>> struck;         // squadmates that the great laser is about to hit
+    int32_t   beam_most = 0;                  // the most its countdown showed
+    int       beams     = 0;                  // how many of them there were
+    uintptr_t player    = 0;                  // the player in the frame before ...
+    int       health    = 0;                  // ... its health then ...
+    double    counted   = -10.0;              // ... and when the game last counted a hit
     std::map <std::pair <uint32_t, std::string>, blow_s>    blows;
 
     std::vector <area_s> parts;               // the player's, from where the player is
@@ -427,6 +436,79 @@ namespace
     return std::isfinite (o.a.x + o.a.y + o.a.z + o.b.x + o.b.y + o.b.z + o.r) && o.r < 200.0f;
   }
 
+  // The great laser that shoots a squadmate down, in the second flight stage: not in the game's list.  It is
+  //   the squadmate's own state 98h (exe+4C4F60).  Step 1: 90 frames of warning.  Step 3: 120 frames of a beam
+  //     along z through its flight unit, from 100 m behind, 10 m longer every frame.  Once it is 100 m long, it
+  //       takes 40 % of the player's health within 3 m, however high the player is
+  void
+  Beams (double now)
+  {
+    constexpr uint32_t  steps    = 0x674;
+    constexpr ptrdiff_t length   = 0x1A74, countdown = 0x1A94, unit = 0x15B64;
+    constexpr float     frame    = 1.0f / 60.0f;
+
+    for ( const auto& [handle, obj] : eye.struck )
+    {
+      int32_t  step = 0, left = 0;
+      uint32_t flies = 0;
+      float    len  = 0.0f;
+      vec_s    at;
+
+      if (! (Peek (obj + steps, step) && Peek (obj + countdown, left) && Peek (obj + length, len) && Peek (obj + obj_pos, at)) || step < 1 || step > 3)
+        continue;
+
+      if (Peek (obj + unit, flies))
+        if (const auto u = eye.others.find (flies); u != eye.others.end ())
+          at = u->second.second;
+
+      // (FAR's own frame-rate fix counts it in 1/256 frames)
+      eye.beam_most = std::max (eye.beam_most, left);
+
+      const float frames = static_cast <float> (left) / (eye.beam_most > 120 ? 256.0f : 1.0f);
+
+      area_s o;
+
+      o.owner = o.source = handle;
+      o.shape = 2;
+      o.beam  = true;
+      o.r     = 3.6f - eye.body;                         // (Half a metre more than it takes)
+      o.a     = { at.x, eye.pos.y + 0.9f, at.z + 100.0f };
+      o.b     = { at.x, eye.pos.y + 0.9f, at.z - 1000.0f };
+      o.born  = o.seen = now;
+      o.from  = step == 3 ? std::max (0.0f, (100.0f - len) * 0.1f * frame) : (step == 1 ? frames + 11.0f : 11.0f) * frame;
+      o.until = step == 3 ? frames * frame : o.from + 110.0f * frame;
+
+      if (const auto old = eye.areas.find (obj); old != eye.areas.end () && old->second.beam && now - old->second.seen < 0.1)
+      {
+        o.born    = old->second.born;
+        o.nearest = old->second.nearest;
+      }
+
+      else
+        eye.beams++;
+
+      if (o.from <= 0.0f)
+        o.nearest = std::min (o.nearest, std::hypot (eye.pos.x - at.x, std::max (eye.pos.z - at.z - 100.0f, 0.0f)));
+
+      eye.areas [obj] = o;
+    }
+
+    // One that is over: how close the player was
+    std::erase_if (eye.areas, [&](const auto& a)
+    {
+      if (! a.second.beam || a.second.seen == now)
+        return false;
+
+      if (FILE* f = _wfsopen (Logs (L"far_robot_dodges.tsv").c_str (), L"a", _SH_DENYNO) ; f != nullptr)
+      {
+        fprintf (f, "%.2f\tthe great laser at x %.1f, %.2f s in all: the player was %.1f m off at the least\n", now, a.second.a.x, a.second.seen - a.second.born, a.second.nearest);
+        fclose  (f);
+      }
+
+      return true;
+    });
+  }
+
   // The first three of each kind of shot into logs\\far_robot_shots.tsv: whose it is, its entry in the
   //   list and the shot itself, as they are in memory
   void
@@ -490,7 +572,7 @@ namespace
     const auto touched = [&](float t) -> bool
     {
       for ( const auto* o : near_by )
-        if (Gap (*o, pos, t) < (o->shot ? 0.25f : 0.1f))
+        if (t > o->from - 0.05f && t < o->until + 0.05f && Gap (*o, pos, t) < (o->shot ? 0.25f : 0.1f))
           return true;
 
       for ( const auto& [handle, f] : eye.foes )
@@ -602,6 +684,7 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
   // Everyone, and what the enemies do
   eye.others.clear ();
   eye.soft.clear ();
+  eye.struck.clear ();
 
   SK_FAR_SceneRunner_EachEntity ([](const SK_FAR_Entity& e, void* user)
   {
@@ -615,6 +698,9 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
 
     if (int tough = 0 ; e.id == bullet_id && Peek (e.obj + bullet_tough, tough) && tough > 0 && tough <= 100)
       eye.soft.insert (e.handle);
+
+    if (int32_t state = 0 ; (e.id >> 16) == 1 && Peek (e.obj + obj_state, state) && state == 0x98)
+      eye.struck.push_back ({ e.handle, e.obj });
 
     if (int hp = 0; (e.id >> 16) == 2 && (p - eye.pos).length () < (e.id == engels_id ? 300.0f : 80.0f) && Peek (e.obj + obj_hp, hp) && hp > 0)
     {
@@ -805,10 +891,31 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
     node = next;
   }
 
+  Beams (now);
+
   // The hits taken since the last frame
-  int hits = 0, damage = 0;
+  int  hits   = 0, damage = 0, hp = 0;
+  bool unseen = false;
 
   SK_FAR_FightLog_Damage (player, hits, damage);
+
+  if (hits > 0)
+    eye.counted = now;
+
+  // (And what takes health without the game's code for hits: the great laser)
+  if (Peek (player + obj_hp, hp))
+  {
+    if (hits == 0 && eye.player == player && hp < eye.health && dt < 0.2f && now - eye.counted > 0.3)
+    {
+      hits   = 1;
+      damage = eye.health - hp;
+      unseen = true;
+    }
+
+    eye.health = hp;
+  }
+
+  eye.player = player;
 
   if (hits > 0)
   {
@@ -829,6 +936,12 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
     Peek (player + player_parts + 0x70, many);
 
     std::string by = "?", more;
+
+    if (unseen)
+    {
+      many = 0;
+      by   = std::any_of (eye.areas.begin (), eye.areas.end (), [&](const auto& a) { return a.second.beam && a.second.nearest < 6.0f; }) ? "the great laser" : "no hit";
+    }
 
     for ( uint32_t i = 0 ; i < std::min (many, 8U) ; ++i )
     {
@@ -1164,7 +1277,7 @@ SK_FAR_RobotDodge_Worst (void)
 std::string
 SK_FAR_RobotDodge_Report (bool anew)
 {
-  std::string out = std::format ("{} hits, {} damage, {} dodges ({} got away), {} blows at shots", eye.hits, eye.damage, eye.dashes, eye.away, eye.cuts);
+  std::string out = std::format ("{} hits, {} damage, {} dodges ({} got away), {} blows at shots, {} great lasers", eye.hits, eye.damage, eye.dashes, eye.away, eye.cuts, eye.beams);
 
   std::vector <std::pair <int, std::string>> list;
 
@@ -1180,7 +1293,7 @@ SK_FAR_RobotDodge_Report (bool anew)
   {
     SaveBlows ();
 
-    eye.hits = eye.damage = eye.dashes = eye.away = eye.cuts = 0;
+    eye.hits = eye.damage = eye.dashes = eye.away = eye.cuts = eye.beams = 0;
     eye.by.clear ();
   }
 
