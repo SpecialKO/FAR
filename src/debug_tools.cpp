@@ -4966,6 +4966,39 @@ FindHapTokenHash (const uint32_t* hashes, size_t count)
   return 0;
 }
 
+// FAR.Debug token <name>: a script state (q031/CLR ...) set on the frame thread, as the scripts set them
+struct hap_token_queue_s
+{
+  std::mutex                lock;
+  std::vector <std::string> names;
+} hap_token_queue;
+
+std::string
+HapTokenCommand (const std::string& name)
+{
+  if (name.empty ())
+    return "token <name>  (sets one of the scripts' states, such as q031/CLR)";
+
+  std::scoped_lock lock (hap_token_queue.lock);
+
+  hap_token_queue.names.push_back (name);
+
+  return "Set with the next frame: " + name;
+}
+
+void
+SetQueuedHapTokens (void)
+{
+  std::vector <std::string> names;
+  {
+    std::scoped_lock lock (hap_token_queue.lock);
+    names.swap (hap_token_queue.names);
+  }
+
+  for (const auto& name : names)
+    SK_LOGi0 (L"Script state %hs: %ws", name.c_str (), SetHapToken (name.c_str ()) ? L"set" : L"could not be set");
+}
+
 bool
 CallHapTokenHash (const char* name, uint32_t& hash)
 {
@@ -9700,6 +9733,7 @@ TimeStep_Detour (void* time)
   EnemySpawnFrame ();
   EnemySweepFrame ();
   DebugFlagsFrame ();
+  SetQueuedHapTokens ();
 
   // (Before the world's memory and the phase: the player is made from the image as the phase starts)
   if (debug_room.image_pending.exchange (false))
@@ -13595,7 +13629,7 @@ constexpr const char* debug_help =
   "jobspin [<us>|setting] (Keep Worker Threads Awake's spin in us in place of the setting's, 0: off; setting: back to it; none: its state and counts) | "
   "key <esc|space|letter|digit|index> [frames] (a key press for the game) | "
   "arcade sweep <first> <last> [seconds] | arcade stop | arcade status (60 vs 120 FPS per Arcade game) | "
-  "hack <1-48> [arcade] / hack stop (start an Arcade hacking game in gameplay, end it as lost) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home [warp] (test start point: the player, or the animal ridden; warp: through walls, with the partner) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
+  "hack <1-48> [arcade] / hack stop (start an Arcade hacking game in gameplay, end it as lost) | debugroom [1-3] (as the Start Menu's Debug Room; with a save slot loaded into the game first) | token <name> (set one of the scripts' states, such as q031/CLR) | spawn list [text] / spawn <em id|name> [variant] [level] [count] [distance] / spawn status / spawn clear / spawn despawn (enemies, as the Debug Menu's model tool) | enemysweep start [from <emXXXX>] [only <emXXXX>] [secs <s>] [periods <n>] [copies <n>] [radius <m>] [models [only]] [hp <percents>] [levels <levels>] [spots <n>] [free] / enemysweep stop / enemysweep status (every enemy variant at 60 vs 120 FPS: fields that change per frame, to logs\\far_enemy_sweep.log; 20 copies in a ring, in groups of HP (default 5,25,50,75,100 %) and level (default 1,99), with each group's states per rate; the player is held in place and moves between spots unless free) | phase list [pXXX] / phase <index> / phase <pXXX> [<label>] (start a phase at a start point) | save [items] / save find <text> / save money <n> / save item <id> <count> / save give <id> [n] (save data editor) | home set [<x> <y> <z> <heading>] / home [warp] (test start point: the player, or the animal ridden; warp: through walls, with the partner) | test run <file> / test stop / test status (test scripts: wait, hold, press, pad, stick, moveto, expect, replay, any FAR.Debug command) | test record [<file>] / test record stop (record input as a replay script; Pause or Scroll Lock also stops) | debugmenu (open the Debug Menu) | spawner [on|off] (Debug Menu enemy spawner outside the Debug Room) | flag list [text] / flag <name|0xCELL> [on|off] (the Debug Menu's FLAG TOOLS flags; also View > Debug Flags).  Output goes to logs\far_entities.log.";
 
 class SK_FAR_DebugCmd : public SK_ICommand
 {
@@ -14463,6 +14497,9 @@ public:
 
       else if (cmd == "screenshot")
         result = Screenshot (take ());
+
+      else if (cmd == "token")
+        result = HapTokenCommand (rest ());
 
       else if (cmd == "debugroom")
         result = DebugRoomCommand (take ());
