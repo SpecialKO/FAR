@@ -572,6 +572,7 @@ std::string SK_FAR_DebugTools_StartPhase   (int index, std::string& label);   //
 std::string SK_FAR_DebugTools_Hack         (int game);                        // Starts an Arcade hacking game (1-48), 0: ends it as lost
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
 bool        SK_FAR_DebugTools_SetToken     (const char* name);                // One of the story's marks
+int         SK_FAR_DebugTools_HasToken     (const char* name);                // ... 1: the game has it, 0: it does not, -1: can not be told
 bool        SK_FAR_DebugTools_KeepHealth   (bool on);                         // Hit, but losing no health; what it was
 bool        SK_FAR_FPSFixes_TestOff        (const std::string& fix, bool off); // One fix off, to see if a test finds what it fixes
 void        SK_FAR_Input_HoldPartnerPrompt (bool off);                        // No prompt on 2B / 9S, whatever the setting says

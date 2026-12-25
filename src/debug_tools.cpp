@@ -14851,6 +14851,12 @@ SK_FAR_DebugTools_SetToken (const char* name)
   return SetHapToken (name);
 }
 
+int
+SK_FAR_DebugTools_HasToken (const char* name)
+{
+  return HasHapToken ({ name });
+}
+
 bool
 SK_FAR_DebugTools_Invulnerable (bool on)
 {

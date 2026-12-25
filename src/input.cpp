@@ -482,6 +482,19 @@ std::atomic <void *>   player_input      = nullptr;
 std::atomic <uint64_t> player_input_tick = 0;
 std::atomic <bool>     player_input_seen = false; // The player input update ran since the last frame tick
 
+// What the action button would do, as the player's input update and SK_FAR_Input_ActionPrompts saw it last
+struct prompt_seen_s
+{
+  SK_FAR_ActionPrompt prompt;
+  uint64_t            at = 0;
+};
+
+prompt_seen_s          prompts_seen [32] = { };
+SRWLOCK                prompts_lock      = SRWLOCK_INIT;
+std::atomic <bool>     prompts_wanted    = false; // Someone asked (the test robot): a player never does
+
+void                   SeePrompts (void);
+
 // FAR.Debug debugmenu: open the game's Debug Menu at the next input update
 std::atomic <bool> debug_menu_request = false;
 
@@ -1909,6 +1922,9 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
     player_input      = input;
     player_input_tick = GetTickCount64 ();
     player_input_seen = true;
+
+    if (prompts_wanted.load ())
+      SeePrompts ();
   }
 
   UpdateHackingAim (input);
@@ -4699,11 +4715,19 @@ SK_FAR_Input_HoldPartnerPrompt (bool off)
 //   a list of them at +80h, their number at +90h, 18h bytes each.  Each begins with a pointer to: whose
 //     it is (an entity's handle), at +8 what it is, at +10h its place.  The partner's code, which offers
 //       its own, has the manager's address.
-int
-SK_FAR_Input_ActionPrompts (SK_FAR_ActionPrompt* out, int max)
+//
+// The game empties the list in every frame and fills it again, 0.4 ms of 8, while the drawn frame ends on
+//   another thread.  The test robot reads it there: in step with the game, it can find the list empty for
+//     minutes (a trader it stood in front of).  So the list is read at the player's input update too, and
+//       what was there within the last 100 ms counts.  Only while someone asks
+namespace
+{
+
+void
+SeePrompts (void)
 {
   if (! has_partner)
-    return 0;
+    return;
 
   // (The patched byte is 6 bytes into the pattern, the address of the manager at its end)
   int32_t disp = 0;
@@ -4713,28 +4737,79 @@ SK_FAR_Input_ActionPrompts (SK_FAR_ActionPrompt* out, int max)
 
   __try
   {
-    const auto* list = *reinterpret_cast <const uint8_t * const *> (manager + 0x80);
-    const int   n    = std::clamp (*reinterpret_cast <const int32_t *> (manager + 0x90), 0, 32);
-    int         k    = 0;
+    const auto*    list = *reinterpret_cast <const uint8_t * const *> (manager + 0x80);
+    const int      n    = std::clamp (*reinterpret_cast <const int32_t *> (manager + 0x90), 0, 32);
+    const uint64_t now  = GetTickCount64 ();
 
-    for ( int i = 0 ; i < n && k < max ; ++i )
+    AcquireSRWLockExclusive (&prompts_lock);
+
+    __try
     {
-      const auto* p = *reinterpret_cast <const uint8_t * const *> (list + i * 0x18);
+      for ( int i = 0 ; i < n ; ++i )
+      {
+        const auto* p = *reinterpret_cast <const uint8_t * const *> (list + i * 0x18);
 
-      if (p == nullptr)
-        continue;
+        if (p == nullptr)
+          continue;
 
-      out [k].owner = *reinterpret_cast <const uint32_t *> (p);
-      out [k].kind  = *reinterpret_cast <const uint32_t *> (p + 0x08);
+        SK_FAR_ActionPrompt prompt;
 
-      memcpy (out [k].pos, p + 0x10, sizeof (float) * 3);
+        prompt.owner = *reinterpret_cast <const uint32_t *> (p);
+        prompt.kind  = *reinterpret_cast <const uint32_t *> (p + 0x08);
 
-      ++k;
+        memcpy (prompt.pos, p + 0x10, sizeof (float) * 3);
+
+        // (The same one's place, or else the oldest one's)
+        prompt_seen_s* to = &prompts_seen [0];
+
+        for ( auto& s : prompts_seen )
+        {
+          if (s.at != 0 && s.prompt.owner == prompt.owner && s.prompt.kind == prompt.kind)
+          {
+            to = &s;
+            break;
+          }
+
+          if (s.at < to->at)
+            to = &s;
+        }
+
+        to->prompt = prompt;
+        to->at     = now;
+      }
     }
 
-    return k;
+    __finally
+    {
+      ReleaseSRWLockExclusive (&prompts_lock);
+    }
   }
-  __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
+}
+
+int
+SK_FAR_Input_ActionPrompts (SK_FAR_ActionPrompt* out, int max)
+{
+  prompts_wanted = true;
+
+  SeePrompts ();
+
+  const uint64_t now = GetTickCount64 ();
+  int            k   = 0;
+
+  AcquireSRWLockShared (&prompts_lock);
+
+  for ( const auto& s : prompts_seen )
+  {
+    if (k < max && s.at != 0 && now - s.at <= 100)
+      out [k++] = s.prompt;
+  }
+
+  ReleaseSRWLockShared (&prompts_lock);
+
+  return k;
 }
 
 uint8_t*
