@@ -723,6 +723,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
   SK_FAR_BugFixes_EndFrame ();
+  SK_FAR_PodSpeaker_EndFrame ();
   SK_FAR_SunShadows_EndFrame ();
   SK_FAR_HDRUI_EndFrame ();
   SK_FAR_Subtitles_EndFrame ();
@@ -2996,6 +2997,7 @@ SK_FAR_InitPlugin (void)
 
     // The other Game Bug Fixes
     SK_FAR_BugFixes_Init ();
+    SK_FAR_PodSpeaker_Init ();
 
     far_skip_logos =
         dynamic_cast <sk::ParameterBool *>
@@ -3986,6 +3988,9 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",
                                                                      SK_CreateVar (SK_IVariable::Boolean, &__FAR_SubtitleBackgroundDialogue));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeaker",        SK_CreateVar (SK_IVariable::Boolean, &__FAR_PodSpeaker));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeakerVolume",  SK_CreateVar (SK_IVariable::Int,     &__FAR_PodSpeakerVolume));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeakerBoth",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_PodSpeakerBoth));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ReserveLessMemory", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReserveLessMemory));
@@ -4413,6 +4418,7 @@ SK_FAR_PlugInCfg (void)
 
     changed |= SK_FAR_HDR_DrawSettings ();
     changed |= SK_FAR_Subtitles_DrawSettings ();
+    changed |= SK_FAR_PodSpeaker_DrawSettings ();
 
     // FAR's movie folder, H.264 decoding and RTX Video (movies.cpp)
     extern bool SK_FAR_Movies_DrawSettings (void);

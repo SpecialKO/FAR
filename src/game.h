@@ -889,6 +889,9 @@ extern bool                                   __FAR_AutoLoad;
 extern int                                    __FAR_TitleBackground;
 extern int                                    __FAR_SubtitleBackground;     // percent, 0: none (subtitles.cpp)
 extern bool                                   __FAR_SubtitleBackgroundDialogue;
+extern bool                                   __FAR_PodSpeaker;             // pod_speaker.cpp
+extern int                                    __FAR_PodSpeakerVolume;       // percent
+extern bool                                   __FAR_PodSpeakerBoth;
 extern iSK_INI*                               far_prefs;
 extern wchar_t                                far_prefs_file [MAX_PATH + 2];
 extern sk::ParameterInt*                      far_gi_workgroups;
@@ -1141,6 +1144,12 @@ std::string SK_FAR_SmallJobs_Status     (bool reset); // FAR.Debug smalljobs [re
 void        SK_FAR_BugFixes_Init         (void);
 void        SK_FAR_BugFixes_EndFrame     (void);
 bool        SK_FAR_BugFixes_ControlPanel (void);     // Game Bug Fixes, under Debug Tools
+
+// pod_speaker.cpp: Pod on the Controller's Speaker (2021+ code)
+void        SK_FAR_PodSpeaker_Init         (void);
+void        SK_FAR_PodSpeaker_EndFrame     (void);
+bool        SK_FAR_PodSpeaker_DrawSettings (void);                    // the Sound section of the control panel
+std::string SK_FAR_PodSpeaker_Status       (const std::string& what); // FAR.Debug podspeaker [watch|stop|test]
 
 // shadow_culling.cpp: Faster Sun Shadows (2021+ code)
 bool        SK_FAR_SunShadows_Found     (void);
