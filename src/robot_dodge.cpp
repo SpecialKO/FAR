@@ -899,6 +899,10 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
 
   SK_FAR_FightLog_Damage (player, hits, damage);
 
+  // (What it took while no robot looked, between two runs, is not this one's: 91 hits once)
+  if (dt > 0.5f)
+    hits = damage = 0;
+
   if (hits > 0)
     eye.counted = now;
 

@@ -299,6 +299,22 @@ namespace
     double   setup_at = 0.0;               // when the Bunker's settings with 9S began (see Robot)
     double   setup_tl = 0.0, setup_seen = 0.0; // the timeline's clock then, and when it last looked at the signals
     bool     setup_done = false;           // the script's SUICIDE_SETUP_DONE came: only B from then on
+
+    // On its way to another level of the Bunker, by one of its lifts (see Lift)
+    struct
+    {
+      int    id     = -1;                  // the lift, -1: none
+      double since  = 0.0;                 // when it set out for it ...
+      double aboard = 0.0;                 // ... stood in it ...
+      double moved  = 0.0;                 // ... and last went up or down in it
+      double back   = 0.0;                 // out of it again until then: it did not go
+      double not_before = 0.0;             // no lift until then
+      float  out    = 0.0f;                // how far from the ring's middle it was
+      bool   goes   = false;               // it has begun to go
+      double leaves = 0.0;                 // there: when it began to walk out of it ...
+      int    left   = 0;                   // ... and which it was
+    } lift;
+
     float    stuck_dist = 0.0f;
     int      stuck = 0, fight_hp = 0;
 
@@ -1614,8 +1630,9 @@ namespace
   //           nearer: the path search found some 300 places around her, and the robot gave up)
   enum class ring_e { none, along, out };
 
+  //   via: a place on the ring to go to instead
   ring_e
-  RingWay (vec_s& next, float& dist)
+  RingWay (vec_s& next, float& dist, const vec_s* via = nullptr)
   {
     // The middle of the corridor along the axis (the ring's own z): the doors across the corridor are
     //   there, the rooms' doors 3.5 m aside (9S's room: -6.8, the passage below: -7)
@@ -1625,7 +1642,7 @@ namespace
       return ring_e::none;
 
     const vec_s me = RingLocal (robot.pos),
-                it = robot.aim.ringed ? robot.aim.local : RingLocal (robot.aim.pos);
+                it = via != nullptr ? *via : robot.aim.ringed ? robot.aim.local : RingLocal (robot.aim.pos);
     const float r  = std::hypot (me.x, me.y);
 
     // On the corridor's floor, 46.4 m out, or a room's beside it (9S's: 44.7); else in another part of
@@ -1663,6 +1680,217 @@ namespace
     next = RingToWorld ({ r * std::cos (from + step), r * std::sin (from + step), me.z });
 
     return ring_e::along;
+  }
+
+  // The Bunker's levels: 0 the corridor with its rooms, and the passage to the command room's lift; 1 the
+  //   command room, 8 m further out; 2 a hangar's deck, 13 m further in.  -1: none of them
+  int
+  RingLevel (const vec_s& local)
+  {
+    const float r = std::hypot (local.x, local.y);
+
+    if (std::abs (r - 46.4f) <= 2.5f)
+      return 0;
+
+    if (r > 49.0f && r < 62.0f && local.z < -12.0f && std::abs (std::remainder (std::atan2 (local.y, local.x) + 1.5707963f, 6.2831853f)) < 0.6f)
+      return 1;
+
+    return r > 27.0f && r < 43.0f && local.z < -5.0f ? 2 : -1;
+  }
+
+  // To what it goes for on another level of the Bunker: into the lift, which goes by itself once everyone
+  //   is in it, and stand still.  (The path search sees the doors to it shut, and found no way.)  From the
+  //     corridor straight at it: its doors open for who comes near
+  //   0: nothing of the kind.  1: 'to' is where to go, straight.  2: 'to' is where to go, by the path
+  //     search.  3: stand still.  4: 'to' is the next place round the ring
+  int
+  Lift (double now, vec_s& to, float& dist)
+  {
+    constexpr float corridor = -3.3f;
+
+    static constexpr struct { float turn, z, up, down, wide; int level; } lifts [] =
+    {
+      { -1.5707963f, -23.8f, 46.5f, 54.8f, 0.8f, 1 },        // the command room's (Ba1004)
+      {  3.1415927f,  -7.4f, 46.4f, 33.8f, 0.5f, 2 },        // the hangars' (Ba1005)
+      {  1.5707963f,  -7.4f, 46.4f, 33.8f, 0.5f, 2 },
+    };
+
+    auto& l = robot.lift;
+
+    if (! ring.on || robot.aim.kind == aim_e::none || now < l.not_before)
+    {
+      l.id = -1;
+      return 0;
+    }
+
+    const vec_s me   = RingLocal (robot.pos), it = robot.aim.ringed ? robot.aim.local : RingLocal (robot.aim.pos);
+    const float r    = std::hypot (me.x, me.y);
+    const int   from = RingLevel (me), goes = RingLevel (it);
+    const auto  away = [&](float turn) { return std::remainder (turn - std::atan2 (me.y, me.x), 6.2831853f); };
+
+    // In it: it goes, or not
+    if (l.id >= 0 && l.aboard != 0.0)
+    {
+      if (std::abs (r - l.out) > 0.02f)
+      {
+        l.out   = r;
+        l.moved = now;
+
+        if (now - l.aboard > 0.5 && ! std::exchange (l.goes, true))
+          Say ("the lift goes");
+      }
+
+      runner.moved = robot.best_at = now;
+
+      if (l.goes ? now - l.moved < 0.8 : now - l.aboard < 8.0)
+        return 3;
+
+      if (l.goes)
+      {
+        Say (std::format ("is up or down the lift after {:.1f} s, at {}", now - l.aboard, Text (robot.pos)));
+
+        way.state = way_s::none;
+        l         = { .leaves = now, .left = l.id };
+      }
+
+      else
+      {
+        // (It waits for everyone: out of it, and in again)
+        Say ("the lift does not go: out of it, and in again");
+
+        l.aboard = 0.0;
+        l.back   = now + 1.5;
+      }
+    }
+
+    // Straight out of it: its door still opens, and the path search saw only the inside of it
+    if (l.leaves != 0.0)
+    {
+      const auto& b    = lifts [l.left];
+      const bool  high = std::abs (r - b.up) < 2.5f;
+
+      if (now - l.leaves < 6.0 && std::abs (me.z - b.z) < 3.0f)
+      {
+        to   = RingToWorld ({ r * std::cos (b.turn), r * std::sin (b.turn), l.left == 0 ? (high ? -12.0f : -28.0f) : (high ? corridor : -12.0f) });
+        dist = 9.0f - std::abs (me.z - b.z);
+
+        runner.moved = now;
+        return 1;
+      }
+
+      l.leaves  = 0.0;
+      way.state = way_s::none;
+    }
+
+    if (from < 0 || goes < 0)
+    {
+      l.id = -1;
+      return 0;
+    }
+
+    // Out of the passage from the command room's lift, to what is round the ring: straight through its doors
+    const auto passage = [&]
+    {
+      if (from != 0 || me.z > -6.0f || std::abs (away (lifts [0].turn)) * r > 6.0f)
+        return false;
+
+      const bool in_line = std::abs (away (lifts [0].turn)) * r < 1.0f;
+
+      to   = RingToWorld ({ 0.0f, -r, in_line ? corridor : me.z });
+      dist = std::abs (me.z - corridor) + 6.0f;
+
+      return true;
+    };
+
+    if (from == goes)
+    {
+      l.id = -1;
+
+      return it.z > -8.5f || std::abs (std::remainder (std::atan2 (it.y, it.x) - lifts [0].turn, 6.2831853f)) * r > 10.0f ? (passage () ? 1 : 0) : 0;
+    }
+
+    // Which: the command room has one, a hangar its own
+    int id = 0;
+
+    if (from != 1 && goes != 1)
+    {
+      const float where = from == 2 ? std::atan2 (me.y, me.x) : std::atan2 (it.y, it.x);
+
+      id = std::abs (std::remainder (where - lifts [1].turn, 6.2831853f)) < 0.8f ? 1 : 2;
+    }
+
+    // (From a hangar to the command room: up to the corridor first)
+    else if (from == 2)
+      id = std::abs (away (lifts [1].turn)) < 0.8f ? 1 : 2;
+
+    const auto& a = lifts [id];
+
+    if (l.id != id)
+    {
+      l       = { };
+      l.id    = id;
+      l.since = now;
+
+      Say (std::format ("what it goes for is on another level of the Bunker: to the lift {}", id == 0 ? "to the command room" : "of the hangar"));
+    }
+
+    // (Not for ever)
+    if (now - l.since > 90.0)
+    {
+      Say (std::format ("did not get on the lift in 90 s, at {}", Text (robot.pos)));
+
+      l            = { };
+      l.not_before = now + 30.0;
+
+      return 0;
+    }
+
+    if (id != 0 && passage ())
+      return 1;
+
+    const float out   = from == 0 ? a.up : a.down, aside = away (a.turn) * r;
+    const auto  place = [&](float z) { return RingToWorld ({ out * std::cos (a.turn), out * std::sin (a.turn), z }); };
+
+    dist = std::hypot (aside, me.z - a.z) + 3.0f;
+
+    if (now < l.back)
+    {
+      to = place (from == 1 ? a.z - 4.0f : from == 0 ? a.z + 4.0f : a.z - 3.0f);
+      return 1;
+    }
+
+    // In
+    if (std::abs (aside) < a.wide && std::abs (me.z - a.z) < a.wide)
+    {
+      l.aboard = l.moved = now;
+      l.out    = r;
+      l.goes   = false;
+
+      return 3;
+    }
+
+    if (from == 0 && me.z > -6.5f)
+    {
+      const vec_s before { a.up * std::cos (a.turn), a.up * std::sin (a.turn), corridor };
+
+      if (float d = 0.0f ; std::abs (aside) > 3.0f)
+        return RingWay (to, d, &before) == ring_e::along ? 4 : 2;
+
+      // In front of its door first
+      to = place (std::abs (aside) > 0.4f ? corridor : a.z);
+      return 1;
+    }
+
+    // In a room, to the corridor first
+    if (from == 0 && std::abs (aside) > 6.0f)
+    {
+      to = RingToWorld ({ me.x, me.y, corridor });
+      return 2;
+    }
+
+    to = place (a.z);
+
+    return from == 0 || std::hypot (aside, me.z - a.z) < 3.0f ? 1 : 2;
   }
 
   // The objective markers, and the zones something waits for the player in
@@ -4224,6 +4452,8 @@ namespace
       }
     }
 
+    // (The game empties the bag as 10_A_bunker_Robot_Battle begins (exe+860a50), as after a death: down to
+    //   the City Ruins there is only what was picked up in the Bunker)
     // For its health: a recovery item under half of it, 4 s apart; the smallest that does, or below a quarter
     //   the biggest (0-3: small, medium, large, full).  Also when the next blow like the worst of late would be
     //     the last: Engels' take 650 of the 800 at level 1
@@ -4335,6 +4565,20 @@ namespace
 
       if (p.kind == 0x3C || p.kind == 0x3E)
         continue;
+
+      // (The Bunker's terminals and access points: only their menu, with Quick Save first.  And the command
+      //   room's lift is called by its button only when the robot wants it)
+      if (bool skip = false; ring.on)
+      {
+        Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+        {
+          if (handle == p.owner)
+            skip = id == 0xF1000 || (id == 0xF1004 && robot.lift.id != 0) || ClassOf (obj).find ("BaAccess") != std::string::npos;
+        });
+
+        if (skip)
+          continue;
+      }
 
       double& until = robot.used [p.owner];
 
@@ -4785,9 +5029,23 @@ namespace
       }
     }
 
-    // Round the Bunker's ring (the other side of it is above the player: "there" by the world's places)
-    vec_s        toward  = robot.aim.pos;
-    const ring_e ringway = enemy ? ring_e::none : RingWay (toward, dist);
+    // Round the Bunker's ring (the other side of it is above the player: "there" by the world's places),
+    //   and by its lifts to another level
+    vec_s     toward  = robot.aim.pos;
+    const int lift    = enemy ? 0 : Lift (now, toward, dist);
+    ring_e    ringway = enemy || lift != 0 ? ring_e::none : RingWay (toward, dist);
+
+    if (lift == 3)
+    {
+      robot.stuck_at = 0.0;
+      return;
+    }
+
+    if (lift != 0)
+    {
+      robot.best_at = now;
+      ringway       = lift == 2 ? ring_e::out : ring_e::along;
+    }
 
     if (! enemy && ! robot.aimed.unit && robot.aimed.obj != 0)
       AimedSay ();
@@ -5234,6 +5492,13 @@ namespace
     //   further round
     if (ringway == ring_e::along && now >= robot.side_until)
     {
+      // (Into the lift: slower)
+      if (lift == 1 && dist < 5.0f)
+      {
+        pad.x *= 0.45f;
+        pad.y *= 0.45f;
+      }
+
       if (robot.stuck_at == 0.0 || robot.stuck_dist - dist > 1.0f)
       {
         robot.stuck_at   = now;
