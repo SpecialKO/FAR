@@ -56,6 +56,15 @@
 //   [FAR.Debug] TestStartupError=true in FAR.ini makes the swap chain setup fail on purpose after
 //     its SetFullscreenState (the js there becomes a jns), to see the message.
 //
+//   FAR also keeps one of these failures from happening: the swap chain setup's ResizeBuffers, right
+//     after the swap chain is made, with E_INVALIDARG (a tester's start on 2026-12-25).  Special K
+//       makes the game's swap chain with the tearing flag (and with the latency waitable object's,
+//         when that is on), the game resizes it with its own flags, and DXGI refuses a resize that
+//           adds or removes either.  Special K's ResizeBuffers hook puts them back, but it is enabled
+//             only as Special K's start-up ends, and the game was 5 to 13 ms ahead of that.  FAR
+//               makes the game's call pass the flags its swap chain has, so it no longer matters
+//                 which comes first.  [FAR.Debug] KeepSwapChainFlags=false turns this off
+//
 
 #include <SpecialK/stdafx.h>
 
@@ -573,6 +582,121 @@ namespace
     FlushInstructionCache (GetCurrentProcess (), block, 4096);
   }
 
+  // The flags of the game's ResizeBuffers call, in memory FAR never frees (the game resizes its swap
+  //   chain here for as long as it runs, FAR loaded again or not, so this calls nothing in FAR)
+  struct resize_s
+  {
+    volatile uint32_t flags;           // what the last resize passed
+    uint8_t           pad      [0x3C];
+    uint8_t           code     [0x80]; // at 40h
+    uint8_t           unwind   [0x20]; // at C0h
+    RUNTIME_FUNCTION  function;        // at E0h
+  };
+
+  resize_s* resize = nullptr;
+
+  static_assert (offsetof (DXGI_SWAP_CHAIN_DESC, Flags) == 0x40 && sizeof (DXGI_SWAP_CHAIN_DESC) == 0x48);
+
+  // The game's ResizeBuffers (3, width, height, format, 2) in its swap chain setup:
+  //   mov rcx,<swap chain> | mov rax,[rcx] | mov dword [rsp+28h],2 (the flags: mode switches allowed) |
+  //     mov [rsp+20h],<format> | mov r9d,<height> | mov r8d,<width> | mov edx,3 | call [rax+68h] |
+  //       test eax,eax | js
+  //   The mov of the flags: exe+25EB77 in Steam's 2026 build.  The Compat executables keep the size at
+  //     [rbp+x], the others at [rsp+x]
+  uint8_t*
+  FindResizeFlags (void)
+  {
+    static constexpr const char* patterns [] = {
+      "48 8B 01 C7 44 24 28 02 00 00 00 44 89 ?? 24 20 44 8B ?? 24 ?? 44 8B ?? 24 ?? BA 03 00 00 00 FF 50 68 85 C0 0F 88",
+      "48 8B 01 C7 44 24 28 02 00 00 00 44 89 ?? 24 20 44 8B ?? ?? ?? ?? ?? 44 8B ?? ?? ?? ?? ?? BA 03 00 00 00 FF 50 68 85 C0 0F 88"
+    };
+
+    for (const char* pattern : patterns)
+    {
+      std::vector <uint8_t> bytes, mask;
+
+      if (! ParsePattern (pattern, bytes, mask))
+        continue;
+
+      uint8_t* match = ScanCode (bytes, mask);
+
+      if (match != nullptr && ScanCode (bytes, mask, match + 1) == nullptr)
+        return match + 3;
+    }
+
+    return nullptr;
+  }
+
+  // The game's resize keeps the flags DXGI does not let it change
+  void
+  KeepSwapChainFlags (void)
+  {
+    uint8_t* at = FindResizeFlags ();
+
+    if (at == nullptr || (reinterpret_cast <uintptr_t> (at) & 15) + 8 > 16)
+    {
+      SK_LOGi0 (L"The game's swap chain resize not found: it keeps its own flags");
+      return;
+    }
+
+    auto* r =
+      reinterpret_cast <resize_s *> (AllocNear (reinterpret_cast <uintptr_t> (at), 4096));
+
+    if (r == nullptr)
+      return;
+
+    static constexpr uint32_t kept =
+      DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+    static_assert (kept == 0x840);
+
+    // rcx = the swap chain, rax = its functions, as the game goes on to use them; it sets edx, r8d
+    //   and r9d after this.  Called in place of the mov, so its [rsp+28h] is at [rsp+30h] here
+    emitter_s e;
+
+    e.p = r->code;
+    e.bytes ({ 0x48, 0x83, 0xEC, 0x78 });                         // sub  rsp, 78h
+    e.bytes ({ 0x48, 0x89, 0x4C, 0x24, 0x68 });                   // mov  [rsp+68h], rcx
+    e.bytes ({ 0x83, 0x64, 0x24, 0x60, 0x00 });                   // and  dword [rsp+60h], 0  (desc.Flags)
+    e.bytes ({ 0x48, 0x8D, 0x54, 0x24, 0x20 });                   // lea  rdx, [rsp+20h]      (desc)
+    e.bytes ({ 0xFF, 0x50, 0x60 });                               // call [rax+60h]           (GetDesc)
+    e.bytes ({ 0x8B, 0x44, 0x24, 0x60 });                         // mov  eax, [rsp+60h]
+    e.bytes ({ 0x25 }); e.i32 (kept);                             // and  eax, 840h
+    e.bytes ({ 0x83, 0xC8, 0x02 });                               // or   eax, 2
+    e.bytes ({ 0x89, 0x84, 0x24, 0xA8, 0x00, 0x00, 0x00 });       // mov  [rsp+0A8h], eax     (the game's [rsp+28h])
+    e.bytes ({ 0x89, 0x05 }); e.rip (&r->flags);                  // mov  [flags], eax
+    e.bytes ({ 0x48, 0x8B, 0x4C, 0x24, 0x68 });                   // mov  rcx, [rsp+68h]
+    e.bytes ({ 0x48, 0x8B, 0x01 });                               // mov  rax, [rcx]
+    e.bytes ({ 0x48, 0x83, 0xC4, 0x78 });                         // add  rsp, 78h
+    e.bytes ({ 0xC3 });                                           // ret
+
+    static const uint8_t unwind [] = {
+      0x01, 0x04, 0x01, 0x00,       // version 1, prolog 4 bytes, 1 code, no frame register
+      0x04, 0xE2, 0x00, 0x00        // at 4: UWOP_ALLOC_SMALL (2), (78h - 8) / 8 = 14
+    };
+    memcpy (r->unwind, unwind, sizeof (unwind));
+
+    r->function.BeginAddress      = static_cast <DWORD> (offsetof (resize_s, code));
+    r->function.EndAddress        = static_cast <DWORD> (e.p - reinterpret_cast <uint8_t *> (r));
+    r->function.UnwindInfoAddress = static_cast <DWORD> (offsetof (resize_s, unwind));
+
+    RtlAddFunctionTable (&r->function, 1, reinterpret_cast <DWORD64> (r));
+
+    FlushInstructionCache (GetCurrentProcess (), r, 4096);
+
+    // mov dword [rsp+28h],2 -> call FAR's code | nop (8 bytes, one store)
+    uint8_t call [8] = { 0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x00 };
+    const int32_t rel = DispTo (at + 5, r->code);
+    memcpy (&call [1], &rel, 4);
+
+    if (! StoreBytes (at, call, sizeof (call)))
+      return;
+
+    resize = r;
+
+    SK_LOGi0 (L"The game's swap chain resize keeps the swap chain's flags @ %p", at);
+  }
+
   // The import slot to FAR's code, in one store (the slot is 8-byte aligned)
   bool
   StoreSlot (void** slot, void* value)
@@ -594,14 +718,21 @@ namespace
 void
 SK_FAR_StartupError_Init (void)
 {
-  if (site.installed || ! Find ())
+  if (site.installed)
     return;
-
-  uint8_t* block = reinterpret_cast <uint8_t *> (site.rec);
 
   wchar_t wszIni [MAX_PATH + 16] = { };
   wcsncpy_s (wszIni, SK_GetConfigPath (), _TRUNCATE);
   wcscat_s  (wszIni, L"FAR.ini");
+
+  // A fix, so it does not depend on the places FAR watches
+  if (GetPrivateProfileIntW (L"FAR.Debug", L"KeepSwapChainFlags", 1, wszIni) != 0)
+    KeepSwapChainFlags ();
+
+  if (! Find ())
+    return;
+
+  uint8_t* block = reinterpret_cast <uint8_t *> (site.rec);
 
   site.rec->test =
     GetPrivateProfileIntW (L"FAR.Debug", L"TestStartupError", 0, wszIni) != 0 ? 1 : 0;
@@ -649,6 +780,9 @@ SK_FAR_StartupError_Init (void)
 void
 SK_FAR_StartupError_LogStart (void)
 {
+  if (resize != nullptr && resize->flags != 0)
+    SK_LOGi0 (L"Graphics start-up: the swap chain was resized with flags 0x%03X (the game's: 0x002)", resize->flags);
+
   if (! site.installed)
     return;
 
