@@ -27,7 +27,7 @@
 //     not what the game meant to do.  Anything that only goes wrong at other frame rates is a frame-rate
 //       fix (fps_fixes.cpp), and anything that is a matter of taste a tweak (input.cpp).
 //
-//   Three of them are in this file, for the 2021+ code, addresses from Steam's 2026 build:
+//   Four of them are in this file, for the 2021+ code, addresses from Steam's 2026 build:
 //
 //   Notices shown twice.  Quest updates, items picked up and the like are lines of one list, each shown
 //     for 240 frames of 1/60 s (+C4h; +C0h: it has been on the screen).  A conversation hides the list, and
@@ -64,6 +64,12 @@
 //       rim as it arrived, stepping back, was such a turn, and it went back at once.  With FAR's code the
 //         answer, once yes, stays yes until the player steps off.
 //
+//   No start without a mouse.  As it starts, the game sets up a DirectInput device for the mouse (exe+277BC3).
+//     Windows refuses its data format, which asks for two buttons, while no mouse is connected, and the
+//       game took that for a failed start and left, without a word.  With FAR it goes on; it copes well with a
+//         mouse it can't read.  It never gives that device its format again, so once a mouse is connected FAR
+//           does, or makes a new one, between two frames.  Changed as FAR starts, before the game's own start.
+//
 //   FAR's code is in memory near the game's, never freed, and needs nothing from FAR's DLL.  The game's
 //     code changes between two frames, and is put back before a reload (SK_PlugIn_RevertCodePatches).
 //
@@ -78,9 +84,13 @@
 
 #include "patching.h"
 
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
+
 bool __FAR_FixNotices     = true; // FAR.FixNotices
 bool __FAR_FixHangarLifts = true; // FAR.FixHangarLifts
 bool __FAR_FixCommandLift = true; // FAR.FixCommandLift
+bool __FAR_FixNoMouse     = true; // FAR.FixNoMouse
 
 namespace
 {
@@ -157,6 +167,28 @@ namespace
   patch_site_s site_flag { "Ring's script flag",
     "89 BB E0 00 00 00 81 25 ?? ?? ?? ?? FF FF DF FF 81 0D ?? ?? ?? ?? 00 00 40 00", 16 };
 
+  // The mouse at the start: mov rcx, [DirectInput] | ... | lea r8, [the device] | xor r9d, r9d | lea rdx, [GUID_SysMouse] |
+  //   call [rax+18h] (CreateDevice) | test eax, eax | js | mov rcx, [the device] | lea rdx, [its format] | mov rax, [rcx] |
+  //     call [rax+58h] (SetDataFormat) | test eax, eax | js (the start failed) | ... | mov rdx, [the window] | mov rax, [rcx] |
+  //       call [rax+68h] (SetCooperativeLevel)
+  patch_site_s site_mouse { "Mouse at the start",
+    "48 8B 0D ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 0A 00 00 00 C7 05 ?? ?? ?? ?? 03 00 00 00 8B 5B 10 "
+    "C7 05 ?? ?? ?? ?? 01 00 00 00 48 85 C9 0F 84 ?? ?? ?? ?? 48 8B 01 4C 8D 05 ?? ?? ?? ?? 45 33 C9 "
+    "48 8D 15 ?? ?? ?? ?? FF 50 18 85 C0 0F 88 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B 01 "
+    "FF 50 58 85 C0 0F 88 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 44 8D 47 0A 48 8B 15 ?? ?? ?? ?? 48 8B 01 FF 50 68", 0 };
+
+  constexpr ptrdiff_t mouse_device = 0x34,
+                      mouse_guid   = 0x3E,
+                      mouse_format = 0x57,
+                      mouse_failed = 0x66, // the js, 6 bytes
+                      mouse_window = 0x77;
+
+  // ... and as it is read: mov rcx, [the device] | mov rax, [rcx] | call [rax+38h] (Acquire) | test eax, eax | js |
+  //   mov dword [acquired], 1 | mov rcx, [the device] | lea r8, (its state) | mov edx, 14h | ... | call [rax+48h]
+  patch_site_s site_mouse_read { "Mouse acquired",
+    "48 8B 0D ?? ?? ?? ?? 48 8B 01 FF 50 38 85 C0 0F 88 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 01 00 00 00 "
+    "48 8B 0D ?? ?? ?? ?? 4C 8D 45 ?? BA 14 00 00 00 48 8B 01 FF 50 48", 0x15 };
+
   constexpr uint32_t ring_kind    = 0xF1200;
   constexpr uint32_t flag_ring    = 0x00400000; // The level has the ring running
   constexpr uint32_t flag_resting = 0x40000000; // It rests, for a cutscene
@@ -194,6 +226,7 @@ namespace
   fix_s fix_notices { "Notices shown twice",            &__FAR_FixNotices     };
   fix_s fix_hangar  { "Camera stuck in the Bunker",     &__FAR_FixHangarLifts };
   fix_s fix_command { "Command Room lift riding twice", &__FAR_FixCommandLift };
+  fix_s fix_mouse   { "No start without a mouse",       &__FAR_FixNoMouse     };
 
   // The last ones come with fix_hangar's setting
   fix_s fix_angles [_countof (site_angles)];
@@ -202,6 +235,20 @@ namespace
   sk::ParameterBool* ini_notices = nullptr;
   sk::ParameterBool* ini_hangar  = nullptr;
   sk::ParameterBool* ini_command = nullptr;
+  sk::ParameterBool* ini_mouse   = nullptr;
+
+  // The game's own, to set its mouse up again
+  struct mouse_s
+  {
+    IDirectInput8A**          input    = nullptr;
+    IDirectInputDevice8A**    device   = nullptr;
+    const GUID*               guid     = nullptr;
+    const DIDATAFORMAT*       format   = nullptr;
+    const HWND*               window   = nullptr;
+    volatile uint32_t*        acquired = nullptr;
+    ULONGLONG                 since    = 0;       // Not acquired since then, or since FAR last looked
+    bool                      waits    = false;   // It said so
+  } mouse;
 
   uint8_t*
   CallTarget (const uint8_t* call)
@@ -701,6 +748,89 @@ namespace
   }
 
   void
+  FindMouse (void)
+  {
+    if (game_state.is2017 () || ! (FindSite (site_mouse) && FindSite (site_mouse_read)))
+      return;
+
+    uint8_t* at = site_mouse.addr;
+
+    mouse.input    = reinterpret_cast <IDirectInput8A **>       (DecodeRipTarget (at,                3, 7));
+    mouse.device   = reinterpret_cast <IDirectInputDevice8A **> (DecodeRipTarget (at + mouse_device, 3, 7));
+    mouse.guid     = reinterpret_cast <const GUID *>            (DecodeRipTarget (at + mouse_guid,   3, 7));
+    mouse.format   = reinterpret_cast <const DIDATAFORMAT *>    (DecodeRipTarget (at + mouse_format, 3, 7));
+    mouse.window   = reinterpret_cast <const HWND *>            (DecodeRipTarget (at + mouse_window, 3, 7));
+    mouse.acquired = reinterpret_cast <volatile uint32_t *>     (DecodeRipTarget (site_mouse_read.addr, 2, 10));
+
+    // The start goes on, whatever Windows says to the mouse's format
+    fix_mouse.length = 6;
+    fix_mouse.at     = at + mouse_failed;
+
+    memcpy (fix_mouse.game, fix_mouse.at, 6);
+    memset (fix_mouse.ours, 0x90,         6);
+  }
+
+  // A mouse connected after the start: the game never gives its device the format again, and one made without a mouse
+  //   may not take it even then: a new one in that case
+  void
+  MouseWatch (void)
+  {
+    if (mouse.acquired == nullptr || ! __FAR_FixNoMouse)
+      return;
+
+    if (*mouse.acquired != 0 || *mouse.input == nullptr || *mouse.device == nullptr)
+    {
+      mouse.since = 0;
+      return;
+    }
+
+    const ULONGLONG now = GetTickCount64 ();
+
+    if (mouse.since == 0)
+      mouse.since = now;
+
+    if (now - mouse.since < 1000)
+      return;
+
+    mouse.since = now;
+
+    if (GetSystemMetrics (SM_CMOUSEBUTTONS) == 0)
+    {
+      if (! std::exchange (mouse.waits, true))
+        SK_LOGi0 (L"No mouse is connected: the game goes on without one");
+
+      return;
+    }
+
+    // The format again: taken if the device is fine, and then the game reads it from its next frame on
+    if (SUCCEEDED ((*mouse.device)->SetDataFormat (mouse.format)))
+    {
+      if (std::exchange (mouse.waits, false))
+        SK_LOGi0 (L"A mouse is connected now: the game can read it");
+
+      return;
+    }
+
+    IDirectInputDevice8A* fresh = nullptr;
+
+    if (FAILED ((*mouse.input)->CreateDevice (*mouse.guid, &fresh, nullptr)) || fresh == nullptr)
+      return;
+
+    if (FAILED (fresh->SetDataFormat       (mouse.format)) ||
+        FAILED (fresh->SetCooperativeLevel (*mouse.window, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND)))
+    {
+      fresh->Release ();
+      return;
+    }
+
+    std::exchange (*mouse.device, fresh)->Release ();
+
+    mouse.waits = false;
+
+    SK_LOGi0 (L"A mouse is connected now: the game's is set up again");
+  }
+
+  void
   Install (fix_s& fix)
   {
     if (fix.at == nullptr || fix.installed == *fix.wanted)
@@ -760,8 +890,13 @@ SK_FAR_BugFixes_Init (void)
   Load (ini_notices, __FAR_FixNotices,     L"Notices seen already are not shown again in full",              L"FixRepeatedNotices");
   Load (ini_hangar,  __FAR_FixHangarLifts, L"The Bunker's corridor keeps turning under the player",          L"FixBunkerCamera");
   Load (ini_command, __FAR_FixCommandLift, L"The Command Room's lift starts again after the player got off", L"FixCommandRoomLift");
+  Load (ini_mouse,   __FAR_FixNoMouse,     L"The game starts without a mouse as well",                       L"FixStartWithoutMouse");
 
   Find ();
+
+  // Before the game's own start
+  FindMouse ();
+  Install   (fix_mouse);
 }
 
 // At the end of each frame, on the render thread: no update runs
@@ -771,11 +906,13 @@ SK_FAR_BugFixes_EndFrame (void)
   Install (fix_notices);
   Install (fix_hangar);
   Install (fix_command);
+  Install (fix_mouse);
 
   for (auto& fix : fix_angles) Install (fix);
   for (auto& fix : fix_area)   Install (fix);
 
-  RingWatch ();
+  RingWatch  ();
+  MouseWatch ();
 }
 
 // The Game Bug Fixes section, under Debug Tools (debug_tools.cpp); true if a setting changed
@@ -814,6 +951,12 @@ SK_FAR_BugFixes_ControlPanel (void)
                "In the Bunker, the lift in the Command Room could go back right after it arrived, if your companion "
                "stepped off and on again.\n\n"
                "With the fix it starts again only once you have stepped off yourself." );
+
+  changed |=
+    Checkbox ( "Fix the Game Not Starting Without a Mouse", __FAR_FixNoMouse, ini_mouse, fix_mouse.at != nullptr,
+               "With no mouse connected to the PC the game closed right at its start, without a message.\n\n"
+               "With the fix it starts anyway, and a mouse you connect later works as well.\n\n"
+               "A change takes effect the next time you start the game." );
 
   // game_fixes.cpp's
   if (Checkbox ( "Fix the Flooded City Boss's Missing Attack", __FAR_FixBossStream, far_fix_boss_stream, SK_FAR_BossStreamFound (),
