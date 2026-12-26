@@ -6278,6 +6278,9 @@ InstallRateFixes (void)
   // hap PositionJump / PressAreaAction / TeleportationArea: after a jump the player's input is
   //   held (flag 0x200000) for stopFrame frames, counted down by the game's int (step + 0.99),
   //     which is 1 every frame above 60 FPS.  Each call now returns the whole frames passed.
+  //       Leave the subtractions after the calls alone (rate_scriptwaits had them too, in 2.0.19 to 2.0.24):
+  //         let through only on frames that start a 60 FPS frame, they could miss every frame at 120 FPS
+  //           on which the call returns 1, and the player stood still until a hit shifted the two.
   {
     auto jump  = FindAll ("stopFrame countdown (jump, press area)", "E8 ?? ?? ?? ?? 29 83 14 01 00 00", 0, 2);
     auto tele  = FindAll ("stopFrame countdown (teleport)",         "E8 ?? ?? ?? ?? 44 8B 87 B4 00 00 00 44 2B C0", 0);
@@ -8592,8 +8595,6 @@ InstallRateFixes (void)
           "FF C8 89 43 50 85 C0", 3 }, // exe+3A6F52 and exe+3B0810, +50 (three in the Store build)
       { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 05 ?? ?? ?? ?? 3D 08 07 00 00", 0, 0, 4 }, // exe+7A973F load wait 1800
       { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 05 ?? ?? ?? ?? 83 F8 1E", 0, 0, 4 }, // exe+7A97CD load wait 30 in a row
-      { &rate_scriptwaits,    rate_tick,       6, "29 83 14 01 00 00 83 BB 14 01 00 00 00 7F", 0, 0, 0, 0, 2 }, // exe+3E4090 PositionJump and exe+3A5490 PositionJumpBunker +114, int (step + 0.99)
-      { &rate_scriptwaits,    rate_tick,      10, "44 2B C0 44 89 87 B4 00 00 00 45 85 C0 7F" }, // exe+3A7425 TeleportationArea +B4, the same
       { &rate_scriptwaits,    rate_tick_ms,    7, "F3 0F 2C C0 8B 5F 30 2B D8" }, // exe+348CA4 EnemyGenerator, ms until the next wave
       { &rate_scriptwaits,    rate_tick,       6, "FF 87 8C 03 00 00 83 BF 8C 03 00 00 1E" }, // exe+82922F elevator +38C 30
       { &rate_scriptwaits,    rate_tick,       6, "FF 4B 3C 39 73 3C 0F 8F ?? ?? ?? ?? 48 8B 4B 28", 0, 3 }, // exe+831CCB +3C 10
