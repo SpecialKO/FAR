@@ -45,6 +45,7 @@
 //              chip <n> [<level>]     has this plug-in chip alone take effect (0: the save's own ones again)
 //              poke <hex> <value>     writes a float to the player, pokei a whole number, foei one to the enemy
 //              stun <s>, burn <n>     what the hacking chips Stun and Combust do to the enemy
+//              control                9S takes the enemy over (remote control): the stick moves it. One repetition only
 //
 //     Lines from # on are comments.
 //
@@ -97,7 +98,7 @@ namespace
   struct event_s
   {
     double   at     = 0.0;                     // seconds
-    enum { stick, down, up, pod, chip, poke, pokei, foei, stun, burn, equip, mortal, own, end } what = end;
+    enum { stick, down, up, pod, chip, poke, pokei, foei, stun, burn, control, equip, mortal, own, end } what = end;
     float    x      = 0.0f, y = 0.0f;
     uint32_t button = 0;
   };
@@ -333,6 +334,32 @@ namespace
       CallHack (reinterpret_cast <Hack_pfn> (use), test.foe, value);
   }
 
+  using Handle_pfn = void* (__fastcall *)(uintptr_t entity);
+  using Take_pfn   = void  (__fastcall *)(uintptr_t player, void* handle, int, int);
+
+  void
+  CallTake (Take_pfn take, Handle_pfn handle, uintptr_t player, uintptr_t entity)
+  {
+    __try { take (player, handle (entity), 1, 0); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+  }
+
+  // As a won hack with Remote Control chosen (exe+4F75A0)
+  void
+  Control (uintptr_t player)
+  {
+    static uint8_t* const take = SK_FAR_Input_FindPattern ("Remote control", "48 89 5C 24 10 55 56 57 41 56 41 57 48 83 EC 30 8B 05 ?? ?? ?? ?? 41 8B F8 48 8B EA 48 8B D9 45 85 C9");
+
+    // Its call for an entity's handle
+    if (take == nullptr || player == 0 || test.foe == 0 || take [0x123] != 0xE8)
+      return;
+
+    const auto handle = reinterpret_cast <Handle_pfn> (take + 0x128 + *reinterpret_cast <const int32_t *> (take + 0x124));
+
+    if (uintptr_t entity = 0; Peek (test.foe + 0x610, entity) && entity != 0)
+      CallTake (reinterpret_cast <Take_pfn> (take), handle, player, entity);
+  }
+
   uint32_t
   Button (const std::string& name)
   {
@@ -428,6 +455,9 @@ namespace
           e.what = what == "poke" ? event_s::poke : what == "pokei" ? event_s::pokei : event_s::foei;
           words >> std::hex >> e.button >> std::dec >> e.x;
         }
+
+        else if (what == "control")
+          e.what = event_s::control;
 
         else if (what == "stun" || what == "burn")
         {
@@ -1148,6 +1178,7 @@ SK_FAR_MoveTest_Step (void)
           case event_s::poke:  if (player != 0) Poke (player + e.button, &e.x, sizeof (e.x)); break;
           case event_s::pokei: if (const auto n = static_cast <int32_t> (e.x); player != 0) Poke (player + e.button, &n, sizeof (n)); break;
           case event_s::foei:  if (const auto n = static_cast <int32_t> (e.x); test.foe != 0) Poke (test.foe + e.button, &n, sizeof (n)); break;
+          case event_s::control: Control (player); break;
           case event_s::stun:  Hack (true,  e.x); break;
           case event_s::burn:  Hack (false, e.x); break;
           case event_s::end:   test.over = test.t;            break;
