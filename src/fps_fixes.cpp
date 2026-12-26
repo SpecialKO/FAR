@@ -8555,6 +8555,7 @@ InstallRateFixes (void)
       { &rate_worldtimers,    rate_step,       8, "F3 0F 10 35 ?? ?? ?? ?? EB 53 A8 02 74 4C E8", 0, 0, 0, 0, 2 }, // exe+19F8E5 and exe+1D5D29 a model's animation, 1/60 s a frame whatever its timer says (+C0 bit 10h; no model seen with it)
       { &rate_enemymoves,     rate_keep,       8, "F3 0F 59 1D ?? ?? ?? ?? 0F 57 D2 0F 57 C9 F3 0F 11 74 24 20 F3 0F 11 9B C4 75 02 00" }, // exe+544F17 slide +275C4 x 0.96
       { &rate_enemymoves,     rate_step,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C0 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 83 90 00 00 00" }, // exe+544F38 slide +275C4 / 60
+      { &rate_enemymoves,     rate_step,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C0 48 8D 4D C0 E8 ?? ?? ?? ?? 41 B9 05 00 00 00 4C 8D 83 90 00 00 00" }, // exe+5450CB the same state (73h), the charge before it: +275C4 / 60
       { &rate_enemymoves,     rate_tick,       6, "FF 87 CC 2D 00 00" }, // exe+468182 Baa000 (animal) waits +2DD0 = 100-320 frames before what it does next
       { &rate_enemymoves,     rate_tick,       6, "FF 87 7C 2D 00 00 F3 0F 10 35" }, // exe+46D193 Baa010 (animal) waits +2D80 frames before what it does next
       { &rate_enemymoves,     rate_tick,      14, "2B C7 89 81 D0 2D 00 00 0F 84", 0, 0, 10 }, // exe+46F76A Baa020 (animal) shows up after 0-45 frames
