@@ -43,14 +43,14 @@
 //              mortal <0|1>           whether the player can lose health
 //              own <1|2>              the story's mark that the player has Pod B, Pod C: in the next test
 //              chip <n> [<level>]     has this plug-in chip alone take effect (0: the save's own ones again)
-//              poke <hex> <value>     writes a float to the player, pokei a whole number
+//              poke <hex> <value>     writes a float to the player, pokei a whole number, foei one to the enemy
 //              stun <s>, burn <n>     what the hacking chips Stun and Combust do to the enemy
 //
 //     Lines from # on are comments.
 //
 //   Before each move the player goes back to the same place, once at rest there.
 //
-//   With foe:<m> an enemy stands so far ahead (em:<name>), on standby and with a million health, back in
+//   With foe:<m> an enemy stands so far ahead (em:<name>, kind:<n> its variant), on standby and with a million health, back in
 //     its place and healed before each move: how often a move hits and what it takes can be compared, too.
 //
 //   fields:<hex>,... adds floats of the player's to the rows, foefields: the enemy's.  far_objs_<tag>.tsv
@@ -97,7 +97,7 @@ namespace
   struct event_s
   {
     double   at     = 0.0;                     // seconds
-    enum { stick, down, up, pod, chip, poke, pokei, stun, burn, equip, mortal, own, end } what = end;
+    enum { stick, down, up, pod, chip, poke, pokei, foei, stun, burn, equip, mortal, own, end } what = end;
     float    x      = 0.0f, y = 0.0f;
     uint32_t button = 0;
   };
@@ -151,6 +151,7 @@ namespace
     bool                  hold   = false;      // ... kept there during the move
     std::string           who, tag, image, em;
     int                   level  = 0;
+    int                   kind   = 0;          // the enemy's variant
     float                 uneven = 0.0f;       // ms that every other frame waits, at all rates but the first
     bool                  waited = false;
     std::wstring          file;
@@ -422,9 +423,9 @@ namespace
           words >> std::hex >> e.button >> std::dec >> e.x;
         }
 
-        else if (what == "poke" || what == "pokei")
+        else if (what == "poke" || what == "pokei" || what == "foei")
         {
-          e.what = what == "poke" ? event_s::poke : event_s::pokei;
+          e.what = what == "poke" ? event_s::poke : what == "pokei" ? event_s::pokei : event_s::foei;
           words >> std::hex >> e.button >> std::dec >> e.x;
         }
 
@@ -824,7 +825,7 @@ namespace
 
 namespace
 {
-  constexpr const char* usage = "moves run <file> [char:2B|9S|A2] [weapons:<light>,<heavy>[,<light>,<heavy>]] [rates:60,120] [reps:<n>] [foe:<m> [em:<name>] [level:<n>] [hold:0]] [uneven:<ms>] [fields:<hex>,...] [foefields:<hex>,...] [tag:<text>] (one after the other) | moves items <id>[,<id>...] [watch:<s>] [char:] [rates:] [reps:] [tag:] | moves stop (all of them) | moves status";
+  constexpr const char* usage = "moves run <file> [char:2B|9S|A2] [weapons:<light>,<heavy>[,<light>,<heavy>]] [rates:60,120] [reps:<n>] [foe:<m> [em:<name>] [kind:<n>] [level:<n>] [hold:0]] [uneven:<ms>] [fields:<hex>,...] [foefields:<hex>,...] [tag:<text>] (one after the other) | moves items <id>[,<id>...] [watch:<s>] [char:] [rates:] [reps:] [tag:] | moves stop (all of them) | moves status";
 
   // The rest of a "run" line
   std::string
@@ -845,6 +846,7 @@ namespace
     test.foe_at = 0.0f;
     test.em     = "em0000";
     test.level  = 50;
+    test.kind   = 0;
     test.uneven = 0.0f;
     test.hold   = true;
     test.tag    = "";
@@ -886,6 +888,7 @@ namespace
       else if (key == "reps")    test.reps   = std::clamp (atoi (value.c_str ()), 1, 100);
       else if (key == "foe")     test.foe_at = static_cast <float> (atof (value.c_str ()));
       else if (key == "em")      test.em     = value;
+      else if (key == "kind")    test.kind   = atoi (value.c_str ());
       else if (key == "level")   test.level  = atoi (value.c_str ());
       else if (key == "hold")    test.hold   = value != "0";
       else if (key == "uneven")  test.uneven = std::clamp (static_cast <float> (atof (value.c_str ())), 0.0f, 100.0f);
@@ -1060,7 +1063,7 @@ SK_FAR_MoveTest_Step (void)
         if (test.foe_at > 0.0f)
         {
           SK_GetCommandProcessor ()->ProcessCommandLine ("FAR.Debug flag 0x41 on"); // (Enemies always on standby)
-          SK_GetCommandProcessor ()->ProcessCommandLine (std::format ("FAR.Debug spawn {} 0 {} 1 {}", test.em, test.level, test.foe_at).c_str ());
+          SK_GetCommandProcessor ()->ProcessCommandLine (std::format ("FAR.Debug spawn {} {} {} 1 {}", test.em, test.kind, test.level, test.foe_at).c_str ());
         }
 
         Step (test.foe_at > 0.0f ? step_e::spawn : step_e::home);
@@ -1144,6 +1147,7 @@ SK_FAR_MoveTest_Step (void)
           case event_s::chip:  Chip (static_cast <int> (e.button), static_cast <int> (e.x)); break;
           case event_s::poke:  if (player != 0) Poke (player + e.button, &e.x, sizeof (e.x)); break;
           case event_s::pokei: if (const auto n = static_cast <int32_t> (e.x); player != 0) Poke (player + e.button, &n, sizeof (n)); break;
+          case event_s::foei:  if (const auto n = static_cast <int32_t> (e.x); test.foe != 0) Poke (test.foe + e.button, &n, sizeof (n)); break;
           case event_s::stun:  Hack (true,  e.x); break;
           case event_s::burn:  Hack (false, e.x); break;
           case event_s::end:   test.over = test.t;            break;
