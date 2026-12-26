@@ -502,12 +502,33 @@ void        SK_FAR_FightLog_Damage   (uintptr_t player, int& hits, int& damage);
 void        SK_FAR_RobotDodge_Frame  (double now, const float pos [3], const char* doing);
 double      SK_FAR_RobotDodge_Blade  (uint32_t owner, float pos [3]);
 void        SK_FAR_RobotDodge_Pad    (uint32_t buttons, float x, float y);
-bool        SK_FAR_RobotDodge_Way    (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut);
+bool        SK_FAR_RobotDodge_Way    (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, int nerve, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut);
 bool        SK_FAR_RobotDodge_Soft   (float reach, bool (*aims) (const float at [3], void* user), void* user); // Is a shot near that can be destroyed, and that the caller aims at?
 bool        SK_FAR_RobotDodge_Ball   (float reach, float at [3], float& in); // The first shot to get here of those that can be destroyed, in seconds
 int         SK_FAR_RobotDodge_Worst  (void); // The most damage of one hit in the last 90 s
 std::string SK_FAR_RobotDodge_Report (bool anew);
 std::string SK_FAR_RobotDodge_List   (void);
+
+// What the scene runner's robot owns and wears, and how it changes that through the game's menus (robot_gear.cpp)
+void        SK_FAR_RobotGear_Prepare  (int died);                               // (something hard is ahead: buys as if it had died so often)
+void        SK_FAR_RobotGear_Reset    (int died = 0);                           // ('died': how often it did before, on the same way)
+bool        SK_FAR_RobotGear_Busy     (void);
+bool        SK_FAR_RobotGear_Change   (std::string& say);                       // Something better to wear than what it has on: starts it
+std::string SK_FAR_RobotGear_Shop     (void);                                   // The shop that opened since ShopDone, or ""
+void        SK_FAR_RobotGear_ShopDone (void);
+void        SK_FAR_RobotGear_Body     (void);                                   // Beside the player's old body: what it has back
+void        SK_FAR_RobotGear_Transport (void);                                  // At an access point: to the first place on the list
+void        SK_FAR_RobotGear_Inbox    (void);                                   // At an access point: reads the newest mail
+void        SK_FAR_RobotGear_Trade    (const std::string& shop, std::string& say); // Buys there, and leaves
+bool        SK_FAR_RobotGear_Wants    (bool weapons, bool near_one);            // Whether to go to a trader (for a weapon, or recovery items)
+int         SK_FAR_RobotGear_Lacks    (int item);                                // How many of a material its weapons still lack for their next level
+bool        SK_FAR_RobotGear_WantsStorage (void);                               // ... for room for more plug-in chips
+bool        SK_FAR_RobotGear_Press    (double now, uint32_t& buttons, std::string& say); // Its presses, each frame: false once it is done
+void        SK_FAR_RobotGear_Died     (void);                                   // It died: it buys more recovery items from now on
+int         SK_FAR_RobotGear_Money    (void);
+int         SK_FAR_RobotGear_Healing  (void);
+bool        SK_FAR_RobotGear_HealsItself (void);                                // Wears a chip whose name is Auto-Heal
+std::string SK_FAR_RobotGear_Status   (void);
 
 // The move test, a debugging aid (move_test.cpp): what the same button presses do at several frame rates
 void        SK_FAR_MoveTest_Step     (void);                                    // The debug tools' time step hook
@@ -560,11 +581,15 @@ void        SK_FAR_DebugTools_Screenshot   (void);                              
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 int         SK_FAR_DebugTools_PlayerLevel  (void);                            // The controlled player's level, 0: no player or not known
 int         SK_FAR_DebugTools_ItemCount    (int id);                          // How many of an item the player carries
+const uint8_t* SK_FAR_DebugTools_LiveSave  (void);                            // What a save made now would hold (without a file's first 12 bytes), or nullptr
 void        SK_FAR_DebugTools_RaisePlayer  (int level);                       // ... raised to it on the next time step, as the game's level-up does
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
 int         SK_FAR_DebugTools_PhaseNumber  (int index);                       // The story phase (file) of a scene, -1: there is no such scene
 uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            // The game's time steps so far: they stop while a tutorial window waits
-bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file);       // A whole SlotData_#.dat into the live save image, before the next phase
+bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file, bool go_on = false); // A whole SlotData_#.dat into the live save image, before the next phase (go_on: the player goes on where it was saved)
+int         SK_FAR_DebugTools_SavedScene     (const std::string& file);       // ... and the scene it was saved in, -1: not known
+int         SK_FAR_DebugTools_SceneNamed     (const std::string& name);       // The scene of that name, -1: not known
+void        SK_FAR_DebugTools_Click          (float x, float y);              // A click there in the menus (UI units); below 0: the real mouse again
 std::string SK_FAR_DebugTools_NewGameImage   (void);                          // ... as a new game has it; empty when the game's function was not found
 bool        SK_FAR_DebugTools_DebugRoomWith  (const std::string& file);       // ... and the Debug Room with it, on the next time step
 void        SK_FAR_DebugTools_RefillWorld  (const std::string& world);        // Doors, scripts, flags and quests, from a save's text; before a StartPhase

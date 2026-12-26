@@ -83,6 +83,7 @@ namespace
                       id_core    = 0x4002A,
                       id_bullet  = 0x40002,
                       id_node    = 0x4002E,      // a digital world's: read with Y held
+                      id_cube    = 0x40015,      // the black ones that fill a game's stage: two shots each
                       id_small   = 0xC500A;      // the small stage, 8.5 x 7 m; the others: 17 x 14 m
 
   constexpr float     ship_speed = 6.0f,         // metres a second
@@ -298,6 +299,20 @@ namespace
     uint32_t              held   = 0;     // the node Y was last held at, and when: read once it is gone
     double                held_at = 0.0;
 
+    // A corridor full of cubes, a metre each, with the core at its end (9S's way into the factory: 5 x 21
+    //   of them, black and white, and half a minute).  See Tunnel
+    struct lane_s
+    {
+      bool     on    = false, hard = false;      // hard: the white ones stay
+      int      x0    = 0, x1 = 0, z0 = 0, z1 = 0;
+      vec_s    core;
+      uint32_t at    = 0;                        // the cube it shoots at, how much of it is left, since when
+      int      hp    = 0;
+      double   since = 0.0;
+    } lane;
+
+    int                   arena = 0, shields = 0; // a game's stage: how many are there, and with a shield (Arena)
+
     uint32_t              wall = 0;              // the block it shoots at, how much of it is left, since when
     int                   wall_hp = 0;
     double                wall_at = 0.0;
@@ -336,7 +351,20 @@ namespace
   bool
   Walled (const vec_s& p, float margin, float more = 0.0f, float t = 0.0f)
   {
-    if (world.on)
+    // (The corridor's own floor: the map is a few seconds old, and has none where a cube was)
+    if (world.on && world.lane.on)
+    {
+      const auto& l = world.lane;
+
+      if (p.x < l.x0 - 0.5f + margin || p.x > l.x1 + 0.5f - margin || p.z < l.z0 - 0.5f + margin || p.z > l.z1 + 3.0f)
+        return true;
+
+      for (const auto& [handle, b] : play.things)
+        if (b.id == id_cube && b.seen == play.steps && InBlock (b, p, margin, t))
+          return true;
+    }
+
+    else if (world.on)
     {
       const auto floor = [&](float x, float z) { return world.map.at.contains (CellAt ({ p.x + x, p.z + z })); };
 
@@ -445,6 +473,11 @@ namespace
         return;
 
       if (enemy && ! (Peek (e.obj + obj_hp, hp) && hp > 0 && Peek (e.obj + obj_flags, flags)))
+        return;
+
+      // (Out of play: 4 km up.  In 9S's own memory two of the black cubes are kept there, right over the gap to the
+      //   core: it took that for shut, and shot at them for a minute and a half)
+      if (enemy && std::abs (p [1]) > 1000.0f)
         return;
 
       if (! enemy && step != 1)
@@ -798,7 +831,7 @@ namespace
       if (t.block () && t.harms ())
         harmful.push_back (&t);
 
-      if (t.id == 1 || t.seen != play.steps || t.block ())
+      if (t.id == 1 || t.seen != play.steps || t.block () || (world.lane.on && t.id == id_cube))
         continue;
 
       if (t.live) foes.push_back ({ t.pos, t.vel, 0.62f, 1.25f });
@@ -1302,7 +1335,16 @@ namespace
 
       if (! sees)
       {
-        const int s = Beside (target->pos, 7.0f, [&](const vec_s& p) { return Sees (p, target->pos); });
+        // (Not the spot it is at: the middle of it may see what the ship does not, a few centimetres off, and
+        //   it stood there for good.  And with a little room to the sides, for the same reason)
+        const auto sees_it = [&](const vec_s& p)
+        {
+          return (p - play.pos).length () > 0.4f && Sees (p, target->pos) &&
+                 Sees (p + vec_s { 0.15f, 0.0f }, target->pos) && Sees (p - vec_s { 0.15f, 0.0f }, target->pos) &&
+                 Sees (p + vec_s { 0.0f, 0.15f }, target->pos) && Sees (p - vec_s { 0.0f, 0.15f }, target->pos);
+        };
+
+        const int s = Beside (target->pos, 7.0f, sees_it);
 
         if (s >= 0)
           WayTo (s);
@@ -1489,6 +1531,262 @@ namespace
     return nullptr;
   }
 
+  // Through a corridor full of cubes to the core: the quickest way there, with what it takes to shoot what stands
+  //   in it.  (It shot whichever was nearest, 26 of 44, and the time was up)
+  //     False: no such place
+  bool
+  Tunnel (void)
+  {
+    auto& l = world.lane;
+
+    if (world.person)
+      return false;
+
+    std::vector <const thing_s *> cubes;
+    const thing_s*                core  = nullptr;
+    int                           black = 0;
+
+    for (const auto& [handle, t] : play.things)
+    {
+      if (t.seen != play.steps || t.live)
+        continue;
+
+      if (t.id == id_core)
+        core = &t;
+
+      else if (t.id == id_cube || t.block ())
+      {
+        if (std::abs (t.pos.x - std::round (t.pos.x)) > 0.05f || std::abs (t.pos.z - std::round (t.pos.z)) > 0.05f)
+          return false;
+
+        black += t.id == id_cube;
+        cubes.push_back (&t);
+      }
+    }
+
+    if (core == nullptr || (! l.on && (black < 12 || (core->pos - play.pos).length () < 8.0f)))
+      return l.on = false;
+
+    const auto cell_of = [](const vec_s& p) { return std::pair { static_cast <int> (std::lround (p.x)), static_cast <int> (std::lround (p.z)) }; };
+
+    if (! l.on)
+    {
+      l    = { };
+      l.on = true;
+      l.x0 = l.x1 = cell_of (play.pos).first;
+      l.z0 = l.z1 = cell_of (play.pos).second;
+
+      for (const auto* c : cubes)
+      {
+        const auto [x, z] = cell_of (c->pos);
+
+        l.x0 = std::min (l.x0, x); l.x1 = std::max (l.x1, x);
+        l.z0 = std::min (l.z0, z); l.z1 = std::max (l.z1, z);
+      }
+
+      SK_FAR_SceneRunner_Say (std::format ( "digital world: {} cubes between it and the core at ({:.1f} {:.1f}): shoots its way through to it",
+                                              cubes.size (), core->pos.x, core->pos.z ));
+    }
+
+    // Two metres before the core, whichever end that is at
+    const auto [cx, cz] = cell_of (core->pos);
+    const int  gx = std::clamp (cx, l.x0, l.x1), gz = cz > l.z1 ? std::max (cz - 2, l.z1) : cz < l.z0 ? std::min (cz + 2, l.z0) : cz,
+               z0 = std::min (l.z0, gz), wide = l.x1 - l.x0 + 1, high = std::max (l.z1, gz) - z0 + 1;
+
+    if (wide > 40 || high > 80)
+      return l.on = false;
+
+    std::vector <const thing_s *>     there (wide * high, nullptr);
+    std::vector <std::pair <float, int>> open;
+    std::vector <float>               cost  (wide * high, 1e9f);
+    std::vector <int>                 from  (wide * high, -1);
+
+    for (const auto* c : cubes)
+      if (const auto [x, z] = cell_of (c->pos); x >= l.x0 && x <= l.x1 && z >= z0 && z < z0 + high)
+        there [(z - z0) * wide + x - l.x0] = c;
+
+    // The nearest thing a shot from there would meet on its way
+    const auto meets = [&](const vec_s& a, const vec_s& b) -> const thing_s*
+    {
+      const vec_s d     = b - a;
+      const int   count = std::max (1, static_cast <int> (d.length () / 0.1f));
+
+      for (int i = 1; i <= count; ++i)
+        for (const auto* c : cubes)
+          if (InBlock (*c, a + d * (static_cast <float> (i) / static_cast <float> (count)), 0.12f))
+            return c;
+
+      return nullptr;
+    };
+
+    const auto [px, pz] = cell_of (play.pos);
+    const int  start = (std::clamp (pz, z0, z0 + high - 1) - z0) * wide + std::clamp (px, l.x0, l.x1) - l.x0, goal = (gz - z0) * wide + gx - l.x0;
+    const auto middle = [&](int i) { return vec_s { static_cast <float> (i % wide + l.x0), static_cast <float> (i / wide + z0) }; };
+
+    cost [start] = 0.0f;
+    open.push_back ({ 0.0f, start });
+
+    while (! open.empty ())
+    {
+      std::pop_heap (open.begin (), open.end (), std::greater <> ());
+
+      const auto [d, i] = open.back ();
+
+      open.pop_back ();
+
+      if (d > cost [i])
+        continue;
+
+      for (int k = 0; k < 4; ++k)
+      {
+        const int x = i % wide + (k == 0) - (k == 1), z = i / wide + (k == 2) - (k == 3), n = z * wide + x;
+
+        if (x < 0 || x >= wide || z < 0 || z >= high)
+          continue;
+
+        // (Seconds: a metre of way, a shot, and to turn to it.  A white one takes five)
+        float more = 0.17f + (from [i] >= 0 && n - i != i - from [i] ? 0.1f : 0.0f);
+
+        if (const auto* c = there [n]; c != nullptr)
+          more += c->block () && (l.hard || c->harms ()) ? 1000.0f : 0.15f + 0.13f * static_cast <float> (c->hp);
+
+        if (d + more < cost [n])
+        {
+          cost [n] = d + more;
+          from [n] = i;
+          open.push_back ({ cost [n], n });
+          std::push_heap (open.begin (), open.end (), std::greater <> ());
+        }
+      }
+    }
+
+    std::vector <int> steps;
+
+    for (int i = goal; i >= 0 && i != start; i = from [i])
+      steps.push_back (i);
+
+    std::reverse (steps.begin (), steps.end ());
+
+    const thing_s* first = nullptr;
+    vec_s          to    = middle (start);
+
+    for (size_t i = 0; i < steps.size (); ++i)
+    {
+      if (first = there [steps [i]]; first != nullptr)
+        break;
+
+      // (One step at a time, around each corner)
+      if (i == 0 || (to.x == middle (start).x && middle (steps [i]).x == to.x) || (to.z == middle (start).z && middle (steps [i]).z == to.z))
+        to = middle (steps [i]);
+    }
+
+    // (First to the middle of where it is, as far as the corner of a cube is in the way)
+    if (const vec_s off = play.pos - middle (start), way = to - middle (start);
+        (std::abs (way.x) > 0.5f && std::abs (off.z) > 0.15f) || (std::abs (way.z) > 0.5f && std::abs (off.x) > 0.15f))
+      to = middle (start);
+
+    const thing_s* target = meets (play.pos, core->pos) == nullptr ? core : first;
+
+    play.path = { to };
+    play.fire = false;
+
+    if (target == nullptr)
+      target = core;
+
+    if (target->handle != l.at || target->hp != l.hp)
+    {
+      l.at    = target->handle;
+      l.hp    = target->hp;
+      l.since = play.now;
+    }
+
+    // (In front of a white one for two seconds, and it is whole: around them)
+    else if (target->block () && target->hp >= target->hp_first && play.now - l.since > 2.0 && ! l.hard)
+    {
+      l.hard = true;
+      SK_FAR_SceneRunner_Say ("digital world: the white cubes stay: around them");
+    }
+
+    play.target = target->handle;
+    play.aim    = target->pos - play.pos;
+
+    // (What it would meet first, if not the one it is after, is one on the way as well, or it is not in line yet)
+    if (const auto* m = target == core ? core : meets (play.pos, target->pos); m == target && Shows (target->pos) && LinedUp (target->pos, 0.45f))
+      play.fire = true;
+
+    // Where to: the stick as far as it is off.  Something comes at it: out of its way
+    const bool shot_at = std::any_of (play.things.begin (), play.things.end (), [&](const auto& e)
+    {
+      const auto& t = e.second;
+      return t.live && t.id == id_bullet && t.seen == play.steps && (t.pos + t.vel * 0.25f - play.pos).length () < 1.6f;
+    });
+
+    if (shot_at)
+      play.dir = Dodge (nullptr, false);
+
+    else
+    {
+      const vec_s d = to - play.pos;
+      const float a = d.length ();
+
+      play.dir = a < 0.04f ? vec_s { } : d * (std::min (1.0f, a * 4.0f) / a);
+    }
+
+    world.goal    = world_s::goal_e::fight;
+    world.goal_id = target->handle;
+    world.goal_at = target->pos;
+    return true;
+  }
+
+  // A hacking game's own stage, 17 x 14 m at the most, with a core: as the Arcade's games.  (It left alone whatever
+  //   had a shield, and Engels's game was over before it had fired a shot: there everything has one)
+  bool
+  Arena (void)
+  {
+    int  shields = 0, enemies = 0;
+    bool core    = false;
+
+    for (const auto& [handle, t] : play.things)
+    {
+      if (t.seen != play.steps || t.live || t.block () || (t.id >> 12) != 0x40)
+        continue;
+
+      core    |= t.id == id_core;
+      shields += t.shield;
+      enemies++;
+    }
+
+    if (world.person || ! core || ! world.nodes.empty () || world.map.spots.empty ())
+      return false;
+
+    vec_s half;
+
+    for (const auto& s : world.map.spots)
+      half = { std::max (half.x, std::abs (s.pos.x)), std::max (half.z, std::abs (s.pos.z)) };
+
+    if (half.x > 9.0f || half.z > 7.5f)
+      return false;
+
+    if (enemies != world.arena || shields != world.shields)
+    {
+      SK_FAR_SceneRunner_Say (std::format ("digital world: {:.1f} s: {} machines, {} of them with a shield", play.now - play.begun, enemies, shields));
+
+      world.arena   = enemies;
+      world.shields = shields;
+    }
+
+    play.half = half;
+
+    // (Not a world while it decides: no map, no nodes, and the time is short)
+    world.on = false;
+    Decide ();
+    world.on = true;
+
+    world.goal    = world_s::goal_e::fight;
+    world.goal_id = play.target;
+    return true;
+  }
+
   // What to press now, in a digital world
   void
   DecideWorld (void)
@@ -1496,6 +1794,9 @@ namespace
     using goal_e = world_s::goal_e;
 
     play.fire = false;
+
+    if (Tunnel () || Arena ())
+      return;
 
     if (world.map.spots.empty ())
     {
@@ -1596,8 +1897,12 @@ namespace
 
     else
     {
-      if (target != nullptr)
+      // (Not seen for so long: another one first)
+      if (target != nullptr && play.now - play.target_at > 8.0)
+      {
+        play.things [target->handle].skip = play.now + 15.0;
         play.target_at = play.now;
+      }
 
       if (const thing_s* wall = WallAhead (); wall != nullptr)
       {

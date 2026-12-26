@@ -4712,9 +4712,11 @@ SK_FAR_Input_HoldPartnerPrompt (bool off)
 }
 
 // What the player could do here with the action button (a prompt shows): the game's action manager has
-//   a list of them at +80h, their number at +90h, 18h bytes each.  Each begins with a pointer to: whose
-//     it is (an entity's handle), at +8 what it is, at +10h its place.  The partner's code, which offers
-//       its own, has the manager's address.
+//   a linked list of them, the first at +A0h, the end at +A8h (its 32 nodes at +80h, how many are in use at
+//     +90h).  A node: a pointer to the prompt, the node before, the one after.  A prompt: whose it is (an
+//       entity's handle), at +8 what it is, at +10h its place.  The partner's code, which offers its own,
+//         has the manager's address.  (Read as an array of the first few nodes, it missed prompts and had
+//           ones long gone, once the nodes were out of order)
 //
 // The game empties the list in every frame and fills it again, 0.4 ms of 8, while the drawn frame ends on
 //   another thread.  The test robot reads it there: in step with the game, it can find the list empty for
@@ -4737,17 +4739,17 @@ SeePrompts (void)
 
   __try
   {
-    const auto*    list = *reinterpret_cast <const uint8_t * const *> (manager + 0x80);
-    const int      n    = std::clamp (*reinterpret_cast <const int32_t *> (manager + 0x90), 0, 32);
+    const auto*    node = *reinterpret_cast <const uint8_t * const *> (manager + 0xA0);
+    const auto*    end  = *reinterpret_cast <const uint8_t * const *> (manager + 0xA8);
     const uint64_t now  = GetTickCount64 ();
 
     AcquireSRWLockExclusive (&prompts_lock);
 
     __try
     {
-      for ( int i = 0 ; i < n ; ++i )
+      for ( int i = 0 ; i < 32 && node != nullptr && node != end ; ++i, node = *reinterpret_cast <const uint8_t * const *> (node + 0x10) )
       {
-        const auto* p = *reinterpret_cast <const uint8_t * const *> (list + i * 0x18);
+        const auto* p = *reinterpret_cast <const uint8_t * const *> (node);
 
         if (p == nullptr)
           continue;

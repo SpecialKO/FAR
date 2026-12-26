@@ -4754,6 +4754,7 @@ struct debug_room_s
 
   // ... or the scene runner's save, before its next phase starts (SK_FAR_DebugTools_QueueSaveImage)
   std::atomic <bool>     image_pending = false;
+  bool                   go_on         = false; // ... with the place it was saved at
 } debug_room;
 
 // Every sub-phase (start point) of the phases that have data in the retail game, from the
@@ -4977,7 +4978,15 @@ std::string
 HapTokenCommand (const std::string& name)
 {
   if (name.empty ())
-    return "token <name>  (sets one of the scripts' states, such as q031/CLR)";
+    return "token <name>  (sets one of the scripts' states, such as q031/CLR; token <name>? asks for it)";
+
+  if (name.back () == '?')
+  {
+    const std::string asked = name.substr (0, name.size () - 1);
+    const int         has   = SK_FAR_DebugTools_HasToken (asked.c_str ());
+
+    return asked + (has == 1 ? " is set" : has == 0 ? " is not set" : ": cannot be told");
+  }
 
   std::scoped_lock lock (hap_token_queue.lock);
 
@@ -5072,7 +5081,7 @@ LoadSlotIntoImage (void)
     //         was loaded: only the player (level, chips, weapons) and the rest come from the save
     constexpr size_t go_on_from = 0x395E0, go_on_end = 0x39680;
 
-    if (debug_room.slot < 0 && size > go_on_end)
+    if (debug_room.slot < 0 && ! debug_room.go_on && size > go_on_end)
     {
       memcpy (image,              data,             go_on_from);
       memset (image + go_on_from, 0,                go_on_end - go_on_from);
@@ -5213,14 +5222,21 @@ StartPhase (int index)
 //       has neither, and every part of a level kept for a route is then left out (Eve's fight in the
 //         City Ruins, 200_10 / 200_20, never moves on: 9S never starts hacking her).  FAR sets both
 //           from the text, as the Debug Room's save slot does; the game replaces the old value of each.
+//   The scripts' variables ("Flags" and "Values" in the text) are apart from it: the game puts them all back
+//     to what they start as, then to the save's, as a save is loaded (exe+342cf0).  Without that they stayed
+//       as the last try had left them: Pascal's three questions in 30_AB_Pascal_Village counted as asked,
+//         and the story waits for the third.
 struct world_memory_s
 {
   using Load_pfn   = bool (__fastcall *)(char* text);
   using Forget_pfn = void (__fastcall *)(void);
+  using Values_pfn = void (__fastcall *)(void* memory);
 
   bool               searched = false;
   Load_pfn           load     = nullptr;
   Forget_pfn         forget   = nullptr;
+  Values_pfn         values   = nullptr;
+  void*              memory   = nullptr;
   char*              text     = nullptr;
 
   std::mutex         lock;
@@ -5250,6 +5266,17 @@ FindWorldMemory (void)
       world_memory.text   = reinterpret_cast <char *>                     (rel (load, 3, 7));
       world_memory.load   = reinterpret_cast <world_memory_s::Load_pfn>   (rel (load, 8, 12));
       world_memory.forget = reinterpret_cast <world_memory_s::Forget_pfn> (rel (ask,  5, 9));
+
+      // (The memory itself: lea rsi, in the loading)
+      uint8_t* values = SK_FAR_Input_FindPattern ("Script variables load",
+        "40 57 48 83 EC 30 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 40 48 89 74 24 50 48 8B F1 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? E8 ?? ?? ?? ?? E8");
+      uint8_t* inside = reinterpret_cast <uint8_t *> (world_memory.load) + 0x4E;
+
+      if (values != nullptr && inside [0] == 0x48 && inside [1] == 0x8D && inside [2] == 0x35)
+      {
+        world_memory.memory = rel (inside, 3, 7);
+        world_memory.values = reinterpret_cast <world_memory_s::Values_pfn> (values);
+      }
     }
   }
 
@@ -5266,7 +5293,12 @@ CallWorldLoad (const char* text, size_t len)
     memcpy (world_memory.text,       text, len);
     memset (world_memory.text + len, 0,    world_text_size - len);
 
-    return world_memory.load (world_memory.text);
+    const bool ok = world_memory.load (world_memory.text);
+
+    if (ok && world_memory.values != nullptr)
+      world_memory.values (world_memory.memory);
+
+    return ok;
   }
 
   __except (EXCEPTION_EXECUTE_HANDLER)
@@ -5289,9 +5321,10 @@ RefillWorld (void)
   const bool pl_ok    = ok && ! pl.empty    () && SetHapToken (pl.c_str    ());
   const bool route_ok = ok && ! route.empty () && SetHapToken (route.c_str ());
 
-  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs; tokens %hs (%hs), %hs (%hs)",
+  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs; tokens %hs (%hs), %hs (%hs); the scripts' variables %hs",
             world_memory.next.size (), ok ? "done" : "FAILED", pl.c_str (), pl_ok ? "set" : "not set",
-                                                               route.c_str (), route_ok ? "set" : "not set");
+                                                               route.c_str (), route_ok ? "set" : "not set",
+                                                               ok && world_memory.values != nullptr ? "set anew" : "left as they were");
 }
 
 // The phase request is taken from the Start Menu's Debug Room code
@@ -14672,6 +14705,12 @@ SK_FAR_DebugTools_ItemCount (int id)
   return FindSaveEditor () ? ItemCount (id) : 0;
 }
 
+const uint8_t*
+SK_FAR_DebugTools_LiveSave (void)
+{
+  return LiveSaveImage ();
+}
+
 void
 SK_FAR_DebugTools_RaisePlayer (int level)
 {
@@ -14783,7 +14822,7 @@ SK_FAR_DebugTools_NewGameImage (void)
 //     weapons, as after loading it in the menu.  (A game where no save was loaded from the menu has
 //       an empty image: the player starts at level 1, with 800 health)
 bool
-SK_FAR_DebugTools_QueueSaveImage (const std::string& file)
+SK_FAR_DebugTools_QueueSaveImage (const std::string& file, bool go_on)
 {
   if (file.size () != save_file_size || LiveSaveImage () == nullptr)
     return false;
@@ -14792,6 +14831,7 @@ SK_FAR_DebugTools_QueueSaveImage (const std::string& file)
 
   debug_room.slot_data.assign (file.begin (), file.end ());
   debug_room.slot          = -1;
+  debug_room.go_on         = go_on;
   debug_room.image_pending = true;
 
   return true;
@@ -14835,6 +14875,47 @@ SK_FAR_DebugTools_RefillWorld (const std::string& world)
 
   world_memory.next    = world;
   world_memory.pending = true;
+}
+
+// The scene a save goes on from, by its story phase and its name in it; -1: not in the list
+int
+SK_FAR_DebugTools_SavedScene (const std::string& file)
+{
+  constexpr size_t phase_at = 0x395F0, name_at = 0x395F4, name_size = 0x20;
+
+  if (file.size () != save_file_size)
+    return -1;
+
+  uint32_t phase = 0;
+  memcpy (&phase, file.data () + phase_at, sizeof (phase));
+
+  const std::string name (file.data () + name_at, strnlen (file.data () + name_at, name_size));
+
+  for (int i = 0; i < static_cast <int> (std::size (phase_entries)); ++i)
+    if (phase_entries [i].phase == phase && name == phase_entries [i].label)
+      return i;
+
+  return -1;
+}
+
+void
+SK_FAR_DebugTools_Click (float x, float y)
+{
+  if (x < 0.0f)
+    MenuMouse ("off", "");
+  else
+    MenuClick ({ "left", std::to_string (x), std::to_string (y) });
+}
+
+// The scene of that name, -1: not in the list
+int
+SK_FAR_DebugTools_SceneNamed (const std::string& name)
+{
+  for (int i = 0; i < static_cast <int> (std::size (phase_entries)); ++i)
+    if (phase_entries [i].label != nullptr && name == phase_entries [i].label)
+      return i;
+
+  return -1;
 }
 
 std::string

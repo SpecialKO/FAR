@@ -51,6 +51,7 @@
 #include <filesystem>
 #include <format>
 #include <map>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -130,7 +131,9 @@ namespace
     vec_s    spin;                            // how fast it turns: a long arm's far end comes round
     vec_s    raw;                             // as measured from the frame before
     float    r = 0.0f;
-    vec_s    turn [3];                        // a box: its axes ...
+    float    in = 0.0f, high = 0.0f;          // a ring: how large the hole in it is, and how far it reaches up and down
+    float    vr = 0.0f, vin = 0.0f;           // ... and how fast it grows, and the hole
+    vec_s    turn [3];                        // a box: its axes (a ring: the second is up) ...
     vec_s    half;                            // ... and its size along them, from the middle
     bool     shot = false;
     bool     soft = false;                    // a shot that a blow or the guns destroy (see bullet_tough)
@@ -145,8 +148,18 @@ namespace
     uintptr_t   obj = 0;
     uint32_t    id  = 0;
     vec_s       pos, vel;
+    vec_s       from;                         // where it was as its animation began
     std::string motion;
-    double      since = 0.0, seen = 0.0;
+    double      since = 0.0, seen = 0.0, hot = 0.0;   // (hot: when an attack of its own was last out)
+  };
+
+  // In each tenth of a second of an enemy's animation: how many frames it was seen in it, and in how many of them
+  //   an attack of its own was out
+  struct beat_s
+  {
+    static constexpr int most = 60;
+
+    uint32_t seen [most] = { }, hot [most] = { };
   };
 
   struct blow_s
@@ -185,13 +198,17 @@ namespace
     int       health    = 0;                  // ... its health then ...
     double    counted   = -10.0;              // ... and when the game last counted a hit
     std::map <std::pair <uint32_t, std::string>, blow_s>    blows;
+    std::map <std::pair <uint32_t, std::string>, beat_s>    beats;
 
     std::vector <area_s> parts;               // the player's, from where the player is
     uint32_t             kinds = 0;           // ... and their kinds, a bit each
+    bool                 bare  = false;       // whether anything can hurt it right now
 
     double    last   = 0.0, dashed = -10.0, turned = -10.0, saved = 0.0;
     double    warned = 0.0, calm = 0.0;       // since when it has seen the attack coming, and the last moment without one
     vec_s     pos, way, vel;                  // (vel: how the player really moves: a blow of its own takes it along)
+    vec_s     asked, own, carry;              // flying: what the stick asked for, what comes of that, and what takes the unit along
+    bool      flies  = false;
     int       hits   = 0, damage = 0, dashes = 0;
     int       worst    = 0;       // the worst hit of late
     double    worst_at = -1e9;
@@ -237,6 +254,38 @@ namespace
 
       fclose (f);
     }
+
+    if (FILE* f = _wfopen (Logs (L"far_robot_beats.tsv").c_str (), L"r") ; f != nullptr)
+    {
+      static char line [4096];
+
+      while (fgets (line, sizeof (line), f) != nullptr)
+      {
+        unsigned int id = 0;
+        char         motion [64] = { };
+        int          used = 0;
+
+        if (sscanf (line, "%x\t%63[^\t]\t%n", &id, motion, &used) != 2 || used == 0)
+          continue;
+
+        beat_s& b = eye.beats [{ id, motion }];
+
+        const char* at = line + used;
+
+        for ( int i = 0 ; i < beat_s::most && at != nullptr ; ++i )
+        {
+          if (sscanf (at, "%u/%u", &b.hot [i], &b.seen [i]) != 2)
+            break;
+
+          at = strchr (at, ' ');
+
+          if (at != nullptr)
+            ++at;
+        }
+      }
+
+      fclose (f);
+    }
   }
 
   void
@@ -255,6 +304,35 @@ namespace
 
         if (b.boxed)
           fprintf (f, "\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f", b.lo.x, b.lo.y, b.lo.z, b.hi.x, b.hi.y, b.hi.z);
+
+        fputs ("\n", f);
+      }
+
+      fclose (f);
+    }
+
+    if (FILE* f = _wfopen (Logs (L"far_robot_beats.tsv").c_str (), L"w") ; f != nullptr)
+    {
+      fputs ("enemy\tanimation\tfor each tenth of a second: frames with an attack out/frames\n", f);
+
+      for ( const auto& [key, b] : eye.beats )
+      {
+        int last = -1;
+        bool any = false;
+
+        for ( int i = 0 ; i < beat_s::most ; ++i )
+        {
+          if (b.seen [i] != 0) last = i;
+          if (b.hot  [i] != 0) any  = true;
+        }
+
+        if (! any)
+          continue;
+
+        fprintf (f, "%05x\t%s\t", key.first, key.second.c_str ());
+
+        for ( int i = 0 ; i <= last ; ++i )
+          fprintf (f, "%u/%u ", b.hot [i], b.seen [i]);
 
         fputs ("\n", f);
       }
@@ -370,12 +448,15 @@ namespace
       return l.length () - size - 0.3f;
     }
 
-    // (A part of a ring, on the ground: as if it were the whole of it)
+    // (A ring, as the game's own test has it, exe+7b7a20: the waves on the ground are 0.2 m wide, a metre high,
+    //   and safe inside)
     if (o.shape >= 4)
     {
-      const vec_s d = pos - (o.a + o.va * t);
+      const vec_s d    = pos + vec_s { 0.0f, 0.95f, 0.0f } - (o.a + o.va * t);
+      const float up   = d.dot (o.turn [1]);
+      const float flat = (d - o.turn [1] * up).length ();
 
-      return std::max (std::hypot (d.x, d.z) - o.r, std::abs (d.y) - 2.5f) - size;
+      return std::max ({ flat - (o.r + o.vr * t), o.shape == 5 ? o.in + o.vin * t - flat : -1e9f, std::abs (up) - o.high - 0.55f }) - size;
     }
 
     return Between (low, high, Later (o, o.a, o.va, t), Later (o, o.b, o.vb, t)) - o.r - size;
@@ -414,6 +495,15 @@ namespace
 
     if (o.shape >= 3)
       o.a = o.b = vec (0x140);
+
+    if (o.shape >= 4)
+    {
+      const vec_s row = vec (0x120);
+
+      o.in       = o.shape == 5 ? f32 (0x160) : 0.0f;
+      o.high     = std::clamp (f32 (0x164), 0.0f, 100.0f);
+      o.turn [1] = row.length () > 1e-4f ? row * (1.0f / row.length ()) : vec_s { 0.0f, 1.0f, 0.0f };
+    }
 
     if (o.shape == 3)
     {
@@ -559,13 +649,44 @@ namespace
     }
   }
 
+  // How often an enemy has an attack out so far into its animation, from 0 to 1.  -1: has not seen enough of it
+  float
+  Out (const foe_s& f, float into)
+  {
+    const auto b = eye.beats.find ({ f.id, f.motion });
+
+    if (b == eye.beats.end ())
+      return -1.0f;
+
+    float most = -1.0f;
+
+    for ( const float at : { into - 0.03f, into + 0.03f } )
+    {
+      const int i = static_cast <int> (std::max (at, 0.0f) * 10.0f);
+
+      if (i < beat_s::most && b->second.seen [i] >= 5)
+        most = std::max (most, static_cast <float> (b->second.hot [i]) / static_cast <float> (b->second.seen [i]));
+    }
+
+    // (None at all so far: only after a good while of it)
+    if (most == 0.0f && std::all_of (std::begin (b->second.hot), std::end (b->second.hot), [](uint32_t n) { return n == 0; }) &&
+          std::accumulate (std::begin (b->second.seen), std::end (b->second.seen), 0U) < 600)
+      return -1.0f;
+
+    return most;
+  }
+
   // When the player is hit first, going that way at that speed: seconds from now, 1: not before.  'within': for
   //   how many of the 0.04 s steps up to then it is in one (right in the middle of a saw, every way is hit at
-  //     once, and only some lead out of it)
+  //     once, and only some lead out of it).  'real': that is its whole movement, with what takes it along
   float
-  Contact (double now, const std::vector <const area_s *>& near_by, vec_s pos, const vec_s& dir, float speed, float begin = 0.0f, int* within = nullptr)
+  Contact (double now, const std::vector <const area_s *>& near_by, vec_s pos, const vec_s& dir, float speed, float begin = 0.0f, int* within = nullptr, bool real = false)
   {
     constexpr float dt = 0.04f;
+
+    const vec_s along = real ? vec_s { } : eye.carry;
+
+    pos = pos + along * begin;
 
     float first = 1.0f;
 
@@ -580,20 +701,55 @@ namespace
         if (f.seen != eye.last)
           continue;
 
+        // (A machine that runs up and blows itself up, 5 m around: once it is 3 m away, not after some time)
+        if (f.id == 0x2005D && f.motion == "0020")
+        {
+          const vec_s at = f.pos + f.vel * t;
+
+          if (std::hypot (pos.x - at.x, pos.z - at.z) < 3.2f && std::abs (pos.y - at.y) < 4.0f)
+            return true;
+
+          continue;
+        }
+
         for ( auto b = eye.blows.lower_bound ({ f.id, f.motion }) ; b != eye.blows.end () && b->first.first == f.id && b->first.second.starts_with (f.motion) ; ++b )
         {
           // (A boss' arm that reaches 60 m does not hit everything within 60 m: seen as it comes, or not at all)
           //   (Unless all of a giant comes down in a moment, with nothing to see before: Engels.  Then where
           //     it did the last time)
+          //   (Nor one that is known by when it hits only: the legs of the abandoned factory's boss come down
+          //     where the player is, three times a second apart, 24 m off as well)
           const bool giant = b->second.boxed && b->second.end - b->second.start < 1.5f;
+          const bool timed = b->first.second.find ('!') != std::string::npos;
 
-          if (f.motion.empty () || (b->second.reach > 15.0f && ! giant))
+          if (f.motion.empty () || (b->second.reach > (timed ? 26.0f : 15.0f) && ! giant))
             continue;
 
           const float into = static_cast <float> (now - f.since) + t;
 
           if (into < b->second.start - 0.05f || into > b->second.end + 0.05f)
             continue;
+
+          // (When it hit, and how far from where it began: all there is to know of A2's sword)
+          if (timed)
+          {
+            if (std::hypot (pos.x - f.from.x, pos.z - f.from.z) < b->second.reach + 1.0f && std::abs (pos.y - f.from.y) < b->second.high + 2.0f)
+              return true;
+
+            continue;
+          }
+
+          // (One that is out is among those 'near_by', where it is.  And before that: at the moments it comes out only.
+          //   From the first to the last moment it ever did, a small machine was about to strike all the time, 3.5 m around:
+          //     seven of them, and the robot got out of their way for half a minute without a blow of its own)
+          if (! giant)
+          {
+            if (f.hot == eye.last)
+              continue;
+
+            if (const float p = Out (f, into); p >= 0.0f && p < 0.3f)
+              continue;
+          }
 
           // (It comes along: a small machine that spins its arms runs after the player)
           const vec_s at = f.pos + f.vel * t;
@@ -618,6 +774,8 @@ namespace
 
     for ( float t = begin + dt ; t < 1.0f ; t += dt )
     {
+      pos = pos + along * dt;
+
       // (It takes a moment to set off)
       if (t > 0.08f)
         pos = pos + dir * (speed * dt);
@@ -659,8 +817,23 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
   else
     eye.vel = { };
 
+  // In the flight unit something may take it along: the whole fight on the Flooded City's giant moves 30 to 60 m a
+  //   second.  (The robot reckoned with a unit that stands still, and dodged into every second shot there)
+  if (eye.flies)
+  {
+    eye.own = eye.own + (eye.asked - eye.own) * std::min (1.0f, dt / 0.1f);
+
+    if (now - eye.dashed > 0.4 && eye.state [0].first != 0x8F && eye.vel.length () > 0.0f)
+      eye.carry = eye.carry + (eye.vel - eye.own - eye.carry) * std::min (1.0f, dt / 0.25f);
+  }
+
+  else
+    eye.own = eye.carry = { };
+
   // What of the player can be hit
   uintptr_t parts = 0, count = 0;
+
+  const bool bare = std::exchange (eye.bare, false);
 
   eye.kinds = 0;
   eye.body  = 0.4f;
@@ -675,11 +848,19 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
       {
         eye.kinds |= 1U << kind;
 
+        // (Off, or passed over by the game's test: nothing hurts it, as in a dodge)
+        if (uint32_t flags = 0 ; on != 0 && Peek (parts + i * 0x300 + 0x2C0, flags) && (flags & 1) == 0)
+          eye.bare = true;
+
         if (float r = 0.0f ; Peek (parts + i * 0x300 + 0x140, r) && r > 0.1f && r < 5.0f)
           eye.body = std::max (eye.body, r);
       }
     }
   }
+
+  // (When in a dodge nothing hurts the player)
+  if (bare != eye.bare && eye.dash_open)
+    eye.dash_did += std::format (" {:.3f}:{}", now - eye.dashed, eye.bare ? "bare" : "safe");
 
   // Everyone, and what the enemies do
   eye.others.clear ();
@@ -708,7 +889,10 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
       const std::string motion = SK_FAR_FightLog_Motion (e.obj);
 
       if (f.obj != e.obj || f.motion != motion)
+      {
         f.since = at;
+        f.from  = p;
+      }
 
       if (f.obj == e.obj && eye.step > 0.001f && eye.step < 0.2f && (p - f.pos).length () < 30.0f * eye.step)
         f.vel = f.vel * 0.7f + (p - f.pos) * (0.3f / eye.step);
@@ -771,7 +955,8 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
     {
       const auto owner = eye.others.find (o.owner), source = eye.others.find (o.source);
       const auto shot  = [&](const auto& e) { return e != eye.others.end () && ((e->second.first >> 16) == 4 || (e->second.first >> 16) == 0x31); };
-      const auto ours  = [&](const auto& e) { return e != eye.others.end () && ((e->second.first >> 16) == 1 || (e->second.first >> 16) == 3); };
+      // (3xxxx are weapons and Pods.  The great machine's guns and its core, 31601 and 31700, are among them)
+      const auto ours  = [&](const auto& e) { return e != eye.others.end () && ((e->second.first >> 16) == 1 || ((e->second.first >> 16) == 3 && (e->second.first < 0x31600 || e->second.first > 0x317FF))); };
 
       if (! ours (owner) && ! ours (source))
       {
@@ -788,6 +973,12 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
           o.vb   = (o.b - old->second.b) * (1.0f / dt);
 
           o.raw  = o.va;
+
+          if (o.shape >= 4 && std::abs (o.r - old->second.r) < 60.0f * dt)
+          {
+            o.vr  = (o.r  - old->second.r)  * (1.0f / dt);
+            o.vin = (o.in - old->second.in) * (1.0f / dt);
+          }
 
           // (Set anew somewhere else, unless it came as fast in the frame before: what the flight unit
           //   passes by comes at over 120 m/s)
@@ -879,6 +1070,9 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
         if (! o.shot)
           eye.blades [o.owner] = { now, (o.a + o.b) * 0.5f };
 
+        if (const auto f = eye.foes.find (eye.foes.contains (o.owner) ? o.owner : o.source); f != eye.foes.end () && (! o.shot || o.born == now))
+          f->second.hot = now;
+
         eye.areas [at] = o;
       }
     }
@@ -889,6 +1083,21 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
       break;
 
     node = next;
+  }
+
+  // How often an attack is out at each moment of an animation
+  for ( const auto& [handle, f] : eye.foes )
+  {
+    if (f.seen != now || f.motion.empty () || f.motion == "0000")
+      continue;
+
+    if (const int i = static_cast <int> ((now - f.since) * 10.0); i >= 0 && i < beat_s::most)
+    {
+      auto& b = eye.beats [{ f.id, f.motion }];
+
+      b.seen [i]++;
+      b.hot  [i] += f.hot == now ? 1 : 0;
+    }
   }
 
   Beams (now);
@@ -978,6 +1187,23 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
         b.boxed = true;
       }
 
+      // (A blow that is in the list for no more than the frame it hits in, as those of A2, who fights as the
+      //   player does; or one that comes along so fast that it is seen too late: when in its animation it hit,
+      //     and how far from where that began.  Each half a second by itself, she strikes twice in some.  Not in
+      //       the first tenth: that was the animation before)
+      else if ( id != engels_id && f != eye.foes.end () && (a == eye.areas.end () || ! a->second.shot) && ! f->second.motion.empty () && f->second.motion != "0000" &&
+                now - f->second.since < 6.0 && now - f->second.since > 0.1 && (eye.warned == 0.0 || now - eye.warned < 0.25) )
+      {
+        const float into = static_cast <float> (now - f->second.since);
+        auto&       b    = eye.blows [{ id, std::format ("{}!{}", f->second.motion, static_cast <int> (into * 2.0f)) }];
+
+        b.count++;
+        b.start = std::min (b.start, into);
+        b.end   = std::max (b.end,   into);
+        b.reach = std::max (b.reach, std::hypot (eye.pos.x - f->second.from.x, eye.pos.z - f->second.from.z));
+        b.high  = std::max (b.high,  std::abs (eye.pos.y - f->second.from.y));
+      }
+
       by    = std::format ("{:05x} {}", id, a != eye.areas.end () && a->second.shot ? "shot" : f != eye.foes.end () ? f->second.motion : std::string ("?"));
       if (a != eye.areas.end () && a->second.shape == 3)
         more += std::format ("\tbox ({:.1f} {:.1f} {:.1f}), half {:.1f} {:.1f} {:.1f}, turns {:.1f} per s, {:.1f} m off", a->second.a.x, a->second.a.y, a->second.a.z,
@@ -987,6 +1213,33 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
                              f != eye.foes.end () ? now - f->second.since : -1.0, f != eye.foes.end () ? (f->second.pos - eye.pos).length () : -1.0f,
                                a != eye.areas.end () ? static_cast <int> (a->second.shape) : -1, a != eye.areas.end () ? now - a->second.born : -1.0,
                                  a != eye.areas.end () ? a->second.va.length () : 0.0f, a != eye.areas.end () ? a->second.r : 0.0f);
+
+      if (a != eye.areas.end () && a->second.shape == 2)
+        more += std::format (", from ({:.1f} {:.1f} {:.1f}) to ({:.1f} {:.1f} {:.1f})", a->second.a.x, a->second.a.y, a->second.a.z, a->second.b.x, a->second.b.y, a->second.b.z);
+    }
+
+    // (One that is not in its list: all the game has about it)
+    for ( uint32_t i = 0 ; i < std::min (many, 2U) ; ++i )
+    {
+      uintptr_t at = 0;
+      uint32_t  raw [0x260 / 4] = { }, rec [0xC0 / 4] = { };
+
+      if (! Peek (records + i * 0xC0 + 0xB0, at) || eye.areas.contains (at))
+        continue;
+
+      more += std::format ("\tentry {:x}", at);
+
+      if (PeekBytes (records + i * 0xC0, rec, sizeof (rec)))
+      {
+        more += " record";
+        for ( const uint32_t v : rec ) more += std::format (" {:x}", v);
+      }
+
+      if (PeekBytes (at, raw, sizeof (raw)))
+      {
+        more += " area";
+        for ( const uint32_t v : raw ) more += std::format (" {:x}", v);
+      }
     }
 
     eye.by [by] += hits;
@@ -1002,6 +1255,9 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
 
       for ( const auto& [when, what] : eye.trace )
         more += std::format (" [-{:.2f}: {}]", now - when, what);
+
+      if (eye.carry.length () > 3.0f)
+        more += std::format (" carried ({:.0f} {:.0f} {:.0f})", eye.carry.x, eye.carry.y, eye.carry.z);
 
       fprintf (f, "%.2f\t%d hits\t%d\t%s\tstate %x/%d after %x/%d, seen coming for %.2f s, dodged %.2f s ago\t(%.1f %.1f %.1f) %.1f m/s%s\n", now, hits, damage, doing, state, part, eye.state [state == eye.state [0].first ? 1 : 0].first, eye.state [state == eye.state [0].first ? 1 : 0].second,
                  eye.warned != 0.0 ? now - eye.warned : 0.0, now - eye.dashed, pos [0], pos [1], pos [2], eye.vel.length (), more.c_str ());
@@ -1046,8 +1302,11 @@ SK_FAR_RobotDodge_Pad (uint32_t buttons, float x, float y)
 // Where to go now, if an attack comes: 'plan' is the way the robot would go (its length: how fast, 0-1),
 //   as the stick has it: to the 'right' and 'up', two directions in the world
 //   'open': whether the ground goes on so far that way.  False: nothing comes, as planned
+//   'nerve': 1: it has an enemy in front of its blade, so on as planned till a dodge is due
+//            2: ... and so many around it that one of them always is about to strike.  A dodge every 1.2 s at the most,
+//               and at them in between: a blow of its own takes a fifth of a second, and it healed itself for nothing before
 bool
-SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut)
+SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, int nerve, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut)
 {
   dash = cut = false;
 
@@ -1057,6 +1316,12 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
   const vec_s r { right [0], right [1], right [2] }, u { up [0], up [1], up [2] };
   const bool  ground = std::abs (r.y) + std::abs (u.y) < 0.01f;
 
+  // (Only the flight unit gets that fast)
+  eye.flies = speed > 10.0f;
+  eye.asked = (r * plan [0] + u * plan [1]) * speed;
+
+  const auto goes_so = [&](void) { eye.asked = (r * way [0] + u * way [1]) * speed; return true; };
+
   // (A dodge that has begun, and a turn: seen through)
   if (now - eye.dashed < 0.18 || now - eye.turned < 0.06)
   {
@@ -1064,7 +1329,7 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
     way [1] = eye.way.dot (u);
     dash    = now - eye.dashed < 0.08;
 
-    return true;
+    return goes_so ();
   }
 
   static std::vector <const area_s *> near_by;
@@ -1072,13 +1337,13 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
 
   for ( const auto& [at, o] : eye.areas )
   {
-    if (o.seen == eye.last && Gap (o, eye.pos, 0.0f) < std::max (o.va.length (), o.vb.length ()) + (o.shape == 3 ? o.spin.length () * o.half.length () : 0.0f) + speed + 1.0f)
+    if (o.seen == eye.last && Gap (o, eye.pos, 0.0f) < std::max (o.va.length (), o.vb.length ()) + std::abs (o.vr) + (o.shape == 3 ? o.spin.length () * o.half.length () : 0.0f) + speed + eye.carry.length () + 1.0f)
       near_by.push_back (&o);
   }
 
   const float planned = std::hypot (plan [0], plan [1]);
   const vec_s goes    = planned > 0.1f ? (r * plan [0] + u * plan [1]) * (1.0f / planned) : vec_s { };
-  const vec_s moves   { eye.vel.x, ground ? 0.0f : eye.vel.y, eye.vel.z };
+  const vec_s moves   { eye.vel.x, ground && ! eye.flies ? 0.0f : eye.vel.y, eye.vel.z };
   const float real    = moves.length ();
   const vec_s drifts  = real > 1.0f ? moves * (1.0f / real) : vec_s { };
 
@@ -1087,13 +1352,13 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
   // As planned, and as the player really moves
   float       first   = Contact (now, near_by, eye.pos, goes, speed * std::min (planned, 1.0f));
 
-  if (const float carried = Contact (now, near_by, eye.pos, drifts, real); carried < 0.4f)
+  if (const float carried = Contact (now, near_by, eye.pos, drifts, real, 0.0f, nullptr, true); carried < 0.4f)
     first = std::min (first, carried);
 
   if (first < 1.0f)
     eye.trace.push_back ({ now, std::format ("in {:.2f}", first) });
 
-  if (first > 0.65f)
+  if (nerve == 2 ? first > 0.15f || now - eye.dashed < 1.2 : first > (nerve == 1 && first > 0.61f - static_cast <float> (now - eye.dashed) ? 0.3f : 0.65f))
   {
     eye.calm = now;
 
@@ -1116,7 +1381,9 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
 
   // Only shots that can be cut down: a blow at the nearest, once it is close, instead of a dodge.  (Not in a
   //   dodge, state 12h: the game does not take the press then, and it ran into the shot it meant to cut)
-  if (ground && may_dash && first > 0.1f && now - eye.cut > 0.3 && eye.state [0].first != 0x12)
+  //   (Not in the flight unit: the shots come at 40 to 60 m/s there.  It waited for them, and 33 of 52 hits on the
+  //     Flooded City's giant came while it did)
+  if (ground && ! eye.flies && may_dash && first > 0.1f && now - eye.cut > 0.3 && eye.state [0].first != 0x12)
   {
     static std::vector <const area_s *> hard;
     hard.clear ();
@@ -1133,7 +1400,7 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
     }
 
     if ( ball != nullptr && Contact (now, hard, eye.pos, goes,   speed * std::min (planned, 1.0f)) > 0.65f &&
-                            Contact (now, hard, eye.pos, drifts, real)                             > 0.65f )
+                            Contact (now, hard, eye.pos, drifts, real, 0.0f, nullptr, true)        > 0.65f )
     {
       // (Its blow gets some 3 m far, in a sixth of a second)
       const vec_s to  { ball->a.x - eye.pos.x, 0.0f, ball->a.z - eye.pos.z };
@@ -1163,32 +1430,81 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
     way [1] = eye.way.dot (u) * push;
     cut     = now - eye.cut < 0.08;
 
-    return true;
+    return goes_so ();
   }
 
   // On foot or by a dodge: where nothing gets to for the longest
-  const bool leaps = may_dash && first < 0.3f && now - eye.dashed > (first < 0.1f ? 0.36 : 0.45);
+  //   (On foot a dodge begins 0.05 s after the button, but 0.51 s after the button of the one before at the
+  //     earliest, and protects for the quarter of a second it lasts.  By 5,000 of them, 2026-12-25.  It
+  //       dodged 0.3 s ahead, was in the middle of the attack as that ended, and the next began too late)
+  const float ready = ground ? std::max (0.05f, 0.51f - static_cast <float> (now - eye.dashed)) : 0.05f;
+  bool        leaps = may_dash && first < 0.3f && now - eye.dashed > (first < 0.1f ? 0.36 : 0.45);
+
+  // (A ring that grows: nobody outruns it, the arena ends.  Wait for it, and through it with a dodge, to the
+  //   inside.  Not before it is close: a dodge that begins in 0.05 s or so protects for a moment only)
+  static std::vector <const area_s *> rings, rest;
+  rings.clear ();
+  rest.clear  ();
+
+  for ( const auto* o : near_by )
+    (o->shape == 5 && o->vr > 0.5f && o->in > 0.0f ? rings : rest).push_back (o);
+
+  if (ground && ! rings.empty () && first > ready + 0.1f && Contact (now, rest, eye.pos, goes, speed * std::min (planned, 1.0f)) > 0.65f && Contact (now, rest, eye.pos, drifts, real, 0.0f, nullptr, true) > 0.65f)
+  {
+    eye.trace.back ().second += " waits";
+    return false;
+  }
 
   // (Not back the way it came from the slow shots of a machine: they fly 5 m a second, the player runs 10,
   //   and on a narrow walkway it ran from them for good.  On, and through them with a dodge)
   const bool shots = std::all_of (near_by.begin (), near_by.end (), [](const area_s* o) { return o->shot; });
 
-  struct pick_s { vec_s dir; float cost; };
+  struct pick_s { vec_s dir; float cost, when; };
   pick_s picks [17];
 
-  for ( int i = 0 ; i < 17 ; ++i )
+  const auto rate = [&](void)
   {
-    const float angle = static_cast <float> (i) * 0.3926991f;
-    const vec_s dir   = i == 16 ? vec_s { } : r * std::cos (angle) + u * std::sin (angle);
-    int         in    = 0;
-    const float when  = leaps ? Contact (now, near_by, eye.pos + dir * (i == 16 ? 0.0f : 5.0f), { }, 0.0f, 0.3f, &in)
-                              : Contact (now, near_by, eye.pos, dir, speed, 0.0f, &in);
+    for ( int i = 0 ; i < 17 ; ++i )
+    {
+      const float angle = static_cast <float> (i) * 0.3926991f;
+      const vec_s dir   = i == 16 ? vec_s { } : r * std::cos (angle) + u * std::sin (angle);
+      int         in    = 0;
+      const float when  = leaps ? Contact (now, near_by, eye.pos + dir * (i == 16 ? 0.0f : 5.0f), { }, 0.0f, ready + 0.25f, &in)
+                                : Contact (now, near_by, eye.pos, dir, speed, 0.0f, &in);
 
-    picks [i] = { dir, (1.0f - when) * 100.0f + static_cast <float> (in) * 6.0f + (1.0f - (planned > 0.1f ? dir.dot (goes) : 0.0f)) * (planned > 0.1f ? 3.0f : 0.0f) +
-                         (leaps && i == 16 ? 50.0f : 0.0f) + (leaps && ground && shots && planned > 0.1f && dir.dot (goes) < -0.2f ? 40.0f : 0.0f) };
+      // (Still outside of a ring that comes: it has that before it)
+      float outside = 0.0f;
+
+      for ( const auto* o : rings )
+        if (const vec_s d = eye.pos + dir * (leaps && i != 16 ? 5.0f : 1.0f) - o->a; std::hypot (d.x, d.z) > o->r)
+          outside += 25.0f;
+
+      const float back = planned > 0.1f ? (1.0f - dir.dot (goes)) * 3.0f : 0.0f;
+
+      // (Flying: on the way it has begun, of two that are as good.  The core of the Flooded City's giant sends out
+      //   walls 30 m wide and 10 m high: it went up, down and up again in front of them, and stayed in their middle)
+      const float turns = eye.flies && now - eye.turned < 0.3 && eye.way.length () > 0.1f ? (1.0f - dir.dot (eye.way)) * 3.0f : 0.0f;
+
+      picks [i] = { dir, turns + outside + (1.0f - when) * 100.0f + static_cast <float> (in) * 6.0f + back + (leaps && i == 16 ? 50.0f : 0.0f) +
+                           (leaps && ground && shots && planned > 0.1f && dir.dot (goes) < -0.2f ? 40.0f : 0.0f), when };
+    }
+
+    std::sort (std::begin (picks), std::end (picks), [](const pick_s& a, const pick_s& b) { return a.cost < b.cost; });
+  };
+
+  rate ();
+
+  // (Early only to where nothing comes for a while)
+  if (leaps && ground && first > ready + 0.1f)
+  {
+    const auto best = std::find_if (std::begin (picks), std::end (picks), [&](const pick_s& p) { return p.dir.length () < 0.1f || open (p.dir.x, p.dir.z, 5.0f); });
+
+    if (best == std::end (picks) || best->when < 0.95f)
+    {
+      leaps = false;
+      rate ();
+    }
   }
-
-  std::sort (std::begin (picks), std::end (picks), [](const pick_s& a, const pick_s& b) { return a.cost < b.cost; });
 
   for ( const auto& p : picks )
   {
@@ -1203,6 +1519,9 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
     eye.way = p.dir;
 
     eye.trace.back ().second += stays ? " stays" : leaps ? " dodges" : " goes";
+
+    if (eye.flies && ! stays)
+      eye.trace.back ().second += std::format (" ({:.1f} {:.1f})", p.dir.dot (r), p.dir.dot (u));
 
     if (leaps)
     {
@@ -1223,7 +1542,7 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
   way [0] = eye.way.dot (r);
   way [1] = eye.way.dot (u);
 
-  return true;
+  return goes_so ();
 }
 
 // The shots within reach that can be destroyed: whether one of them is where the caller aims

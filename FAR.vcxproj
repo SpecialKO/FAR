@@ -121,6 +121,7 @@
     <ClCompile Include="src\move_test.cpp" />
     <ClCompile Include="src\hack_player.cpp" />
     <ClCompile Include="src\robot_dodge.cpp" />
+    <ClCompile Include="src\robot_gear.cpp" />
     <ClCompile Include="src\ui_trace.cpp" />
     <ClCompile Include="src\entity_rate.cpp" />
     <ClCompile Include="src\repeat_uploads.cpp" />
