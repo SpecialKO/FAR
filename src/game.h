@@ -504,6 +504,7 @@ double      SK_FAR_RobotDodge_Blade  (uint32_t owner, float pos [3]);
 void        SK_FAR_RobotDodge_Pad    (uint32_t buttons, float x, float y);
 bool        SK_FAR_RobotDodge_Way    (double now, const float right [3], const float up [3], const float plan [2], float speed, bool may_dash, int nerve, bool (*open) (float dx, float dz, float far_), float way [2], bool& dash, bool& cut);
 bool        SK_FAR_RobotDodge_Soft   (float reach, bool (*aims) (const float at [3], void* user), void* user); // Is a shot near that can be destroyed, and that the caller aims at?
+float       SK_FAR_RobotDodge_Meets  (const float (*path) [3], int steps, float step, float room); // When something comes nearer than that to a way through the air, 'step' seconds from place to place: 1e9 never
 bool        SK_FAR_RobotDodge_Ball   (float reach, float at [3], float& in); // The first shot to get here of those that can be destroyed, in seconds
 int         SK_FAR_RobotDodge_Worst  (void); // The most damage of one hit in the last 90 s
 std::string SK_FAR_RobotDodge_Report (bool anew);

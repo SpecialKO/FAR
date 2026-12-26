@@ -1558,6 +1558,25 @@ SK_FAR_RobotDodge_Soft (float reach, bool (*aims) (const float at [3], void* use
   return false;
 }
 
+// When an attack comes nearer than 'room' to a way of places, 'step' seconds from one to the next: 1e9 never
+float
+SK_FAR_RobotDodge_Meets (const float (*path) [3], int steps, float step, float room)
+{
+  for ( int i = 0 ; i < steps ; ++i )
+  {
+    const vec_s at { path [i][0], path [i][1], path [i][2] };
+    const float t = static_cast <float> (i) * step;
+
+    for ( const auto& [obj, o] : eye.areas )
+    {
+      if (o.seen == eye.last && t >= o.from && t <= o.until && Gap (o, at, t) < room)
+        return t;
+    }
+  }
+
+  return 1e9f;
+}
+
 // The first of the shots on their way to the player that can be destroyed: where it is, and in how many
 //   seconds it gets here
 bool

@@ -167,6 +167,7 @@ namespace
     uint32_t              target = 0;
     double                target_at = 0.0;         // since when, or since it was last hurt
     int                   left = 3, bullets = 0, shots = 0, killed = 0, blocks = 0;
+    bool                  flat = false;                       // it decides for one of the story's flat games
     std::vector <vec_s>   path;
 
     struct near_s { double at; float bullet, body, block; uint32_t who; };
@@ -687,6 +688,14 @@ namespace
   // What to do
   ////////////////////////////////////////////////////////////////////////////
 
+  // In a flat hacking game the machines of the real world are still there, 9S's own small one right beside the ship.
+  //   (It shot at that one, all through the game's eleven seconds)
+  bool
+  Outside (const thing_s& t)
+  {
+    return play.flat && (t.id >> 16) != 4 && ! t.block ();
+  }
+
   // The nearest enemy it can shoot at from where it is, or else the nearest; the core once it is alone
   const thing_s*
   Choose (bool& sees)
@@ -697,27 +706,33 @@ namespace
     int others = 0;
 
     for (const auto& [handle, t] : play.things)
-      others += ! (t.live || t.block () || t.id == id_core || t.id == 1 || t.id == id_bullet || t.seen != play.steps);
+      others += ! (t.live || t.block () || t.id == id_core || t.id == 1 || t.id == id_bullet || t.seen != play.steps || Outside (t) || (world.on && (t.id >> 16) != 4));
 
     for (const auto& [handle, t] : play.things)
     {
-      if (t.seen != play.steps || t.live || t.block () || t.id == 1 || t.id == id_bullet)
+      if (t.seen != play.steps || t.live || t.block () || t.id == 1 || t.id == id_bullet || Outside (t))
         continue;
 
       float d = (t.pos - play.pos).length ();
 
       // (In a digital world: those near.  The others wait until it gets there)
-      if (world.on && (d > 15.0f || t.shield || t.skip > play.now))
+      //   (The mark for a shield counts for the core only: at the twelfth gate in the factory's machine the six around it
+      //     have it too, but no shield to be seen, and die by one shot.  It left them all alone, for five minutes)
+      //   (And the core once it is alone, from further away: its shield is gone then, the mark is not, and the gates
+      //     stay shut as long as it lives)
+      const bool alone = t.id == id_core && others == 0;
+
+      if (world.on && (d > (alone ? 45.0f : 15.0f) || (t.shield && t.id == id_core && ! alone) || t.skip > play.now))
         continue;
 
       const bool clear = Sees (play.pos, t.pos);
 
-      if (world.on && ! clear && d > 9.0f)
+      if (world.on && ! clear && d > (alone ? 45.0f : 9.0f))
         continue;
 
       if (! clear)                           d += 6.0f;
       if (t.id == id_core && others > 0)     d += 50.0f;
-      if (t.shield)                          d += 200.0f;
+      if (t.shield)                          d += world.on ? 5.0f : 200.0f;
       if (t.skip > play.now)                 d += 40.0f;
       if (handle == play.target)             d -= 1.0f;
 
@@ -831,7 +846,7 @@ namespace
       if (t.block () && t.harms ())
         harmful.push_back (&t);
 
-      if (t.id == 1 || t.seen != play.steps || t.block () || (world.lane.on && t.id == id_cube))
+      if (t.id == 1 || t.seen != play.steps || t.block () || (world.lane.on && t.id == id_cube) || Outside (t))
         continue;
 
       if (t.live) foes.push_back ({ t.pos, t.vel, 0.62f, 1.25f });
@@ -1001,7 +1016,7 @@ namespace
 
     for (const auto& [handle, t] : play.things)
     {
-      if (t.seen != play.steps || t.live || t.block () || t.id == 1 || t.id == id_bullet || t.shield)
+      if (t.seen != play.steps || t.live || t.block () || t.id == 1 || t.id == id_bullet || t.shield || Outside (t))
         continue;
 
       // (In a digital world, those near, as in Choose: the machines of the real world are still there)
@@ -1350,6 +1365,13 @@ namespace
           WayTo (s);
         else
           play.things [target->handle].skip = play.now + 10.0;
+      }
+
+      // (Seen from too far off)
+      else if ((target->pos - play.pos).length () > 10.0f)
+      {
+        if (const int s = Beside (target->pos, 8.0f, [&](const vec_s& p) { return Sees (p, target->pos); }); s >= 0)
+          WayTo (s);
       }
 
       return;
@@ -1778,9 +1800,11 @@ namespace
     play.half = half;
 
     // (Not a world while it decides: no map, no nodes, and the time is short)
-    world.on = false;
+    world.on  = false;
+    play.flat = true;
     Decide ();
-    world.on = true;
+    play.flat = false;
+    world.on  = true;
 
     world.goal    = world_s::goal_e::fight;
     world.goal_id = play.target;
