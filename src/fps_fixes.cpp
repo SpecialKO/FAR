@@ -8078,6 +8078,7 @@ InstallRateFixes (void)
       { &rate_enemyeases,  rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C1 0F 28 D0 F3 0F 11 87 90 0C 00 00" }, // exe+5AE3A9 Em1010 +C90, mulss 0.1
       { &rate_enemyeases,  rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 C1 0F 28 D0 F3 0F 11 83 90 0C 00 00" }, // exe+5B0C10 Em1050, Em1080 +C90, mulss 0.1
       { &rate_enemyeases,  rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 58 45 44" }, // exe+68F089 RunStateEnemy +44, mulss 0.1
+      { &rate_npceases,   rate_share,      5, "F3 41 0F 59 C0 F3 0F 58 C7 E8 ?? ?? ?? ?? 0F 57 DB F3 0F 11 74 24 20 0F 28 D0 48 8D 4C 24 50" }, // exe+70CD73 every NPC state turns towards a place (exe+70CC40), mulss 0.05 - 0.3 (in a register)
       { &rate_npceases,   rate_share,      9, "41 0F 28 D6 48 8D 54 24 30 48 8D 4C 24 40 E8 ?? ?? ?? ?? 4C 8D 44 24 40" }, // exe+70FF3D FlightStateNPC position, movaps 0.1
       { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 C7 48 8D 4D C7 E8 ?? ?? ?? ?? 4C 8D 45 C7" }, // exe+7122B8 MotionSetStateNPC position, beyond 4 cm, movss 0.01
       { &rate_npceases,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 55 97 48 8D 4D A7 C7 45 9B 00 00 00 00 E8 ?? ?? ?? ??" }, // exe+713C82 Pl1000FollowStateNPC position, movss 0.1
