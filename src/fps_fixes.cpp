@@ -7876,6 +7876,11 @@ InstallRateFixes (void)
   //         in the ordinary mode go 0.1 or 0.01 of the way per frame, so above 60 FPS it settled
   //           behind her sooner.  Left alone: states 70h-82h of the flight unit (exe+5176f0, 518540)
   //             and enemy state 23h, which nothing uses, and the blur's own average of the frame time.
+  //       On a ladder (state 3Bh, exe+4C06A0) the height goes 0.1 of the way to the NEAREST rung per frame,
+  //         and the nearest is looked up again each frame.  Getting on from the platform above, the animation
+  //           moves the player 2 m down meanwhile, and above ~200 FPS the pull held them back: one rung
+  //             (0.4 m) too high at 210 FPS, two or three at 300-350.  Measured in Pascal's village,
+  //               2026-12-26: with this, the same rung as at 60 FPS, up to steps of 300 FPS.
   //   * One kind of bullet moves along a path by 0.01 of its length between two points per frame.
   //   * Moves and turns by a fixed amount per frame (2026-12-23, a scan of the whole executable for
   //       vectors added to a place or a direction whose size is not a time): the player and androids
@@ -7994,6 +7999,8 @@ InstallRateFixes (void)
       { &rate_pleases,     rate_share,      8, "F3 0F 59 87 80 28 01 00 F3 0F 58 C1 F3 0F 11 87 D8 28 01 00" }, // exe+4BC79B Pl0000 +128D8, mulss [+12880]
       { &rate_pleases,     rate_share,      8, "F3 0F 59 25 ?? ?? ?? ?? F3 0F 58 E0 F3 0F 10 83 78 1A 00 00" }, // exe+4B867D Pl0000 +1A74, mulss 0.004
       { &rate_pleases,     rate_share,      8, "F3 0F 59 2D ?? ?? ?? ?? F3 0F 58 E8" }, // exe+4B86A0 Pl0000 +1A78, mulss 0.004
+      { &rate_pleases,     rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C1 F3 0F 11 44 24 44 E8", 2 }, // exe+4C08CA, 4C09BD Pl0000 on a ladder: height to the nearest rung, mulss 0.1
+      { &rate_pleases,     rate_share,      9, "F3 44 0F 10 05 ?? ?? ?? ?? 4C 8D B1 00 01 00 00" }, // exe+4C0702 Pl0000 takes hold of a ladder: sideways to its middle, movss 0.3 (else 1)
       { &rate_pleases,     rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 F3 0F 11 8E 78 1A 00 00" }, // exe+4C103A Pl0000 +1A78, mulss 0.2
       { &rate_pleases,     rate_share,      8, "F3 0F 59 15 ?? ?? ?? ?? F3 0F 58 D0 F3 0F 11 97 74 1A 00 00" }, // exe+4C4985 Pl0000 +1A74, mulss 0.05
       { &rate_pleases,     rate_share,      8, "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 C8 0F 28 DF" }, // exe+4C9D9E Pl0000 +1A74, mulss 0.1
