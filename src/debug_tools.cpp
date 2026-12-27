@@ -5226,16 +5226,28 @@ StartPhase (int index)
 //     to what they start as, then to the save's, as a save is loaded (exe+342cf0).  Without that they stayed
 //       as the last try had left them: Pascal's three questions in 30_AB_Pascal_Village counted as asked,
 //         and the story waits for the third.
+//
+//   So are the story's states ("SceneState"), which the game loads the same way (exe+342ba0).  Without that they
+//     were what the scene itself sets after a start of the game: that A2's second part was done was lost, and
+//       the story went back to her first one after 180_30_CD_2_Pod_Talk.
+//
+//   And the loading writes down what is set right now first, and adds to the save whatever the save does not have.
+//     In the game nothing is set by then; here it was all of the scene the player just died in: "Wev_lock_AP" kept
+//       the lift of the tower in the Amusement Park shut for good.  So the list is emptied before.
 struct world_memory_s
 {
   using Load_pfn   = bool (__fastcall *)(char* text);
   using Forget_pfn = void (__fastcall *)(void);
   using Values_pfn = void (__fastcall *)(void* memory);
+  using States_pfn = void (__fastcall *)(void* store, void* memory);
+  using Clear_pfn  = void (__fastcall *)(void* list);
 
   bool               searched = false;
   Load_pfn           load     = nullptr;
   Forget_pfn         forget   = nullptr;
   Values_pfn         values   = nullptr;
+  States_pfn         states   = nullptr;
+  Clear_pfn          clear    = nullptr;                   // (the list of the states, store + 90h)
   void*              memory   = nullptr;
   char*              text     = nullptr;
 
@@ -5276,6 +5288,11 @@ FindWorldMemory (void)
       {
         world_memory.memory = rel (inside, 3, 7);
         world_memory.values = reinterpret_cast <world_memory_s::Values_pfn> (values);
+        world_memory.states = reinterpret_cast <world_memory_s::States_pfn> (SK_FAR_Input_FindPattern ("Story states load",
+          "40 57 48 83 EC 30 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 48 48 89 74 24 50 48 8B DA 48 8B F1 48 81 C1 90 00 00 00 E8 ?? ?? ?? ?? B2 01 48 8B CE E8"));
+
+        if (world_memory.states != nullptr)
+          world_memory.clear = reinterpret_cast <world_memory_s::Clear_pfn> (rel (reinterpret_cast <uint8_t *> (world_memory.states) + 0x26, 1, 5));
       }
     }
   }
@@ -5290,10 +5307,16 @@ CallWorldLoad (const char* text, size_t len)
   {
     world_memory.forget ();
 
+    if (world_memory.clear != nullptr && FindHapTokens ())
+      world_memory.clear (static_cast <uint8_t *> (hap_tokens.store) + 0x90);
+
     memcpy (world_memory.text,       text, len);
     memset (world_memory.text + len, 0,    world_text_size - len);
 
     const bool ok = world_memory.load (world_memory.text);
+
+    if (ok && world_memory.states != nullptr && FindHapTokens ())
+      world_memory.states (hap_tokens.store, world_memory.memory);
 
     if (ok && world_memory.values != nullptr)
       world_memory.values (world_memory.memory);
@@ -5321,9 +5344,10 @@ RefillWorld (void)
   const bool pl_ok    = ok && ! pl.empty    () && SetHapToken (pl.c_str    ());
   const bool route_ok = ok && ! route.empty () && SetHapToken (route.c_str ());
 
-  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs; tokens %hs (%hs), %hs (%hs); the scripts' variables %hs",
+  SK_LOGi0 (L"World memory refilled from %zu characters of a save: %hs; tokens %hs (%hs), %hs (%hs); the story's states %hs, the scripts' variables %hs",
             world_memory.next.size (), ok ? "done" : "FAILED", pl.c_str (), pl_ok ? "set" : "not set",
                                                                route.c_str (), route_ok ? "set" : "not set",
+                                                               ok && world_memory.states != nullptr ? "set anew" : "left as they were",
                                                                ok && world_memory.values != nullptr ? "set anew" : "left as they were");
 }
 
