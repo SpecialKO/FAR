@@ -213,6 +213,9 @@ patch_site_s site_camera  { "Camera smoothing",          "F3 44 0F 10 87 10 02 0
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
 patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
+// Puts the selected weapon in the player's hand (not patched, only called for the Taunt key):
+//   (player, whether to, whether the attack's second weapon goes along, only while attacking)
+patch_site_s site_drawweapon { "Weapon to the hand",     "48 89 5C 24 18 57 48 83 EC 20 48 63 81 CC 07 01 00 41 8B F8 48 8B D9 83 F8 04 0F 84", 0 };
 // Reset Camera's input getters check the middle mouse button before the action's
 //   keyboard binding and the gamepad:  if (mouse active) { if (middle) return 1; }
 patch_site_s site_mmb1    { "Middle mouse (pressed)",    "48 83 EC 28 83 B9 24 07 00 00 00 74 0D 48 8B 81 C0 01 00 00 83 78 3C 00 75 37", 11 };
@@ -1584,6 +1587,10 @@ constexpr ptrdiff_t PlayerFromInput  = 0xCA0;
 constexpr ptrdiff_t PlayerFromCtx    = 0xC0; // The input update's second parameter: the same for every player
 constexpr ptrdiff_t PlayerState      = 0x670;
 constexpr ptrdiff_t PlayerCharacter  = 0x5B8;
+constexpr ptrdiff_t PlayerOnGround   = 0x14A4;
+constexpr ptrdiff_t PlayerMoveFlags  = 0x888; // What the animation says about its current frame
+constexpr uint32_t  Move_NoTaunt     = 0x4000000;
+constexpr uint32_t  State_Attack     = 0x10;  // On the ground, all blows of a combo and the pose after them
 constexpr uint32_t  State_Taunt      = 0x14;
 constexpr size_t    VTable_SetState  = 0x90 / sizeof (void *);
 
@@ -1599,20 +1606,64 @@ UpdateKeyFlags (bool& taunt_held)
   taunt_held       = (keys && IsKeyHeld (settings.taunt_key));
 }
 
-void
-TryTaunt (void)
+struct
 {
+  ULONGLONG pressed = 0; // When the Taunt key went down (0: nothing to do)
+  ULONGLONG attack  = 0; // When A2 began to attack (0: she does not)
+  bool      held    = false;
+} taunt;
+
+// The Taunt key starts A2's taunt from idle, from movement, and from an attack on the ground as the
+//   game does: there it takes a Light Attack held for 1/3 s, so no attack ends sooner than that.
+//     A press that comes too early counts for 0.4 s, like the game's own buttons.
+void
+UpdateTaunt (bool held)
+{
+  const ULONGLONG now = GetTickCount64 ();
+
+  if (held && (! taunt.held))
+    taunt.pressed = now;
+
+  taunt.held = held;
+
   __try
   {
     auto* player =
       static_cast <uint8_t *> (player_object.load ());
 
-    const uint32_t character = *reinterpret_cast <uint32_t *> (player + PlayerCharacter);
-    const uint32_t state     = *reinterpret_cast <uint32_t *> (player + PlayerState);
-
-    // Only A2 has this taunt; only start it from idle or movement
-    if ((character - 0x10100) > 1 || state > 2)
+    // Only A2 has this taunt
+    if ((*reinterpret_cast <uint32_t *> (player + PlayerCharacter) - 0x10100) > 1)
       return;
+
+    const uint32_t state = *reinterpret_cast <uint32_t *> (player + PlayerState);
+
+    if (state != State_Attack)
+      taunt.attack = 0;
+
+    else if (taunt.attack == 0)
+      taunt.attack = now;
+
+    if (taunt.pressed == 0)
+      return;
+
+    if (now - taunt.pressed > 400)
+    {
+      taunt.pressed = 0;
+      return;
+    }
+
+    if (state == State_Attack)
+    {
+      if (now - taunt.attack < 333 ||
+           *reinterpret_cast <uint32_t *> (player + PlayerOnGround)                  == 0 ||
+          (*reinterpret_cast <uint32_t *> (player + PlayerMoveFlags) & Move_NoTaunt) != 0)
+        return;
+    }
+
+    else if (state > 2)
+      return;
+
+    taunt.pressed = 0;
 
     using SetState_pfn = int64_t (__fastcall *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
 
@@ -1621,6 +1672,13 @@ TryTaunt (void)
 
     reinterpret_cast <SetState_pfn> (vtable [VTable_SetState])
       (player, State_Taunt, 0, 0, 0);
+
+    // The game only starts this taunt from an attack, which has put the weapon in her hand already.
+    //   Without that, the weapon played the taunt from its place on her back, over her shoulder.
+    using DrawWeapon_pfn = void (__fastcall *)(void*, int32_t, int32_t);
+
+    if (site_drawweapon.addr != nullptr)
+      reinterpret_cast <DrawWeapon_pfn> (site_drawweapon.addr) (player, 1, 1);
   }
 
   __except (EXCEPTION_EXECUTE_HANDLER)
@@ -2228,8 +2286,7 @@ int64_t
 __fastcall
 PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
 {
-  static bool taunt_prev = false;
-         bool taunt_held = false;
+  bool taunt_held = false;
 
   if (cave != nullptr)
     UpdateKeyFlags (taunt_held);
@@ -2256,10 +2313,8 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
   UpdateHackingAim (input);
   UpdatePodAim     (input);
 
-  if (taunt_held && (! taunt_prev) && input != nullptr)
-    TryTaunt ();
-
-  taunt_prev = taunt_held;
+  if (input != nullptr)
+    UpdateTaunt (taunt_held);
 
   return ret;
 }
@@ -4461,6 +4516,7 @@ InstallPatches (void)
 
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
+                             FindSite (site_drawweapon);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
   const bool found_mmbrun  = FindSite (site_mmbrun);
   const bool found_cursor  = FindSite (site_cursor);
