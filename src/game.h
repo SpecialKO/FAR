@@ -377,6 +377,7 @@ struct SK_FAR_ScriptTrigger
   uint32_t  event    = 0;     // The signal it waits for, a name's hash
   uint32_t  sender   = 0;     // From whom (a hash too; the first one, if it waits for several)
   uint32_t  kind     = 0;
+  uint32_t  state    = 0;     // Its state's name (a hash): which of the script's handlers runs next
   bool      done     = false;
   bool      busy     = false; // Handler running (its fiber has not returned)
   uint64_t  fiber    = 0;     // Handler fiber (kept after it returns)
@@ -506,7 +507,7 @@ bool        SK_FAR_RobotDodge_Way    (double now, const float right [3], const f
 bool        SK_FAR_RobotDodge_Soft   (float reach, bool (*aims) (const float at [3], void* user), void* user); // Is a shot near that can be destroyed, and that the caller aims at?
 float       SK_FAR_RobotDodge_Meets  (const float (*path) [3], int steps, float step, float room); // When something comes nearer than that to a way through the air, 'step' seconds from place to place: 1e9 never
 bool        SK_FAR_RobotDodge_Ball   (float reach, float at [3], float& in); // The first shot to get here of those that can be destroyed, in seconds
-int         SK_FAR_RobotDodge_Worst  (void); // The most damage of one hit in the last 90 s
+int         SK_FAR_RobotDodge_Worst  (double secs); // The most damage of one hit in the last so many seconds
 std::string SK_FAR_RobotDodge_Report (bool anew);
 std::string SK_FAR_RobotDodge_List   (void);
 
@@ -527,6 +528,7 @@ bool        SK_FAR_RobotGear_WantsStorage (void);                               
 bool        SK_FAR_RobotGear_Press    (double now, uint32_t& buttons, std::string& say); // Its presses, each frame: false once it is done
 void        SK_FAR_RobotGear_Died     (void);                                   // It died: it buys more recovery items from now on
 int         SK_FAR_RobotGear_Money    (void);
+int         SK_FAR_RobotGear_Purse    (void);                                   // ... and what the ores it has no use for bring
 int         SK_FAR_RobotGear_Healing  (void);
 bool        SK_FAR_RobotGear_HealsItself (void);                                // Wears a chip whose name is Auto-Heal
 std::string SK_FAR_RobotGear_Status   (void);
@@ -560,9 +562,11 @@ bool        SK_FAR_SceneRunner_Hacking    (void);                               
 
 // The story's digital worlds: the scene runner's robot leaves them to the hacking player
 bool        SK_FAR_HackPlayer_World      (bool person, uint32_t& buttons, float& x, float& y, float& aim_x, float& aim_y);
+bool        SK_FAR_HackPlayer_Credits    (uint32_t& buttons, float& x, float& y, float& aim_x, float& aim_y);
 std::string SK_FAR_HackPlayer_WorldState (void);
 void        SK_FAR_HackPlayer_WorldLeft  (void);
-bool        SK_FAR_SceneRunner_Ray       (const float from [3], const float to [3], float hit [3], float normal [3]);
+bool        SK_FAR_SceneRunner_Ray       (const float from [3], const float to [3], float hit [3], float normal [3], bool* wall = nullptr);
+bool        SK_FAR_SceneRunner_StageWall (const float from [3], const float to [3]);
 void        SK_FAR_SceneRunner_Zones     (void (*each) (const float pos [3], uint32_t id, void* user), void* user);
 void        SK_FAR_SceneRunner_Say       (const std::string& line);             // A line for the run's report
 void        SK_FAR_SceneRunner_Run       (int& scene, int& run, float& rate);   // The one that plays

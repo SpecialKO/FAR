@@ -196,6 +196,7 @@ namespace
     int       beams     = 0;                  // how many of them there were
     uintptr_t player    = 0;                  // the player in the frame before ...
     int       health    = 0;                  // ... its health then ...
+    float     stun      = 0.0f;               // (how long an electric shock holds it still for)
     double    counted   = -10.0;              // ... and when the game last counted a hit
     std::map <std::pair <uint32_t, std::string>, blow_s>    blows;
     std::map <std::pair <uint32_t, std::string>, beat_s>    beats;
@@ -208,6 +209,8 @@ namespace
     double    warned = 0.0, calm = 0.0;       // since when it has seen the attack coming, and the last moment without one
     vec_s     pos, way, vel;                  // (vel: how the player really moves: a blow of its own takes it along)
     vec_s     asked, own, carry;              // flying: what the stick asked for, what comes of that, and what takes the unit along
+    vec_s     lift, lifts;                    // the machines' tower's elevator the player stands on: where, and how it moves
+    double    lift_at = 0.0;
     bool      flies  = false;
     int       hits   = 0, damage = 0, dashes = 0;
     int       worst    = 0;       // the worst hit of late
@@ -712,6 +715,15 @@ namespace
           continue;
         }
 
+        // (Mines, dropped by the flying machines, 2 m around: not nearer to one.  In the tower in the Amusement Park one took
+        //   2,677 of 9S's 3,567)
+        if (f.id == 0x20071 || f.id == 0x20075)
+        {
+          if (const float off = std::hypot (pos.x - f.pos.x, pos.z - f.pos.z);
+                off < 2.8f && std::abs (pos.y - f.pos.y) < 3.0f && off < std::hypot (eye.pos.x - f.pos.x, eye.pos.z - f.pos.z) - 0.05f)
+            return true;
+        }
+
         for ( auto b = eye.blows.lower_bound ({ f.id, f.motion }) ; b != eye.blows.end () && b->first.first == f.id && b->first.second.starts_with (f.motion) ; ++b )
         {
           // (A boss' arm that reaches 60 m does not hit everything within 60 m: seen as it comes, or not at all)
@@ -812,7 +824,7 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
 
   const vec_s was = std::exchange (eye.pos, { pos [0], pos [1], pos [2] });
 
-  if (dt > 0.001f && dt < 0.2f && (eye.pos - was).length () < 40.0f * dt)
+  if (dt > 0.001f && dt < 0.2f && (eye.pos - was).length () < (40.0f + eye.lifts.length ()) * dt)
     eye.vel = eye.vel * 0.5f + (eye.pos - was) * (0.5f / dt);
   else
     eye.vel = { };
@@ -827,8 +839,16 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
       eye.carry = eye.carry + (eye.vel - eye.own - eye.carry) * std::min (1.0f, dt / 0.25f);
   }
 
+  // (The machines' tower's elevator goes round it at 25 to 45 m a second, with A2 and two bosses on it.  Every second shot hit
+  //   her: they were to miss somebody who stands still)
   else
-    eye.own = eye.carry = { };
+  {
+    if (before - eye.lift_at > 0.01)
+      eye.lifts = { };
+
+    eye.own   = { };
+    eye.carry = eye.lifts;
+  }
 
   // What of the player can be hit
   uintptr_t parts = 0, count = 0;
@@ -877,6 +897,17 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
 
     eye.others [e.handle] = { e.id, p };
 
+    if (e.id == 0xF0600 && std::hypot (p.x - eye.pos.x, p.z - eye.pos.z) < 16.0f && std::abs (p.y - eye.pos.y) < 12.0f)
+    {
+      if (eye.lift_at != 0.0 && at - eye.lift_at < 0.2 && eye.step > 0.001f && (p - eye.lift).length () < 90.0f * eye.step)
+        eye.lifts = eye.lifts * 0.5f + (p - eye.lift) * (0.5f / eye.step);
+      else
+        eye.lifts = { };
+
+      eye.lift    = p;
+      eye.lift_at = at;
+    }
+
     if (int tough = 0 ; e.id == bullet_id && Peek (e.obj + bullet_tough, tough) && tough > 0 && tough <= 100)
       eye.soft.insert (e.handle);
 
@@ -894,7 +925,7 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
         f.from  = p;
       }
 
-      if (f.obj == e.obj && eye.step > 0.001f && eye.step < 0.2f && (p - f.pos).length () < 30.0f * eye.step)
+      if (f.obj == e.obj && eye.step > 0.001f && eye.step < 0.2f && (p - f.pos).length () < (30.0f + eye.lifts.length ()) * eye.step)
         f.vel = f.vel * 0.7f + (p - f.pos) * (0.3f / eye.step);
       else
         f.vel = { };
@@ -1125,6 +1156,14 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
       unseen = true;
     }
 
+    // (What it really lost: the hit's own number is that before her chips and the game's difficulty.  1,490 for 3,680 on the
+    //   machines' tower, and it healed at 61 % of its health for blows that take 39)
+    if (eye.player == player && hp > 0 && hp < eye.health && dt < 0.2f && (eye.health - hp >= eye.worst || now - eye.worst_at > 600.0))
+    {
+      eye.worst    = eye.health - hp;
+      eye.worst_at = now;
+    }
+
     eye.health = hp;
   }
 
@@ -1134,13 +1173,6 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
   {
     eye.hits   += hits;
     eye.damage += damage;
-
-    // (One at a time, nearly always)
-    if (const int each = damage / hits; each >= eye.worst || now - eye.worst_at > 90.0)
-    {
-      eye.worst    = each;
-      eye.worst_at = now;
-    }
 
     uintptr_t records = 0;
     uint32_t  many    = 0;
@@ -1265,6 +1297,55 @@ SK_FAR_RobotDodge_Frame (double now, const float pos [3], const char* doing)
     }
   }
 
+  // An electric shock: 15 s in which it only stands or creeps (player +16EDCh; it runs in the states B3h and B4h alone).
+  //   What it came from, for the log
+  if (float stun = 0.0f; Peek (player + 0x16EDC, stun))
+  {
+    if (stun > eye.stun + 2.0f && dt < 0.2f)
+    {
+      uintptr_t   records = 0;
+      uint32_t    many    = 0;
+      std::string more;
+
+      Peek (player + player_parts + 0x48, records);
+      Peek (player + player_parts + 0x70, many);
+
+      for ( uint32_t i = 0 ; i < std::min (many, 8U) ; ++i )
+      {
+        const uintptr_t r  = records + i * 0xC0;
+        uint32_t        type = 0, flags = 0, owner = 0, source = 0;
+        uintptr_t       at = 0;
+
+        Peek (r + 0x04, type); Peek (r + 0x30, flags); Peek (r + 0x64, source); Peek (r + 0x68, owner); Peek (r + 0xB0, at);
+
+        const auto a = eye.areas .find (at);
+        const auto f = eye.foes  .find (owner);
+        const auto o = eye.others.find (source);
+
+        more += std::format ("\ttype {:x}, flags {:x}, of {:05x} {} {:.2f} s in, by {:05x}, {:.1f} m off", type, flags, f != eye.foes.end () ? f->second.id : 0, f != eye.foes.end () ? f->second.motion : std::string ("?"),
+                               f != eye.foes.end () ? now - f->second.since : -1.0, o != eye.others.end () ? o->second.first : 0, f != eye.foes.end () ? (f->second.pos - eye.pos).length () : -1.0f);
+
+        if (a != eye.areas.end ())
+          more += std::format ("; area {}, known {:.3f} s, ({:.1f} {:.1f} {:.1f}) to ({:.1f} {:.1f} {:.1f}), r {:.2f}, {:.1f} m/s", a->second.shape, now - a->second.born,
+                                 a->second.a.x, a->second.a.y, a->second.a.z, a->second.b.x, a->second.b.y, a->second.b.z, a->second.r, a->second.va.length ());
+      }
+
+      SK_FAR_SceneRunner_Say (std::format ("an electric shock: held still for {:.0f} s", stun));
+
+      if (FILE* f = _wfsopen (Logs (L"far_robot_hits.tsv").c_str (), L"a", _SH_DENYNO) ; f != nullptr)
+      {
+        int32_t state = 0;
+        Peek (player + 0x670, state);
+
+        fprintf (f, "%.2f\tshock\t%.1f s\tstate %x\tseen coming for %.2f s, dodged %.2f s ago\t(%.1f %.1f %.1f)%s\n", now, stun, state,
+                   eye.warned != 0.0 ? now - eye.warned : 0.0, now - eye.dashed, eye.pos.x, eye.pos.y, eye.pos.z, more.c_str ());
+        fclose  (f);
+      }
+    }
+
+    eye.stun = stun;
+  }
+
   if (now - eye.saved > 20.0)
   {
     eye.saved = now;
@@ -1373,10 +1454,19 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
 
   if (float nearest = 1e9f ; ! near_by.empty ())
   {
+    const area_s* which = nullptr;
+
     for ( const auto* o : near_by )
-      nearest = std::min (nearest, Gap (*o, eye.pos, 0.0f));
+      if (const float gap = Gap (*o, eye.pos, 0.0f); gap < nearest)
+      {
+        nearest = gap;
+        which   = o;
+      }
 
     eye.trace.back ().second += std::format (" {:.1f} m", nearest);
+
+    if (which != nullptr)
+      eye.trace.back ().second += std::format (" of {:x}/{}", which->type, which->shape);
   }
 
   // Only shots that can be cut down: a blow at the nearest, once it is close, instead of a dodge.  (Not in a
@@ -1485,7 +1575,24 @@ SK_FAR_RobotDodge_Way (double now, const float right [3], const float up [3], co
       //   walls 30 m wide and 10 m high: it went up, down and up again in front of them, and stayed in their middle)
       const float turns = eye.flies && now - eye.turned < 0.3 && eye.way.length () > 0.1f ? (1.0f - dir.dot (eye.way)) * 3.0f : 0.0f;
 
-      picks [i] = { dir, turns + outside + (1.0f - when) * 100.0f + static_cast <float> (in) * 6.0f + back + (leaps && i == 16 ? 50.0f : 0.0f) +
+      // (Flying: away from the big one that sends the shots out.  They come at 17 to 40 m/s, side by side close to it: it
+      //   dodged up to 15 m from the machines' tower's Ro-Shi, into the thick of them, and was hit every half a second)
+      float close = 0.0f;
+
+      if (eye.flies)
+      {
+        for ( const auto& [handle, f] : eye.foes )
+        {
+          if (f.id != 0x28010)
+            continue;
+
+          const vec_s d = eye.pos + dir * (i == 16 ? 0.0f : 6.0f) - f.pos;
+
+          close = std::max (close, 34.0f - d.length ());
+        }
+      }
+
+      picks [i] = { dir, turns + outside + close * 1.5f + (1.0f - when) * 100.0f + static_cast <float> (in) * 6.0f + back + (leaps && i == 16 ? 50.0f : 0.0f) +
                            (leaps && ground && shots && planned > 0.1f && dir.dot (goes) < -0.2f ? 40.0f : 0.0f), when };
     }
 
@@ -1608,11 +1715,11 @@ SK_FAR_RobotDodge_Ball (float reach, float at [3], float& in)
   return in < 1e9f;
 }
 
-// The most that a single hit took in the last minute and a half
+// The most that a single hit took in the last so many seconds, ten minutes at most
 int
-SK_FAR_RobotDodge_Worst (void)
+SK_FAR_RobotDodge_Worst (double secs)
 {
-  return eye.last - eye.worst_at < 90.0 ? eye.worst : 0;
+  return eye.last - eye.worst_at < secs ? eye.worst : 0;
 }
 
 // The hits since the last question, and what did them

@@ -31,7 +31,8 @@
 //   Weapons:  in the first set the strongest small sword for light attacks, the strongest large sword or
 //               spear for heavy ones.
 //   Chips:    the menu's own "Automatic", as soon as there are new ones.
-//   A trader: recovery items, or whatever weapon of the first set there is the money and the material for.
+//   A trader: recovery items, or whatever weapon of the first set there is the money and the material for.  With too
+//               little money for the items it sells ores first.
 //
 
 #include <SpecialK/stdafx.h>
@@ -58,6 +59,7 @@ namespace
   constexpr ptrdiff_t image_money   = 0x3056C,
                       image_items   = 0x30570,  // 256 of item_s
                       image_weapons = 0x31D70,  //  80 of weapon_s
+                      image_room    = 0x324B8,  // which of the six for more room for chips it has bought, a bit each
                       image_chips   = 0x324BC,  // 300 of chip_s
                       image_set     = 0x386F4;  // 2B's first set: the light weapon, the heavy one
 
@@ -125,6 +127,7 @@ namespace
   } hands;
 
   uint8_t* shop_name = nullptr;                 // the shop that opens, or opened last (32 characters)
+  int      price     = 100;                     // what a small recovery item costs: 300 G in the third playthrough
 
   template <typename T>
   bool
@@ -175,6 +178,28 @@ namespace
 
   std::vector <weapon_s> Weapons (void) { return List <weapon_s,  80> (image_weapons); }
   std::vector <chip_s>   Chips   (void) { return List <chip_s,   300> (image_chips);   }
+
+  // More room for plug-in chips, as the shop lists it: 8, 8, 8, 8, 16 and 16
+  constexpr int room_prices [6] = { 5000, 5000, 10000, 10000, 20000, 20000 };
+
+  uint32_t
+  RoomBought (void)
+  {
+    uint32_t bits = 0;
+
+    return Image (image_room, &bits, sizeof (bits)) ? bits : 0x3F;
+  }
+
+  // The first of them it does not have yet, or -1
+  int
+  NextRoom (uint32_t bought)
+  {
+    for ( int i = 0 ; i < 6 ; ++i )
+      if (! (bought & (1U << i)))
+        return i;
+
+    return -1;
+  }
 
   std::pair <int32_t, int32_t>
   Set (void)
@@ -365,6 +390,83 @@ SK_FAR_RobotGear_Money (void)
   return Image (image_money, &money, sizeof (money)) ? money : 0;
 }
 
+namespace
+{
+  // How many of a material the next level of its weapons takes
+  int
+  Needs (int item)
+  {
+    size_t      n   = 0;
+    const auto* all = Upgrades (n);
+
+    const auto [light, heavy] = Set ();
+
+    int need = 0, money = SK_FAR_RobotGear_Money ();
+
+    for ( const auto& w : Weapons () )
+    {
+      if (w.id != light && w.id != heavy)
+        continue;
+
+      for ( size_t i = 0 ; i < n ; ++i )
+      {
+        const auto& u = all [i];
+
+        if (u.weapon != w.id || u.level != w.level + 1 || u.price > money)
+          continue;
+
+        money -= u.price;
+
+        for ( const auto& p : u.parts )
+          need += p.item == item ? p.count : 0;
+      }
+    }
+
+    return need;
+  }
+
+  // The ores it has no use for, and their line in the shops' lists of what one can sell.  Whatever is used up comes first
+  //   there (the items below 500), then copper, iron, silver and gold ore.  (With small recovery items at 100 G they bring 19,
+  //     187, 937 and 1,875 G.  In the third playthrough three times that: a robot had 58,000 G in ores, and none to heal with)
+  struct sale_s { int item, count, keep, line, brings; };
+
+  std::vector <sale_s>
+  Sales (void)
+  {
+    std::vector <sale_s> out;
+
+    const auto bag  = List <item_s, 256> (image_items);
+    int        line = static_cast <int> (std::count_if (bag.begin (), bag.end (), [](const item_s& i) { return i.id >= 0 && i.id < 500 && i.count > 0; }));
+
+    for ( const auto [item, brings] : { std::pair { 600, 19 }, { 601, 187 }, { 602, 937 }, { 603, 1875 } } )
+    {
+      const int has = SK_FAR_DebugTools_ItemCount (item);
+
+      if (has <= 0)
+        continue;
+
+      // (Not a single one: the menu asks for no number then, and the presses for it went wrong)
+      if (const int keep = std::min (Needs (item), has); keep < has && has > 1)
+        out.push_back ({ item, has, keep, line, brings * price / 100 });
+
+      ++line;
+    }
+
+    return out;
+  }
+}
+
+int
+SK_FAR_RobotGear_Purse (void)
+{
+  int out = SK_FAR_RobotGear_Money ();
+
+  for ( const auto& s : hands.tries ["sell"] < 3 ? Sales () : std::vector <sale_s> { } )
+    out += (s.count - s.keep) * s.brings;
+
+  return out;
+}
+
 // Small, medium, large and full recovery
 int
 SK_FAR_RobotGear_Healing (void)
@@ -467,48 +569,24 @@ SK_FAR_RobotGear_Wants (bool weapons, bool near_one)
   //   (And more with money to spare: from the Flooded City on there is no trader for hours, and the giant had to be
   //     fought without any, with 50,000 G in hand)
   //   (With a full purse still more: Eve, three fights after the last trader, took it with 76 of them, and 50,000 G left)
-  const int more = std::min (hands.died, 8), rich = std::clamp ((SK_FAR_RobotGear_Money () - 10000) / 10000, 0, 8);
+  const int money = SK_FAR_RobotGear_Purse (), more = std::min (hands.died, 8), rich = std::clamp ((money - 10000) / 10000, 0, 8);
 
-  return hands.tries ["buy"] < 3 && SK_FAR_RobotGear_Healing () < (near_one ? 15 + more * 10 + rich * 20 : 6 + more * 3 + rich * 2) && SK_FAR_RobotGear_Money () >= 1000;
+  return hands.tries ["buy"] < 3 && SK_FAR_RobotGear_Healing () < (near_one ? 15 + more * 10 + rich * 20 : 6 + more * 3 + rich * 2) && money >= 10 * price;
 }
 
 int
 SK_FAR_RobotGear_Lacks (int item)
 {
-  size_t      n   = 0;
-  const auto* all = Upgrades (n);
-
-  const auto [light, heavy] = Set ();
-
-  int need = 0, money = SK_FAR_RobotGear_Money ();
-
-  for ( const auto& w : Weapons () )
-  {
-    if (w.id != light && w.id != heavy)
-      continue;
-
-    for ( size_t i = 0 ; i < n ; ++i )
-    {
-      const auto& u = all [i];
-
-      if (u.weapon != w.id || u.level != w.level + 1 || u.price > money)
-        continue;
-
-      money -= u.price;
-
-      for ( const auto& p : u.parts )
-        need += p.item == item ? p.count : 0;
-    }
-  }
-
-  return std::max (need - SK_FAR_DebugTools_ItemCount (item), 0);
+  return std::max (Needs (item) - SK_FAR_DebugTools_ItemCount (item), 0);
 }
 
 // Room for more plug-in chips: with money to spare after its recovery items, till that trader has none left
 bool
 SK_FAR_RobotGear_WantsStorage (void)
 {
-  return hands.tries ["storage"] < 1 && SK_FAR_RobotGear_Money () >= 15000 && SK_FAR_RobotGear_Healing () >= 6;
+  const int next = NextRoom (RoomBought ());
+
+  return hands.tries ["storage"] < 1 && next >= 0 && SK_FAR_RobotGear_Money () >= std::max (15000, room_prices [next] + 8000) && SK_FAR_RobotGear_Healing () >= 6;
 }
 
 void
@@ -531,7 +609,10 @@ SK_FAR_RobotGear_Change (std::string& say)
   // (The two sets are 2B's and A2's.  9S has his own)
   const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
 
-  if (uint32_t id = 0; player == 0 || ! Peek (reinterpret_cast <const void *> (player + 0x5B8), id) || id != 0x10000)
+  //   (The chips' sets are everybody's: A2 fought her way up the machines' tower without her two for healing)
+  uint32_t id = 0;
+
+  if (player == 0 || ! Peek (reinterpret_cast <const void *> (player + 0x5B8), id) || (id != 0x10000 && id != 0x10100 && id != 0x10200))
     return false;
 
   const auto own            = Weapons ();
@@ -545,6 +626,9 @@ SK_FAR_RobotGear_Change (std::string& say)
 
   for ( const bool heavily : { false, true } )
   {
+    if (id != 0x10000)
+      break;
+
     const int32_t   worn = heavily ? heavy : light;
     const weapon_s* best = nullptr;
 
@@ -571,18 +655,18 @@ SK_FAR_RobotGear_Change (std::string& say)
     Times       (keys, pad_down, Line (best->id) + 1, 0.3f);
     keys.insert (keys.end (), { { pad_a, 0.9f }, { pad_a, 1.0f } });
 
-    const int32_t id    = best->id;
+    const int32_t which = best->id;
     const float   power = Attack (*best);
 
-    say = std::format ("takes weapon {} (attack {:.0f}) for its {} attacks, in place of {} ({:.0f})", id, power, what, worn, attack (worn));
+    say = std::format ("takes weapon {} (attack {:.0f}) for its {} attacks, in place of {} ({:.0f})", which, power, what, worn, attack (worn));
 
     Begin (std::move (keys), [=]() -> std::string
     {
       const auto [l, h] = Set ();
       const int  now    = heavily ? h : l;
 
-      return now == id ? std::format ("has weapon {} for its {} attacks now", id, what) :
-                         Failed (what, std::format ("did not get weapon {} for its {} attacks, it has {}", id, what, now));
+      return now == which ? std::format ("has weapon {} for its {} attacks now", which, what) :
+                            Failed (what, std::format ("did not get weapon {} for its {} attacks, it has {}", which, what, now));
     });
 
     return true;
@@ -600,7 +684,16 @@ SK_FAR_RobotGear_Change (std::string& say)
     // Skills, plug-in chips, the active set, Automatic, Balance Focus, yes
     auto keys = Page (4);
 
-    keys.insert (keys.end (), { { pad_down, 0.4f }, { pad_a, 1.0f }, { pad_a, 0.9f }, { pad_down, 0.4f }, { pad_a, 1.2f }, { pad_a, 1.2f }, { pad_left, 0.4f }, { pad_a, 1.4f } });
+    keys.insert (keys.end (), { { pad_down, 0.4f }, { pad_a, 1.0f }, { pad_a, 0.9f }, { pad_down, 0.4f }, { pad_a, 1.2f } });
+
+    // ... or the third, Defense Focus, once it has a good Auto-Heal chip (type 12): only that one wears it.  +3 and +4 heal
+    //   8.4 % of its health a second, six seconds after a hit.  (Its attack is the same with both)
+    const bool heals = std::any_of (chips.begin (), chips.end (), [](const chip_s& c) { return c.type == 12 && c.level >= 2; });
+
+    if (heals)
+      Times (keys, pad_down, 2, 0.4f);
+
+    keys.insert (keys.end (), { { pad_a, 1.2f }, { pad_left, 0.4f }, { pad_a, 1.4f } });
 
     const auto worn = [](const std::vector <chip_s>& all)
     {
@@ -615,7 +708,7 @@ SK_FAR_RobotGear_Change (std::string& say)
 
     const auto before = worn (chips);
 
-    say         = std::format ("has {} plug-in chips it has not sorted yet: lets the menu choose", count - hands.chips);
+    say         = std::format ("has {} plug-in chips it has not sorted yet: lets the menu choose{}", count - hands.chips, heals ? ", for defence" : "");
     hands.chips = count;
 
     Begin (std::move (keys), [=]() -> std::string
@@ -691,11 +784,53 @@ SK_FAR_RobotGear_Trade (const std::string& shop, std::string& say)
   {
     const int money = SK_FAR_RobotGear_Money (), small_had = SK_FAR_DebugTools_ItemCount (0), medium_had = SK_FAR_DebugTools_ItemCount (1);
 
-    // (100 and 200 G, as long as no weapon makes it cheaper.  Two thirds of the money at most)
-    const int more     = std::min (hands.died, 8), rich = std::clamp ((money - 10000) / 10000, 0, 8);
+    // (100 and 200 G, as long as no weapon makes it cheaper, or three times that.  Two thirds of the money at most)
+    const int purse    = SK_FAR_RobotGear_Purse (), more = std::min (hands.died, 8), rich = std::clamp ((purse - 10000) / 10000, 0, 8);
     const int small_most = std::min (15 + more * 5 + rich * 8, 95), medium_most = std::min (8 + more * 6 + rich * 8, 95);
-    const int small_n  = std::clamp (std::min (small_most  - small_had,  money / 3 / 100), 0, small_most);
-    const int medium_n = std::clamp (std::min (medium_most - medium_had, money / 3 / 200), 0, medium_most);
+    const int small_n  = std::clamp (std::min (small_most  - small_had,  money / 3 / price),       0, small_most);
+    const int medium_n = std::clamp (std::min (medium_most - medium_had, money / 3 / (2 * price)), 0, medium_most);
+
+    // Too little for that: it sells ores, and comes back
+    if (const int costs = (std::max (small_most - small_had, 0) + 2 * std::max (medium_most - medium_had, 0)) * price;
+          costs * 3 / 2 > money && purse - money >= 10 * price)
+    {
+      const auto sales = Sales ();
+      int        at    = 0;
+
+      say = std::format ("is in the shop {} with {} G, {} small and {} medium recovery items: sells", shop, money, small_had, medium_had);
+
+      // Sell, the line, the number (one less than one is all of them), yes.  From the last line up: one that is sold out is gone
+      keys.insert (keys.end (), { { pad_down, 0.5f }, { pad_a, 1.5f } });
+
+      for ( auto s = sales.rbegin () ; s != sales.rend () ; ++s )
+      {
+        Times       (keys, s->line > at ? pad_down : pad_up, std::abs (s->line - at), 0.15f);
+        keys.insert (keys.end (), { { .wait = 0.3f, .shot = s == sales.rbegin () }, { pad_a, 1.0f } });
+        Times       (keys, pad_down, 1 + s->keep, 0.2f);
+        keys.insert (keys.end (), { { pad_a, 1.0f }, { pad_left, 0.4f }, { pad_a, 1.4f } });
+
+        // (After the first one: the right line?)
+        if (s == sales.rbegin ())
+          keys.push_back ({ .proof = true });
+
+        at   = s->line;
+        say += std::format ("{} {} of {} (item {})", s == sales.rbegin () ? "" : ",", s->count - s->keep, s->count, s->item);
+      }
+
+      const sale_s first = sales.back ();
+
+      Begin (std::move (keys), [=]() -> std::string
+      {
+        const int got = SK_FAR_RobotGear_Money () - money;
+
+        return got > 0 && SK_FAR_DebugTools_ItemCount (first.item) <= first.keep ? std::format ("sold ores for {} G, has {} G", got, money + got) :
+                 Failed ("sell", std::format ("sold something else for {} G", got));
+      });
+
+      hands.proof = [=] { return SK_FAR_DebugTools_ItemCount (first.item) <= first.keep; };
+
+      return;
+    }
 
     // (Elsewhere the list may start with something else.  The Amusement Park's: copper ore, iron ore, crystal,
     //   seeds.  It had bought 11 and 4 of those for 2,550 G.  So one piece first, to see what it is)
@@ -732,6 +867,9 @@ SK_FAR_RobotGear_Trade (const std::string& shop, std::string& say)
     Begin (std::move (keys), [=]() -> std::string
     {
       const int left = SK_FAR_RobotGear_Money (), s = SK_FAR_DebugTools_ItemCount (0) - small_had, m = SK_FAR_DebugTools_ItemCount (1) - medium_had;
+
+      if (s >= 0 && m >= 0 && s + m > 0)
+        price = std::clamp ((money - left) / (s + 2 * m), 50, 1000);
 
       return s + m > 0 ? std::format ("bought {} small and {} medium recovery items for {} G, {} G left", s, m, money - left, left) :
                          Failed ("buy", "bought nothing it wanted, " + std::to_string (money - left) + " G gone");
@@ -783,27 +921,27 @@ SK_FAR_RobotGear_Trade (const std::string& shop, std::string& say)
 
   // Buy, and below the seven Pod programs what makes room for more plug-in chips: 8 more for 5,000 G twice, 8 more for
   //   10,000 G twice, 16 more for 20,000 G twice.  (What it has already stays on the list, and can't be bought.  Without
-  //     it 18 of the 40 are the displays, and Balance Focus wears two or three chips of the 48 the robot has)
+  //     it 18 of the 40 are the displays, and Balance Focus wears two or three chips of the 48 the robot has.  It counted
+  //       those it had into what it could pay for, and went away from there with 37,566 G and none of the other three)
   if (shop.find ("Upgrade") != std::string::npos && SK_FAR_RobotGear_WantsStorage ())
   {
-    static constexpr int prices [] = { 5000, 5000, 10000, 10000, 20000, 20000 };
-
-    const int money = SK_FAR_RobotGear_Money ();
-    int       left  = money - 8000, n = 0;
+    const int      money  = SK_FAR_RobotGear_Money ();
+    const uint32_t bought = RoomBought ();
+    int            left   = money - 8000, line = 0;
 
     keys.push_back ({ pad_a, 1.2f });
     Times          (keys, pad_down, 7, 0.3f);
 
-    for ( const int price : prices )
+    for ( int i = NextRoom (bought) ; i >= 0 && i < 6 && left >= room_prices [i] ; ++i )
     {
-      if (left < price)
-        break;
+      if (bought & (1U << i))
+        continue;
 
-      if (n++ > 0)
-        keys.push_back ({ pad_down, 0.4f });
-
+      Times       (keys, pad_down, i - line, 0.4f);
       keys.insert (keys.end (), { { pad_a, 1.0f }, { pad_left, 0.4f }, { pad_a, 1.4f } });
-      left -= price;
+
+      left -= room_prices [i];
+      line  = i;
     }
 
     say = std::format ("is in the shop {} with {} G: buys room for more plug-in chips", shop, money);

@@ -3623,6 +3623,7 @@ constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
                     TriggerKey        = 0x08,
                     TriggerCond       = 0x18,
                     TriggerOwner      = 0x38,    // Name (char*) at +28h
+                    TriggerState      = 0x48,    // ... its state's, "ev1" (a hash at +20h)
                     TriggerFiber      = 0x190,   // Its handler's fiber, a script value: +0 pointer, +8 type
                     TriggerSenders    = 0x1A0;   // Optional list: data +8h, count +10h, 18h each
 
@@ -9569,6 +9570,9 @@ SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
         s.busy    = s.fiber != 0;
         s.event   = *reinterpret_cast <uint32_t *> (t + TriggerCond);
         s.sender  = *reinterpret_cast <uint32_t *> (t + TriggerKey + 8);
+
+        if (auto* state = *reinterpret_cast <uint8_t **> (t + TriggerState); state != nullptr)
+          s.state = *reinterpret_cast <uint32_t *> (state + 0x20);
 
         // A list of senders: { vtable, hash, ... } of 18h bytes each
         if (auto* senders = *reinterpret_cast <uint8_t **> (t + TriggerSenders); senders != nullptr)

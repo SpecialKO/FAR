@@ -129,7 +129,12 @@ namespace
                      state_outside = Crc ("OUTSIDE"),
                      event_hit     = Crc ("HIT"),
                      event_inside  = Crc ("INSIDE"),
-                     event_talk    = Crc ("ON_TALK");
+                     event_mate    = Crc ("TB_HACKING_SUCCEED"),   // 9S has hacked 2B, who is with him
+                     event_out     = Crc ("HITOUT"),
+                     event_hacked  = Crc ("HACKED"),
+                     event_check   = Crc ("ON_CHECK"),
+                     event_talk    = Crc ("ON_TALK"),
+                     event_opening = Crc ("R_OPENING");
 
   constexpr ptrdiff_t obj_pos   = 0x50,
                       obj_turn  = 0x60,          // how it is turned: a quaternion (x y z w)
@@ -152,6 +157,7 @@ namespace
   constexpr uint32_t  weak_id   = 0xCA101;         // something 9S hacks from where he stands ...
   constexpr uint32_t  weak_at   = 0xF1147400;      //   and the numbers of those (WeakPoint)
   constexpr uint32_t  chest_id  = 0xF0410;         // a chest (Ba0410); what is in it lies there as an item of its own
+  constexpr uint32_t  ringed_id = 0x22002;         // the boss at the top of the tower in the Amusement Park, amid its arms
   constexpr uint32_t  core_id   = 0x31701;         // a part of the core of the Flooded City's giant (31700h): see ScanCharacters
   constexpr uint32_t  bridge_id = 0xF0100;         // a footbridge that hangs over its gap until it is shot down
   constexpr uintptr_t bridge_hp = 0xC6C;           //   its health
@@ -196,6 +202,7 @@ namespace
     bool      story = false;                   // ... and in the script of a marker that is shown
     bool      next  = false;                   // ... or the story goes on from it, without a marker
     float     inner = 0.0f;                    // ... and how far from pos one is in it whichever side it is on
+    bool      hack  = false;                   // an enemy the story waits to see hacked, not dead
   };
 
   // A side quest's marker on the map (HapMultiMarkLocationAction)
@@ -291,6 +298,8 @@ namespace
     bool                      unaided = false;  // FAR never puts the player anywhere: the robot gets there itself, or not
     bool                      dodges  = true;   // ... and keeps out of the way of attacks (robot_dodge.cpp)
     bool                      fair    = false;  // ... from level 1, losing health, using what it finds to heal; dead is dead
+    bool                      finale  = false;  // on into ending E, which deletes the saves (the runner puts them back)
+    bool                      last_part = false; // ... it is there
     int                       errands = 0;      // ... and takes on so many side quests on its way
     bool                      keeps   = false;  // ... and saves the game in each part of the story, where that is possible
     std::string               from;             // the run goes on from a save the robot made (logs\\robot_saves): its name, "last"
@@ -346,6 +355,18 @@ namespace
   int      came_to = 0, went_to = 0;
   float    pad_was [2] = { };
   uint32_t pad_with    = 0;
+
+  // The spheres of the desert's boss: what each is at, and since when.  In state 8 it shoots two beams out of its
+  //   sides, 2.0 s in and every 5.1 s from then on (65 hits in five fights): not beside it then
+  std::map <uint32_t, std::pair <int, double>> spheres;
+
+  bool
+  BeamsNext (double now, uint32_t id)
+  {
+    const auto s = spheres.find (id);
+
+    return s != spheres.end () && s->second.first == 8 && std::fmod (now - s->second.second + 3.8, 5.1) < 1.4;
+  }
 
   struct robot_s
   {
@@ -430,6 +451,8 @@ namespace
       double dashed = 0.0;                 // ... since when
       float  off   = 0.0f;                 // ... and how far towards the place it goes straight up
       bool   over  = false;                // over someone in its way: where it ends says nothing about the ground
+      bool   hurl  = false;                // further than a leap goes: the Pod throws the player on at its top (see HurlHeight) ...
+      double hurled = 0.0, off_hand = 0.0; // ... since when it holds on to the Pod, and since when no longer
     } leap;
 
     // A ladder it climbs: walks at it until the game has the player on it, then up to its end
@@ -507,6 +530,7 @@ namespace
     double   landed     = 0.0;             // its last leap ended
     double   out_at     = 0.0;             // out of a hole: a jump that way
     vec_s    off_to;                       // off a ladder it walked into, once it is down: there
+    std::vector <double> downs;            // when it was down one, lately
     double   into_at    = 0.0;             //   the last one of these
     std::map <uint32_t, int> no_ways;      // side quests it found no way for: how often
     vec_s    out_to;
@@ -552,6 +576,11 @@ namespace
     double   hall_since = 0.0;             // ... and since when it is there
     double   called_at = 0.0, called_from = 0.0; // stands at a lift's button and presses it: last, and since when
     std::set <uint32_t>         answered;  // who a talk opened with after the button ...
+    std::map <uint32_t, std::set <uint64_t>> waits_for; // ... and what the scripts have waited for from each so far
+    std::map <uint32_t, double> more;      // someone it has talked to who has more to say for the story: since when
+    uint32_t chose_by = 0;                 // who asked it to choose between two last (and took the first answer) ...
+    double   chose_when = -99.0;           // ... and when
+    std::set <uint32_t> second;            // ... those whose first answer led back to the question: the second one, then
     std::map <uint32_t, int>    silent;    // ... and how often none did
     std::vector <double>        beyond;    // when it found no way to an enemy it wanted to fight
     std::map <uint32_t, double> rides;     // lifts it went to for a floor its way does not get to: not again until when
@@ -562,6 +591,7 @@ namespace
     struct pail_s { double since = 0.0, at = 0.0, still = 0.0; int stage = -1; size_t leg = 0; } pail;
 
     double abed = 0.0;                     // 9S lies on a bed since when (SelfHack)
+    double mate_at = -9.0;                 // when the story last waited for him to hack 2B beside him (MateHacks)
 
     // The flight unit's way through a place with walls (see AirWay)
     struct air_s
@@ -604,6 +634,7 @@ namespace
     std::vector <aim_s>                            items;                // to pick up (a fair run), the one it goes for, since when, and those done with
     uint32_t                                       item    = 0;
     double                                         item_at = 0.0;
+    std::unordered_map <uint32_t, int>             item_times;              // how often it came back to one
     std::unordered_set <uint32_t>                  items_done;
     std::vector <vec_s>                            doors;   // that open by themselves
     std::vector <vec_s>                            heaps;   // broken machines and boxes that lie about: a blow clears them away
@@ -621,7 +652,7 @@ namespace
     double                                         escort_at = -1e9;
     std::unordered_map <uint32_t, int>             escorts;                   // how often, by quest
 
-    struct final_s { vec_s pos; float half [3][3] = { }; bool turn = false; }; // turn: the player is only turned round there
+    struct final_s { vec_s pos; float half [3][3] = { }; bool turn = false, round = false; }; // turn: the player is only turned round there
 
     std::vector <final_s>                          cage;    // ... where it ends once the player leaves all of these
     std::vector <final_s>                          finals;  // where the story ends for good: a joke ending's zones, boxes
@@ -639,9 +670,12 @@ namespace
     bool     beside_pull = false;
     bool     dashes      = false;          // next to nowhere to go: looks for leaps with a dash at their top too ...
     double   penned      = 0.0;            // ... since when
+    bool     hurls       = false;          // no way to where the story goes: looks for leaps the Pod throws it on in, too ...
+    double   hurls_at    = -1e9;           // ... since when
     double   dash_at     = -1e9;           // goes to the very place such a leap begins at since then ...
     double   dash_on     = 0.0;            // ... and stands there since then
     double   look_until = 0.0;
+    bool     look_up    = false;           // ... a lift of the kind that only goes up
     double   healed     = 0.0;             // when it last used something to heal ...
     double   healed_seen = 0.0;            // ... when it last looked at its health, how much of it it had, and what it has to heal with
     float    share      = 1.0f;
@@ -701,6 +735,7 @@ namespace
       int      talks  = 0;                 // ... or a talk changed nothing
       double   talked = 0.0;               // ... and when the last one ended
       bool     person = false;             // it goes to someone, not to an objective
+      float    wide   = 0.0f;              // how long the way is that it knows to it, metres
     } errand;
 
     // Traders, by their marks on the map (0: items, 1: weapons, 2: Pod and chips), and what it does with its
@@ -754,6 +789,10 @@ namespace
     bool     held       = false;           // someone else began the talk it stands still for
     double   listens    = 0.0;             // it stands still for a talk it began, since when
     std::string heard_in;                  // ... in which part of the story
+    uint32_t    again    = 0;              // the marker with a talk that changed nothing: back to it once this is over
+    double      again_at = 0.0;
+    double      text_at  = -1000.0;        // a text over the whole screen, the last time there was one
+    std::set <uint32_t> read;              // the screens it has read
     double   talks_at   = 0.0;             // ... when its window was last there
 
     bool     digital    = false;           // on the platforms of a digital world
@@ -775,7 +814,23 @@ namespace
     struct field_s { vec_s at; double since = 0.0, pass = 0.0; int items = 0; std::unordered_set <uint32_t> met; } field;
 
     std::unordered_map <uint32_t, double>          heeds; // when each enemy last had its eye on the player
+    std::map <uint32_t, double>                    hacks; // the names of those the story waits to see hacked, when it last did
+    std::set <uint32_t>                            checks; // the names of things the story waits to see used
+
+    struct open_s { uint32_t name, id; vec_s pos; };
+    std::vector <open_s>                           opens;  // ... and to see opened, each with the place its script names next
+    std::vector <aim_s>                            gates;            // the machines' tower: plain doors that are shut, each with a place behind it (local)
+    uint32_t                                       gate       = 0;   // ... the one it goes for ...
+    aim_s                                          through;          // ... and the place behind it, once it is open
+    double                                         through_until = 0.0;
+    uint32_t                                       buried     = 0;   // the marker that lies under the ground
+    std::vector <aim_s>                            books;            // the Tower's library: what A2 is to read there
+    std::vector <aim_s>                            wrecks;           // its places to press B, ready for that (.local), and where to stand
+    std::map <uint32_t, double>                    unlocks;          // doors a script waits to see opened (name -> last seen waiting)
+    vec_s                                          last_one;         // ... and the last of its androids: the story goes on beside it
+    bool                                           last_there = false;
     bool                                           resting  = false; // stands still till its health is back (Auto-Heal)
+    double                                         spares   = -100.0; // the last time the scene wanted its enemies left alive
     double                                         rest_at  = 0.0, no_rest = 0.0, back_until = 0.0;
     float                                          rest_from = 0.0f;
     vec_s                                          back_to;
@@ -784,8 +839,30 @@ namespace
     double                                         seek_until = 0.0; // goes for the enemies that have not seen it too, until then
     vec_s                                          fight_for;        // ... for a side quest: those near there
     double                                         fight_till = 0.0;
+    float                                          fight_tall = 12.0f; // ... as high or low as this
+    std::map <uint32_t, std::pair <vec_s, bool>>   aloft;            // markers, and whether each hangs in the air
+    std::vector <std::pair <vec_s, vec_s>>         panels;           // the tower's spikes, open to a hack: each, and where from
+    std::vector <std::pair <vec_s, vec_s>>         keyed;            // ... and those that take a key first
+    bool                                           unit = false;     // on a floor of one of the machines' units: its lift opens when the last enemy is gone
+    double                                         cleared   = 0.0;  // when it last began to clear the place of one
+    uint32_t                                       stand_for = 0;    // where it shoots at one that flies from: which one, ...
+    double                                         stand_at  = 0.0;  // ... since when, ...
+    bool                                           stands    = false; // ... whether there is a place, ...
+    vec_s                                          stand;            // ... and where
+    std::vector <vec_s>                            no_stands;        // where it could not hit it from
+    uintptr_t                                      perch     = 0;    // the enemy on a ledge it shoots at from below
+    double                                         stood     = 0.0;  // when it was not there yet, last
+    double                                         known_bad = -1e9; // when it last could not walk a way it knew
     std::map <uint32_t, int>                       asks;             // how often it talked about each side quest ...
     std::map <uint32_t, double>                    asked_from;       // ... and since when
+    double                                         fit_at   = 0.0;   // it waited for a fit to pass (see Ill), last ...
+    double                                         fit_from = 0.0;   // ... and since when
+    bool                                           lame     = false; // ... in vain: no more leaps
+    double                                         fit_now  = -100.0; // when the last one began, the first without a pause ...
+    double                                         fit_1st  = -100.0;
+    float                                          fit_was  = 0.0f;  // ... and what is left of it
+    double                                         ladder_up = -100.0; // when it last got to the top of a ladder
+    double                                         program_at = 0.0;   // when it last pressed the button of the Pod's program
   } robot;
 
   // The Bunker's ring (Bunker, f1200h), a wheel with its corridor's floor 46 m from its middle: as the
@@ -798,6 +875,9 @@ namespace
     vec_s     mid;                                         // its middle, in the world
     float     q [4] = { 0.0f, 0.0f, 0.0f, 1.0f };          // its turn (x y z w)
     bool      on   = false;
+
+    std::vector <float> shut, leads;                       // where doors across the corridor are locked, and where the story waits for
+    bool                barred = false;                    //   the player in it (angles); no way round is free
   } ring;
 
   // A fight, in spells: watches the boss, then takes a quarter of its health
@@ -854,6 +934,72 @@ namespace
   Peek (uintptr_t src, T& out)
   {
     return PeekBytes (src, &out, sizeof (T));
+  }
+
+  // 2B with the virus in her, on the way out of the Flooded City (third playthrough): she gets slower the longer it
+  //   takes, and has to reach the place without others in the City Ruins.  There is no other body for her any more
+  bool
+  Ill (void)
+  {
+    return runner.unaided && (runner.place.starts_with ("50_CD_Submerge") || runner.place.starts_with ("50_10_CD"));
+  }
+
+  // Inside the machines' tower.  Its lower section lies at the same coordinates as the crater outside
+  bool
+  Tower (void)
+  {
+    return runner.unaided && runner.place.find ("_CD_Tower_") != std::string::npos;
+  }
+
+  // Inside that tower's lift shaft, between its doors and the lift's round floor
+  bool
+  InShaft (void)
+  {
+    return Tower () && std::hypot (robot.pos.x - 168.6f, robot.pos.z - 352.0f) < 6.0f && robot.pos.y > -72.0f && robot.pos.y < -50.0f;
+  }
+
+  // Since the Bunker's fall there is no other body for anyone: GAME OVER.  (A2 at the desert's boss)
+  bool
+  LastBody (void)
+  {
+    return runner.unaided && runner.place.find ("_CD") != std::string::npos && atoi (runner.place.c_str ()) >= 50;
+  }
+
+  // The seconds left of the fit she has then, 20 of every 30: she staggers on, and does not jump
+  float
+  Fit (void)
+  {
+    float      left   = 0.0f;
+    const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+    return Ill () && player != 0 && Peek (player + 0x16EDC, left) ? std::max (left, 0.0f) : 0.0f;
+  }
+
+  // Stands still for it to pass, before a jump.  (She walked off the end of the pipe above the City Ruins' crater
+  //   instead, 41 m down)
+  bool
+  WaitsOut (double now)
+  {
+    // (One begins every 30 s: not right before the next either.  It came in the middle of a leap)
+    if (robot.lame || ! Ill () || (Fit () <= 0.0f && ! (now - robot.fit_now > 26.0 && now - robot.fit_now < 31.5)))
+      return false;
+
+    if (now - robot.fit_at > 1.0)
+      robot.fit_from = now;
+
+    robot.fit_at = now;
+
+    if (now - robot.fit_from > 45.0)
+    {
+      robot.lame = true;
+      return false;
+    }
+
+    robot.gently   = true;
+    robot.stuck_at = 0.0;
+    robot.best_at  = runner.moved = now;
+
+    return true;
   }
 
   // A value of an object that is there, at the end of a frame
@@ -1083,7 +1229,11 @@ namespace
     std::unordered_map <uint64_t, float>  rail_off;        // ... and how far beside it places are
     std::vector <lane_s>                  lanes;           // instead of those three: the scripts' own, and where each counts
     std::unordered_map <uint64_t, std::pair <int, float>> lane_at; // ... which holds the player at places, and how far beside it they are
-  } way;
+  };
+
+  // (This and the ground below are never freed: Windows takes them back at once as the game closes.  One by one it took 80 s
+  //   after hours of play, with the window gone)
+  way_s& way = *new way_s;
 
   // The way it was on to a marker, set aside for an enemy or something on the ground
   struct kept_way_s
@@ -1104,7 +1254,7 @@ namespace
   struct ground_s
   {
     struct step_s { vec_s pos; float cost = 0.0f; uint8_t state = 0; bool jump = false; };  // state: 0 no, 1 yes, 2 not looked at closely
-    struct land_s { vec_s pos; float d = 0.0f, h = 0.0f; int8_t clear = -1; bool steep = false, dash = false; }; // clear: -1 not looked at
+    struct land_s { vec_s pos; float d = 0.0f, h = 0.0f; int8_t clear = -1; bool steep = false, dash = false, hurl = false; }; // clear: -1 not looked at
     struct leap_s { std::vector <land_s> lands; float seen = 0.0f; };
 
     std::unordered_map <uint64_t, step_s> steps;
@@ -1167,7 +1317,9 @@ namespace
       return (part (p.x - off, 0xFFFFF) << 41) | (part (p.z - off, 0xFFFFF) << 21) | (part (p.y * 10.0f + 0.5f, 0x7FFF) << 6) |
               (static_cast <uint64_t> (dir) << 2) | static_cast <uint64_t> (shift);
     }
-  } ground;
+  };
+
+  ground_s& ground = *new ground_s;
 
   // What a ray stops at: 1: what stops the player, 2: enemies (a wall of theirs keeps them out of the
   //   prologue factory's lift), 4: shots
@@ -1569,6 +1721,8 @@ namespace
       return;
 
     endings.insert (0x5AC02CCD);
+    endings.insert (0x36FAC2F5);   // round the City Ruins' middle at the start of the third playthrough: ending O
+    endings.insert (0x9375167D);   // on the way to Pascal's village, with 2B's end waiting for 9S: ending Q
 
     if (FILE* f = _wfopen (EndingsFile ().c_str (), L"r") ; f != nullptr)
     {
@@ -1617,14 +1771,22 @@ namespace
   EndsDeep (const robot_s::final_s& e, const vec_s& p)
   {
     const float d [3] = { p.x - e.pos.x, p.y + 0.8f - e.pos.y, p.z - e.pos.z };
+    const float more  = e.turn ? 0.4f : 2.0f;
     float       deep  = 1e9f;                    // how far in it, below 0: outside
+    float       away [3], len [3];
 
-    for ( const auto& h : e.half )
+    for ( int i = 0 ; i < 3 ; ++i )
     {
-      const float len = std::max (std::sqrt (h [0] * h [0] + h [1] * h [1] + h [2] * h [2]), 0.01f);
+      const auto& h = e.half [i];
 
-      deep = std::min (deep, len + (e.turn ? 0.4f : 2.0f) - std::abs (d [0] * h [0] + d [1] * h [1] + d [2] * h [2]) / len);
+      len  [i] = std::max (std::sqrt (h [0] * h [0] + h [1] * h [1] + h [2] * h [2]), 0.01f);
+      away [i] = std::abs (d [0] * h [0] + d [1] * h [1] + d [2] * h [2]) / len [i];
+      deep     = std::min (deep, len [i] + more - away [i]);
     }
+
+    // (A cylinder: taken for a box, the one round Pascal's village in 190_AB had the robot 22 m inside it as the story ended)
+    if (e.round)
+      deep = std::min (deep, std::min (len [0], len [2]) + more - std::hypot (away [0], away [2]));
 
     return deep;
   }
@@ -1797,11 +1959,11 @@ namespace
       no (" (level)");
     }
 
-    if (Ray ({ x, a.y + 3.2f, z }, { x, a.y + 0.5f, z }, &hit, &normal) && normal.y > 0.7f && hit.y - a.y < 2.4f)
+    if (! robot.lame && Ray ({ x, a.y + 3.2f, z }, { x, a.y + 0.5f, z }, &hit, &normal) && normal.y > 0.7f && hit.y - a.y < 2.4f)
     {
       to.pos  = { x, hit.y, z };
       to.jump = true;
-      to.cost = len + (runner.unaided ? 14.0f : 8.0f);
+      to.cost = len + (runner.unaided ? 14.0f : 8.0f) + (Ill () ? 20.0f : 0.0f);
 
       if (so_far >= 0.0f && Known (to.pos, so_far + to.cost))
       {
@@ -1836,10 +1998,29 @@ namespace
     return at [std::size (at) - 1][1];
   }
 
+  // ... and with the Pod: the fire button and the jump together at the top of a double jump.  The player holds on to
+  //   it for a second, on the spot, and is thrown 8 m on without a loss of height; then a dodge in the air, and the
+  //   glide (measured at 120 FPS: 4.0 m up after 16 m, 2.9 after 19.3, 2.1 after 21)
+  float
+  HurlHeight (float d)
+  {
+    static constexpr float at [][2] = { { 0.0f, 3.95f }, { 16.0f, 3.8f }, { 17.0f, 3.5f }, { 18.0f, 3.1f }, { 19.0f, 2.7f }, { 20.0f, 2.3f }, { 21.0f, 1.8f }, { 22.0f, 1.3f }, { 23.0f, 0.7f }, { 25.0f, -0.5f } };
+
+    for ( size_t i = 1 ; i < std::size (at) ; ++i )
+    {
+      if (d <= at [i][0])
+        return at [i - 1][1] + (at [i][1] - at [i - 1][1]) * (d - at [i - 1][0]) / (at [i][0] - at [i - 1][0]);
+    }
+
+    return at [std::size (at) - 1][1];
+  }
+
+  constexpr float hurl_from = 12.5f, hurl_to = 24.0f; // (Thrown, it is at least 12 m on)
+
   // Whether nothing is in the way of a leap: up, over, and straight down on the place, as LeapOn flies it.  (top: how
-  //   high up it goes)
+  //   high up it goes; hurl: thrown on by the Pod)
   bool
-  LeapClear (const vec_s& a, const vec_s& to, float d, float top = 3.95f)
+  LeapClear (const vec_s& a, const vec_s& to, float d, float top = 3.95f, bool hurl = false)
   {
     const float ux = (to.x - a.x) / d, uz = (to.z - a.z) / d, h = to.y - a.y;
 
@@ -1851,7 +2032,17 @@ namespace
 
     const auto add = [&](float along, float up) { at [n][0] = along; at [n++][1] = up; };
 
-    if (d <= 2.5f && h > 1.4f)
+    if (hurl)
+    {
+      add (1.9f, 2.0f);
+      add (4.3f, 4.05f);
+      add (std::min (d, 16.0f), 4.0f);
+
+      if (d > 16.0f)
+        add (d, std::max (HurlHeight (d), h + 0.1f));
+    }
+
+    else if (d <= 2.5f && h > 1.4f)
     {
       add (0.0f, std::min (h + 0.5f, 3.95f));
       add (d,    std::min (h + 0.5f, 3.95f));
@@ -1886,7 +2077,7 @@ namespace
 
             // (Something over it: the head goes against it, and down it comes a little sooner and shorter.  In the
             //   tower of the abandoned factory a leap was thrown away for 10 cm, and with it the only way up)
-            if (const float under = hit.y - 1.6f - a.y ; runner.unaided && up > 1.0f && i > 1 && d > 2.5f && under > 2.2f && under > h + 0.4f &&
+            if (const float under = hit.y - 1.6f - a.y ; runner.unaided && ! hurl && up > 1.0f && i > 1 && d > 2.5f && under > 2.2f && under > h + 0.4f &&
                   under < top - 0.02f && h < LeapHeight (d + 2.0f * (3.95f - under)) - 0.2f)
               return LeapClear (a, to, d, under);
 
@@ -2356,6 +2547,7 @@ namespace
     const lane_s* lane = dirs == 18 && ! way.lanes.empty () ? LaneAt (s.pos) : nullptr;
 
     const bool machine = runner.unaided && AsMachine ();
+    const bool hurls   = robot.hurls && ! machine && dirs == 16;
 
     for ( int dir = 0 ; dir < dirs ; ++dir )
     {
@@ -2370,7 +2562,7 @@ namespace
       //   (Along a line all of it: under the gap in that bridge there are ledges, three of them nearer)
       for ( size_t n = 0 ; landed < (dir < 16 ? 3 : 14) ; ++n )
       {
-        while (n >= known_.lands.size () && known_.seen < (dir < 16 || lane == nullptr ? 13.0f : 18.0f))
+        while (n >= known_.lands.size () && known_.seen < (dir >= 16 && lane != nullptr ? 18.0f : hurls ? hurl_to : 13.0f))
         {
           known_.seen += 1.0f;
 
@@ -2380,7 +2572,8 @@ namespace
             LaneAhead (*lane, s.pos, angle, known_.seen, to_x, to_z);
 
           const float x = ground.grid (to_x), z = ground.grid (to_z);
-          const float d = std::hypot (x - s.pos.x, z - s.pos.z), top = LeapHeight (d + (dir < 16 ? 1.0f : 0.3f)); // (a metre spared: it takes off up to that far before the edge)
+          const float d = std::hypot (x - s.pos.x, z - s.pos.z), high = LeapHeight (d + (dir < 16 ? 1.0f : 0.3f)); // (a metre spared: it takes off up to that far before the edge)
+          const float top = hurls && d >= hurl_from ? HurlHeight (d + 1.0f) : high;
 
           vec_s hit, normal;
 
@@ -2404,6 +2597,7 @@ namespace
           known_.lands.push_back ({ { x, hit.y, z }, d, h });
           known_.lands.back ().steep = normal.y < 0.7f;
           known_.lands.back ().dash  = dash;
+          known_.lands.back ().hurl  = h > high - 0.2f && ! dash && d >= hurl_from;
         }
 
         if (n >= known_.lands.size ())
@@ -2414,6 +2608,9 @@ namespace
 
         // (A machine's leaps end sooner: of 11 and 12 m, both after 7)
         if (machine && d > 7.5f + std::max (-h, 0.0f) * 0.25f)
+          continue;
+
+        if (robot.lame && (h > -0.5f || d > 3.0f))
           continue;
 
         spot_s to;
@@ -2438,7 +2635,7 @@ namespace
         if (runner.unaided && SeenWall (s.pos, land.pos, 3.0f, 6.0f))
           continue;
 
-        to.cost += Walled (s.pos, land.pos) + (land.steep ? 25.0f : 0.0f);
+        to.cost += Walled (s.pos, land.pos) + (land.steep ? 25.0f : 0.0f) + (Ill () ? 20.0f : 0.0f);
 
         const uint64_t cell = CellOf (to.pos);
 
@@ -2458,12 +2655,12 @@ namespace
         if (missed >= 2)
           continue;
 
-        to.cost += static_cast <float> (missed) * 20.0f + (h > 3.8f ? 40.0f : h > 3.0f ? 10.0f : 0.0f) + (land.dash ? 40.0f : 0.0f);
+        to.cost += static_cast <float> (missed) * 20.0f + (h > 3.8f ? 40.0f : h > 3.0f ? 10.0f : 0.0f) + (land.dash ? 40.0f : land.hurl ? 30.0f : 0.0f);
 
         float off = 0.0f;
 
         if (land.clear < 0)
-          land.clear = Stands (to.pos) && Room (to.pos) > 0.25f && (land.dash ? DashClear (s.pos, to.pos, d, off) : LeapClear (s.pos, to.pos, d)) && ! Behind (to.pos, ux, uz) ? 1 : 0;
+          land.clear = Stands (to.pos) && Room (to.pos) > 0.25f && (land.dash ? DashClear (s.pos, to.pos, d, off) : LeapClear (s.pos, to.pos, d, 3.95f, land.hurl)) && ! Behind (to.pos, ux, uz) ? 1 : 0;
 
         if (land.clear == 0 || (AtSea (to.pos) ? TooDeep (to.pos) : to.pos.y < ground.abyss))
           continue;
@@ -2864,6 +3061,8 @@ namespace
           for ( int k = 0 ; k < 9 ; ++k )
             e.half [k / 3][k % 3] = box [k / 3 * 4 + k % 3];
 
+          e.round = ClassOf (shape).starts_with (".?AVCylinderArea@");
+
           e.pos = { box [12], box [13], box [14] };
           to.push_back (e);
         }
@@ -3098,6 +3297,9 @@ namespace
   {
     way.missed.push_back ({ from, to });
 
+    if (Ill ())
+      return;
+
     Learn (std::format ("leap\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}\t{:.2f}", from.x, from.y, from.z, to.x, to.y, to.z));
   }
 
@@ -3259,6 +3461,15 @@ namespace
     way.begun = Now ();
     way.kind  = static_cast <int> (robot.aim.kind);
 
+    // (Close to a marker in the air: there may be no way to it)
+    if (const auto a = robot.aloft.find (robot.aim.id); runner.unaided && robot.aim.kind == aim_e::goal && a != robot.aloft.end () && a->second.second && Flat (to, robot.pos) < 45.0f)
+      way.most = std::min <size_t> (way.most, 20000);
+
+    // (Far from here, and it knows a way that is shut for the moment: no search through half of the city, that ends where the
+    //   ground is not loaded)
+    if (runner.unaided && Now () - robot.known_bad < 45.0 && Flat (to, robot.pos) > 150.0f)
+      way.most = std::min <size_t> (way.most, 12000);
+
     // The lines of the cameras, each where it counts.  (And the one it is held to now, if it is none of them)
     if (runner.unaided)
     {
@@ -3363,6 +3574,11 @@ namespace
     //   big machine, the place where that one stands is no place to stand on: 80 s for each look)
     if (runner.unaided && robot.aim.kind == aim_e::person && ! again)
       way.most = std::min <size_t> (way.most, 20000);
+
+    // (The zone inside the machines' tower, behind its shut door: it hacks that from outside.  120,000 places, and it stood
+    //   there for four minutes at 120 FPS, for eleven at 60.  By its place: its name isn't always the same)
+    if (runner.unaided && robot.aim.kind == aim_e::zone && std::hypot (to.x - 164.9f, to.y + 66.4f, to.z - 351.6f) < 3.0f)
+      way.most = std::min <size_t> (way.most, 4000);
 
     way.someone = runner.unaided && (robot.aim.kind == aim_e::goal || robot.aim.kind == aim_e::quest || robot.aim.kind == aim_e::person) &&
                     std::any_of (robot.names.begin (), robot.names.end (), [&](const auto& n) { return Flat (n.second, to) < 0.6f && std::abs (n.second.y - to.y) < 1.0f; });
@@ -3793,12 +4009,61 @@ namespace
     if (! on_floor && (r < 20.0f || r > 70.0f || std::abs (me.z) > 80.0f))
       return ring_e::none;
 
-    const float from = std::atan2 (me.y, me.x),
-                turn = std::remainder (std::atan2 (it.y, it.x) - from, 6.2831853f),
-                arc  = std::abs (turn) * r;
+    const float from = std::atan2 (me.y, me.x);
+    float       turn = std::remainder (std::atan2 (it.y, it.x) - from, 6.2831853f);
+
+    // (A locked door on the shorter way: the other way round.  One on each: to where the story waits for the player before them,
+    //   and it opens the next, or up to the nearer one.  In the attack on the Bunker the hangar's lift is 90 degrees from the
+    //     command room's, and the robot stood before the locked door on that side.  The way there is the other 270)
+    ring.barred = false;
+
+    if (on_floor && ! ring.shut.empty ())
+    {
+      constexpr float whole = 6.2831853f;
+
+      const auto door = [&](float way)
+      {
+        float next_one = 2.0f * whole;
+
+        for ( const float a : ring.shut )
+        {
+          const float d = std::remainder (a - from, whole) * std::copysign (1.0f, way);
+          next_one      = std::min (next_one, d < 0.0f ? d + whole : d);
+        }
+
+        return next_one;
+      };
+
+      const auto open  = [&](float way) { return std::abs (way) < door (way); };
+      const auto other = [&](float way) { return way - std::copysign (whole, way); };
+
+      if (! open (turn))
+      {
+        if (open (other (turn)))
+          turn = other (turn);
+
+        else
+        {
+          float to = 0.0f;
+
+          for ( const float a : ring.leads )
+            for ( const float way : { std::remainder (a - from, whole), other (std::remainder (a - from, whole)) } )
+              if (open (way) && (to == 0.0f || std::abs (way) < std::abs (to)))
+                to = way;
+
+          if (to == 0.0f)
+            to = door (-1.0f) < door (1.0f) ? -std::max (door (-1.0f) - 2.0f / r, 0.001f) : std::max (door (1.0f) - 2.0f / r, 0.001f);
+
+          turn        = to;
+          ring.barred = true;
+        }
+      }
+    }
+
+    const float arc = std::abs (turn) * r;
 
     // (What it goes for in the same part, as far out and near along the axis: the path search)
-    if (arc < 3.0f || (! on_floor && std::abs (std::hypot (it.x, it.y) - r) < 4.0f && std::abs (it.z - me.z) < 20.0f))
+    if ((arc < 3.0f && ! ring.barred) || (! on_floor && std::abs (std::hypot (it.x, it.y) - r) < 4.0f && std::abs (it.z - me.z) < 20.0f))
       return ring_e::none;
 
     dist = std::hypot (arc, it.z - me.z);
@@ -3815,7 +4080,7 @@ namespace
       return ring_e::out;
     }
 
-    const float step = std::copysign (std::min (arc, 10.0f) / r, turn);
+    const float step = std::copysign (std::clamp (arc, 1.0f, 10.0f) / r, turn);
 
     next = RingToWorld ({ r * std::cos (from + step), r * std::sin (from + step), me.z });
 
@@ -4014,7 +4279,15 @@ namespace
       const vec_s before { a.up * std::cos (a.turn), a.up * std::sin (a.turn), corridor };
 
       if (float d = 0.0f ; std::abs (aside) > 3.0f)
-        return RingWay (to, d, &before) == ring_e::along ? 4 : 2;
+      {
+        const ring_e way_ = RingWay (to, d, &before);
+
+        // (The fights on the way there take longer than that)
+        if (! ring.shut.empty ())
+          l.since = now;
+
+        return way_ == ring_e::along ? 4 : 2;
+      }
 
       // In front of its door first
       to = place (std::abs (aside) > 0.4f ? corridor : a.z);
@@ -4031,6 +4304,14 @@ namespace
     to = place (a.z);
 
     return from == 0 || std::hypot (aside, me.z - a.z) < 3.0f ? 1 : 2;
+  }
+
+  // The story waits to see someone hacked (not the kill)
+  bool
+  HacksLeft (void)
+  {
+    const double now = Now ();
+    return std::any_of (robot.hacks.begin (), robot.hacks.end (), [&](const auto& e) { return now - e.second < 5.0; });
   }
 
   // The objective markers, and the zones something waits for the player in
@@ -4052,7 +4333,12 @@ namespace
 
     std::vector <uint32_t> jumps;
 
+    // Areas the player is in, and those of them the story waits for the player to leave
+    std::vector <std::pair <uint32_t, std::vector <robot_s::final_s>>> insides;
+    std::set    <uint32_t>                                             leaves;
+
     zones.clear  ();
+    ring.leads.clear ();
     ladders.clear ();
     path_curves.clear ();
     items.resize (std::min <size_t> (all.count, 4096));
@@ -4072,8 +4358,16 @@ namespace
       if (! PeekBytes (a.data, acts.data (), acts.size () * sizeof (uintptr_t)))
         continue;
 
+      std::vector <uint32_t> outs;
+      bool                   leads = false;    // on with the story: to a marker, or the next part
+
+      // Areas that run, and those of them something is done about once the player has left them
+      std::vector <std::pair <uint32_t, std::vector <robot_s::final_s>>> rings;
+      std::vector <uint32_t>                                             lefts;
+
       const size_t first = zones.size ();
-      uint32_t     before_jump = 0, before_goal = 0;
+      uint32_t     before_jump = 0, before_goal = 0, before_open = 0;
+      vec_s        opened;                     // Where something was opened, and the fights that brings are
       bool         story = false;
       size_t       sends = 0;                  // A bit for each of its zones: an AreaCommand the player is not in yet
 
@@ -4084,6 +4378,15 @@ namespace
 
         if (type.empty () || ! Peek (act + 0x18, h))
           continue;
+
+        // (The Red Girls: after 80 of them "Do not destroy the enemy".  How far A2 gets with them goes up while enough are alive,
+        //   and these bring the ones for that)
+        if ((h.id == 0xCFE0529C || h.id == 0x292C211D || h.id == 0x70D15D86 || h.id == 0x6D4E1112 || h.id == 0xF81CCC0D) && runner.unaided && (h.flags & 0x600000) == 0x200000 &&
+              type.starts_with (".?AVEnemyGenerator@"))
+        {
+          if (Now () - std::exchange (robot.spares, Now ()) > 5.0)
+            Say ("the scene wants its enemies left alive: only keeps out of their way");
+        }
 
         // (Its line, and whether it holds nobody to it)
         if (type.starts_with (".?AVPathCameraArea@") || type.starts_with (".?AVPathCameraAction@"))
@@ -4127,6 +4430,38 @@ namespace
         if (type.starts_with (".?AVAreaAction@") && h.state == state_outside && (h.flags & (runner.unaided ? 0xE00008 : 0xA00008)) == 0x200008)
           before_goal = h.id;
 
+        leads |= type.starts_with (".?AVHapGoalLocationAction@") || type.starts_with (".?AVPhaseJumpAction@");
+
+        // (Opened by now)
+        if (struct { uint32_t target, pad, state; } want = { }; h.state == 0x26B80D1F && type.starts_with (".?AVConditionBlock@") && Peek (act + 0x80, want) && want.state == 0x4BD0F3F2)
+          before_open = 0xFFFFFFFF;
+
+        // (The fight it brings: back there.  9S fell to the floor below, and stood there for good)
+        if (opened.x != 0.0f && h.state == 0xE361D0B2 && (h.flags & 0xE00000) == 0x200000 && type.starts_with (".?AVEnemySetArea@"))
+          robot.opens.push_back ({ 0, h.id, opened });
+
+        // (Further up in the same tower the fight begins once the player is in an area)
+        if (runner.unaided && runner.place.starts_with ("240_") && (h.flags & 0x800000) != 0 && type.starts_with (".?AVAreaAction@"))
+          before_open = 0xFFFFFFFF;
+
+        // (The place its script names next, once something was opened)
+        if (before_open != 0 && (h.state == 0 || before_open == 0xFFFFFFFF) && type.starts_with (".?AVAreaAction@"))
+        {
+          array_s   shapes = { };
+          uintptr_t shape  = 0;
+          float     p [4]  = { };
+
+          if (Peek (act + 0x90, shapes) && shapes.count > 0 && shapes.count < 64 && Peek (shapes.data, shape) &&
+                Peek (shape + 0x40, p) && p [3] == 1.0f && std::isfinite (p [0] + p [1] + p [2]))
+          {
+            if (const uint32_t name = std::exchange (before_open, 0); name == 0xFFFFFFFF)
+              opened = { p [0], p [1], p [2] };
+
+            else
+              robot.opens.push_back ({ name, h.id, { p [0], p [1], p [2] } });
+          }
+        }
+
         if (h.state == 0)
           continue;
 
@@ -4135,6 +4470,24 @@ namespace
         if (type.starts_with (".?AVHapGoalLocationAction@"))
         {
           vec_s p;
+
+          // (Shown all the time while 9S fights his way up the tower in the Amusement Park, near the Resistance Camp, 570 m away.
+          //   Between two groups of enemies the robot was off to it)
+          if (runner.unaided && h.id == 0x6467B90F && runner.place.starts_with ("240_"))
+            continue;
+
+          // (The Bunker's hangar, still shown inside the machines' tower, 190 m up in the air: by several of them, for 9S and for A2)
+          if (Tower () && Peek (act + 0x70, p) && Flat (p, { -67.9f, 0.0f, 0.3f }) < 1.0f)
+            continue;
+
+          // (On that tower's moving lift the one at the top, kilometres above: it looked for a way up there for four seconds
+          //   at a time, and leapt off after places that had gone by)
+          if (runner.unaided && runner.place.starts_with ("300_") && Peek (act + 0x70, p) && p.y - robot.pos.y > 40.0f)
+            continue;
+
+          // (At the top of that tower those of the floors far below: between two looks at the boss it ran about above them)
+          if (runner.unaided && runner.place.starts_with ("240_30_") && Peek (act + 0x70, p) && std::abs (p.y - robot.pos.y) > 40.0f)
+            continue;
 
           // (Near the middle of the world: the marker is on something, and this is how far from it.  Near
           //   the ring's middle across, likewise: its places are round it)
@@ -4159,6 +4512,36 @@ namespace
               }
             }
 
+            // (The one to be hacked there is somewhere around it.  On the City Ruins' roofs the marker hung between two of them,
+            //   over a third, and it stood on that for ten minutes)
+            else if (const auto h_ = std::find_if (robot.hacks.begin (), robot.hacks.end (), [&](const auto& e)
+                       {
+                         const auto at = Now () - e.second < 5.0 ? robot.names.find (e.first) : robot.names.end ();
+                         return at != robot.names.end () && Flat (at->second, p) < 60.0f && std::abs (at->second.y - p.y) < 12.0f;
+                       }); runner.unaided && ! ring.on && h_ != robot.hacks.end ())
+            {
+              p = robot.names [h_->first];
+
+              // (It walks about on its roof.  Until the player is up there, where it was: at the foot of a tower the robot
+              //   looked for the way anew each time, and never took a step)
+              if (const auto was = robot.carried.find (h.id); was != robot.carried.end () && Flat (was->second, p) < 40.0f && std::abs (was->second.y - p.y) < 5.0f &&
+                    (Flat (robot.pos, p) > 25.0f || std::abs (robot.pos.y - p.y) > 5.0f))
+                p = was->second;
+
+              if (const auto [was, first] = robot.carried.try_emplace (h.id, p); first || Flat (was->second, p) > 3.0f)
+              {
+                if (first)
+                  Say (std::format ("the marker {:08x}: the one to be hacked there is at {}", h.id, Text (p)));
+
+                was->second = p;
+                robot.reached.erase (h.id);
+                robot.visits .erase (h.id);
+
+                if (first)
+                  robot.tried.erase ({ aim_e::goal, h.id });
+              }
+            }
+
             // (In the air over a deep hole: its bottom.  The crater in the City Ruins, the way to the Alien
             //   Ship: the marker is 41 m above the water, and no way led nearer to it than the edge, 14 m)
             else if (runner.unaided && ! ring.on && robot.form == form_e::foot && Flat (p, robot.pos) < 90.0f)
@@ -4171,6 +4554,15 @@ namespace
 
                 looked = now;
                 low    = Ray ({ p.x, p.y + 1.0f, p.z }, { p.x, p.y - 80.0f, p.z }, &hit) && p.y - hit.y > 20.0f ? hit.y : p.y;
+
+                // (Under the ground: on it.  The one for Devola and Popola before the tower in the crater lies 5 m down, and
+                //   A2 stood over it for eight minutes, three metres from them)
+                if (low == p.y && robot.pos.y > p.y + 3.0f && ! Ray ({ p.x, p.y + 1.0f, p.z }, { p.x, p.y - 4.0f, p.z }) &&
+                      Ray ({ p.x, p.y + 8.0f, p.z }, { p.x, p.y + 1.0f, p.z }, &hit))
+                {
+                  low          = hit.y;
+                  robot.buried = h.id;
+                }
               }
 
               p.y = low;
@@ -4247,11 +4639,51 @@ namespace
                 for ( int k = 0 ; k < 9 ; ++k )
                   e.half [k / 3][k % 3] = box [k / 3 * 4 + k % 3];
 
+                e.round = ClassOf (shape).starts_with (".?AVCylinderArea@");
+
                 e.pos  = { box [12], box [13], box [14] };
                 e.turn = true;
                 robot.finals.push_back (e);
               }
             }
+          }
+        }
+
+        // (The story's next part, once the player is in its area: in front of the abandoned factory's door, before the fight
+        //   for Pascal.  No other script names it, the marker is inside, and A2 went round among the children in there)
+        else if (runner.unaided && type.starts_with (".?AVSubPhaseAction@") && h.state == state_wait && (h.flags & 0xE00000) == 0x200000)
+        {
+          array_s   shapes  = { };
+          uintptr_t shape   = 0;
+          float     m [16]  = { };
+
+          if (Peek (act + 0x90, shapes) && shapes.count > 0 && shapes.count < 64 && Peek (shapes.data, shape) && Peek (shape + 0x10, m) &&
+                m [15] == 1.0f && std::isfinite (m [12] + m [13] + m [14]))
+          {
+            const float tall = std::abs (m [1]) + std::abs (m [5]) + std::abs (m [9]);
+
+            // (A thin one: to past it.  It stopped 0.3 m in front of the one at the factory's door, twice)
+            for ( const int k : { 0, 8 } )
+            {
+              const float half = std::hypot (m [k], m [k + 2]);
+
+              if (half < 0.05f || half > 1.0f)
+                continue;
+
+              const float x    = m [k] / half, z = m [k + 2] / half,
+                          side = (robot.pos.x - m [12]) * x + (robot.pos.z - m [14]) * z > 0.0f ? -1.0f : 1.0f;
+
+              m [12] += x * side * (half + 1.0f);
+              m [14] += z * side * (half + 1.0f);
+              break;
+            }
+
+            zones.push_back ({ h.id, { m [12], m [13], m [14] }, std::isfinite (tall) ? std::min (tall, 50.0f) : 0.0f, true, 0.0f, 0.0f,
+                                std::min (std::hypot (m [0], m [2]), std::hypot (m [8], m [10])) });
+            hit.insert (h.id);
+
+            if (static uint32_t said = 0; std::exchange (said, h.id) != h.id)
+              Say (std::format ("the story's next part begins at {} (#{:08X})", Text (zones.back ().pos), h.id));
           }
         }
 
@@ -4299,6 +4731,8 @@ namespace
                   for ( int k = 0 ; k < 9 ; ++k )
                     e.half [k / 3][k % 3] = box [k / 3 * 4 + k % 3];
 
+                  e.round = ClassOf (shape).starts_with (".?AVCylinderArea@");
+
                   e.pos = { box [12], box [13], box [14] };
                   boxes.push_back (e);
                 }
@@ -4316,15 +4750,8 @@ namespace
                 e.last = now;
               }
 
-              // (Out of the inner of two such areas there is a warning, out of this one the ending)
-              if (h.id == 0xFF6E2B08 && std::any_of (boxes.begin (), boxes.end (), [&](const auto& e) { return EndsDeep (e, robot.pos) > 2.0f; }))
-              {
-                for ( auto& e : boxes )
-                  e.turn = true;
-
-                robot.cage = boxes;
-                continue;
-              }
+              if (! boxes.empty () && (h.flags & 0xE00000) == 0x200000 && type.starts_with (".?AVAreaAction@"))
+                rings.emplace_back (h.id, boxes);
 
               // (A joke ending's)
               if (ends_it || SK_FAR_DebugTools_HashName (h.id).find ("badend") != std::string::npos)
@@ -4332,6 +4759,9 @@ namespace
                 robot.finals.insert (robot.finals.end (), boxes.begin (), boxes.end ());
                 continue;
               }
+
+              if (h.state == event_inside && (h.flags & 0xE00000) == 0x200000 && ! boxes.empty ())
+                insides.emplace_back (h.id, boxes);
             }
 
             zones.push_back ({ h.id, { p [0], p [1], p [2] }, std::isfinite (tall) ? std::min (tall, 50.0f) : 0.0f, false, large ? wide : 0.0f, large ? deep : 0.0f,
@@ -4346,18 +4776,59 @@ namespace
 
             // (It gets no further: one near whose script goes on once the player is in it, flag 8.  On the
             //   roller coaster's platform one brings the train, and no marker or condition names it)
+            if (ring.on && type.starts_with (".?AVAreaAction@") && h.state == state_outside && (h.flags & 0xE00008) == 0x200008 &&
+                  std::abs (std::hypot (p [0], p [1]) - 46.4f) < 5.0f && std::abs (p [2] + 3.3f) < 3.0f)
+              ring.leads.push_back (std::atan2 (p [1], p [0]));
+
             if (runner.unaided && robot.blocked != 0 && type.starts_with (".?AVAreaAction@") && h.state == state_outside && (h.flags & 0x200008) == 0x200008 &&
                   Flat ({ p [0], p [1], p [2] }, robot.pos) < 60.0f && std::abs (p [1] - robot.pos.y) < 20.0f)
+              hit.insert (h.id);
+
+            // (And in the machines' tower without that: the next enemies come once 9S is at the end of a hall 106 m long, and
+            //   no marker leads there)
+            if (runner.unaided && Tower () && type.starts_with (".?AVAreaAction@") && h.state == state_outside && (h.flags & 0xE00008) == 0x200008 &&
+                  Flat ({ p [0], p [1], p [2] }, robot.pos) < 250.0f && std::abs (p [1] - robot.pos.y) < 20.0f)
               hit.insert (h.id);
           }
         }
 
-        else if (type.starts_with (".?AVConditionBlock@") && h.state == state_wait)
+        if (runner.unaided && ! rings.empty () && type.starts_with (".?AVConditionCommands@"))
+        {
+          array_s                                 list = { };
+          struct { uint32_t target, pad, state; } want = { };
+
+          if (Peek (act + 0x78, list) && list.count == 1 && Peek (list.data + 0x10, want) && want.state == event_out)
+            lefts.push_back (want.target);
+        }
+
+        if (type.starts_with (".?AVConditionBlock@") && h.state == state_wait)
         {
           struct { uint32_t target, pad, state; } want = { };
 
           if (Peek (act + 0x80, want) && (want.state == event_hit || want.state == event_inside))
             hit.insert (want.target);
+
+          // (The anti-air system in the City Ruins: another takes the place of each it destroys.  It destroyed ten)
+          else if (want.state == event_hacked && (h.flags & 0xE00000) == 0x200000)
+            robot.hacks [want.target] = Now ();
+
+          else if (want.state == event_check && (h.flags & 0xE00000) == 0x200000)
+            robot.checks.insert (want.target);
+
+          else if (want.state == 0x4BD0F3F2 && (h.flags & 0xE00000) == 0x200000)
+            before_open = want.target;
+
+          else if (want.state == event_mate && want.target == 0 && (h.flags & 0xE00000) == 0x200000)
+            robot.mate_at = Now ();
+
+          else if (want.state == state_outside && (h.flags & 0xE00000) == 0x200000)
+          {
+            outs.push_back (want.target);
+
+            // (The outer one of two may be waited for here: ending O, in the third playthrough's battle in the City Ruins)
+            if (runner.unaided && ! rings.empty ())
+              lefts.push_back (want.target);
+          }
         }
 
         // A list of such conditions, 48h bytes each laid out as the one a ConditionBlock holds at +70h.
@@ -4378,6 +4849,15 @@ namespace
 
             if (Peek (list.data + i * 0x48 + 0x10, want) && (want.state == event_hit || want.state == event_inside))
               hit.insert (want.target);
+
+            else if (want.state == event_hacked && (h.flags & 0xE00000) == 0x200000)
+              robot.hacks [want.target] = Now ();
+
+            else if (want.state == event_check && (h.flags & 0xE00000) == 0x200000)
+              robot.checks.insert (want.target);
+
+            else if (want.state == event_opening && (h.flags & 0xE00000) == 0x200000)
+              robot.unlocks [want.target] = Now ();
           }
         }
       }
@@ -4390,6 +4870,94 @@ namespace
 
         if (i - first < 63 && (sends >> (i - first)) & 1)
           hit.insert (zones [i].id);
+      }
+
+      if (leads)
+        leaves.insert (outs.begin (), outs.end ());
+
+      // (Two such areas, one round the other: out of the inner one there is a warning, out of the outer one the story ends for
+      //   good, ending L.  In front of the Resistance Camp, 180_AB, and at Pascal's village after it, 190_AB: the robot
+      //     went off there after a side quest)
+      for ( auto& [id, boxes] : rings )
+      {
+        const auto left = [&](uint32_t which) { return std::find (lefts.begin (), lefts.end (), which) != lefts.end (); };
+        const auto size = [](const robot_s::final_s& e, int k) { return std::hypot (e.half [k][0], e.half [k][1], e.half [k][2]); };
+
+        const bool outer = left (id) && std::any_of (rings.begin (), rings.end (), [&](const auto& r)
+        {
+          const auto& a = boxes.front ();
+          const auto& b = r.second.front ();
+
+          return r.first != id && left (r.first) && r.second.size () == boxes.size () && Flat (a.pos, b.pos) < 3.0f && size (a, 0) > size (b, 0) + 1.0f && size (a, 2) > size (b, 2) + 1.0f;
+        });
+
+        if (! outer || std::none_of (boxes.begin (), boxes.end (), [&](const auto& e) { return EndsDeep (e, robot.pos) > 2.0f; }))
+          continue;
+
+        for ( auto& e : boxes )
+          e.turn = true;
+
+        robot.cage = boxes;
+        leaves.erase (id);
+
+        if (static uint32_t said = 0; std::exchange (said, id) != id)
+          Say (std::format ("the story ends for good once it has left #{:08X}: stays within {:.0f} m of {}", id, size (boxes.front (), 0), Text (boxes.front ().pos)));
+      }
+    }
+
+    // No marker, and the story goes on once the player has left where they are: out by the next door, in the Bunker to
+    //   the corridor.  (140_90_B: the marker for the Commander comes once 9S is out of the room with the terminal)
+    if (runner.unaided && robot.goals.empty () && robot.form == form_e::foot)
+    {
+      for ( const auto& [id, boxes] : insides )
+      {
+        if (! leaves.contains (id))
+          continue;
+
+        const auto out = [&](const vec_s& p) { return std::none_of (boxes.begin (), boxes.end (), [&](const auto& e) { return EndsDeep (e, p) > 0.0f; }); };
+
+        vec_s to;
+        float least = 40.0f;
+
+        if (ring.on)
+        {
+          const vec_s me   = RingLocal (robot.pos);
+          const float turn = std::atan2 (me.y, me.x);
+
+          to = { 46.0f * std::cos (turn), 46.0f * std::sin (turn), -3.3f };
+
+          if (out (to))
+            least = 0.0f;
+        }
+
+        else
+        {
+          for ( const auto& d : robot.doors )
+          {
+            const float l = std::max (Flat (d, robot.pos), 0.1f);
+            const vec_s p = { d.x + (d.x - robot.pos.x) / l * 4.0f, d.y, d.z + (d.z - robot.pos.z) / l * 4.0f };
+
+            if (l < least && std::abs (d.y - robot.pos.y) < 4.0f && out (p))
+            {
+              least = l;
+              to    = p;
+            }
+          }
+        }
+
+        if (least > 39.0f)
+          continue;
+
+        aim_s a = Ringed ({ aim_e::zone, 0xE5000000u | (id & 0xFFFFFF), to }, true);
+
+        a.story = true;
+        robot.zones.push_back (a);
+
+        if (static double said = -99.0; Now () - said > 60.0)
+        {
+          said = Now ();
+          Say (std::format ("the story goes on once it has left #{:08X}: out, to {}", id, Text (a.pos)));
+        }
       }
     }
 
@@ -4436,6 +5004,11 @@ namespace
       // (Not where the story ends for good: "area_badend" at the edge of the City Ruins, joke ending H.  With no
       //   way past the crate the robot looked there for one)
       if (runner.unaided && ((! robot.finals.empty () && Ends (z.pos)) || Caged (z.pos) < 0.0f))
+        continue;
+
+      // (Nor a large one the player is in already: its middle is nothing to go for.  In the City Ruins of the third
+      //   playthrough the robot ran for a minute to the middle of one 240 m wide, 90 m off)
+      if (runner.unaided && z.wide > 15.0f && z.deep > 15.0f && std::any_of (insides.begin (), insides.end (), [&](const auto& in) { return in.first == z.id; }))
         continue;
 
       if (hit.contains (z.id) || handled.contains (z.id))
@@ -4613,6 +5186,33 @@ namespace
     return talk != 0 && Peek (talk + 0xE68 + 0x138, kind) && kind == 4 && Peek (talk + 0xE68 + 0x170, state) ? state : 0;
   }
 
+  // Its question ("Do you wish to open this data now?"): the window is there, with no line to read.  Only confirm answers it
+  bool
+  NovelAsks (void)
+  {
+    const uintptr_t talk = TalkWindow ();
+    uint32_t        kind = 0, state = 0;
+
+    return talk != 0 && Peek (talk + 0xE68 + 0x138, kind) && kind == 4 && Peek (talk + 0xE68 + 0x170, state) && state == 0;
+  }
+
+  // ... or it asks to choose ("I'll go with you." / "I'll stay.", 9S after his fight with A2): as the talks' window below
+  bool
+  NovelChoice (int& answers, int& at)
+  {
+    const uintptr_t talk  = TalkWindow ();
+    uint32_t        kind  = 0, state = 0;
+    int32_t         first = 0;
+
+    if (talk == 0 || ! (Peek (talk + 0xE68 + 0x138, kind) && kind == 4 && Peek (talk + 0xE68 + 0x170, state) && state == 5 && Peek (talk + 0xE68 + 0x160, answers) &&
+                        Peek (talk + 0xE68 + 0x164, first) && Peek (talk + 0xE68 + 0x168, at)))
+      return false;
+
+    at -= first;
+
+    return answers > 0 && answers < 16;
+  }
+
   // It asks the player to choose ("Help him out." / "Leave him to his own devices."): state 5, the number
   //   of answers at +160h, the first one's at +164h, the one the cursor is on at +168h (as window_select?
   //     reads them, exe+33B400).  Before up or down is pressed the cursor is on none, -1, and confirm does
@@ -4630,6 +5230,20 @@ namespace
     at -= first;
 
     return answers > 0 && answers < 16;
+  }
+
+  // One of the game's own windows is open, over all else, as "Connect to the network?" (exe+2f4a30 opens it; no script asks there)
+  bool
+  SystemAsks (void)
+  {
+    static uint8_t* const site = SK_FAR_Input_FindPattern ( "System window",
+      "57 48 83 EC 40 48 83 3D ?? ?? ?? ?? 00 49 8B D9 41 8B F8 8B F2 48 8B E9 75 ?? 48 83 3D ?? ?? ?? ?? 00 75" );
+
+    const uintptr_t at   = reinterpret_cast <uintptr_t> (site);
+    int32_t         disp = 0;
+    uintptr_t       open = 0;
+
+    return site != nullptr && Peek (at + 29, disp) && Peek (at + 34 + disp, open) && open != 0;
   }
 
   bool
@@ -4806,11 +5420,11 @@ namespace
       return true;
     }
 
-    //   (Begun behind them already: B would be No.  One long press: held for five seconds only, it had let go before
-    //     they began, and all of them went by)
-    if (t < 27.0 && runner.place.starts_with ("EndRoll_"))
+    //   (Begun behind them already: B would be No.  Long presses, until they are over: held for five seconds only, it had let
+    //     go before they began, and all of them went by.  So did they after one of twenty)
+    if (runner.place.starts_with ("EndRoll_"))
     {
-      if (t > 4.0 && t < 24.0)
+      if (std::fmod (t, 26.0) > 4.0)
         buttons |= pad_b;
 
       return true;
@@ -5130,9 +5744,14 @@ namespace
     if (r.at != 0 && ! SK_FAR_RobotGear_Busy ())
     {
       // (Items it does not have more of: that trader sells others)
-      const bool none = SK_FAR_RobotGear_Money () == r.had || (r.items >= 0 && SK_FAR_DebugTools_ItemCount (0) + SK_FAR_DebugTools_ItemCount (1) <= r.items);
+      const bool sold = SK_FAR_RobotGear_Money () > r.had,
+                 none = SK_FAR_RobotGear_Money () == r.had || (r.items >= 0 && SK_FAR_DebugTools_ItemCount (0) + SK_FAR_DebugTools_ItemCount (1) <= r.items);
 
-      r.closed [std::exchange (r.at, 0)] = now + (none ? 3600.0 : 120.0);
+      // (It sold something first, and buys with that as soon as it asks again)
+      if (sold)
+        r.at = 0;
+      else
+        r.closed [std::exchange (r.at, 0)] = now + (none ? 3600.0 : 120.0);
     }
 
     runner.moved   = now;
@@ -5261,17 +5880,100 @@ namespace
     return runner.unaided && at != robot.heeds.end () && Now () - at->second < 3.0 && Flat (p, robot.pos) < 25.0f;
   }
 
+  // An enemy of a place that the story wants cleared (see ClearsPlace)
+  bool
+  Clears (const vec_s& p)
+  {
+    return runner.unaided && ! boss.on && robot.fight_tall > 20.0f && Now () < robot.fight_till && Flat (p, robot.fight_for) < 45.0f && std::abs (p.y - robot.fight_for.y) < robot.fight_tall;
+  }
+
+  // A marker that hangs in the air, with enemies about, stands for the place: the story goes on once the last of them is
+  //   down.  (In Pascal's attacked village it hangs 16 m over the middle of three decks.  Two of the machines were
+  //     left on the deck below and one flew around, and the robot looked for a way up to the marker for ten minutes)
+  void
+  ClearsPlace (double now)
+  {
+    if (! runner.unaided || boss.on || robot.form != form_e::foot || RayFunction () == nullptr)
+      return;
+
+    for ( const auto& g : robot.goals )
+    {
+      if (g.ringed || Flat (g.pos, robot.pos) > 60.0f || std::abs (g.pos.y - robot.pos.y) > 30.0f)
+        continue;
+
+      // (Where a script waits for a fight to be won, the same)
+      const bool fight = std::any_of (robot.opens.begin (), robot.opens.end (), [&](const auto& o) { return o.name == 0 && o.id == g.id; });
+
+      auto& a = robot.aloft [g.id];
+
+      if (Flat (a.first, g.pos) > 1.0f || std::abs (a.first.y - g.pos.y) > 1.0f)
+      {
+        struct kinds_s { uint32_t was = std::exchange (ray_kinds, 1U); ~kinds_s (void) { ray_kinds = was; } } kinds;
+
+        a.first  = g.pos;
+        a.second = ! Ray ({ g.pos.x, g.pos.y + 0.5f, g.pos.z }, { g.pos.x, g.pos.y - 5.0f, g.pos.z });
+      }
+
+      if (! a.second && ! fight)
+        continue;
+
+      const auto left = std::count_if (bodies.begin (), bodies.end (), [&](const vec_s& p) { return Flat (p, g.pos) < 45.0f && std::abs (p.y - g.pos.y) < 25.0f; });
+
+      if (left == 0)
+        continue;
+
+      // (Those left alone before count again: they could not be hurt until the talk before it was over, or stood on
+      //   another deck.  And once a minute from then on)
+      if (now > robot.fight_till || now - robot.cleared > 60.0)
+      {
+        robot.skip  .clear ();
+        robot.whole .clear ();
+        robot.spent .clear ();
+        robot.chases.clear ();
+
+        if (now - robot.cleared > 300.0)
+          robot.no_stands.clear ();
+
+        robot.cleared = now;
+
+        Say (std::format ("{} at {}{}: goes for the {} enemies about", fight ? "the fight" : "the marker", Text (g.pos), fight ? "" : " hangs in the air", left));
+      }
+
+      robot.fight_for  = g.pos;
+
+      //   (Its area reaches below the floor)
+      if (fight)
+        robot.fight_for.y += 2.5f;
+
+      robot.fight_tall = 25.0f;
+      robot.fight_till = now + 5.0;
+      return;
+    }
+  }
+
   // The people to talk to, and the enemies in battle
   void
   ScanCharacters (const std::set <uint32_t>& talk)
   {
     uintptr_t bunker = 0;
 
+    std::vector <vec_s> locked;
+
     robot.hung.clear  ();
     robot.rungs.clear ();
     bodies     .clear ();
     belts      .clear ();
+    robot.gates.clear ();
+    robot.books.clear ();
+    robot.wrecks.clear ();
+    robot.last_there = false;
     robot.train.obj = 0;
+
+    // (Through the door: done.  After something it picked up 30 m further on, the robot walked back to the place behind it.  Not on
+    //   the lift's floor, where it is to stay)
+    if (robot.through_until != 0.0 && ! InShaft () && robot.buried == 0 && Flat (robot.through.pos, robot.pos) < 2.0f && std::abs (robot.through.pos.y - robot.pos.y) < 3.0f)
+      robot.through_until = 0.0;
+    robot.unit      = false;
 
     Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
     {
@@ -5281,6 +5983,44 @@ namespace
 
       if (id == 0xF1200)
         bunker = obj;
+
+      if (id == 0xF0210 && Peek (obj + obj_pos, p) && std::abs (p.y - robot.pos.y) < 6.0f && Flat (p, robot.pos) < 90.0f)
+        robot.unit = true;
+
+      // (Of the doors across its corridor those that are locked: in the attack on the Bunker.  They stand open else)
+      if (uint32_t state = 0; id == 0xF1002 && Peek (obj + obj_state, state) && state == 0x0C541C38 && Peek (obj + obj_pos, p))
+        locked.push_back (p);
+
+      // (Plain doors of the machines' tower, two metres and more wide: B opens one from half a metre before it, and nothing marks
+      //   them.  With its last enemy dead the robot stood before the first of them for a minute and a half)
+      //   (And a door some script waits to see opened: the one up the stairs behind Devola and Popola)
+      const auto unlock = [&](void) { const auto u = runner.unaided && (id >> 16) == 0xF && Peek (obj + obj_name, name) && name != 0 ? robot.unlocks.find (name) : robot.unlocks.end (); return u != robot.unlocks.end () && Now () - u->second < 5.0; };
+
+      if (float turn = 0.0f; ((id == 0xF5502 && Tower ()) || ((id == 0xF5500 || id == 0xF5501 || id == 0xF5503) && Tower () && Peek (obj + obj_pos, p) && std::abs (p.y - robot.pos.y) < 4.0f) || (id == 0xF0601 && Tower ()) || (id == 0xF6004 && runner.unaided && (InShaft () || robot.buried != 0) && Peek (obj + obj_pos, p) && p.y - robot.pos.y > -4.0f && p.y - robot.pos.y < (InShaft () ? 6.0f : 4.0f)) || unlock ()) && Peek (obj + obj_state, flags) && Peek (obj + 0x94, turn) && Peek (obj + obj_pos, p) && Flat (p, robot.pos) < 130.0f && std::abs (p.y - robot.pos.y) < 40.0f)
+      {
+        const float nx    = std::sin (turn), nz = std::cos (turn);
+        const float side  = (robot.pos.x - p.x) * nx + (robot.pos.z - p.z) * nz < 0.0f ? -1.0f : 1.0f;
+        const auto  place = [&](float off) { return vec_s { p.x + nx * off * side, p.y, p.z + nz * off * side }; };
+        const uint32_t gate = 0xE6000000u | (handle >> 8 & 0xFFFFF);
+
+        if (flags == 0xE241994D)
+        {
+          robot.gates.push_back ({ aim_e::zone, gate, place (0.65f), obj });
+          robot.gates.back ().big   = id == 0xF0601;
+          robot.gates.back ().local = place (id == 0xF6004 || id == 0xF0601 ? -3.0f : -9.0f); // (behind the inner door is a lift's round floor, behind the library the tower's own)
+        }
+
+        else if (gate == robot.gate && flags == 0x4BD0F3F2)
+        {
+          Say (std::format ("the door at {} is open: through it", Text (p)));
+          robot.gate          = 0;
+          robot.through.id    = gate | 0x01000000u;
+          robot.through_until = Now () + 20.0;
+
+          // (It shuts again behind the robot: not back through it)
+          robot.tried [{ aim_e::zone, gate }] = Now () + 120.0;
+        }
+      }
 
       // Someone new where another one was: what the robot noted about that one is not about this one.  (It had left an
       //   enemy alone for a quarter of an hour, the game then put A2 in the same place in memory, and in her fight on
@@ -5487,10 +6227,51 @@ namespace
         return;
       }
 
+      const auto asked = robot.hacks.find (name);
+      const bool hack  = runner.unaided && name != 0 && asked != robot.hacks.end () && Now () - asked->second < 5.0;
+
+      // (Hacked: it lies there and nothing hurts it.  It struck at the first one for 14 s)
+      if (runner.unaided && name != 0 && asked != robot.hacks.end () && ! hack && HacksLeft ())
+        return;
+
+      if (float turn = 0.0f; id == 0xCA102 && runner.unaided && Tower () && Flat (p, robot.pos) < 90.0f && Peek (obj + obj_state, flags) && flags == 0x27F149D4 && Peek (obj + 0x94, turn))
+      {
+        robot.wrecks.push_back ({ aim_e::zone, 0xE8000000u | (handle >> 8 & 0xFFFFF), { p.x + std::sin (turn) * 1.2f, robot.pos.y, p.z + std::cos (turn) * 1.2f }, obj });
+        robot.wrecks.back ().local = p;
+        return;
+      }
+
+      // (Three of them in the Tower's library, one in the hall and two up on the gallery, and no marker leads there)
+      if (id == 0x70003 && runner.unaided && Tower () && Flat (p, robot.pos) < 90.0f)
+      {
+        vec_s hit = p;
+
+        if (! Ray ({ p.x, p.y + 0.2f, p.z }, { p.x, p.y - 5.0f, p.z }, &hit))
+          hit = { p.x, p.y - 1.3f, p.z };
+
+        robot.books.push_back ({ aim_e::zone, 0xE8000000u | (handle >> 8 & 0xFFFFF), hit, obj });
+        return;
+      }
+
+      // (What the story gives a place on someone has none of its own in the data: at 0 0 0.  With the last of the 2Bs dead
+      //   9S went to and fro between two doors, and the area the story waits for him in was round that one's body)
+      if (struct { uint32_t state, step; } is = { }; id == 0x21020 && Tower () && Peek (obj + obj_state, is) && is.state == 0xAC && is.step == 5 && Peek (obj + obj_hp, hp) && hp <= 0)
+      {
+        robot.last_one   = p;
+        robot.last_there = true;
+        return;
+      }
+
+      // (9S hacks one of the androids there, and it is flung 20 to 30 m at 45 m/s: over the edge of the platform, and it falls
+      //   for good.  The story does not need it)
+      if ((id >> 16) == 2 && Tower () && p.y < robot.pos.y - 25.0f && Peek (obj + obj_state, flags) && flags == 0x90)
+        return;
+
       if ((id >> 16) == 2 && Peek (obj + obj_flags, flags) && (flags & 0x80000) == 0 && Peek (obj + obj_hp, hp) && hp > 0 &&
-            Peek (obj + obj_alert, alert) && (alert == 2 || Heeds (handle, p) || (runner.hunt && id == runner.watch) ||
+            Peek (obj + obj_alert, alert) && (alert == 2 || (runner.unaided && id == 0x28801 /* a sphere: anything */) || (hack && Flat (p, robot.pos) < 45.0f && std::abs (p.y - robot.pos.y) < 12.0f) || Heeds (handle, p) || (runner.hunt && id == runner.watch) ||
+                                              (Tower () /* no marker: they stand where the story goes on */ && Flat (p, robot.pos) < 130.0f && std::abs (p.y - robot.pos.y) < 40.0f) ||
                                               (Now () < robot.seek_until && Flat (p, robot.pos) < 90.0f && std::abs (p.y - robot.pos.y) < 15.0f) ||
-                                              (Now () < robot.fight_till && (id >> 12) != 0x2A && Flat (p, robot.fight_for) < 45.0f && std::abs (p.y - robot.fight_for.y) < 12.0f) ||
+                                              (Now () < robot.fight_till && (id >> 12) != 0x2A && Flat (p, robot.fight_for) < 45.0f && std::abs (p.y - robot.fight_for.y) < robot.fight_tall) ||
                                               (robot.errand.radius > 0.0f && Flat (p, robot.errand.mid) < robot.errand.radius + 10.0f)))
       {
         int most = 0, level = 0, state = 0;
@@ -5513,12 +6294,34 @@ namespace
           robot.heeds [handle] = Now ();
 
         robot.enemies.push_back ({ aim_e::enemy, handle, p, obj, hp, false, id, most });
+        robot.enemies.back ().hack = hack;
       }
     });
+
+    if (Now () - robot.spares < 2.0)
+      robot.enemies.clear ();
+
+    // (Someone beaten, in the wreck of a flight unit, with a place to press B right before them: nothing hurts them any more, the
+    //   story goes on with that.  9S struck at them for three minutes)
+    for ( const auto& s : robot.wrecks )
+    {
+      const auto by = [&](const aim_s& e) { return Flat (e.pos, s.local) < 1.5f && std::abs (e.pos.y - s.local.y) < 3.0f; };
+
+      if (std::none_of (robot.enemies.begin (), robot.enemies.end (), by))
+        continue;
+
+      std::erase_if (robot.enemies, by);
+      robot.books.push_back (s);
+    }
 
     // The Bunker's ring, and who stands on it
     ring.obj = bunker;
     RingRead ();
+    ring.shut.clear ();
+
+    for ( size_t i = 0 ; ring.on && i < locked.size () ; ++i )
+      if (const vec_s l = RingLocal (locked [i]); std::abs (std::hypot (l.x, l.y) - 46.4f) < 4.0f)
+        ring.shut.push_back (std::atan2 (l.y, l.x));
 
     for ( auto& a : robot.people )
       a = Ringed (a, false);
@@ -5552,12 +6355,24 @@ namespace
     return ring.on && Peek (obj + obj_pos, p) && std::abs (p.x - ring.mid.x) > 20.0f && ClassOf (obj).find ("BaAccess") != std::string::npos;
   }
 
+  bool Player9S (void);
+
+  // The small machines that blow up as they are struck: that takes half its health, or most of it
+  bool
+  Bursts (uint32_t type)
+  {
+    return type == 0x2005D || type == 0x20071 || type == 0x20075;
+  }
+
   // What the scene waits for, from the game's data
   void
   Scan (void)
   {
     // (No hunting this near to the story's marker: under the forest castle's throne it went after one boar after the other)
     const bool there = std::any_of (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g) { return Flat (g.pos, robot.pos) < 60.0f; });
+
+    const auto goals = robot.goals;
+    const auto names = robot.names;
 
     robot.goals.clear (); robot.people.clear (); robot.zones.clear (); robot.enemies.clear (); robot.doors.clear (); robot.heaps.clear (); robot.items.clear (); robot.finals.clear (); robot.cage.clear ();
     robot.errands.clear (); robot.names.clear (); robot.beds.clear (); robot.blocks.clear (); robot.traders.clear ();
@@ -5577,20 +6392,294 @@ namespace
 
     std::set <uint32_t> talk, hit;
 
+    // (Which scripts have someone it is in a talk with, and until when their places to go to wait.  Pascal asks A2 to
+    //   delete their memories, and the robot walked out by the door behind them: that leaves them there, for good)
+    static std::map <uintptr_t, double> in_talk;
+
     for ( size_t i = 0 ; i < n ; ++i )
     {
       const auto& t = triggers [i];
 
+      if (t.busy && ! t.done && t.event == event_talk && robot.answered.contains (t.sender))
+        in_talk [t.script] = std::max (in_talk [t.script], Now () + 3.0);
+
       if (t.done || t.busy)
         continue;
 
-      if (t.event == event_talk) talk.insert (t.sender);
-      if (t.event == event_hit)  hit .insert (t.sender);
+      if (t.event == event_talk)
+      {
+        talk.insert (t.sender);
+
+        // (Someone it has talked to waits for another talk now, beside the story's marker or with none about: at once, not in
+        //   ten minutes.  Pascal among the dead machine children, who asks A2 for something only when talked to a second time)
+        const double now  = Now ();
+        const auto   who  = names.find (t.sender);
+        bool         next = robot.waits_for [t.sender].insert (t.trigger << 16 ^ t.state).second;
+
+        // (Back at its question of two answers: the first was "not now".  Pascal's)
+        if (robot.chose_by == t.sender && now - robot.chose_when > 1.5)
+        {
+          if (now - robot.chose_when < 12.0 && ! next)
+            next = robot.second.insert (t.sender).second;
+
+          robot.chose_by = 0;
+        }
+
+        if (next && runner.unaided && robot.answered.contains (t.sender) && who != names.end () && Flat (who->second, robot.pos) < 15.0f &&
+              (std::any_of  (goals.begin (), goals.end (), [&](const aim_s& g) { return Flat (g.pos, who->second) <   8.0f; }) ||
+               std::none_of (goals.begin (), goals.end (), [&](const aim_s& g) { return Flat (g.pos, robot.pos)   < 400.0f; })))
+        {
+          Say (std::format ("{:08x} has more to say", t.sender));
+
+          robot.more [t.sender] = now;
+          in_talk    [t.script] = now + 40.0;
+        }
+
+        // (Until it has pressed the button at them)
+        if (const auto it = robot.more.find (t.sender); it != robot.more.end () && (now - it->second > 60.0 || (robot.asked == t.sender && robot.talked > it->second + 0.5)))
+          robot.more.erase (it);
+      }
+    }
+
+    for ( size_t i = 0 ; i < n ; ++i )
+    {
+      const auto& t = triggers [i];
+
+      if (t.event != event_hit || t.done || t.busy)
+        continue;
+
+      if (const auto it = in_talk.find (t.script); it == in_talk.end () || it->second < Now () || it->second > Now () + 60.0)
+        hit.insert (t.sender);
     }
 
     // (The characters first: the Bunker's ring is one, and the scripts' places there are its own)
     ScanCharacters   (talk);
+
+    // (The one at the top of the tower in the Amusement Park first: nothing hurts 21074 beside it before that one is down)
+    if (runner.unaided && std::any_of (robot.enemies.begin (), robot.enemies.end (), [](const aim_s& e) { return e.type == ringed_id && e.hp > 0; }))
+      std::erase_if (robot.enemies, [](const aim_s& e) { return e.type == 0x21074; });
+
+    // (The three spikes around the machines' tower in the City Ruins' crater: open to a hack while +980h is set, and from
+    //   one place at their feet only.  The markers hang 10 m up, 7 to 19 m from them)
+    robot.panels.clear ();
+
+    if (runner.unaided && Player9S ())
+      Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
+      {
+        if (vec_s p, from; id >= 0xC6001 && id <= 0xC6003 && Peek (obj + obj_pos, p) && Peek (obj + 0xAC0, from) && Flat (p, from) < 12.0f)
+          if (int open = 0; Peek (obj + 0x980, open) && open == 1)
+            robot.panels.emplace_back (p, from);
+      });
+
+    robot.checks.clear ();
+    robot.opens .clear ();
     ScanLevelScripts (hit);
+
+    // (On top of the machines' unit in the forest a broken machine asks to be killed, by the button, which shows only right
+    //   beside it.  Then the story goes on; its marker is 50 m below, outside, and the robot looked for a way to that)
+    if (runner.unaided && ! robot.checks.empty ())
+      Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+      {
+        uint32_t name = 0;
+        vec_s    p;
+
+        if (! (Peek (obj + obj_name, name) && robot.checks.contains (name) && Peek (obj + obj_pos, p) && std::abs (p.y - robot.pos.y) < 2.5f))
+          return;
+
+        if (const float d = Flat (p, robot.pos); d < (robot.goals.empty () || robot.blocked != 0 ? 150.0f : 40.0f))
+        {
+          aim_s a = { aim_e::zone, handle, p, obj, 0, false, id };
+
+          robot.items.push_back (a);
+
+          a.story = true;
+          robot.zones.push_back (a);
+        }
+      });
+
+    for ( auto& g : robot.goals )
+      for ( const auto& p : robot.panels )
+        if (Flat (g.pos, p.first) < 20.0f)
+          g.pos = p.second;
+
+    // (Back at the tower with the three keys: the only marker is at the tower itself, which answers that its sub-units are locked.
+    //   Each spike takes a key first, by the button, at the red circle in front of it, and is hacked then.  9S stood at the tower
+    //   and hacked it in vain until the run was over)
+    robot.keyed.clear ();
+
+    if (runner.unaided && Player9S ())
+    {
+      std::vector <aim_s> spikes;
+
+      Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+      {
+        uint32_t state [2] = { };
+        int      open      = 0;
+        float    heading   = 0.0f;
+        vec_s    p, from;
+
+        if (id < 0xC6001 || id > 0xC6003 || ! Peek (obj + obj_pos, p) || ! Peek (obj + 0xAC0, from) || ! Peek (obj + 0x980, open) || ! Peek (obj + 0x94, heading) ||
+            ! Peek (obj + obj_state, state [0]) || ! Peek (obj + obj_state + 4, state [1]))
+          return;
+
+        if (std::none_of (robot.goals.begin (), robot.goals.end (), [&](const auto& g) { return Flat (g.pos, p) < 70.0f; }))
+          return;
+
+        if (open == 1 && Flat (p, from) < 12.0f)
+          spikes.push_back ({ aim_e::goal, handle, from });
+
+        // (It waits for a key, and there is one)
+        else if (state [0] == 0x537BEE1A && state [1] == 2)
+        {
+          spikes.push_back ({ aim_e::goal, handle, { p.x + 4.2f * std::sin (heading), p.y, p.z + 4.2f * std::cos (heading) } });
+          robot.keyed.emplace_back (p, spikes.back ().pos);
+        }
+      });
+
+      if (! spikes.empty () && std::none_of (robot.goals.begin (), robot.goals.end (), [&](const auto& g) { return std::any_of (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (g.pos, p.second) < 0.1f; }); }))
+        robot.goals = spikes;
+    }
+
+    // (Devola and Popola hold the machines off while 9S hacks the tower, for three minutes: past them, to where it is hacked from.
+    //   Right at its door he is moved back, and the hack is off)
+    if (runner.unaided && Player9S () && runner.place.starts_with ("260_00_CD"))
+      for ( auto& g : robot.goals )
+        if (g.id == 0x38769FC0)
+        {
+          g.pos.x         -= 4.7f;
+          robot.field.pass = std::max (robot.field.pass, Now () + 3.0);
+          robot.fight_till = 0.0;
+          robot.aloft [g.id] = { g.pos, false };
+          robot.tried.erase ({ aim_e::goal, g.id });
+        }
+
+    // (The boxes in the machines' unit in the Flooded City: only the first has a marker.  The next marker is at the lift, whose
+    //   button is crossed out until the others are hacked too, and it pressed that for five minutes)
+    if (runner.unaided && Player9S () && HacksLeft ())
+    {
+      std::vector <aim_s> boxes;
+
+      Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+      {
+        uint32_t name = 0, state = 0;
+        vec_s    p;
+
+        if (id != 0xF2016 || ! Peek (obj + obj_name, name) || ! Peek (obj + obj_state, state) || state == 0x4BD0F3F2 || ! Peek (obj + obj_pos, p) || Flat (p, robot.pos) > 120.0f)
+          return;
+
+        if (const auto h = robot.hacks.find (name); h != robot.hacks.end () && Now () - h->second < 5.0)
+          boxes.push_back ({ aim_e::goal, handle, p });
+      });
+
+      if (! boxes.empty ())
+      {
+        robot.goals = boxes;
+
+        for ( const auto& b : boxes )
+          robot.panels.emplace_back (b.pos, b.pos);
+      }
+    }
+
+    // (Something is to be opened, and the only marker is far from it: in the tower in the Amusement Park a box to hack, 18 m above
+    //   the floor 9S begins on.  The marker was near the Resistance Camp, 570 m away, and the robot went and stood there)
+    if (runner.unaided && Player9S () && ! robot.opens.empty ())
+    {
+      std::vector <aim_s> open;
+      std::vector <vec_s> doors, cabins;
+
+      Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
+      {
+        if (vec_s p; (id == 0xF0202 || id == 0xF0200) && Peek (obj + obj_pos, p))
+          (id == 0xF0202 ? doors : cabins).push_back (p);
+      });
+
+      for ( const auto& o : robot.opens )
+      {
+        aim_s a    = { aim_e::goal, o.id, o.pos };
+        bool  done = false;
+
+        Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+        {
+          uint32_t name = 0, state = 0;
+          vec_s    p;
+
+          if (o.name == 0 || ! Peek (obj + obj_name, name) || name != o.name || ! Peek (obj + obj_state, state) || ! Peek (obj + obj_pos, p))
+            return;
+
+          done  = state == 0x4BD0F3F2;
+          a.id  = handle;
+          a.pos = p;
+
+          if (id == 0xF2016 && ! done)
+            robot.panels.emplace_back (p, p);
+        });
+
+        if (done || Flat (a.pos, robot.pos) > 250.0f)
+          continue;
+
+        // (By the lift to its floor: into the cabin first.  From the park the search for a way ended 74 m from it, outside)
+        for ( const auto& up : doors )
+          for ( const auto& low : doors )
+            if (low.y < up.y - 8.0f && Flat (low, up) < 1.5f && Flat (up, a.pos) < 40.0f && std::abs (a.pos.y - up.y) + 8.0f < a.pos.y - robot.pos.y)
+              for ( const auto& c : cabins )
+                if (Flat (c, low) < 4.0f)
+                {
+                  a.id  = o.id + 1;
+                  a.pos = { c.x, low.y, c.z };
+                }
+
+        open.push_back (a);
+      }
+
+      const auto away = [&](const aim_s& g) { return std::none_of (open.begin (), open.end (), [&](const aim_s& o) { return Flat (o.pos, g.pos) < 150.0f; }); };
+
+      if (! open.empty () && std::all_of (robot.goals.begin (), robot.goals.end (), away))
+      {
+        robot.goals = open;
+
+        if (static uint32_t said = 0; std::exchange (said, open.front ().id) != open.front ().id)
+          Say (std::format ("the story waits for {} near {}", robot.opens.front ().name == 0 ? "a fight to be won" : "something to be opened", Text (open.front ().pos)));
+      }
+    }
+
+    // (A marker in the lift it came up with, which stays for good, and another one: it is past that.  In the machines' unit in
+    //   the forest it went back down to it from every floor)
+    if (runner.unaided && robot.goals.size () > 1)
+    {
+      std::vector <vec_s> cabins;
+
+      Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
+      {
+        if (vec_s p; id == 0xF0200 && Peek (obj + obj_pos, p) && p.y < robot.pos.y - 8.0f)
+          cabins.push_back (p);
+      });
+
+      const auto past = [&](const aim_s& g)
+      {
+        return std::any_of (cabins.begin (), cabins.end (), [&](const vec_s& p) { return Flat (p, g.pos) < 2.5f && std::abs (p.y - g.pos.y) < 4.0f; });
+      };
+
+      if (std::any_of (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g) { return ! past (g); }))
+        std::erase_if (robot.goals, past);
+    }
+
+    // (An area on someone: around them, see ScanCharacters)
+    if (Tower ())
+    {
+      const auto none = [](const aim_s& a) { return Flat (a.pos, { }) < 0.5f && std::abs (a.pos.y) < 1.0f; };
+
+      if (robot.last_there)
+      {
+        for ( auto& z : robot.zones )
+          if (none (z))
+            z.pos = robot.last_one;
+      }
+
+      else
+        std::erase_if (robot.zones, none);
+    }
+
+    ClearsPlace      (Now ());
 
     // At the story's marker, and nothing happens: a battle may wait for machines that have not seen the
     //   player.  (The attack on the Resistance Camp: four stood 30 to 70 m off, and the robot at the marker till the end)
@@ -6092,6 +7181,11 @@ namespace
     const bool  level  = robot.view == 1 || robot.view == 2 || (robot.view >= 7 && robot.view <= 9);
     const float pitch  = level ? 0.0f : std::atan2 (robot.look.y - robot.cam.y, std::hypot (robot.look.x - robot.cam.x, robot.look.z - robot.cam.z));
 
+    // (Up the machines' tower the fighter stands on its tail: from "above" is from the side there, and its guns shoot straight up.
+    //   It took the two bosses for 86 degrees off, and did not fire at them)
+    const float lx = robot.look.x - robot.cam.x, ly = robot.look.y - robot.cam.y, lz = robot.look.z - robot.cam.z;
+    const bool  climbs = ! mobile && runner.place.starts_with ("310_") && std::abs (ly) < 0.85f * std::sqrt (lx * lx + ly * ly + lz * lz);
+
     bool seen = false, fires = false;
 
     for ( const auto& e : robot.enemies )
@@ -6125,18 +7219,27 @@ namespace
       const float size = e.big || SK_FAR_EntityRate_IsBoss (e.type) ? 15.0f : 4.0f;
       const auto  on   = [&](float off) { return std::abs (off) < 0.14f || (std::abs (off) < 1.2f && std::hypot (flat, up) * std::sin (std::abs (off)) < size); };
 
+      if (climbs)
+      {
+        fires = fires || (up > 0.0f && on (std::atan2 (flat, up)));
+        continue;
+      }
+
       fires = fires || ( on (std::remainder (robot.facing - std::atan2 (p.x - robot.pos.x, p.z - robot.pos.z), 6.2831853f)) &&
                         (mobile ? std::abs (up) < 40.0f || std::abs (up) < flat : on (std::atan2 (up, std::max (flat, 0.1f)) - pitch)) );
     }
 
     // ... or a shot on its way here that can be destroyed (3 degrees more than its size)
-    struct aim_at_s { float pitch; bool mobile; } aim { pitch, mobile };
+    struct aim_at_s { float pitch; bool mobile, climbs; } aim { pitch, mobile, climbs };
 
     fires = fires || SK_FAR_RobotDodge_Soft (60.0f, [](const float at [3], void* user)
     {
       const auto& a = *static_cast <const aim_at_s *> (user);
       const vec_s p   { at [0], at [1], at [2] };
       const float flat = Flat (p, robot.pos), up = p.y - robot.pos.y, size = std::atan2 (1.25f, std::max (flat, 0.1f)) + 0.05f;
+
+      if (a.climbs)
+        return SK_FAR_Culling_OnScreen (&p.x, 0.05f) && up > 0.0f && flat < 1.25f + 0.05f * up;
 
       return SK_FAR_Culling_OnScreen (&p.x, 0.05f) &&
                std::abs (std::remainder (robot.facing - std::atan2 (p.x - robot.pos.x, p.z - robot.pos.z), 6.2831853f)) < size &&
@@ -6377,7 +7480,7 @@ namespace
     const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
     int        id     = 0, state = 0;
 
-    if (player == 0 || robot.form != form_e::foot || ! Peek (player + obj_id, id) || ! Peek (player + obj_state, state) || id != 0x10200 || state != 0x6C)
+    if (player == 0 || robot.form != form_e::foot || ! Peek (player + obj_id, id) || ! Peek (player + obj_state, state) || id != 0x10200 || (state != 0x6C && state != 0xB1))
     {
       robot.abed = 0.0;
       return false;
@@ -6394,7 +7497,7 @@ namespace
     const double part = std::fmod (secs - 2.0, 7.0);
 
     if (secs < 9.0 && part < 0.02)
-      Say ("lies on his bed: hacks himself");
+      Say (state == 0x6C ? "lies on his bed: hacks himself" : "his legs do not carry him: hacks himself");
 
     if (part < 5.0)
       buttons |= 0x8000u;
@@ -6612,6 +7715,19 @@ namespace
       const bool big = PodBig (e);
       vec_s      at;
 
+      // (Locked on to the last one of a place, that flies around: between the huts of Pascal's village the ray from the
+      //   player ends at one or the other nearly all the time, and it stood there without a shot)
+      if (locked != 0 && locked == e.id && Clears (e.pos))
+      {
+        at = AimPoint (e);
+
+        if (std::hypot (at.x - robot.pos.x, at.y - robot.pos.y, at.z - robot.pos.z) < 50.0f && SK_FAR_Culling_OnScreen (&at.x, 0.0f))
+        {
+          seen = fires = true;
+          continue;
+        }
+      }
+
       if (! PodReaches (e, view, big, at))
         continue;
 
@@ -6766,7 +7882,8 @@ namespace
     const bool camp    = runner.unaided && runner.place.starts_with ("40_AB_");
     const auto awaited = [camp](uint32_t quest) { return camp && (quest == 0x120 || quest == 0x770); };
 
-    if ((runner.errands <= 0 && ! runner.fair && ! camp) || robot.form != form_e::foot || robot.riding || robot.digital)
+    // (No way out of the machines' tower any more, and no trader in there)
+    if ((runner.errands <= 0 && ! runner.fair && ! camp) || robot.form != form_e::foot || robot.riding || robot.digital || (runner.unaided && Tower ()))
     {
       r.radius = 0.0f;
       return { };
@@ -6804,18 +7921,42 @@ namespace
     // (Nearly out of recovery items: to one a good deal further off as well.  At the parade it had to guard in the
     //   City Ruins it fought on for ten minutes with a third of its health, the camp's trader 390 m away)
     //   (Or with few of them and a full purse: 55,000 G and six of them, as it left for the attacked camp)
-    const bool bare = runner.fair && (SK_FAR_RobotGear_Healing () < 2 || (SK_FAR_RobotGear_Healing () < 14 && SK_FAR_RobotGear_Money () >= 20000));
+    //   (And before the last fight with Eve: both 9S were short of a few, with a tenth of Eve's health left)
+    //   (And before the battle beside the other YoRHa in the City Ruins, third playthrough: some fifty machines of level
+    //     45 to 50 for a 2B of 39, no way out of it to a trader, and 71 recovery items were not enough)
+    const bool siege = runner.fair && (runner.place.starts_with ("20_CD_Ruined") || runner.place.starts_with ("21_CD_Ruined") || runner.place.starts_with ("22_CD_Ruined") ||
+                                       (runner.place.starts_with ("25_CD_Ruined") && robot.cage.empty ()) ||
+                                       (runner.place.starts_with ("27_CD_Ruined") && robot.pos.y > -30.0f) || // the infected in the crater, of level 48 to 50
+                                       (runner.place.starts_with ("80_CD_1") && robot.pos.x > -400.0f) ||     // the desert's boss, with 103,842 health
+                                       (runner.place.starts_with ("230_CD") && Flat (robot.pos, { 250.0f, 9.0f, 650.0f }) < 120.0f)); // the tower in the Amusement Park: five floors, three bosses, no way back
+    const bool last = runner.fair && ((runner.place.starts_with ("195_AB") && SK_FAR_RobotGear_Healing () < 30) || (siege && SK_FAR_RobotGear_Healing () < 120)) && SK_FAR_RobotGear_Purse () >= 8000,
+               bare = runner.fair && (last || SK_FAR_RobotGear_Healing () < 2 || (SK_FAR_RobotGear_Healing () < 14 && SK_FAR_RobotGear_Purse () >= 20000));
 
     // (Out of the abandoned factory: the last trader before the attack on the camp, two bosses and Eve)
-    if (runner.fair && runner.place.starts_with ("160_A"))
+    if (siege || (runner.fair && (runner.place.starts_with ("160_A") || runner.place.starts_with ("195_AB"))))
       SK_FAR_RobotGear_Prepare (8);
 
     // (From the attack on the camp to Eve's end a heap of iron shuts the way into Pascal's village)
-    const bool shut = runner.place.starts_with ("190_AB_Pascal") || runner.place.starts_with ("195_AB_Pascal") || runner.place.starts_with ("200_");
+    //   (Nor is there anybody left in it in the third playthrough, once it was attacked: 110_CD_2.  It went 395 m back from the camp)
+    const bool shut = runner.place.starts_with ("190_AB_Pascal") || runner.place.starts_with ("195_AB_Pascal") || runner.place.starts_with ("200_") ||
+                      (runner.place.find ("_CD") != std::string::npos && runner.place.size () > 3 && isdigit (static_cast <unsigned char> (runner.place [2])) && runner.place >= "110");
+
+    // (A2, until she is through with the desert: an invisible wall keeps her from the village, and the Resistance Camp's
+    //   people talk to her, and sell her nothing.  It stood before that wall, and looked for a way around for minutes)
+    const bool alone = runner.unaided && runner.place.find ("_CD_1_") != std::string::npos && (runner.place [0] == '7' || runner.place [0] == '8'),
+               shy   = runner.unaided && runner.place.starts_with ("90_CD_2_"); // (Still so in the camp, until its leader has spoken for her)
 
     for ( const auto& t : robot.traders )
     {
       const bool weapons = t.what == 1;
+
+      if ((alone || shy) && ((t.pos.x > 380.0f && std::abs (t.pos.z) < 130.0f) || (t.pos.x > 200.0f && t.pos.z > 600.0f)))
+        continue;
+
+      // (Three 2Bs turned off for the camp's traders, 200 m away and 70 m up, with the virus in them.  And 9S, whom
+      //   the story waits for where she ends, for Pascal's: joke ending Q)
+      if (Ill () || runner.place.starts_with ("50_20_CD"))
+        continue;
 
       if (shut && t.pos.x > 380.0f && std::abs (t.pos.z) < 130.0f)
         continue;
@@ -6827,9 +7968,13 @@ namespace
       //   is not there yet, and it stood in front of a screen for them)
       //   (And not in two minutes either: 26 m off it went there, 25 m off to the next trader, to and fro, while
       //     machines attacked the camp and nobody was at their place)
+      //   (Nobody the second time either: not for a quarter of an hour.  Pascal's village is empty in the end, and it
+      //     went back there from 240 m away)
       if (Flat (t.pos, robot.pos) < 25.0f && ! robot.names.contains (t.name))
       {
-        robot.gear.closed [t.id] = std::max (robot.gear.closed [t.id], now + 120.0);
+        if (double& until = robot.gear.closed [t.id]; until < now)
+          until = now + (runner.unaided && robot.gear.shuts [t.id]++ > 0 ? 900.0 : 120.0);
+
         continue;
       }
 
@@ -6838,11 +7983,17 @@ namespace
       if (t.id == 0xB29E4B3F || t.id == 0xA28F0114 || t.id == 0x796307C0)
         continue;
 
+      // (Nor to one behind the line where the story ends.  With 9 items left it went 187 m to the one in the middle of
+      //   the City Ruins, and that was desertion, as the camp's is just as far)
+      if (runner.unaided && (Ends (t.pos) || (siege && runner.place [0] == '2' && t.id == 0x90D3023F)))
+        continue;
+
       // (Room for more plug-in chips: the Resistance Camp's alone, on the way past)
       if (runner.fair && t.what == 2 && Flat (t.pos, robot.pos) < 100.0f && ! below (t.pos) && robot.gear.closed [t.id] < now && SK_FAR_RobotGear_WantsStorage ())
         robot.errands.push_back ({ .id = t.id, .quest = errand_s::storage, .what = errand_s::report, .pos = t.pos });
 
-      if (runner.fair && (t.what == 0 || weapons) && Flat (t.pos, robot.pos) < (bare && ! weapons ? 900.0f : 300.0f) + kept && ! below (t.pos) && robot.gear.closed [t.id] < now && SK_FAR_RobotGear_Wants (weapons, Flat (t.pos, robot.pos) < (r.quest == (weapons ? errand_s::weapons : errand_s::items) ? 150.0f : 60.0f)))
+      //   (Weapons after a new start from where it stands: only on the way.  It had been there minutes before, each time)
+      if (runner.fair && (t.what == 0 || weapons) && Flat (t.pos, robot.pos) < (weapons ? (runner.from == "here" ? 60.0f : 300.0f) : bare ? 900.0f : 300.0f) + kept && ! below (t.pos) && robot.gear.closed [t.id] < now && SK_FAR_RobotGear_Wants (weapons, last || Flat (t.pos, robot.pos) < (r.quest == (weapons ? errand_s::weapons : errand_s::items) ? 150.0f : 60.0f)))
         robot.errands.push_back ({ .id = t.id, .quest = weapons ? errand_s::weapons : errand_s::items, .what = errand_s::report, .pos = t.pos });
     }
 
@@ -6896,7 +8047,7 @@ namespace
       {
         for ( const auto& e : robot.enemies )
         {
-          if (EnemyLevel (e.obj) <= own + 14 || SK_FAR_EntityRate_IsBoss (e.type))
+          if (EnemyLevel (e.obj) <= own + 14 || SK_FAR_EntityRate_IsBoss (e.type) || e.hack)
             continue;
 
           if (auto& skip = robot.skip [e.obj]; skip < now + 3.0)
@@ -6953,6 +8104,12 @@ namespace
       //     machine at the manhole as the five minutes were over)
       const bool on_its_way = std::none_of (robot.errands.begin (), robot.errands.end (), [&](const errand_s& e) { return e.quest == r.quest && Flat (e.pos, robot.pos) < 40.0f; });
 
+      //   (And a while more once it gets there: after 500 m and six minutes of fights it let go of the trader from 26 m off)
+      static bool was_far = false;
+
+      if (std::exchange (was_far, on_its_way) && ! on_its_way && now - r.moved > 120.0 && now - r.since < 900.0)
+        r.moved = now - 120.0;
+
       if (now - r.moved > (on_its_way ? 900.0 : 300.0))
         leave (std::format ("nothing got on for {:.0f} minutes", (now - r.moved) / 60.0).c_str (), 300.0 * std::pow (3.0, std::min (robot.no_ways [r.quest]++, 3)));
 
@@ -6961,8 +8118,18 @@ namespace
       //   (Once is enough then: each search up there took 17 s)
       //   (And one it has: longer each time.  With the two Goliaths in the City Ruins the sewer to the Amusement
       //     Park is shut, and each search for a way to its stamps took 14 s)
+      //   (And a trader, with nothing left to heal with: again in a minute.  From the ground of the City Ruins' crater
+      //     A2 found no way to one 320 m off, and went for the desert's boss without a single item)
+      else if (bare && r.quest == errand_s::items && r.lost >= 1)
+        leave ("no way there", 60.0);
+
       else if (r.lost >= (robot.taken.contains (r.quest) ? 4 : 1) || (r.quest < errand_s::items && ! robot.taken.contains (r.quest) && now - r.since > 90.0))
         leave ("no way there", robot.taken.contains (r.quest) ? 180.0 * std::pow (3.0, std::min (robot.no_ways [r.quest]++, 3)) : 3600.0);
+
+      // (Only a very long way there, and the story has a place to go to: when it comes by.  With machines about the camp the
+      //   manhole to the Amusement Park is shut, and for a stamp there, 500 m off, it was on its way for 3 km, back and forth)
+      else if (r.wide > 1200.0f && r.quest < errand_s::items && ! awaited (r.quest) && ! robot.goals.empty ())
+        leave (std::format ("only a way of {:.0f} m there", r.wide), 180.0 * std::pow (3.0, std::min (robot.no_ways [r.quest]++, 3)));
 
       // (Those it looked after did not get there, again and again: when it is stronger)
       else if (robot.escorts [r.quest] >= 4 && now - robot.escort_at > 10.0)
@@ -7053,7 +8220,13 @@ namespace
     r.radius = 0.0f;
 
     if (best == nullptr)
+    {
+      // (Too far off by now: as any other from then on.  At 500 m it turned round every second, for 40 s)
+      if (r.quest != 0 && std::any_of (robot.errands.begin (), robot.errands.end (), [&](const errand_s& e) { return e.quest == r.quest && Flat (e.pos, robot.pos) > 450.0f; }))
+        r = { };
+
       return { };
+    }
 
     const uint32_t m = marks (best->quest);
 
@@ -7191,6 +8364,10 @@ namespace
   {
     auto& s = robot.save;
 
+    // (Pascal can't use one: it went out of the abandoned factory to it first)
+    if (uint32_t id = 0; Peek (reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ()) + obj_id, id) && id >= 0x11000)
+      return { };
+
     if (! runner.keeps || s.step != 0 || now < s.no_point || now < s.not_before || runner.control == 0.0 || now - runner.control < 5.0 ||
           robot.form != form_e::foot || robot.riding || robot.digital || ring.on || Hacking ())
       return { };
@@ -7220,12 +8397,16 @@ namespace
     const bool saves = s.place != runner.place, meant = now - s.meant < 1.5;
     uintptr_t  point = 0;
     vec_s      mid;
-    float      least = (saves ? 45.0f : 60.0f) + (meant ? 25.0f : 0.0f);
+
+    // (Further off as well once it has not saved for long: with the desert's boss beaten after two hours, A2 went back to
+    //   the Resistance Camp past one 100 m off, and nothing to heal with)
+    const bool long_ago = saves && runner.unaided && now - std::max (s.at, runner.since) > 480.0;
+    float      least    = (long_ago ? 170.0f : saves ? 45.0f : 60.0f) + (meant ? 25.0f : 0.0f);
 
     Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
     {
       // (The other kind too, with the same menu: the only one below the abandoned factory, 8 minutes in)
-      if (vec_s p; (id == access_id || id == 0xF1100) && Peek (obj + obj_pos, p) && std::abs (p.y - robot.pos.y) < 6.0f && Flat (p, robot.pos) < least && (saves || ! PointUsed (p)))
+      if (vec_s p; (id == access_id || id == 0xF1100) && Peek (obj + obj_pos, p) && std::abs (p.y - robot.pos.y) < (long_ago ? 35.0f : 6.0f) && Flat (p, robot.pos) < least && (saves || ! PointUsed (p)))
       {
         point = obj;
         mid   = p;
@@ -7405,7 +8586,7 @@ namespace
   aim_s
   WeakPoint (double now, const aim_s& goal)
   {
-    if (! runner.unaided || robot.form != form_e::foot || robot.riding || (std::abs (goal.pos.y - robot.pos.y) < 20.0f && robot.blocked != goal.id))
+    if (! runner.unaided || ring.on || robot.form != form_e::foot || robot.riding || (std::abs (goal.pos.y - robot.pos.y) < 20.0f && robot.blocked != goal.id))
       return { };
 
     // (Not with a way to the marker: on the belt below the abandoned factory there is one to hack 8 m up, and it went for
@@ -7548,7 +8729,7 @@ namespace
 
     const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
 
-    if (! runner.fair || boss.on || ring.on || robot.form != form_e::foot || robot.digital || robot.riding || now < robot.no_rest || player == 0 ||
+    if (! runner.fair || boss.on || ring.on || robot.form != form_e::foot || robot.digital || Hacking () || robot.riding || now < robot.no_rest || player == 0 ||
           ! Peek (player + obj_hp, hp) || ! Peek (player + obj_hp + 4, most) || hp <= 0 || most <= 0 || now - robot.escort_at < 5.0)
     {
       robot.resting = false;
@@ -7691,8 +8872,15 @@ namespace
     {
       const float up = a.pos.y - robot.pos.y;
 
+      //   (One to be hacked: once it is near.  Until then the way to its marker, which knows ladders and leaps better: from
+      //     the next roof, 44 m off, the robot looked for a way straight at it, and gave it up)
+      if (a.hack && ! robot.goals.empty () && (Flat (a.pos, robot.pos) > 16.0f || std::abs (up) > 8.0f))
+        return false;
+
       //   (The ordinary ones of level 27 have up to 6,900 health)
-      if (now < robot.field.pass && ! SK_FAR_EntityRate_IsBoss (a.type) && a.most < 12000)
+      //   (2B with the virus: past all of them once she is out of the Flooded City.  Where she lands there she can still
+      //     fight, and running on, with seven of them behind her, was her end)
+      if (((now < robot.field.pass && ! Clears (a.pos)) || (Ill () && robot.pos.z < 620.0f && runner.place.starts_with ("50_CD"))) && ! SK_FAR_EntityRate_IsBoss (a.type) && a.most < 12000 && ! a.hack)
         return false;
 
       //   (On the wrecks in the Flooded City's sea: past those that are not right beside it.  It turned round for the ones
@@ -7702,6 +8890,9 @@ namespace
 
       if (now - robot.escort_at < 2.0 && Flat (a.pos, robot.escort) > 28.0f && (Flat (a.pos, robot.pos) > 8.0f || Flat (robot.pos, robot.escort) > 35.0f))
         return false;
+
+      if (runner.unaided && ! flying && Clears (a.pos))
+        return there (a);
 
       if (! there (a) || ! (flying ? std::abs (up) < 40.0f : (up > -8.0f && up < 20.0f)))
         return false;
@@ -7751,7 +8942,7 @@ namespace
         return chose_at = 4, robot.body;
     }
 
-    if (const aim_s back = Rests (now); back.kind != aim_e::none)
+    if (const aim_s back = Ill () ? aim_s { } : Rests (now); back.kind != aim_e::none)
       return chose_at = 29, back;
 
     // It died with nothing left to heal with, and has the money: to a trader first, past whoever is there.  (Out of
@@ -7782,6 +8973,53 @@ namespace
       return chose_at = 6, robot.fallen;
     }
 
+    // The desert's boss, nine spheres on a string: 30 m up only the Pod gets at them, for a thousand health a minute of
+    //   a hundred thousand.  Down on the ground, the blade takes 8000 in 20 seconds: at the nearest low one that has any
+    //     left, as nothing gets through the shield of an empty one
+    if (runner.unaided && ! flying)
+    {
+      const aim_s* low  = nullptr;
+      float        most = 1e9f;
+
+      for ( const auto& a : robot.enemies )
+      {
+        if (int state = 0; a.type == 0x28801 && Peek (a.obj + obj_state, state))
+        {
+          if (auto& s = spheres [a.id]; s.first != state || now < s.second)
+            s = { state, now };
+        }
+
+        if (a.type != 0x28801 || a.hp < 2 || a.pos.y - robot.pos.y > 7.0f || Flat (a.pos, robot.pos) > 60.0f)
+          continue;
+
+        const float cost = Flat (a.pos, robot.pos) + std::max (0.0f, a.pos.y - robot.pos.y - 3.0f) * 3.0f - (robot.aim.kind == aim_e::enemy && robot.aim.id == a.id ? 10.0f : 0.0f);
+
+        if (cost < most)
+        {
+          low  = &a;
+          most = cost;
+        }
+      }
+
+      if (low != nullptr)
+        return chose_at = 33, *low;
+    }
+
+    // One to be hacked, before those around it
+    if (runner.unaided && ! flying)
+    {
+      if (const aim_s* e = nearest (robot.enemies, 30.0f, [&](const aim_s& a) { return a.hack && fights (a); }); e != nullptr)
+        return chose_at = 32, *e;
+    }
+
+    // The tank outside the abandoned factory, before those around it: more of them come as long as it is there.  (Three times it
+    //   fought those for six minutes, until it had nothing left to heal with, and the tank had lost 700 of its 17,000)
+    if (runner.unaided && ! flying)
+    {
+      if (const aim_s* e = nearest (robot.enemies, 60.0f, [&](const aim_s& a) { return a.type == 0x20110 && fights (a); }); e != nullptr)
+        return chose_at = 35, *e;
+    }
+
     // The one the lock-on holds; else the nearest, but the one it fights already while no other is 3 m
     //   nearer.  (The nearest of a few about as near changed every half second, and the camera with it)
     if (const uint32_t locked = LockedOn (); locked != 0)
@@ -7798,7 +9036,7 @@ namespace
     //       balconies, one after the other, and left the boss and those on the floor alone)
     {
       const auto cost = [&](const aim_s& a) { return Flat (a.pos, robot.pos) + (flying || std::abs (a.pos.y - robot.pos.y) < 3.0f ? 0.0f : 20.0f); };
-      const auto near_enough = [&](const aim_s& a) { return fights (a) && Flat (a.pos, robot.pos) < (flying ? 100.0f : now < robot.seek_until ? 90.0f : 45.0f); };
+      const auto near_enough = [&](const aim_s& a) { return fights (a) && Flat (a.pos, robot.pos) < (flying ? 100.0f : now < robot.seek_until || Clears (a.pos) ? 90.0f : 45.0f); };
 
       const aim_s* best = nullptr;
 
@@ -7834,7 +9072,8 @@ namespace
           continue;
 
         // (Eve, 60 m down in the City Ruins' hole: the marker shows the way there.  It stood at the edge for two minutes)
-        if (a.type == 0x25400 && ! robot.goals.empty () && Flat (a.pos, robot.pos) > 45.0f)
+        //   (25401 when 9S fights Eve)
+        if ((a.type | 1) == 0x25401 && ! robot.goals.empty () && Flat (a.pos, robot.pos) > 45.0f)
           continue;
 
         const vec_s at   = AimPoint (a);
@@ -7853,20 +9092,26 @@ namespace
 
     if (! boss.on)
     {
-      if (const aim_s* b = nearest (robot.enemies, 150.0f, [&](const aim_s& a) { return there (a) && SK_FAR_EntityRate_IsBoss (a.type) && ! (runner.unaided && a.type == 0x25400 && ! robot.goals.empty () && Flat (a.pos, robot.pos) > 45.0f); });
+      if (const aim_s* b = nearest (robot.enemies, 150.0f, [&](const aim_s& a) { return there (a) && SK_FAR_EntityRate_IsBoss (a.type) && ! (runner.unaided && (a.type | 1) == 0x25401 && ! robot.goals.empty () && Flat (a.pos, robot.pos) > 45.0f); });
             b != nullptr)
         return chose_at = 11, *b;
     }
 
     // What lies within a few steps of the way, for its health: gone when it has it, or 8 s are up
-    if (runner.fair && robot.form == form_e::foot && ! boss.on)
+    if (runner.fair && robot.form == form_e::foot && ! boss.on && ! Ill ())
     {
       if (robot.item != 0)
       {
         const bool on = robot.aim.id == robot.item;
 
+        // (Three times at the most.  Above the City Ruins' hole it went for Eve and for one it did not get in turns, for minutes)
         if (! on)
+        {
           robot.item_at = now;
+
+          if (++robot.item_times [robot.item] > 3)
+            robot.items_done.insert (robot.item);
+        }
 
         // (A fight led it away from one: not done with, only later)
         bool later = false;
@@ -7876,7 +9121,7 @@ namespace
           later |= a.id == robot.item && ! on;
 
           // (An item can fall through the ground)
-          if (a.id == robot.item && now - robot.item_at < (robot.errand.radius > 0.0f ? 30.0 : 8.0) && Flat (a.pos, robot.pos) < (robot.errand.radius > 0.0f ? 45.0f : 20.0f) && std::abs (a.pos.y - robot.pos.y) < 6.0f &&
+          if (a.id == robot.item && ! robot.items_done.contains (a.id) && now - robot.item_at < (robot.errand.radius > 0.0f ? 30.0 : 8.0) && Flat (a.pos, robot.pos) < (robot.errand.radius > 0.0f ? 45.0f : 20.0f) && std::abs (a.pos.y - robot.pos.y) < 6.0f &&
                 ! (on && way.state == way_s::found && (! way.whole || way.path.size () > (robot.errand.radius > 0.0f ? 100 : 30))))
             return chose_at = 12, a;
         }
@@ -7909,6 +9154,11 @@ namespace
         return chose_at = 13, *i;
       }
     }
+
+    // (Up a floor with the lift it was at: past that.  In the machines' unit in the forest it leapt back down to it, and went up
+    //   once more, three times)
+    if ((robot.look_at.id & 0xFF000000) == 0xE3000000 && robot.look_up && robot.pos.y > robot.look_at.pos.y + 10.0f)
+      robot.look_until = 0.0;
 
     // Unaided, no way found: somewhere else first
     if (now < robot.look_until && robot.look_at.kind != aim_e::none)
@@ -7948,6 +9198,10 @@ namespace
     for ( const auto& g : robot.goals )
       robot.seen.try_emplace (g.id, now);
 
+    // (Two shown at once, one floor up and one floor down, and the way to each leads past the other: to and fro between
+    //   them.  On to the one it chose, until it is there or finds no way)
+    static uint32_t last_goal = 0;
+
     const auto newest = [&](auto&& fits) -> const aim_s*
     {
       const aim_s* best = nullptr;
@@ -7960,7 +9214,7 @@ namespace
           continue;
 
         const double s = robot.seen [g.id];
-        const float  d = Flat (g.pos, robot.pos);
+        const float  d = Flat (g.pos, robot.pos) - (g.id == last_goal ? (runner.unaided ? 1000.0f : 12.0f) : 0.0f);
 
         if (best == nullptr || s > when + 5.0 || (s >= when - 5.0 && d < dist))
         {
@@ -7975,7 +9229,33 @@ namespace
 
     // (A marker it stood at with nothing happening after one it has not been to: two at once on the way
     //   to Pascal's village, and the robot went back to the one where it began)
+    if (runner.unaided && robot.again != 0)
+    {
+      if (const auto t = robot.tried.find ({ aim_e::goal, robot.again }); t == robot.tried.end () || t->second < now)
+      {
+        robot.reached.erase (robot.again);
+        robot.again = 0;
+      }
+    }
+
+    // (Someone with more to say first: the marker is somewhere else by then)
+    if (! robot.more.empty ())
+      if (const aim_s* p = nearest (robot.people, 15.0f, [&](const aim_s& a) { const auto it = robot.more.find (a.id); return it != robot.more.end () && now - it->second > 0.5; }); p != nullptr)
+        return chose_at = 34, *p;
+
     const aim_s* goal    = newest ([&](const aim_s& a) { return fresh (a) && ! robot.reached.contains (a.id); });
+
+    // (Several to be hacked, in any order: on to the one it is on its way to.  Between two of them in the City Ruins, neither
+    //   with a whole way to it, it went to and fro)
+    if (goal != nullptr && runner.unaided && robot.goals.size () > 1 && HacksLeft ())
+    {
+      static uint32_t kept = 0;
+
+      if (const auto g = std::find_if (robot.goals.begin (), robot.goals.end (), [&](const aim_s& a) { return a.id == kept && fresh (a) && ! robot.reached.contains (a.id); }); g != robot.goals.end ())
+        goal = &*g;
+
+      kept = goal->id;
+    }
 
     // (Unaided, one of two it stood at twice already, the other out of reach for now: what the scene waits
     //   for around here, not back there again.  From the Amusement Park's theatre to its gate)
@@ -8032,7 +9312,8 @@ namespace
     // The marker is on an enemy whose own place is deep below the ground, or high up
     for ( const auto& e : robot.enemies )
     {
-      if (goal != nullptr && there (e) && Flat (e.pos, goal->pos) < 15.0f)
+      // (Not one to be hacked while it is far off: its marker's way leads there)
+      if (goal != nullptr && there (e) && Flat (e.pos, goal->pos) < 15.0f && ! (goal->id == 0x38769FC0 && now < robot.field.pass) && ! (e.hack && (Flat (e.pos, robot.pos) > 16.0f || std::abs (e.pos.y - robot.pos.y) > 8.0f)))
       {
         aim_s big = e;
         big.pos.y = goal->pos.y;
@@ -8054,8 +9335,45 @@ namespace
         return chose_at = 21, *z;
     }
 
+    // (Such a marker, or right beside it: those lying there are asked.  A2 stood by Devola and Popola)
+    if (goal != nullptr && goal->id == robot.buried && Flat (goal->pos, robot.pos) < 40.0f)
+    {
+      // (The door behind them opened: through it before it shuts, not back down to them)
+      //   (To the middle: it is a lift, which waits for that)
+      if (now < robot.through_until && fresh (robot.through) && Flat (robot.through.pos, robot.pos) > 0.5f)
+        return chose_at = 38, robot.through;
+
+      if (const aim_s* p = nearest (robot.people, 45.0f, [&](const aim_s& a) { return fresh (a) && Flat (a.pos, goal->pos) < 10.0f && std::abs (a.pos.y - goal->pos.y) < 5.0f; }); p != nullptr)
+        return chose_at = 40, *p;
+
+      if (const aim_s* g = nearest (robot.gates, 45.0f, fresh); g != nullptr)
+      {
+        robot.gate         = g->id;
+        robot.through      = { aim_e::zone, 0, g->local };
+        return chose_at = 37, *g;
+      }
+    }
+
+    // (A shut door beside its way through the machines' tower: no way leads through it as long as it is shut, and the robot went
+    //   back and around, over and over)
+    if (goal != nullptr && Tower () && goal->id != robot.buried && Flat (goal->pos, robot.pos) > 10.0f)
+    {
+      if (now < robot.through_until && fresh (robot.through) && Flat (robot.through.pos, robot.pos) > 2.0f)
+        return chose_at = 38, robot.through;
+
+      if (const aim_s* g = nearest (robot.gates, 14.0f, [&](const aim_s& a) { return fresh (a) && std::abs (a.pos.y - robot.pos.y) < 3.0f; }); g != nullptr)
+      {
+        robot.gate         = g->id;
+        robot.through      = { aim_e::zone, 0, g->local };
+        return chose_at = 37, *g;
+      }
+    }
+
     if (goal != nullptr && ! blocked)
+    {
+      last_goal = goal->id;
       return chose_at = 22, *goal;
+    }
 
     // At the marker and nothing happens, or it can not get there: what else does the scene wait for
     //   around here?  (Blocked: 50 m.  In the Desert temple at 120 FPS the robot stood 36 m from the
@@ -8066,6 +9384,22 @@ namespace
     // (Blocked for 40 s: no one more to talk to first.  The Bunker's command room has some 15 operators
     //   with talk of their own, and the robot went round them until nothing had happened for 90 s)
     const bool  asked  = blocked && now - robot.blocked_at > 40.0;
+
+    // (In the tower's lift shaft: out by its doors, or up with the lift from below.  The robot had gone back in through the
+    //   upper one, fell down the shaft, and looked for a way up from between the lower doors for twenty minutes.  The lift
+    //     stops 4.5 m below the upper door, with steps up to it)
+    if (InShaft ())
+    {
+      if (now < robot.through_until && fresh (robot.through) && Flat (robot.through.pos, robot.pos) > 0.5f)
+        return chose_at = 38, robot.through;
+
+      if (const aim_s* g = nearest (robot.gates, 14.0f, fresh); g != nullptr)
+      {
+        robot.gate         = g->id;
+        robot.through      = { aim_e::zone, 0, g->local };
+        return chose_at = 37, *g;
+      }
+    }
 
     // The one it is after already, wherever they walk
     if (robot.aim.kind == aim_e::person || robot.aim.kind == aim_e::zone)
@@ -8083,6 +9417,39 @@ namespace
               nearest (robot.zones, left - 100.0f, [&](const aim_s& a) { return (a.next || a.story) && fresh (a); }) == nullptr)
           return chose_at = 23, *s;
       }
+    }
+
+    // No marker shows the way in the machines' tower: the enemies the story waits for stand further on
+    if (goal == nullptr && Tower ())
+    {
+      if (const aim_s* e = nearest (robot.enemies, 130.0f, [&](const aim_s& a) { return there (a) && std::abs (a.pos.y - robot.pos.y) < 40.0f; }); e != nullptr)
+        return chose_at = 36, *e;
+
+      if (robot.last_there)
+      {
+        if (const aim_s* z = nearest (robot.zones, 200.0f, [&](const aim_s& a) { return Flat (a.pos, robot.last_one) < 0.5f && fresh (a); }); z != nullptr)
+          return chose_at = 39, *z;
+      }
+
+      if (now < robot.through_until && fresh (robot.through) && Flat (robot.through.pos, robot.pos) > 2.0f)
+        return chose_at = 38, robot.through;
+
+      if (const aim_s* b = nearest (robot.books, 90.0f, fresh); b != nullptr)
+        return chose_at = 41, *b;
+
+      // (The tower's own elevator before any other)
+      const aim_s* lift = nearest (robot.gates, 130.0f, [&](const aim_s& a) { return a.big && fresh (a); });
+
+      if (const aim_s* g = lift != nullptr ? lift : nearest (robot.gates, 130.0f, fresh); g != nullptr)
+      {
+        robot.gate         = g->id;
+        robot.through      = { aim_e::zone, 0, g->local };
+        return chose_at = 37, *g;
+      }
+
+      // (Its halls are long: the next place 9S is to walk to, once he can walk again, was 106 m off)
+      if (const aim_s* z = nearest (robot.zones, 250.0f, [&](const aim_s& a) { return fresh (a) && std::abs (a.pos.y - robot.pos.y) < 20.0f; }); z != nullptr)
+        return chose_at = 42, *z;
     }
 
     // At the marker and nothing happens: a zone the marker's own script waits for the player in is on
@@ -8150,6 +9517,7 @@ namespace
     std::map <std::pair <int, int>, double>  shut;       // what it could not walk again, until when
 
     bool   read     = false;
+    bool   tower    = false;                             // the ways inside the machines' tower
 
     // Where it is
     int    last     = -1;
@@ -8196,10 +9564,70 @@ namespace
     return gain > 0.0f;
   }
 
+  // Where to shoot from at one that flies around a place: somewhere it has been, a little lower than the marker, that sees much of the
+  //   circle it flies.  (Under the upper deck of Pascal's village it saw next to nothing of it)
+  bool
+  StandPlace (vec_s& to)
+  {
+    float best = 1e9f;
+
+    for ( const auto& c : crumbs.all )
+    {
+      const float off = Flat (c.pos, robot.fight_for);
+
+      if (off > 38.0f || c.pos.y > robot.fight_for.y || c.pos.y < robot.fight_for.y - 11.0f ||
+            std::any_of (robot.no_stands.begin (), robot.no_stands.end (), [&](const vec_s& p) { return Flat (p, c.pos) < 7.0f && std::abs (p.y - c.pos.y) < 3.0f; }))
+        continue;
+
+      int hidden = 0;
+
+      for ( int i = 0 ; i < 8 ; ++i )
+      {
+        const float a = static_cast <float> (i) * 0.7854f;
+        hidden += Ray ({ c.pos.x, c.pos.y + 1.6f, c.pos.z }, { robot.fight_for.x + std::sin (a) * 22.0f, robot.fight_for.y, robot.fight_for.z + std::cos (a) * 22.0f }) ? 1 : 0;
+      }
+
+      if (const float cost = off * 0.3f + Flat (c.pos, robot.pos) * 0.2f + std::abs (c.pos.y - robot.pos.y) * 0.5f + static_cast <float> (hidden) * 6.0f; cost < best)
+      {
+        best = cost;
+        to   = c.pos;
+      }
+    }
+
+    return best < 1e9f;
+  }
+
+  // Where to shoot from at one on a ledge nobody gets up to: a place it has walked past, below, with nothing in between
+  bool
+  PerchPlace (const vec_s& at, vec_s& to, float body = 1.5f)
+  {
+    float best = 1e9f;
+
+    for ( const auto& c : crumbs.all )
+    {
+      const float off  = Flat (c.pos, at),
+                  cost = std::abs (off - 14.0f) + Flat (c.pos, robot.pos) * 0.7f;
+
+      if (off < 8.0f || off > 26.0f || cost >= best || std::abs (c.pos.y - robot.pos.y) > 3.0f ||
+            std::any_of (robot.no_stands.begin (), robot.no_stands.end (), [&](const vec_s& p) { return Flat (p, c.pos) < 7.0f && std::abs (p.y - c.pos.y) < 3.0f; }))
+        continue;
+
+      const vec_s eye { c.pos.x, c.pos.y + 1.6f, c.pos.z }, them { at.x, at.y + 0.8f, at.z };
+
+      if (vec_s hit; ! Ray (eye, them, &hit) || std::hypot (hit.x - them.x, hit.y - them.y, hit.z - them.z) < body)
+      {
+        best = cost;
+        to   = c.pos;
+      }
+    }
+
+    return best < 1e9f;
+  }
+
   std::filesystem::path
   WaysFile (void)
   {
-    return std::filesystem::path (SK_GetConfigPath ()) / L"logs" / L"far_robot_ways.tsv";
+    return std::filesystem::path (SK_GetConfigPath ()) / L"logs" / (crumbs.tower ? L"far_robot_ways_tower.tsv" : L"far_robot_ways.tsv");
   }
 
   int
@@ -8254,6 +9682,14 @@ namespace
   {
     ReadEndings ();
 
+    // (Not the crater's ways in the tower that stands on it, nor the other way round: it tried one after the other of them, two
+    //   seconds each, with no ground there)
+    if (const bool tower = Tower (); tower != crumbs.tower)
+    {
+      crumbs       = crumbs_s { };
+      crumbs.tower = tower;
+    }
+
     if (std::exchange (crumbs.read, true))
       return;
 
@@ -8268,6 +9704,11 @@ namespace
 
         if (sscanf (line, "%f\t%f\t%f\t%f\t%f\t%f\t%d", &a.x, &a.y, &a.z, &b.x, &b.y, &b.z, &kind) == 7)
         {
+          // (Higher than any jump: two in a row, noted as one, or thrown up by something.  It pushed against that wall, and
+          //   off the edge beside it)
+          if (kind == step_s::one_way && b.y - a.y > 5.0f)
+            continue;
+
           const int from = CrumbAt (a);
           AddCrumb (from, CrumbAt (b), kind);
         }
@@ -8490,6 +9931,9 @@ namespace
         return false;
     }
 
+    if (robot.aim.kind == aim_e::quest && robot.aim.id == robot.errand.mark)
+      robot.errand.wide = cost [best];
+
     c.path.clear ();
 
     for ( int i = best ; i >= 0 ; i = from [i] )
@@ -8503,6 +9947,13 @@ namespace
 
     Say (std::format ("knows a way it has walked before: {} places, {:.0f} m, to {}, {:.0f} m from {}", c.path.size (), cost [best], Text (c.all [best].pos), left, Text (to)));
     return true;
+  }
+
+  // Whether there is no ground (yet) where it once walked
+  bool
+  CrumbBare (const vec_s& p)
+  {
+    return ! Ray ({ p.x, p.y + 1.5f, p.z }, { p.x, p.y - 3.0f, p.z });
   }
 
   // The next part of it, some 60 m, no further than past the next leap or ladder; none: on without
@@ -8558,6 +10009,18 @@ namespace
         c.off_until = now + 60.0;
         return false;
       }
+
+      // (No further than the ground is there: the game brings it in as the player gets nearer, and a search ends at its edge)
+      if (RayFunction () != nullptr)
+      {
+        size_t i = c.leg;
+
+        while (i > c.at && CrumbBare (c.all [c.path [i]].pos))
+          --i;
+
+        if (i > c.at + 3 && i < c.leg)
+          c.leg = i;
+      }
     }
 
     leg = c.all [c.path [c.leg]].pos;
@@ -8592,6 +10055,17 @@ namespace
     auto&  c     = crumbs;
     size_t near_ = c.at;
 
+    // (The first time in ten minutes just for half a minute: a new part of the world may still have been on its way in.
+    //   A2 stood before the open road north, and looked for another way to the abandoned factory for five minutes)
+    static std::map <std::pair <int, int>, double> before;
+
+    const vec_s& stop = c.all [c.path [std::min (c.leg, c.path.size () - 1)]].pos;
+    double&      was  = before [{ static_cast <int> (std::floor (stop.x / 6.0f)), static_cast <int> (std::floor (stop.z / 6.0f)) }];
+    const bool   once = was == 0.0 || Now () - was > 600.0;
+
+    was             = Now ();
+    robot.known_bad = was;
+
     // (There is no way to the end of that part from here: none of it for ten minutes, nor what runs beside it.
     //   In the City Ruins a crate fills the gap it had walked through later in the story, and it tried the
     //     street behind it at four places, one after the other)
@@ -8618,7 +10092,7 @@ namespace
           continue;
 
         for ( const auto& s : c.all [k].next )
-          c.shut [{ k, s.to }] = Now () + 600.0;
+          c.shut [{ k, s.to }] = Now () + (once ? 30.0 : 600.0);
       }
     }
 
@@ -8629,13 +10103,14 @@ namespace
     }
 
     for ( size_t i = near_ ; i < c.leg && i + 1 < c.path.size () ; ++i )
-      c.shut [{ c.path [i], c.path [i + 1] }] = Now () + 240.0;
+      c.shut [{ c.path [i], c.path [i + 1] }] = Now () + (once ? 30.0 : 240.0);
 
     // (At the end of the part already: from there on)
     if (near_ == c.leg && c.leg + 1 < c.path.size ())
-      c.shut [{ c.path [c.leg], c.path [c.leg + 1] }] = Now () + 240.0;
+      c.shut [{ c.path [c.leg], c.path [c.leg + 1] }] = Now () + (once ? 30.0 : 240.0);
 
-    Say (std::format ("can not walk the way it knew past {}", Text (c.all [c.path [near_]].pos)));
+    Say (std::format ( "can not walk the way it knew past {}, to {}{}: {} places in {:.0f} ms{}", Text (c.all [c.path [near_]].pos), Text (stop), CrumbBare (stop) ? " (no ground there)" : "",
+                         way.spots.size (), way.secs * 1000.0, once ? "; again in half a minute" : "" ));
 
     // (To a trader: another one then.  A heap of iron shuts the way into Pascal's village before the fight with Eve, and it
     //   went to and fro for three minutes)
@@ -8691,7 +10166,9 @@ namespace
       c.asked    = to;
       c.asked_at = now;
 
-      if (! CrumbWay (to, 0.0f))
+      // (Far off, and nothing it knows ends right there: most of the way then.  To the marker in the Flooded City, 610 m off, what
+      //   it knew ended 64 m short of it, and it searched for 50 s at a time instead)
+      if (const float left = CrumbLeft (robot.pos, to); ! CrumbWay (to, 0.0f) && (left < 300.0f || ! CrumbWay (to, left * 0.25f)))
         return false;
     }
 
@@ -8914,7 +10391,7 @@ namespace
 
       // (Unaided: not one that came four times in 3 s because the others around it fell, nor a boss, whose
       //   own place may be far below the floor)
-      if (c.times >= 4 && c.nearest > 6.0f && next.obj != 0 && (! runner.unaided || (now - c.since > 15.0 && ! SK_FAR_EntityRate_IsBoss (next.type))))
+      if (c.times >= 4 && c.nearest > 6.0f && next.obj != 0 && ! Clears (next.pos) && (! runner.unaided || (now - c.since > 15.0 && ! SK_FAR_EntityRate_IsBoss (next.type) && next.type != ringed_id)))
       {
         Say (std::format ( "leaves an enemy at {} for a minute: went for it {} times in {:.0f} s, never within {:.0f} m",
                              Text (next.pos), c.times, now - c.since, c.nearest ));
@@ -8949,7 +10426,9 @@ namespace
         f.met.insert (next.id);
 
       //   (Not where the story goes on: the attack on the Resistance Camp ends with the last of them)
-      if ((now - f.since > 180.0 || costly) && f.met.size () >= (costly ? 4u : 8u) && now > f.pass && ! robot.goals.empty () && now > robot.seek_until + 60.0 && now > robot.fight_till + 60.0 &&
+      //   (Nor in the machines' units: two 9S stood at the fifth floor's lift, which stays shut until then, and let themselves be hit)
+      //   (Nor among the Red Girls: the last two of 130 are what the scene ends with)
+      if ((now - f.since > 180.0 || costly) && ! robot.unit && ! runner.place.starts_with ("298_") && f.met.size () >= (costly ? 4u : 8u) && now > f.pass && ! robot.goals.empty () && now > robot.seek_until + 60.0 && now > robot.fight_till + 60.0 &&
             std::none_of (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g) { return Flat (g.pos, robot.pos) < 60.0f; }) &&
             std::none_of (robot.enemies.begin (), robot.enemies.end (), [&](const aim_s& a) { return SK_FAR_EntityRate_IsBoss (a.type) || a.most >= (costly ? 12000 : 5000); }))
       {
@@ -9046,28 +10525,39 @@ namespace
   bool
   FindLift (double now, const vec_s& to)
   {
-    struct door_s { uint32_t handle; vec_s pos; };
+    struct door_s { uint32_t handle; vec_s pos; bool up; };
 
     std::vector <door_s> doors;
 
-    if (ring.on || robot.form != form_e::foot || std::abs (to.y - robot.pos.y) < 12.0f)
+    if (ring.on || robot.form != form_e::foot || std::abs (to.y - robot.pos.y) < 4.0f)
       return false;
 
     // (The story waits on this floor: the way goes on here.  Out of the abandoned factory the marker is 80 m below
     //   the walkways that lead there, and it took the lift back down to where the boss was)
+    bool waits = false;
+
     for ( const auto& z : robot.zones )
     {
       // (Down: one it has been to counts too.  With that behind it, it took the lift down for a trader)
       if (const auto b = robot.by_zone.find (z.id); (to.y < robot.pos.y || b == robot.by_zone.end () || b->second.least > 4.0f) &&
             std::abs (z.pos.y - robot.pos.y) < 3.0f && Flat (z.pos, robot.pos) < 150.0f && Flat (z.pos, robot.pos) > 4.0f)
-        return false;
+        waits = true;
     }
 
     Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
     {
-      if (vec_s p; (id == 0xF0202 || id == 0xF0203) && Peek (obj + obj_pos, p) && Flat (p, robot.pos) < 120.0f)
-        doors.push_back ({ handle, p });
+      // (F0210h: the lifts in the machines' units, each from its door to the next floor and no further, with no door there)
+      if (vec_s p; (id == 0xF0202 || id == 0xF0203 || id == 0xF0210) && Peek (obj + obj_pos, p) && Flat (p, robot.pos) < 120.0f)
+        doors.push_back ({ handle, p, id == 0xF0210 });
     });
+
+    // (The units' lifts are shut until their floor is done with.  And from the fifth floor of the one in the forest the last goes
+    //   up 56 m, with the marker outside, 7 m up)
+    if (waits || std::abs (to.y - robot.pos.y) < 12.0f)
+      std::erase_if (doors, [](const door_s& d) { return ! d.up; });
+
+    if (std::any_of (robot.enemies.begin (), robot.enemies.end (), [](const aim_s& e) { return std::abs (e.pos.y - robot.pos.y) < 8.0f; }))
+      std::erase_if (doors, [](const door_s& d) { return d.up; });
 
     const spot_s* best = nullptr;
     const door_s* door = nullptr;
@@ -9079,13 +10569,16 @@ namespace
       if (std::abs (to.y - a.pos.y) > std::abs (to.y - robot.pos.y) + 12.0f)
         continue;
 
-      if (robot.rides [a.handle] > now || std::any_of (robot.no_lifts.begin (), robot.no_lifts.end (), [&](const vec_s& p) { return Flat (p, a.pos) < 2.0f; }) || std::none_of (doors.begin (), doors.end (), [&](const door_s& b)
-            { return Flat (a.pos, b.pos) < 1.5f && std::abs (a.pos.y - b.pos.y) > 8.0f && std::abs (to.y - b.pos.y) + 8.0f < std::abs (to.y - a.pos.y); }))
+      if (robot.rides [a.handle] > now || std::any_of (robot.no_lifts.begin (), robot.no_lifts.end (), [&](const vec_s& p) { return Flat (p, a.pos) < 2.0f && std::abs (p.y - a.pos.y) < 3.0f; }))
+        continue;
+
+      if (a.up ? to.y < a.pos.y + 4.0f || std::abs (a.pos.y - robot.pos.y) > 3.0f : std::none_of (doors.begin (), doors.end (), [&](const door_s& b)
+            { return ! b.up && Flat (a.pos, b.pos) < 1.5f && std::abs (a.pos.y - b.pos.y) > 8.0f && std::abs (to.y - b.pos.y) + 8.0f < std::abs (to.y - a.pos.y); }))
         continue;
 
       for ( const auto& s : way.spots )
       {
-        if (Flat (s.pos, a.pos) < 3.0f && std::abs (s.pos.y - a.pos.y) < 1.5f && (best == nullptr || s.cost < best->cost))
+        if (Flat (s.pos, a.pos) < (a.up ? 4.5f : 3.0f) && std::abs (s.pos.y - a.pos.y) < 1.5f && (best == nullptr || s.cost < best->cost))
         {
           best = &s;
           door = &a;
@@ -9105,6 +10598,7 @@ namespace
     robot.look_at.id   = 0xE3000000u + static_cast <uint32_t> (robot.looks++);
     robot.look_at.pos  = best->pos;
     robot.look_until   = now + 100.0;
+    robot.look_up      = door->up;
 
     return true;
   }
@@ -9177,6 +10671,11 @@ namespace
 
         Say (std::format ("tries the {} leaps it missed once more", way.missed.size ()));
         way.missed.clear ();
+
+        // (And the ways it knows that it could not walk: one of them was right.  In the City Ruins it missed the climb to the
+        //   abandoned factory twice, walked on along the street, and stood at that one's dead end for ten minutes)
+        crumbs.shut.clear ();
+        crumbs.off_until = crumbs.part_at = crumbs.asked_at = 0.0;
       }
 
       // (A zone it finds no way to a second time: not again for three minutes.  In the Resistance Camp one
@@ -9184,6 +10683,11 @@ namespace
       const auto failed = robot.failed.find ({ robot.aim.kind, robot.aim.id });
 
       robot.tried [{ robot.aim.kind, robot.aim.id }] = now + (robot.aim.kind != aim_e::goal && failed != robot.failed.end () && failed->second >= 2 ? 180.0 : 8.0);
+
+      // (Several to be hacked, in any order: the others first.  One of the six in the City Ruins is on a roof 19 m from the next)
+      if (robot.aim.kind == aim_e::goal && robot.goals.size () > 1 && HacksLeft ())
+        robot.tried [{ robot.aim.kind, robot.aim.id }] = now + 600.0;
+
       const vec_s wanted                             = robot.aim.pos;
       robot.aim                                      = { };
 
@@ -9323,6 +10827,32 @@ namespace
         Put (out, robot.aim.pos, 1.0);
 
         runner.moved = now;               // (Somewhere new: the scene gets its time again)
+        return;
+      }
+    }
+
+    // (Another marker is shown: that one first, as when no way is found)
+    if (runner.unaided && robot.aim.kind == aim_e::goal && robot.form == form_e::foot && ! ring.on)
+    {
+      const auto other = std::find_if (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g)
+      {
+        const auto t = robot.tried.find ({ aim_e::goal, g.id });
+
+        // (Not one beside it with both far off: the way there is the same.  With three markers at the crater's tower, 280 m away, it was
+        //   to another one each time something stood in its way, down a ladder for one and up again for the next)
+        return g.id != robot.aim.id && Flat (g.pos, robot.aim.pos) > (dist > 120.0f ? 0.4f * dist : 5.0f) && ! (robot.visits.contains (g.id) && robot.visits [g.id] > 1) &&
+                 (t == robot.tried.end () || t->second < now);
+      });
+
+      if (other != robot.goals.end ())
+      {
+        Say (std::format ("is stuck {:.0f} m from the marker at {}: to the other one at {} first", dist, Text (robot.aim.pos), Text (other->pos)));
+
+        const bool panel = std::any_of (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 1.0f; });
+
+        AskAnew ();
+        robot.tried [{ aim_e::goal, robot.aim.id }] = now + (panel ? 30.0 : HacksLeft () ? 600.0 : 60.0);
+        runner.moved = now;
         return;
       }
     }
@@ -10068,10 +11598,12 @@ namespace
   // A marker that hangs in the air, no higher than the player: the ground below it.  (Over the hole in the City Ruins'
   //   crater where Eve waits, 16 m up: every search looked at 120,000 places, a minute and a half each, and the way it
   //     had walked before ended too far below it)
+  //   (Not in the machines' units: the marker at a lift hangs in its shaft)
   vec_s
   OnGround (const vec_s& to)
   {
-    if (! runner.unaided || robot.aim.kind != aim_e::goal || Flat (robot.aim.pos, to) > 1.0f || RayFunction () == nullptr)
+    if (! runner.unaided || robot.unit || robot.aim.kind != aim_e::goal || Flat (robot.aim.pos, to) > 1.0f || RayFunction () == nullptr ||
+          std::any_of (robot.opens.begin (), robot.opens.end (), [&](const auto& o) { return o.id == robot.aim.id || o.id + 1 == robot.aim.id; }))
       return to;
 
     if (const auto known = robot.in_air.find (robot.aim.id); known != robot.in_air.end () && Flat (known->second, to) < 1.0f)
@@ -10093,6 +11625,24 @@ namespace
   bool
   Walk (double now, const vec_s& target, float dist, vec_s& next, bool& jump)
   {
+    if (const float left = Fit (), was = std::exchange (robot.fit_was, left); was + 2.0f < left)
+    {
+      robot.fit_now = now;
+
+      if (was <= 0.0f)
+        robot.fit_1st = now;
+    }
+
+    // (On a ladder she has none.  One that was due comes as soon as she is up, and she slid off the edge there, limping)
+    if (Fit () > 0.0f && now - robot.ladder_up < 25.0)
+    {
+      robot.gently   = true;
+      robot.stuck_at = 0.0;
+      robot.best_at  = runner.moved = now;
+      next           = robot.pos;
+      return true;
+    }
+
     const vec_s goal = OnGround (target);
 
     if (UpBelt (now, goal, next, jump))
@@ -10146,6 +11696,11 @@ namespace
 
     if (way.state == way_s::looking)
     {
+      // (Some 60 m it has walked before, and 5 s of looking: something stands there now.  The machines' tower throws
+      //   blocks into the City Ruins' streets, each ray at one takes 20 times as long, and it stood there for a minute)
+      if (known && runner.unaided && way.secs > 5.0 && way.spots.size () > 1)
+        way.most = std::min (way.most, way.spots.size () - 1);
+
       LookForWay (runner.unaided ? (way.secs > 1.0 && Peaceful () ? 20.0 : 10.0) : 6.0);
 
       // (No time lost: it stands still for the search)
@@ -10170,10 +11725,14 @@ namespace
       if (runner.unaided && robot.aim.kind == aim_e::enemy && ! boss.on && ! way.whole && ! way.path.empty () && Left (way.path.back ().pos) > 5.0f && robot.aim.most < 5000 &&
             ! SK_FAR_EntityRate_IsBoss (robot.aim.type))
       {
-        robot.skip [robot.aim.obj] = now + 60.0;
+        const bool must = Clears (robot.aim.pos) || robot.aim.type == ringed_id;
+
+        robot.skip [robot.aim.obj] = now + (must ? 20.0 : 60.0);
 
         std::erase_if (robot.beyond, [&](double at) { return now - at > 45.0; });
-        robot.beyond.push_back (now);
+
+        if (! must)
+          robot.beyond.push_back (now);
 
         if (robot.beyond.size () >= 3)
         {
@@ -10302,6 +11861,20 @@ namespace
         }
       }
 
+      // No way, and no crowd of enemies is what it wants: once more, with the leaps the Pod throws it on in.  (In the City
+      //   Ruins, a machine to be hacked on a roof 19 m from the next)
+      if (runner.fair && robot.form == form_e::foot && robot.aim.kind == aim_e::goal && ! way.whole && ! way.leg && ! robot.hurls && ! ring.on && ! AsMachine () &&
+            now - robot.hurls_at > 500.0 && Left (way.path.back ().pos) > 6.0f && Left (robot.pos) < 150.0f)
+      {
+        Say (std::format ("no way to {}: looks for leaps with the Pod too", Text (to)));
+
+        robot.hurls    = true;
+        robot.hurls_at = now;
+        way.state      = way_s::none;
+        ground.leaps.clear ();
+        return false;
+      }
+
       // No way to the newest marker, but there is another: to that one first.  (After the Amusement Park's
       //   boss: the way out is shut until the androids on the stage were looked at, the older marker)
       if (runner.unaided && robot.aim.kind == aim_e::goal && ! way.whole && ! way.leg && Left (way.path.back ().pos) > 15.0f && Left (way.path.back ().pos) > Left (robot.pos) - 28.0f)
@@ -10313,8 +11886,12 @@ namespace
         {
           Say (std::format ("no way to the marker at {}: to the other one at {} first", Text (robot.aim.pos), Text (other->pos)));
 
+          // (A box to be hacked in the machines' unit: looked for from the moving lift, there is no way to any of them.  The last
+          //   one was left out for ten minutes for that)
+          const bool panel = std::any_of (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 1.0f; });
+
           AskAnew ();
-          robot.tried [{ aim_e::goal, robot.aim.id }] = now + 60.0;
+          robot.tried [{ aim_e::goal, robot.aim.id }] = now + (panel ? 30.0 : HacksLeft () ? 600.0 : 60.0);
           return false;
         }
       }
@@ -10396,6 +11973,21 @@ namespace
           return false;
         }
 
+        if (WaitsOut (now))
+        {
+          next = robot.pos;
+          return true;
+        }
+
+        if (robot.lame && to_.y > robot.pos.y - 0.5f)
+        {
+          Say ("does not get to its feet for a leap any more: a way without");
+
+          way.state = way_s::none;
+          StartWay (to);
+          return false;
+        }
+
         // (A leap with a dash goes straight up through a gap: from the very place)
         const bool dash = robot.dashes && to_.y - robot.pos.y > LeapHeight (Flat (to_, robot.pos) + 1.0f) - 0.25f && to_.y - robot.pos.y > 2.6f && Flat (to_, robot.pos) < 7.9f;
 
@@ -10449,6 +12041,10 @@ namespace
         // (Up onto something close by: straight up first, then over, if nothing is above.  By Pascal's village
         //   it bumped its head from below against the ledge it wanted onto)
         robot.leap.dash  = dash;
+        robot.leap.hurl  = runner.fair && ! dash && Flat (to_, robot.pos) > hurl_from - 1.0f && to_.y - robot.pos.y > LeapHeight (Flat (to_, robot.pos) + 1.0f) - 0.25f;
+
+        if (robot.leap.hurl)
+          Say ("... thrown on by the Pod");
 
         if (float off = 0.0f; dash && DashClear (robot.pos, to_, std::max (Flat (to_, robot.pos), 0.1f), off))
           robot.leap.off = off;
@@ -10544,6 +12140,14 @@ namespace
         const size_t ahead = std::min (way.at + 1, way.path.size () - 1);
 
         jump = way.path [way.at].jump;
+
+        if (jump && WaitsOut (now))
+        {
+          jump = false;
+          next = robot.pos;
+          return true;
+        }
+
         next = way.path [jump || way.path [ahead].jump || way.path [ahead].leap || leaps_next (way.at) ||
                           (runner.unaided && ! (Straight (way.path [ahead].pos) && Walkable (way.path [ahead].pos))) ? way.at : ahead].pos;
       }
@@ -10693,6 +12297,17 @@ namespace
       robot.talked   = now;
       robot.talk_at  = robot.pos;
       return false;
+    }
+
+    // (In a fit she does not get up a step of 0.8 m, which she does right after: at the end of the pipe above the crater)
+    else if (now - robot.stuck_at > 1.0 && Fit () > 0.0f && now - robot.fit_1st < 32.0)
+    {
+      // (Standing: at the top of the crater's ladder she slid off a slope she pushed against, 27 m down)
+      robot.stuck_at = now - 1.0;
+      robot.best_at  = runner.moved = now;
+      robot.gently   = true;
+      next           = robot.pos;
+      return true;
     }
 
     // Something rays do not see: around it, and after that another way
@@ -10966,6 +12581,485 @@ namespace
     return on;
   }
 
+  // Infected YoRHa around them, and his weapons don't harm those: 9S has to hack 2B first, who fights beside him.  Up to
+  //   her, no lock-on (only what is locked on is hacked then), and the button held.  (He hit at ten of them for nothing)
+  //     True while it is about that
+  bool
+  MateHacks (double now, float& x, float& y, uint32_t& buttons)
+  {
+    static double held = 0.0, said = -99.0, beside = 0.0;
+
+    const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+    if (now - robot.mate_at > 2.5 || player == 0 || ! Player9S () || AsMachine ())
+    {
+      held = 0.0;
+      return false;
+    }
+
+    uint32_t mate = 0;
+    vec_s    at;
+
+    Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+    {
+      if (vec_s p; id == 0x10000 && obj != player && Peek (obj + obj_pos, p) && std::isfinite (p.x + p.y + p.z) && (mate == 0 || Flat (p, robot.pos) < Flat (at, robot.pos)))
+      {
+        mate = handle;
+        at   = p;
+      }
+    });
+
+    if (mate == 0)
+      return false;
+
+    uint32_t target = 0;
+    float    fill   = 0.0f;
+
+    Peek (player + 0x16D80, target);
+    Peek (player + 0x16D84, fill);
+
+    const float off = Flat (at, robot.pos);
+
+    if (now - said > 3.0)
+    {
+      said = now;
+      Say (std::format ("the story waits for 9S to hack 2B at {}, {:.1f} m away: his target is {:08x} (she is {:08x}), {:.2f} of the ring, locked on {:08x}", Text (at), off, target, mate, fill, LockedOn ()));
+    }
+
+    runner.moved = now;
+    buttons     &= ~(pad_x | pad_b | pad_a | pad_rb | pad_lt | 0x0100u | 0x8000u);
+
+    if (LockedOn () != 0)
+    {
+      if (now - robot.lock_tap >= 0.6)
+        robot.lock_tap = now;
+
+      if (now - robot.lock_tap < 0.1)
+        buttons |= pad_lt;
+    }
+
+    // (A dodge first)
+    if ((buttons & pad_rt) != 0)
+    {
+      held = 0.0;
+      return true;
+    }
+
+    // (The infected can be hacked as well, one at a time, and there are ten: beside 2B he took whoever was in front of him.
+    //   Past her and back, until it is her)
+    if (off > 2.5f)
+      beside = now;
+
+    if (target != mate && now - beside < 8.0)
+    {
+      float turn = 0.0f;
+
+      if (off > 1.2f || std::fmod (now, 2.0) < 1.2)
+        Steer (at, x, y, turn);
+
+      held = 0.0;
+      return true;
+    }
+
+    x = y = 0.0f;
+
+    if (held == 0.0 || now - held > 5.0)
+      held = now;
+
+    if (now - held > 0.3)
+      buttons |= 0x8000u;
+
+    return true;
+  }
+
+  // Devola and Popola hold off the machines around the tower in the crater, and 9S has 180 seconds to hack it.  The game
+  //   offers it to him only within 5 m of its door, inside its ring, and while no machine he could hit stands within 7 m of
+  //     him; once begun, the hack stays on it.  So in front of the door, and the button held as soon as it is offered; until
+  //       then a machine nearby is hacked, the time stands still meanwhile.  (With the button held 4.7 m off the marker it was one
+  //         machine after the other, thirteen of them, until the time was up)
+  //         True while it is about that
+  bool
+  TowerHacks (double now, float& x, float& y, uint32_t& buttons)
+  {
+    static double held = 0.0, rose = 0.0, said = -99.0, last = 0.0, picked = -9.0, at_since = 0.0, shut_at [2] = { -99.0, -99.0 };
+    static float  to   = 3.14f, at_was = 0.0f, filled = 0.0f;
+
+    const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+    if (! runner.place.starts_with ("260_00_CD") || player == 0 || ! Player9S () || AsMachine ())
+      return false;
+
+    uint32_t  tower = 0, open = 0, state [2] = { };
+    uintptr_t body  = 0;
+    vec_s     mid;
+
+    Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
+    {
+      if (id == 0xC6000)
+      {
+        tower = handle;
+        body  = obj;
+      }
+    });
+
+    if (tower == 0 || ! Peek (body + obj_pos, mid) || ! Peek (body + obj_state, state) || ! Peek (body + 0x980, open) || state [0] != 0x956634CF || open == 0)
+      return false;
+
+    // (Its door: where it is hacked)
+    mid = { mid.x - 14.215f, mid.y + 1.154f, mid.z - 0.418f };
+
+    const float round_ = 4.0f, off = Flat (robot.pos, mid);
+
+    if (off > 30.0f)
+      return false;
+
+    // (Back from a hacking game)
+    if (now - std::exchange (last, now) > 0.5)
+      held = 0.0;
+
+    uint32_t target = 0, next = 0;
+    float    fill   = 0.0f, secs = 0.0f;
+
+    Peek (player + 0x16D80, target);
+    Peek (player + 0x16D84, fill);
+    Peek (player + 0x10A0C, next);
+    Peek (body   + 0xAF8,   secs);
+
+    std::vector <vec_s> foes;
+
+    Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
+    {
+      int32_t hp = 0;
+      vec_s   p;
+
+      if ((id >> 16) == 2 && Peek (obj + obj_hp, hp) && hp > 0 && Peek (obj + obj_pos, p) && std::isfinite (p.x + p.y + p.z) && Flat (p, mid) < 70.0f)
+        foes.push_back (p);
+    });
+
+    const auto place = [&](float a) { return vec_s { mid.x + round_ * std::cos (a), robot.pos.y, mid.z + round_ * std::sin (a) }; };
+    const auto clear = [&](const vec_s& p) { float d = 99.0f; for ( const auto& f : foes ) d = std::min (d, std::hypot (f.x - p.x, f.y - robot.pos.y, f.z - p.z)); return d; };
+    const float at   = std::atan2 (robot.pos.z - mid.z, robot.pos.x - mid.x);
+
+    runner.moved = now;
+    buttons     &= ~(pad_x | pad_b | pad_a | pad_lt | 0x0100u | 0x8000u);
+
+    if (LockedOn () != 0)
+    {
+      if (now - robot.lock_tap >= 0.6)
+        robot.lock_tap = now;
+
+      if (now - robot.lock_tap < 0.1)
+        buttons |= pad_lt;
+    }
+
+    const bool its_turn = next == tower || (target == tower && fill > 0.0f), any = off < round_ + 1.5f && clear (robot.pos) < 8.5f && next != tower;
+
+    if (now - said > 1.5)
+    {
+      said = now;
+      Say (std::format ("the tower's hack: {:.0f} s gone, at {:.0f} deg of its door, {:.1f} m from it, the nearest machine {:.1f} m away, his target is {} ({:.2f}), going to {:.0f} deg", secs, at * 57.3f, off, clear (robot.pos),
+                        its_turn ? "the tower" : next == 0 ? "nothing" : std::format ("{:08x}", next), fill, to * 57.3f));
+    }
+
+    if (its_turn || (any && next != 0))
+    {
+      x = y = 0.0f;
+      buttons &= ~(pad_rt | pad_rb);
+
+      if (held == 0.0)
+      {
+        held = now;
+        rose = now;
+      }
+
+      if (fill > filled + 0.001f)
+        rose = now;
+
+      filled = fill;
+
+      // (The tower's ring takes some 40 s, and fills only while the button stays down: anew only when it does not fill.  Let
+      //   go of after 5 s, it stood still)
+      if (now - rose < 3.0)
+        buttons |= 0x8000u;
+      else if (now - rose > 3.2)
+        held = 0.0;
+
+      return true;
+    }
+
+    held   = 0.0;
+    filled = 0.0f;
+
+    // (A dodge first)
+    if ((buttons & pad_rt) != 0)
+      return true;
+
+    // Where to: far enough from all of them, and not far to go
+    if (now - picked > 0.4)
+    {
+      float best = -1.0e9f;
+
+      picked = now;
+
+      for ( int i = -10 ; i <= 10 ; ++i )
+      {
+        const float a = at + 0.1745f * static_cast <float> (i);
+
+        // (The tower's side of the door)
+        if (std::cos (a) > -0.6f || (i > 0 && now - shut_at [1] < 6.0) || (i < 0 && now - shut_at [0] < 6.0))
+          continue;
+
+        const float d = std::min (clear (place (a)), 13.0f) - 0.12f * round_ * 0.1745f * static_cast <float> (std::abs (i)) + (std::abs (a - to) < 0.2f ? 1.5f : 0.0f);
+
+        if (d > best)
+        {
+          best = d;
+          to   = a;
+        }
+      }
+
+      if (std::abs (at - at_was) > 0.04f || at_since == 0.0)
+      {
+        at_was   = at;
+        at_since = now;
+      }
+    }
+
+    const float way_ = to - at;
+
+    // (Something in the way: a jump, then the other way round)
+    if (std::abs (way_) > 0.12f && std::abs (off - round_) < 2.0f && at_since != 0.0 && now - at_since > 0.8)
+    {
+      if (now - at_since < 0.95)
+        buttons |= pad_a;
+
+      else if (now - at_since > 1.8)
+      {
+        shut_at [way_ > 0.0f ? 1 : 0] = now;
+        at_since                      = now;
+        picked                        = -9.0;
+      }
+    }
+
+    if (float turn = 0.0f; std::abs (way_) > 0.12f || std::abs (off - round_) > 0.4f)
+      Steer (off > round_ + 2.0f ? place (to) : place (at + std::clamp (way_, -0.2f, 0.2f)), x, y, turn);
+    else
+      x = y = 0.0f;
+
+    return true;
+  }
+
+  // As 9S himself: an enemy that lasts is hacked now and then, with the button held.  (Eve, in the middle of the fight with him:
+  //   his 33,121 health fills up again every two minutes, and both copies hit at him for ten)
+  void
+  BossHacks (double now, float& x, float& y, uint32_t& buttons)
+  {
+    static uint32_t whom = 0;
+    static double   since = 0.0, seen = 0.0, from = 0.0, off = 0.0, last = 0.0;
+    static int      times = 0, vain = 0;
+    static float    most  = 0.0f;                          // how full the ring got ...
+    static double   rose  = 0.0, left_at = 0.0;            // ... when, and when it last stepped back for it
+    static vec_s    back;
+
+    // (Back from a hacking game)
+    if (now - std::exchange (last, now) > 0.5)
+    {
+      if (from != 0.0)
+        off = now + 4.0;
+
+      from = 0.0;
+      vain = 0;
+    }
+
+    const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+
+    // (Or one on a ledge nobody gets up to.  The Pod took 5 a second of its 2,358, over the edge)
+    const bool perched = robot.perch != 0 && robot.perch == robot.aim.obj && (robot.aim.type == ringed_id || robot.aim.pos.y - robot.pos.y > 4.0f);
+
+    // (And the ordinary ones of the third playthrough: in the tower in the Amusement Park a blow of theirs takes 2,677 of his 3,494,
+    //   and nothing hurts him in there)
+    const bool plain = ! perched && ! robot.aim.hack && robot.aim.most >= 1500 && robot.aim.most < 8000 && runner.fair && ! Bursts (robot.aim.type) && SK_FAR_DebugTools_PlayerLevel () >= 40;
+
+    if (player == 0 || robot.aim.kind != aim_e::enemy || (robot.aim.most < 8000 && ! robot.aim.hack && ! perched && ! plain) || AsMachine () || ! Player9S ())
+    {
+      from = 0.0;
+      return;
+    }
+
+    // (To be hacked: no blow, no shot, no Pod program)
+    if (robot.aim.hack)
+      buttons &= ~(pad_rb | pad_x | 0x0100u | 0x8000u);
+
+    if (whom != robot.aim.id || now - seen > 30.0)
+    {
+      whom  = robot.aim.id;
+      since = now;
+      times = 0;
+      vain  = 0;
+    }
+
+    seen = now;
+
+    uint32_t target = 0;
+    float    fill   = 0.0f;
+
+    Peek (player + 0x16D80, target);
+    Peek (player + 0x16D84, fill);
+
+    // Hurt, he limps: no dodge, no blow, and no faster than a walk (the story has it so for the end of the fight with Eve).
+    //   Up to him then, and the button held.  (It stood there, pressing for a dodge that never came, and took 40 hits)
+    uint32_t hurt [2] = { };
+    float    shock    = 0.0f;
+
+    Peek (player + 0x16ED4, hurt [0]);
+    Peek (player + 0x16ED8, hurt [1]);
+    Peek (player + 0x16EDC, shock);
+
+    if (hurt [0] != 0 || hurt [1] != 0 || shock > 0.0f)
+    {
+      static double held = 0.0, rises = 0.0, said = 0.0;
+      static float  full = 0.0f;
+
+      if (now - said > 60.0)
+      {
+        said = now;
+        Say (std::format ("limps: goes to the enemy at {}, {:.0f} m away, to hack it", Text (robot.aim.pos), Flat (robot.aim.pos, robot.pos)));
+      }
+
+      buttons &= ~(pad_rt | pad_a | pad_x | pad_b | 0x8000u);
+      from     = 0.0;
+
+      if (Flat (robot.aim.pos, robot.pos) > 9.0f)
+      {
+        float turn = 0.0f;
+        Steer (robot.aim.pos, x, y, turn);
+      }
+
+      else
+        x = y = 0.0f;
+
+      if (target != robot.aim.id)
+      {
+        held = 0.0;
+        return;
+      }
+
+      if (held == 0.0 || fill > full + 0.002f || fill < full - 0.1f)
+      {
+        rises = now;
+        full  = fill;
+      }
+
+      if (held == 0.0)
+        held = now;
+
+      // (Nothing comes of it: let go for a moment, and again)
+      if (now - rises > 2.5)
+      {
+        if (now - rises > 2.7)
+          held = 0.0;
+
+        return;
+      }
+
+      buttons |= 0x8000u;
+      return;
+    }
+
+    // (A dodge first, and then some blows: with the button held again at once it stood in front of the tank most of the time, and used up
+    //   20 recovery items in half a minute)
+    if (from != 0.0 && (buttons & pad_rt) != 0)
+      off = now + 1.0 + 0.5 * std::min (++vain, 6);
+
+    //   (Close by, or four times in vain: the blade)
+    if (plain && from == 0.0 && ((times >= 4 && robot.aim.most < 4000) || Flat (robot.aim.pos, robot.pos) < 3.0f))
+      return;
+
+    if ((now - since < (plain ? 0.5 : 15.0) && ! robot.aim.hack && ! perched) || now < off || (buttons & pad_rt) != 0 || target != robot.aim.id ||
+          Flat (robot.aim.pos, robot.pos) > (perched ? 22.0f : 14.0f) || std::abs (robot.aim.pos.y - robot.pos.y) > (perched ? 14.0f : 9.0f))
+    {
+      from = 0.0;
+      return;
+    }
+
+    // (From a few steps off, 2B in front: beside him, Eve hit him three times before the ring was full)
+    if (from == 0.0 && Flat (robot.aim.pos, robot.pos) < 6.5f && ! plain)
+    {
+      if (now - left_at > 12.0)
+      {
+        float least = 1e9f;
+
+        for ( int i = 0 ; i < 16 ; ++i )
+        {
+          const float angle = i * 0.3927f;
+          const vec_s p     = { robot.aim.pos.x + 9.0f * std::cos (angle), robot.pos.y, robot.aim.pos.z + 9.0f * std::sin (angle) };
+
+          if (Flat (p, robot.pos) < least && Walkable (p) && Straight (p))
+          {
+            least = Flat (p, robot.pos);
+            back  = p;
+          }
+        }
+
+        if (least < 1e9f)
+          left_at = now;
+      }
+
+      if (now - left_at < 2.5 && Flat (back, robot.pos) > 1.0f)
+      {
+        float turn = 0.0f;
+
+        Steer (back, x, y, turn);
+        buttons &= ~(pad_a | pad_x | pad_b);
+        return;
+      }
+    }
+
+    if (from == 0.0)
+    {
+      from = now;
+      rose = now;
+      most = 0.0f;
+
+      if ((++times <= 3 && ! plain) || times % 10 == 0)
+        Say (std::format ("hacks the enemy at {}, {:.1f} m away, time {}: {} of {} health", Text (robot.aim.pos), Flat (robot.aim.pos, robot.pos), times, robot.aim.hp, robot.aim.most));
+    }
+
+    // (Eve's ring takes longer: it was half full after 3.5 s)
+    if (fill > most + 0.002f)
+    {
+      most = fill;
+      rose = now;
+    }
+
+    if (now - from > 3.5 && (now - rose > 1.5 || now - from > 12.0))
+    {
+      if (times <= 3 || times % 10 == 0)
+        Say (std::format ("held the button to hack it for {:.1f} s: {:.2f} of the ring", now - from, most));
+
+      // (The ring is full, and nothing: it lets only machines in.  One of the City Ruins' six, and five are enough: the
+      //   others first)
+      if (robot.aim.hack && most > 0.97f && times >= 2 && robot.goals.size () > 1)
+      {
+        Say (std::format ("the enemy at {} can not be hacked like that: leaves it for later", Text (robot.aim.pos)));
+
+        robot.skip [robot.aim.obj] = now + 1800.0;
+
+        if (const auto on = std::min_element (robot.goals.begin (), robot.goals.end (), [&](const aim_s& a, const aim_s& b) { return Flat (a.pos, robot.aim.pos) < Flat (b.pos, robot.aim.pos); }); Flat (on->pos, robot.aim.pos) < 60.0f)
+          robot.tried [{ aim_e::goal, on->id }] = now + 1800.0;
+
+        robot.aim = { };
+        way.state = way_s::none;
+      }
+
+      off  = now + 3.0;
+      from = 0.0;
+      return;
+    }
+
+    buttons = (buttons & ~(pad_a | pad_x | pad_b)) | 0x8000u;
+  }
+
   // Unaided: keeps its place on such a belt while it stands and thinks.  (Below the abandoned factory one took it
   //   back to where it began during each look for a way)
   void
@@ -11038,10 +13132,16 @@ namespace
       {
         w.goes = -1;
         w.low  = plate.y;
-        w.fell = now;
 
-        if (w.rose != 0.0)
-          w.open = static_cast <float> (now - w.rose);
+        // (It shakes when it hits the belt.  Taken for up and down again it was "up for 0.00 s", and the robot waited
+        //   before it all through the next time it was up, again and again)
+        if (w.rose == 0.0 || now - w.rose > 1.0)
+        {
+          w.fell = now;
+
+          if (w.rose != 0.0)
+            w.open = static_cast <float> (now - w.rose);
+        }
       }
 
       else if (w.goes == -1 && plate.y > w.low + 0.25f)
@@ -11240,7 +13340,7 @@ namespace
     //   (Or none of its blows has got through for a while: two that swung their arms without end, and it kept 5 m off)
     const bool tires   = runner.fair && now - robot.fight_at > 6.0 && now - robot.fight_since > 6.0;
     const bool strikes = robot.form == form_e::foot && ! boss.on && robot.aim.kind == aim_e::enemy && ! robot.aim.big && robot.aim.hp > 0 && robot.aim.hp < 5000 &&
-                           robot.aim.type != 0x2005D && Flat (robot.aim.pos, robot.pos) < (tires ? 9.0f : 4.0f) && std::abs (robot.aim.pos.y - robot.pos.y) < 2.5f;
+                           ! Bursts (robot.aim.type) && Flat (robot.aim.pos, robot.pos) < (tires ? 9.0f : 4.0f) && std::abs (robot.aim.pos.y - robot.pos.y) < 2.5f;
 
     //   (And with a crowd around it, healthy and with enough to heal with: at them)
     const bool brave   = strikes && runner.fair && robot.aim.most < 4000 && robot.share > 0.5f && robot.medicine >= 8 && now - robot.healed_seen < 0.5 &&
@@ -11298,7 +13398,7 @@ namespace
       {
         float to_x = lined ? line_x : x, to_y = lined ? line_y : y;
 
-        if (evades != 0.0 && robot.form == form_e::foot)
+        if (evades != 0.0 && robot.form == form_e::foot && evades - robot.spares > 2.0)
           PodAtShots (aimed, aim_x, aim_y, buttons);
 
         if (evades != 0.0 && robot.form == form_e::foot && runner.unaided)
@@ -11330,6 +13430,9 @@ namespace
           MachineHacks (evades, buttons);
         }
 
+        else if (evades != 0.0 && runner.unaided && robot.form == form_e::foot && ! TowerHacks (evades, to_x, to_y, buttons) && ! MateHacks (evades, to_x, to_y, buttons))
+          BossHacks (evades, to_x, to_y, buttons);
+
         pad_was [0] = to_x;
         pad_was [1] = to_y;
         pad_with    = buttons;
@@ -11346,7 +13449,8 @@ namespace
     if (s.loading)
       return;
 
-    if (SaveGame (now, pad.buttons) || Gear (now, pad.buttons))
+    //   (Not among the names of ending E's credits: it tried to sort its chips there)
+    if (s.phase != 0xF31 && (SaveGame (now, pad.buttons) || Gear (now, pad.buttons)))
       return;
 
     // A window the game waits for (a tutorial, a menu): cancel, then confirm, nothing else moves meanwhile
@@ -11373,10 +13477,76 @@ namespace
     const bool cutscene = SK_FAR_Game_CutscenePlaying () != 0;
 
     // The game has the control: a cutscene, a talk.  A window with text may wait for a button.
-    if (cutscene || ! sees)
+    const bool finale = runner.finale && runner.last_part && s.phase == 0xF31;
+    const bool outro  = runner.finale && runner.last_part && (s.place == "BackTitle_True" || s.place == "BackTitle_FIN");
+
+    if (cutscene || ! sees || finale || outro)
     {
       if (robot.blind == 0.0)
         robot.blind = now;
+
+      // The Pods among themselves, whom to support and whom to watch.  The cursor is on none of the two at first: "back"
+      //   moves it to the last, up to the first, A2, and then it confirms
+      if (runner.unaided && ! cutscene && (runner.place.starts_with ("60_CD_POD") || runner.place.find ("_Pod_Talk") != std::string::npos || runner.place.find ("_Branch_A2_9S") != std::string::npos))
+      {
+        if (static double said = -100.0; now - said > 30.0)
+          Say ("the Pods talk among themselves: confirms"), said = now;
+
+        if (static int step = 0; now - robot.blind > 2.0)
+        {
+          if (now - robot.pressed >= 0.7)
+            ++step;
+
+          tap (step % 3 == 0 ? pad_b : step % 3 == 1 ? 0x0001u : pad_a, 0.7);
+        }
+
+        robot.stuck_at = robot.near_since = 0.0;
+        return;
+      }
+
+      // On top of the machines' tower, before A2 and 9S fight: whom to play, asked while the game has the control still.
+      //   A2 first, and 9S once it has seen her ending.  (The game's own name for that is D, 340_D_Tower_A2win: players know
+      //     it as C)
+      //     (Then "Are you sure?", yes and no: every second question is that one)
+      int answers = 0, at = 0;
+
+      if (const bool asks = runner.unaided && (TalkAsks (answers, at) || NovelChoice (answers, at)); ! asks)
+        robot.chooses = false;
+
+      else
+      {
+        static double last_at = -100.0;
+        static int    asked   = 0;
+
+        if (now - last_at > 20.0)
+          asked = 0;
+
+        last_at = now;
+
+        if (! robot.chooses)
+          ++asked;
+
+        const int want = runner.place.starts_with ("330_") && answers == 2 && asked % 2 == 1 && ! SK_FAR_DebugTools_HasToken ("ending_D") ? 1 : 0;
+
+        if (! std::exchange (robot.chooses, true))
+        {
+          robot.pressed = now;
+          Say (std::format ("is asked to choose with the game in control, {} answers: picks number {}", answers, want + 1));
+        }
+
+        if (now - robot.pressed > 0.7)
+        {
+          robot.pressed = now;
+          robot.answers = at < want ? pad_down : at > want ? pad_up : pad_a;
+        }
+
+        if (now - robot.pressed < 0.1)
+          pad.buttons |= robot.answers;
+
+        robot.stuck_at = robot.near_since = 0.0;
+        runner.moved   = now;
+        return;
+      }
 
       // A text over the whole screen: reads on, line by line.  (Hundreds of lines about the opera singer: the run took it
       //   for standing still, and then for the screens after a death)
@@ -11388,8 +13558,88 @@ namespace
         if (std::exchange (robot.text_was, text) != text)
           runner.moved = now;
 
+        robot.text_at = now;
+
         tap (pad_b, 0.6);
 
+        robot.stuck_at = robot.near_since = 0.0;
+        return;
+      }
+
+      // Ending E: shoots its way through the names of those who made the game
+      //   (After five deaths: "Connect to the network?", for what others offer to help with.  Yes, the first, only reads)
+      if (finale && s.place == "shooting" && SystemAsks ())
+      {
+        if (static double said = -100.0; now - said > 30.0)
+          Say ("the credits: the game asks whether to connect to the network: yes"), said = now;
+
+        tap (pad_a, 1.5);
+
+        runner.moved   = now;
+        robot.stuck_at = robot.near_since = 0.0;
+        return;
+      }
+
+      if (finale && s.place == "shooting")
+      {
+        float aim [2] = { };
+
+        if (SK_FAR_HackPlayer_Credits (pad.buttons, pad.x, pad.y, aim [0], aim [1]))
+        {
+          pad.turn = aim [0];
+          pad.tilt = aim [1];
+        }
+
+        //   (The Pods' lines go on by themselves, "RESCUE OFFER RECEIVED FROM ..." does not: it waited there for four minutes)
+        static double line_at = 0.0;
+
+        if (! TalkWhole ())
+          line_at = now;
+
+        else if (now - line_at > 3.0)
+          tap (pad_b, 1.5);
+
+        runner.moved   = now;
+        robot.stuck_at = robot.near_since = 0.0;
+        return;
+      }
+
+      // After ending E: a few words to other players ("I did my best." "One thing is certain:" "I'm rooting for you.", each of which
+      //   opens a list to choose from, and "Finish"), which FAR keeps from being sent, then the Pods' questions, answered above.
+      //     Out of a list, one further, confirm: comes to "Finish" from wherever the cursor is, and changes no word
+      if (outro && ! cutscene)
+      {
+        static double shut_at = 0.0, whole_at = 0.0;
+
+        if (TalkOpen ())
+          shut_at = now;
+
+        if (! TalkWhole ())
+          whole_at = now;
+
+        if (SystemAsks ())
+          tap (pad_a, 3.0);
+
+        else if (TalkOpen ())
+        {
+          if (now - whole_at > 3.0)
+            tap (pad_b, 1.5);
+        }
+
+        else if (const double t = now - shut_at - 3.0; t > 0.0)
+        {
+          static constexpr uint32_t round [] = { pad_b, pad_down, pad_a, 0, 0, 0 };
+
+          const size_t k = static_cast <size_t> (t);
+
+          if (static double said = -100.0; k == 0 && now - std::exchange (said, now) > 5.0)
+            Say ("ending E: words to other players, which stay on this PC: \"Finish\"");
+
+          if (t - k < 0.12)
+            pad.buttons |= round [k % std::size (round)];
+        }
+
+        runner.moved   = now;
         robot.stuck_at = robot.near_since = 0.0;
         return;
       }
@@ -11397,7 +13647,7 @@ namespace
       // Dead: "Body Report" (Change Message, Continue; the cursor is on the first, and confirm would open
       //   the words to choose from), the first time what the Reliquary is (closes with confirm), and it is back
       //   (Begun from here, and it never had the control: dead already)
-      if (runner.unaided && runner.dead_at == 0.0 && runner.from == "here" && runner.control == 0.0 && runner.passed == 0 && ! cutscene && now - runner.since > 30.0 && now - robot.blind > 30.0 &&
+      if (runner.unaided && ! runner.last_part && runner.dead_at == 0.0 && runner.from == "here" && runner.control == 0.0 && runner.passed == 0 && ! cutscene && now - runner.since > 30.0 && now - robot.blind > 30.0 && now - robot.text_at > 30.0 &&
             s.place.find ("bunker_Setup") == std::string::npos)
       {
         Say ("never had the control: takes this for the screens after a death");
@@ -11406,7 +13656,8 @@ namespace
 
       if (runner.dead_at != 0.0)
       {
-        if (const double t = now - runner.dead_at - 6.0 ; t > 0.0)
+        // (GAME OVER, with "Load Game" and "Return to Title Screen": the runner loads its save instead)
+        if (const double t = now - runner.dead_at - 6.0 ; t > 0.0 && ! LastBody ())
         {
           const int k = static_cast <int> (t / 1.5);
 
@@ -11493,7 +13744,8 @@ namespace
         }
 
         // (A document in a memory, as the "YoRHa Body Storage Records" in 9S's own, closes with confirm only)
-        if (Hacking () && now - robot.blind > 6.0 && static_cast <int> ((now - robot.blind) / 3.0) % 2 == 0)
+        //   (And so does a question about a text over the whole screen: "back" moves the cursor to the last answer)
+        if ((Hacking () || (runner.unaided && NovelAsks ())) && now - robot.blind > 6.0 && static_cast <int> ((now - robot.blind) / 3.0) % 2 == 0)
           tap (pad_a, 1.5);
         else
           tap (pad_b, 1.5);
@@ -11501,8 +13753,22 @@ namespace
 
       // "Items Obtained" closes with confirm only, and counts as part of the cutscene before it (the Ocean
       //   Access Key at the end of scene 211).  Confirm does nothing to a cutscene
+      //   (Not in a talk whose lines end with their voices: a press while a line is typed makes all later ones wait for a button.
+      //     The one before the last choice on the Tower took 117 s instead of 78)
       if (cutscene && now - robot.blind > 40.0)
-        tap (pad_a, 5.0);
+      {
+        static double seen = 0.0, whole_at = 0.0;
+
+        if (! TalkWhole () || now - seen > 1.0)
+          whole_at = now;
+
+        seen = now;
+
+        if (! TalkOpen ())
+          tap (pad_a, 5.0);
+        else if (TalkWaits () || now - whole_at > 12.0)
+          tap (pad_a, 1.5);
+      }
 
       robot.stuck_at = robot.near_since = 0.0;
       return;
@@ -11573,8 +13839,9 @@ namespace
 
         // (Nothing to heal with: past the ordinary ones, if the story goes on somewhere else.  In the City Ruins 13 of
         //   them, and the camp with its traders 300 m further on: it died in one crowd or the next five times.  Not
-        //     past those the story waits for)
-        const bool away = runner.unaided && ! boss.on && ! robot.goals.empty () && now > robot.seek_until + 60.0 && now > robot.fight_till + 60.0 &&
+        //     past those the story waits for, nor past a boss.  Eve had 4,300 of 33,121 left)
+        const bool away = runner.unaided && ! boss.on && ! robot.unit && ! Hacking () && ! robot.goals.empty () && now > robot.seek_until + 60.0 && now > robot.fight_till + 60.0 &&
+                            std::none_of (robot.enemies.begin (), robot.enemies.end (), [&](const auto& e) { return e.most >= 8000 && Flat (e.pos, robot.pos) < 60.0f; }) &&
                             std::none_of (robot.goals.begin (), robot.goals.end (), [&](const auto& g) { return Flat (g.pos, robot.pos) < 40.0f; });
 
         if (runner.fair && items == 0 && away && now + 5.0 > robot.field.pass &&
@@ -11586,10 +13853,19 @@ namespace
           robot.field.pass = now + 15.0;
         }
 
-        const float next  = static_cast <float> (SK_FAR_RobotDodge_Worst ()) * (runner.unaided && items >= 10 ? 1.25f : 1.0f);
-        const bool  grave = static_cast <float> (hp) <= next && share < 0.9f;
+        //   (... and that much longer.  In the tower in the Amusement Park one took the 2,677 it had left, six minutes after the
+        //     last one, with 35 in its bag)
+        //     (Ten were many before: in the machines' tower, with no trader anywhere, it used one every ten seconds at 78 % of its
+        //       health, for one such blow minutes before)
+        const bool  many  = runner.unaided && items >= 18;
+        const float next  = static_cast <float> (SK_FAR_RobotDodge_Worst (many ? 600.0 : 90.0)) * (many ? 1.25f : 1.0f);
+        const bool  grave = share < 0.9f && (static_cast <float> (hp) <= next ||
+                                               // (Plenty of them, and blows that take most of it about: never far from whole)
+                                               (runner.unaided && items >= 20 && share < 0.85f && next > 0.6f * static_cast <float> (most)));
 
-        if (hp > 0 && (share < 0.5f || grave) && now - robot.healed > (grave ? 1.5 : 4.0))
+        //   (Where the next one kills, one after the other: a player opens the quick menu for that, and nothing moves meanwhile.
+        //     On the machines' tower's elevator each shot takes 3,262 of A2's 3,793)
+        if (hp > 0 && (share < 0.5f || grave) && now - robot.healed > (grave && runner.unaided && static_cast <float> (hp) <= next ? 0.6 : grave ? 1.5 : 4.0))
         {
           int id = -1;
 
@@ -11657,7 +13933,13 @@ namespace
     //     whether to go on, and was told no at the third, five times over)
     if (int answers = 0, at = 0; TalkAsks (answers, at))
     {
-      const int most = robot.aim.kind == aim_e::quest ? 8 : 3;
+      //   (Back at the list of a screen's old stories after one of them: enough.  Each takes longer than the 10 s above,
+      //     and copy after copy read them all over again)
+      const bool enough = runner.unaided && now - robot.text_at < 15.0;
+      const int  most   = enough ? 0 : robot.aim.kind == aim_e::quest ? 8 : 3;
+
+      if (enough)
+        robot.text_at = now - 5.0;
 
       if (! std::exchange (robot.chooses, true))
       {
@@ -11675,10 +13957,26 @@ namespace
           robot.questions++;
 
         robot.choices = answers;
+
+        if (runner.unaided && answers == 2 && robot.questions < most)
+        {
+          if (robot.second.contains (robot.asked))
+            robot.questions = most;
+
+          else
+          {
+            robot.chose_by   = robot.asked;
+            robot.chose_when = now;
+          }
+        }
+
         Say (std::format ("is asked to choose, {} answers: picks the {}", answers, robot.questions < most ? "first" : "last"));
       }
 
       const int want = robot.questions < most ? 0 : answers - 1;
+
+      if (robot.chose_by != 0)
+        robot.chose_when = now;
 
       robot.talks_at = now;
 
@@ -11793,6 +14091,7 @@ namespace
               Say (std::format ("goes for the {} enemies near who it talked to", n));
 
             robot.fight_for  = at;
+            robot.fight_tall = 12.0f;
             robot.fight_till = now + 60.0;
             robot.field      = { };        // (what it fought before does not count: nor is it on past these)
             robot.spent.clear ();          // (nor how long it was after those of the round before: the same places in memory)
@@ -11810,7 +14109,12 @@ namespace
 
         AskAnew ();
         robot.reached.insert (robot.aim.id);
-        robot.tried [{ aim_e::goal, robot.aim.id }] = now + 90.0;
+        robot.tried [{ aim_e::goal, robot.aim.id }] = now + (robot.goals.size () > 1 || ! runner.unaided ? 90.0 : 30.0);
+
+        // (And then back to it, whatever else it is after.  The camp's leader has more to say the second time she is asked
+        //   about the fuel filter, and A2 ran at a wall for four minutes, to an area behind it)
+        robot.again    = robot.aim.id;
+        robot.again_at = now + 90.0;
       }
 
       robot.listens = 0.0;
@@ -11830,6 +14134,9 @@ namespace
 
     if (robot.dashes && now - robot.penned > 180.0)
       robot.dashes = false;
+
+    if (robot.hurls && now - robot.hurls_at > 480.0)
+      robot.hurls = false;
 
     if (now < robot.heap_until && std::any_of (robot.heaps.begin (), robot.heaps.end (), [&](const vec_s& p) { return Flat (p, robot.heap) < 0.5f; }))
     {
@@ -11922,7 +14229,8 @@ namespace
         continue;
 
       // (An item it took stays in the list, wherever the player is: the button for 5 s, 150 m from it)
-      if (Flat ({ p.pos [0], p.pos [1], p.pos [2] }, robot.pos) > 8.0f)
+      //   (Nor a lift's button on the floor below)
+      if (Flat ({ p.pos [0], p.pos [1], p.pos [2] }, robot.pos) > 8.0f || (runner.unaided && std::abs (p.pos [1] - robot.pos.y) > 6.0f))
         continue;
 
       // (A crate: only when it finds no way past it)
@@ -12006,6 +14314,19 @@ namespace
 
       double& until = robot.used [p.owner];
 
+      // (The old stories on a screen in the Resistance Camp, once: two minutes each time it came past)
+      if (runner.unaided && (robot.read.contains (p.owner) || now - robot.text_at < 8.0))
+      {
+        bool screen = false;
+        Characters ([&](uint32_t handle, uintptr_t, uint32_t id) { screen |= handle == p.owner && id == 0xCA102; });
+
+        if (screen)
+        {
+          robot.read.insert (p.owner);
+          continue;
+        }
+      }
+
       if (until == 0.0 || now > until + 60.0)
       {
         until = now + 5.0;
@@ -12036,6 +14357,46 @@ namespace
         tap (pad_b, 1.2);
         return;
       }
+    }
+
+    // (Before the pilot in the wreck of the flight unit: B does something once 9S looks at them)
+    if (robot.aim.kind == aim_e::zone && (robot.aim.id >> 24) == 0xE8 && robot.aim.local.x != 0.0f && Flat (robot.aim.pos, robot.pos) < 0.9f && ! TalkOpen ())
+    {
+      const auto player = reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ());
+      float      turn   = 0.0f;
+
+      const vec_s to = robot.aim.local;
+
+      if (player != 0 && Peek (player + 0x94, turn) && std::abs (std::remainder (turn - std::atan2 (to.x - robot.pos.x, to.z - robot.pos.z), 6.2831853f)) > 0.35f)
+        Steer (to, pad.x, pad.y, pad.turn);
+      else
+        tap (pad_b, 1.2);
+
+      return;
+    }
+
+    // (The door up the stairs behind Devola and Popola is not in that list either)
+    if (robot.aim.kind == aim_e::zone && (robot.aim.id >> 24) == 0xE6 && Flat (robot.aim.pos, robot.pos) < 0.9f && std::abs (robot.aim.pos.y - robot.pos.y) < 2.0f && ! TalkOpen ())
+    {
+      static uint32_t at    = 0;
+      static double   since = 0.0;
+
+      if (std::exchange (at, robot.aim.id) != robot.aim.id || now - since > 20.0)
+        since = now;
+
+      // (Open: it had the door before it, and went on pressing)
+      const bool shut = std::any_of (robot.gates.begin (), robot.gates.end (), [&](const aim_s& g) { return g.id == robot.aim.id; });
+
+      if (shut && now - since < 5.0)
+      {
+        tap (pad_b, 1.2);
+        return;
+      }
+
+      if (shut)
+        robot.tried [{ robot.aim.kind, robot.aim.id }] = now + 20.0;
+
+      robot.aim = { };
     }
 
     // A lift with a call button beside its door, which the game's list of prompts does not have (in the caves under
@@ -12070,9 +14431,11 @@ namespace
 
     if (runner.unaided && robot.form == form_e::foot && (robot.aim.kind == aim_e::goal || (robot.aim.id & 0xFF000000) == 0xE3000000) &&
           //   (The marker behind the abandoned factory's boss hangs 5.4 m above the floor)
-          Flat (robot.aim.pos, robot.pos) < 5.0f && std::abs (robot.aim.pos.y - robot.pos.y) < 7.0f)
+          Flat (robot.aim.pos, robot.pos) < 7.0f && std::abs (robot.aim.pos.y - robot.pos.y) < 7.0f &&
+          //   (Something to be hacked near its door: not the lift's button)
+          std::none_of (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 1.0f; }))
     {
-      constexpr uint32_t door_id = 0xF0202, other_id = 0xF0203, cabin_id = 0xF0200, open_ = 0x4BD0F3F2;
+      constexpr uint32_t door_id = 0xF0202, other_id = 0xF0203, up_id = 0xF0210, cabin_id = 0xF0200, open_ = 0x4BD0F3F2;
 
       vec_s    door, cabin, button = robot.aim.pos;
       uint32_t state = 0;
@@ -12081,7 +14444,7 @@ namespace
 
       Characters ([&](uint32_t, uintptr_t obj, uint32_t id)
       {
-        if (vec_s p; (id == door_id || id == other_id || id == cabin_id) && Peek (obj + obj_pos, p) && Flat (p, robot.pos) < 8.0f)
+        if (vec_s p; (id == door_id || id == other_id || id == up_id || id == cabin_id) && Peek (obj + obj_pos, p) && Flat (p, robot.pos) < 8.0f)
         {
           if (id == cabin_id)
             cabin = p;
@@ -12089,7 +14452,7 @@ namespace
           else if (std::abs (p.y - robot.pos.y) < 2.0f && Peek (obj + obj_state, state) && Peek (obj + obj_turn, q))
           {
             door  = p;
-            other = id == other_id;
+            other = id != door_id;
           }
         }
       });
@@ -12144,8 +14507,11 @@ namespace
         }
 
         // (Its own button, where the story's marker is not on it: behind the abandoned factory's boss it pressed in vain
-        //   in front of the door's middle)
-        const bool own = ! other && (now - robot.lift_talk < 60.0 || (robot.aim.id & 0xFF000000) == 0xE3000000 || robot.aim.pos.y - robot.pos.y > 2.5f);
+        //   in front of the door's middle.  Nor where it is in the cabin: at the machines' unit in the forest it stood against
+        //     the shut door.  Nor where it is behind the door's wall: at the one in the Amusement Park it walked against that)
+        const bool in_wall = (robot.aim.pos.x - door.x) * (cabin.x - door.x) + (robot.aim.pos.z - door.z) * (cabin.z - door.z) > 0.5f * Flat (cabin, door);
+
+        const bool own = ! other && (in_wall || now - robot.lift_talk < 60.0 || (robot.aim.id & 0xFF000000) == 0xE3000000 || robot.aim.pos.y - robot.pos.y > 2.5f || Flat (robot.aim.pos, cabin) < 1.5f);
 
         if (state != open_ && own)
         {
@@ -12153,13 +14519,29 @@ namespace
             return;
 
           const float dx = cabin.x - door.x, dz = cabin.z - door.z, d = std::max (std::hypot (dx, dz), 0.1f);
-          button = { door.x - dx / d * 1.2f + dz / d * 2.2f, robot.pos.y, door.z - dz / d * 1.2f - dx / d * 2.2f };
+          button = { door.x - dx / d * 0.9f + dz / d * 2.0f, robot.pos.y, door.z - dz / d * 0.9f - dx / d * 2.0f };
         }
 
         if (state != open_)
         {
-          if (Flat (button, robot.pos) < (other || own ? 0.6f : 1.6f))
+          // (Its own: offered from half a metre around that place only, to someone who faces it)
+          //   (Come to it less than a metre from it, it pressed right there, in vain)
+          static double off_it = 0.0, at_it = 0.0;
+
+          const float by_it = Flat (button, robot.pos);
+
+          if (by_it > 1.0f || off_it > now || std::abs (now - std::exchange (at_it, now)) > 2.0)
+            off_it = now;
+
+          if (by_it < (own ? 0.35f : other ? 0.6f : 1.6f) || (own && now - off_it > 4.0))
           {
+            if (own && std::fmod (now, 1.5) < 0.2)
+            {
+              Steer ({ button.x + (cabin.x - door.x), button.y, button.z + (cabin.z - door.z) }, pad.x, pad.y, pad.turn);
+              pad.x *= 0.4f;
+              pad.y *= 0.4f;
+            }
+
             if (static double told = 0.0; now - told > 20.0)
             {
               told = now;
@@ -12211,11 +14593,19 @@ namespace
           robot.cabin_y  = robot.pos.y;
           robot.cabin_at = now + 6.0;
 
+          // (The story's marker in it, and another one elsewhere: that one from here on.  In the machines' unit in the forest
+          //   it climbed 60 m up inside, found no way for a moment, and went back down to the lift)
+          if (robot.aim.kind == aim_e::goal && robot.goals.size () > 1 && Flat (robot.aim.pos, cabin) < 2.5f)
+          {
+            robot.visits [robot.aim.id]                    = 2;
+            robot.tried  [{ aim_e::goal, robot.aim.id }] = now + 900.0;
+          }
+
           // (Not back into it once it is out, for a marker that is far below again: on foot from there.  It stood in the
           //   lift behind the abandoned factory's boss for good)
           Characters ([&](uint32_t handle, uintptr_t obj, uint32_t id)
           {
-            if (vec_s p; (id == door_id || id == other_id) && Peek (obj + obj_pos, p) && Flat (p, door) < 2.0f)
+            if (vec_s p; (id == door_id || id == other_id || id == up_id) && Peek (obj + obj_pos, p) && Flat (p, door) < 2.0f)
               robot.rides [handle] = now + 300.0;
           });
 
@@ -12318,10 +14708,32 @@ namespace
       return;
     }
 
-    if (now - robot.scanned > 0.25)
+    if (now - robot.scanned > 0.25 && now - robot.spares < 2.0)
+    {
+      robot.scanned = now;
+      Scan ();
+    }
+
+    else if (now - robot.scanned > 0.25)
     {
       Look     (now);
       SaveSoon (now);
+    }
+
+    // (Round and round the middle, past them: standing still it is hit by everyone at once)
+    if (now - robot.spares < 2.0 && robot.form == form_e::foot)
+    {
+      const float a = std::atan2 (robot.pos.x, robot.pos.z) + 0.7f;
+
+      Steer ({ 9.0f * std::sin (a), robot.pos.y, 9.0f * std::cos (a) }, pad.x, pad.y, pad.turn);
+
+      came_to    = 1;
+      pad.evades = now;
+      robot.aim  = { };
+
+      robot.stuck_at = robot.near_since = 0.0;
+      runner.moved   = boss.last = now;
+      return;
     }
 
     // (The ring turns in every frame the player walks)
@@ -12697,6 +15109,18 @@ namespace
       if (std::abs (robot.pos.y - l.y) > 0.01f || t < 0.5)
         l.still = now;
 
+      // (In the Pod's hand, and in the dodge after it, it stays as high as it is: that is no landing)
+      int32_t air = 0;
+
+      if (l.hurl && Peek (reinterpret_cast <uintptr_t> (SK_FAR_Game_Player ()) + obj_state, air) && (air == 0x25 || air == 0x12))
+        l.still = now;
+
+      if (l.hurl && air == 0x25 && l.hurled == 0.0)
+        l.hurled = now;
+
+      if (l.hurl && air != 0x25 && l.hurled != 0.0 && l.off_hand == 0.0)
+        l.off_hand = now;
+
       l.y            = robot.pos.y;
       robot.leap_top = std::max (robot.leap_top, l.y);
 
@@ -12767,6 +15191,30 @@ namespace
 
       else
       {
+        // (As a leap up to its top.  Then the fire button and the jump together, a dodge once the Pod has let go, and
+        //   the glide)
+        if (l.hurl)
+        {
+          Steer (l.to, pad.x, pad.y, pad.turn);
+
+          if (l.hurled == 0.0)
+            pad.buttons |= t < 0.1 || (t >= 0.4 && t < 0.72) ? pad_a : t >= 0.78 && t < 0.95 ? pad_a | pad_rb : t >= 1.05 && (left > 0.8f || robot.pos.y < l.to.y) ? pad_a : 0u;
+
+          else if (l.off_hand != 0.0 && now - l.off_hand < 0.1 && left > 4.0f)
+            pad.buttons |= pad_rt;
+
+          else if (l.off_hand != 0.0 && now - l.off_hand > 0.28 && (left > 0.8f || robot.pos.y < l.to.y))
+            pad.buttons |= pad_a;
+
+          if (left < 1.5f)
+          {
+            pad.x *= 0.5f;
+            pad.y *= 0.5f;
+          }
+
+          return;
+        }
+
         // (On the spot up as high as it gets, then the dodge towards the place)
         if (l.dash)
         {
@@ -12835,9 +15283,14 @@ namespace
 
         Say (std::format ("{} at {} after {:.1f} s", there ? (c.down ? "is down the ladder" : "is up the ladder") : c.on == 0.0 ? "does not get on the ladder" : "came off the ladder", Text (robot.pos), now - c.begun));
 
+        if (there && ! c.down)
+          robot.ladder_up = now;
+
         if (! there)
         {
-          LearnBad (c.head);
+          if (! Ill ())
+            LearnBad (c.head);
+
           way.state = way_s::none;
         }
 
@@ -12887,6 +15340,35 @@ namespace
           // (A way looked for on the ladder began at its top: up again)
           way.state     = way_s::none;
 
+          // (Off it and on it again, for the third time in half a minute: the way on leads right past its foot.  Four
+          //   metres away from it then, with a jump.  At the same ladder in Pascal's village it was 40 times on it)
+          if (runner.unaided && robot.off_to.x == 0.0f)
+          {
+            std::erase_if (robot.downs, [&](double at) { return now - at > 30.0; });
+            robot.downs.push_back (now);
+
+            if (robot.downs.size () >= 3)
+            {
+              const vec_s& foot = c.head;
+              const float  d    = Flat (foot, robot.pos), from = d > 0.2f ? std::atan2 (robot.pos.x - foot.x, robot.pos.z - foot.z) : 0.0f;
+
+              for ( int i = 0 ; i < 8 ; ++i )
+              {
+                const float a = from + 0.785f * static_cast <float> ((i + 1) / 2) * (i % 2 == 1 ? 1.0f : -1.0f);
+                const vec_s p = { robot.pos.x + std::sin (a) * 4.0f, robot.pos.y, robot.pos.z + std::cos (a) * 4.0f };
+
+                if (Straight (p) && Walkable (p))
+                {
+                  Say (std::format ("gets away from the ladder at {}, to {}", Text (foot), Text (p)));
+
+                  robot.off_to = p;
+                  robot.downs.clear ();
+                  break;
+                }
+              }
+            }
+          }
+
           if (robot.off_to.x != 0.0f)
           {
             robot.out_at = now;
@@ -12934,7 +15416,7 @@ namespace
     float       dist  = InZone (robot.aim, robot.pos) && runner.unaided ? 0.0f : Flat (robot.aim.pos, robot.pos);
     const bool  quest = robot.aim.kind == aim_e::quest;
     const bool  weak  = quest && (robot.aim.id & 0xFFFFFF00) == weak_at;
-    const float reach = weak ? 6.5f : quest && ((robot.aim.id & 0xFFFFFF00) == access_at || (robot.aim.id & 0xFFFFFF00) == unit_at) ? 0.7f : robot.close ? 6.0f : enemy ? 2.5f : robot.aim.kind == aim_e::person ? 1.8f : quest && robot.errand.person && robot.errand.spot > 0 ? 0.4f : 1.2f;
+    const float reach = weak ? 6.5f : quest && ((robot.aim.id & 0xFFFFFF00) == access_at || (robot.aim.id & 0xFFFFFF00) == unit_at) ? 0.7f : (robot.item != 0 && robot.aim.id == robot.item && robot.aim.type != chest_id) || (robot.aim.kind == aim_e::zone && ((robot.aim.id >> 24) == 0xE6 || (robot.aim.id >> 24) == 0xE7)) ? 0.5f : robot.close ? 6.0f : enemy ? 2.5f : robot.aim.kind == aim_e::person ? 1.8f : quest && robot.errand.person && robot.errand.spot > 0 ? 0.4f : 1.2f;
 
     // 15 m nearer to the marker than ever: something happens.  (A marker 450 m off in the housing complex:
     //   the quiet time ended the run while the robot still got nearer, 66 m from it)
@@ -13030,6 +15512,11 @@ namespace
     {
       const uintptr_t obj = robot.aim.obj;
 
+      // (On the machines' tower's moving lift there is nothing to walk around, and the places of a way are far below a second
+      //   later: it leapt at them, and landed 70 m from where it meant to)
+      if (runner.unaided && runner.place.starts_with ("300_"))
+        return false;
+
       if (robot.bumped_by == obj && robot.bumped >= 2)
       {
         if (robot.around != obj)
@@ -13071,15 +15558,39 @@ namespace
       {
         pad.x = pad.y = 0.0f;
 
+        // (The one at the top of the tower in the Amusement Park, amid the arms it turns: from as far as the Pod and the hacking reach)
+        if (vec_s from; robot.aim.kind == aim_e::none && runner.unaided && robot.form == form_e::foot && fought.obj == obj && fought.type == ringed_id && PerchPlace (at, from, 13.0f))
+        {
+          robot.skip.erase (obj);
+          robot.perch     = obj;
+          robot.stand_for = 0;
+          robot.aim       = fought;
+          robot.around    = 0;
+          robot.bumped    = 0;
+          robot.sight_at  = now + 4.0;
+        }
+
         // (Not one that is after the player, and strong: A2 in the king's chamber stood where nobody walks for
         //   a moment, and for 20 s the robot turned its back on her.  On where it is, and in sight, for a while)
-        if ( robot.aim.kind == aim_e::none && runner.unaided && fought.most > 5000 && fought.obj == obj && Flat (at, robot.pos) < 30.0f &&
+        else if ( robot.aim.kind == aim_e::none && runner.unaided && fought.most > 5000 && fought.obj == obj && Flat (at, robot.pos) < 30.0f &&
              std::abs (at.y - robot.pos.y) < 6.0f )
         {
           robot.aim      = fought;
           robot.around   = 0;
           robot.bumped   = 0;                // (Else it looks for a way again at once: 14 times a second, 41 ms each,
           robot.sight_at = now + 4.0;        //   with the opera's boss behind the edge of its stage)
+        }
+
+        // (On a ledge above: the Pod from below, from where it sees it.  In the tower in the Amusement Park four stood 8 m up)
+        else if (vec_s from; robot.aim.kind == aim_e::none && runner.unaided && robot.form == form_e::foot && fought.obj == obj && robot.perch != obj && ! fought.hack &&
+                               at.y - robot.pos.y > 4.0f && at.y - robot.pos.y < 16.0f && PerchPlace (at, from))
+        {
+          robot.skip.erase (obj);
+          robot.perch     = obj;
+          robot.stand_for = 0;
+          robot.aim       = fought;
+          robot.around    = 0;
+          robot.bumped    = 0;
         }
 
         // (The path search found none and let go of it)
@@ -13089,6 +15600,17 @@ namespace
           robot.around     = 0;
 
           Say (std::format ("finds no way to the enemy at {}: another for 20 s", Text (at)));
+
+          if (fought.hack && robot.goals.size () > 1)
+          {
+            robot.skip [obj] = now + 600.0;
+
+            for ( const auto& g : robot.goals )
+              if (Flat (g.pos, at) < 20.0f)
+                robot.tried [{ aim_e::goal, g.id }] = now + 600.0;
+
+            Say (std::format ("leaves the one to be hacked at {} for later: there are {} more markers", Text (at), robot.goals.size () - 1));
+          }
         }
 
         return true;
@@ -13156,15 +15678,115 @@ namespace
       return;
     }
 
-    bool stays = false;
+    bool stays = false, waits = false;
+
+    // Where the story wants all of them down: to one on the deck below by the way there, as to a marker; and one that
+    //   flies around is shot at from somewhere about as high
+    const bool perched = enemy && robot.perch == robot.aim.obj && (robot.aim.type == ringed_id || robot.aim.pos.y - robot.pos.y > 4.0f);
+
+    if (enemy && runner.unaided && robot.form == form_e::foot && (perched || Clears (robot.aim.pos)))
+    {
+      const float down = robot.pos.y - robot.aim.pos.y;
+      const bool  air  = perched || ! Ray ({ robot.aim.pos.x, robot.aim.pos.y + 0.5f, robot.aim.pos.z }, { robot.aim.pos.x, robot.aim.pos.y - 3.0f, robot.aim.pos.z });
+
+      if (! air && down > 5.0f)
+      {
+        robot.around   = robot.aim.obj;
+        robot.bumped   = 0;
+        robot.sight_at = robot.fight_at = robot.fight_since = now;
+
+        if (around ())
+          return;
+      }
+
+      if (air && (robot.stand_for != robot.aim.id || now - robot.stand_at > 60.0))
+      {
+        robot.stand_for = robot.aim.id;
+        robot.stand_at  = now;
+        robot.stands    = perched ? PerchPlace (robot.aim.pos, robot.stand, robot.aim.type == ringed_id ? 13.0f : 1.5f) : StandPlace (robot.stand);     // (its arms are walls to a ray)
+
+        if (robot.stands)
+          Say (std::format ("the enemy at {} {}: shoots at it from {}, {:.0f} m from here", Text (robot.aim.pos), ! perched ? "flies around" : robot.aim.type == ringed_id ? "has its arms around it" : "is on a ledge",
+                              Text (robot.stand), Flat (robot.stand, robot.pos)));
+
+        else if (perched)
+          robot.perch = 0;
+      }
+
+      if (air && robot.stands)
+      {
+        waits = Flat (robot.stand, robot.pos) < 2.5f && std::abs (robot.stand.y - robot.pos.y) < 3.0f;
+
+        if (! waits)
+          robot.stood = now;
+
+        // (One round it flies takes some 25 s.  In a view from the side the Pod hits it in passing only)
+        else if (now - std::max (robot.fight_at, robot.stood) > 18.0)
+        {
+          Say (std::format ("does not hit it from {}: from somewhere else", Text (robot.stand)));
+
+          robot.no_stands.push_back (robot.stand);
+          robot.stand_for = 0;
+          robot.fight_at  = now;
+          waits           = false;
+        }
+
+        // (Does not get there: 3 m short of one it walked against something for three minutes, on the third floor of the tower in the
+        //   Amusement Park, and the run was over)
+        if (! waits && robot.stand_for != 0 && now - robot.stand_at > 15.0 + 0.3 * Flat (robot.stand, robot.pos) && Flat (robot.stand, robot.pos) < 40.0f)
+        {
+          Say (std::format ("does not get to {}, {:.0f} m from here: shoots at it from somewhere else", Text (robot.stand), Flat (robot.stand, robot.pos)));
+
+          robot.no_stands.push_back (robot.stand);
+          robot.stand_for = 0;
+        }
+
+        if (! waits && robot.stand_for != 0 && now >= robot.side_until)
+        {
+          vec_s next = robot.stand;
+          bool  jump = false;
+
+          if (Walk (now, robot.stand, Flat (robot.stand, robot.pos), next, jump))
+          {
+            robot.sight_at = robot.fight_at = robot.fight_since = now;
+
+            Steer (next, pad.x, pad.y, pad.turn);
+
+            if (robot.gently)
+            {
+              pad.x *= 0.5f;
+              pad.y *= 0.5f;
+            }
+
+            if (jump)
+              tap (pad_a, 0.45);
+
+            return;
+          }
+
+          pad.x = pad.y = 0.0f;
+
+          // (It let go of the enemy: no way there.  From somewhere else then)
+          if (robot.aim.kind != aim_e::enemy)
+          {
+            robot.no_stands.push_back (robot.stand);
+            robot.stand_for = 0;
+          }
+
+          return;
+        }
+      }
+    }
 
     if (enemy)
     {
       // One that hangs, floats or stands high above: only the Pod gets there, from 8 to 20 m off, and
       //   the blade doesn't.  (The robot went right under it, where the Pod has a balcony in its way)
       const vec_s at   = AimPoint (robot.aim);
-      //   (Nor at the small machines that blow up as they are struck, for half its health: 2005d.  The Pod, from away)
-      const bool  high = robot.form == form_e::foot && ((at.y - robot.pos.y > 4.0f && std::abs (robot.aim.pos.y - robot.pos.y) > 3.0f && ! robot.aim.big) || (runner.unaided && robot.aim.type == 0x2005D));
+      //   (Nor at the small machines that blow up as they are struck.  The Pod, from away)
+      const bool  ball = runner.unaided && robot.aim.type == 0x28801; // (4 m thick)
+      const bool  beams = ball && dist < 11.0f && robot.form == form_e::foot && BeamsNext (now, robot.aim.id);
+      const bool  high = robot.form == form_e::foot && ((at.y - robot.pos.y > 4.0f && std::abs (robot.aim.pos.y - robot.pos.y) > (ball ? 8.0f : 3.0f) && ! robot.aim.big) || (runner.unaided && Bursts (robot.aim.type)));
 
       // A boss whose own place is far below or above, or one fought in the flight unit in the open: no one
       //   walks there.  From where it is, moving aside, while the Pod or the unit's guns shoot
@@ -13212,7 +15834,7 @@ namespace
 
       // The blade within reach
       //   (No nearer than some 52 m to Engels' middle: the game stops the flight unit there)
-      if (reaps ? off < 64.0f : arm ? Flat (struck, robot.pos) < 9.0f : aloof ? off < 12.0f || (! robot.riding && std::fmod (now, 6.0) < 1.5) : dist < (robot.aim.big ? 40.0f : 6.0f) && ! high)
+      if (reaps ? off < 64.0f : arm ? Flat (struck, robot.pos) < 9.0f : aloof ? off < 12.0f || (! robot.riding && std::fmod (now, 6.0) < 1.5) : dist < (robot.aim.big ? 40.0f : ball ? 9.0f : 6.0f) && ! high && ! beams)
         //   (Above it: down on it with the heavy blow.  The blow after a dodge takes 2B 4 m up, and up there it swung at nothing
         //     until it was down again)
         tap (runner.unaided && robot.form == form_e::foot && ! robot.aim.big && ! robot.riding && robot.pos.y - robot.aim.pos.y > 2.0f ? 0x8000u : pad_x, 0.22);
@@ -13259,7 +15881,19 @@ namespace
         // The Pod fires at whatever enemy it has in front of it, not only at the one the robot goes for.
         //   (It fired all the while, at nothing too)
         if (PodFires (view, locked, stick))
+        {
           pad.buttons |= pad_rb;
+
+          // (The Pod's program too, at what is tough: the game leaves the button alone while the Pod gets ready again)
+          if (runner.unaided && locked != 0 && robot.aim.hp > 3000 && dist < 40.0f && ! AsMachine ())
+          {
+            if (now - robot.program_at > 3.0)
+              robot.program_at = now;
+
+            if (now - robot.program_at < 0.12)
+              pad.buttons |= 0x0100u;
+          }
+        }
 
         if (dist < 40.0f)
         {
@@ -13310,6 +15944,15 @@ namespace
 
         if (Flat (struck, robot.pos) < 1.5f)
           pad.x = pad.y = 0.0f;
+
+        robot.stuck_at = 0.0;
+        stays          = true;
+      }
+
+      // (Hit by one, it is thrown along it, and hit again every 0.6 s, four times in a row)
+      else if (beams)
+      {
+        back_off ();
 
         robot.stuck_at = 0.0;
         stays          = true;
@@ -13372,6 +16015,14 @@ namespace
         stays          = true;
       }
 
+      else if (waits)
+      {
+        pad.x = pad.y = 0.0f;
+
+        robot.stuck_at = 0.0;
+        stays          = true;
+      }
+
       // (Nearer all the same when the Pod has not hurt it for 6 s)
       else if (high && dist < 20.0f && now - robot.fight_at < 6.0)
       {
@@ -13393,7 +16044,9 @@ namespace
       }
 
       // (The giant's core holds the player until its lamps are gone: nowhere else to go)
-      if (robot.aim.type == core_id)
+      //   (Nor from one to be hacked, which it does not hurt)
+      //   (Nor on the way to one further on in the machines' tower: it gave the operator up 90 m before it was there)
+      if (robot.aim.type == core_id || robot.aim.hack || (Tower () && Flat (robot.aim.pos, robot.pos) > 25.0f))
         robot.fight_at = robot.fight_since = std::max (robot.fight_at, now - 10.0);
 
       if (now - robot.fight_at > 20.0)
@@ -13406,15 +16059,19 @@ namespace
         //   (Unaided and as whole as it was: it is not to be fought yet, as Engels while he gets up)
         const bool whole = runner.unaided && robot.aim.hp >= robot.aim.most && ! here;
 
+        //   (Nor while there is one beside it that can be hurt: 21074 at the top of that tower, until 22002 is down)
+        const bool later = runner.unaided && robot.aim.hp >= robot.aim.most && std::any_of (robot.enemies.begin (), robot.enemies.end (), [&](const aim_s& e)
+                                                                                 { return e.obj != robot.aim.obj && e.hp > 0 && e.hp < e.most && Flat (e.pos, robot.pos) < 40.0f; });
+
         //   (The factory's one shuts the player in with it: a look again soon)
-        robot.skip  [robot.aim.obj] = now + (whole ? (robot.aim.type == 0x28000 ? 12.0 : 90.0) : here && ! (boss.on && robot.aim.type != boss.id) ? 4.0 : 30.0);
+        robot.skip  [robot.aim.obj] = now + (whole ? (robot.aim.type == 0x28000 ? 12.0 : 90.0) : later ? 60.0 : here && ! (boss.on && robot.aim.type != boss.id) ? 4.0 : 30.0);
         robot.whole [robot.aim.obj] = static_cast <int32_t> (robot.aim.hp);
         robot.fight_at              = now;
       }
 
       // (The one the marker is on, or that stands at it: the story waits for its end.  It left a tank outside the camp
       //   after a minute, at half its health, and stood around under its fire)
-      const bool story = std::any_of (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g) { return Flat (g.pos, robot.aim.pos) < 8.0f; });
+      const bool story = robot.aim.hack || Tower () || Clears (robot.aim.pos) || std::any_of (robot.goals.begin (), robot.goals.end (), [&](const aim_s& g) { return Flat (g.pos, robot.aim.pos) < 8.0f; });
 
       // One it goes for again and again, a few seconds at a time, and does not hurt: a flying one outside the castle's
       //   staircase, for three minutes
@@ -13464,7 +16121,10 @@ namespace
     // (Not while far below it: under a marker in a room that is not loaded; nor far above it)
     came_to = 9;
 
-    if (((dist <= reach && (dist > 0.0f || ! enemy)) || robot.calls) && (enemy || std::abs (robot.pos.y - robot.aim.pos.y) < 8.0f))
+    // (Nor above a box to be hacked: the last one in the Flooded City's unit is on a walkway 6.5 m below the one it came along)
+    const bool box = robot.aim.kind == aim_e::goal && std::any_of (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 1.0f; });
+
+    if (((dist <= reach && (dist > 0.0f || ! enemy)) || robot.calls) && (enemy || std::abs (robot.pos.y - robot.aim.pos.y) < (box ? 2.5f : 8.0f)))
     {
       robot.stuck_at = 0.0;
 
@@ -13597,8 +16257,25 @@ namespace
       if (hacks && LockDrops (now, pad.buttons))
         robot.near_since = now;
 
+      // (A spike that takes a key: the button shows from 4.5 m only, and it stood a metre short of that)
+      else if (const auto spike = std::find_if (robot.keyed.begin (), robot.keyed.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 0.5f; });
+                 hacks && spike != robot.keyed.end ())
+      {
+        Steer (spike->first, pad.x, pad.y, pad.turn);
+        pad.x *= 0.5f;
+        pad.y *= 0.5f;
+      }
+
       else if (hacks && here > 1.0 && here < 5.5)
+      {
+        if (const auto panel = std::find_if (robot.panels.begin (), robot.panels.end (), [&](const auto& p) { return Flat (p.second, robot.aim.pos) < 1.0f; }); panel != robot.panels.end ())
+        {
+          Steer (panel->first, pad.x, pad.y, pad.turn);
+          pad.x = pad.y = 0.0f;
+        }
+
         pad.buttons |= 0x8000u;
+      }
 
       // (Back to a marker soon: the way on may open meanwhile.  Nobody is asked twice on the way to one)
       if (here > (robot.prompt || hacks ? 6.0 : zone || quest ? 2.0 : 3.0))
@@ -14712,8 +17389,14 @@ namespace
     int               scene = SK_FAR_DebugTools_SavedScene (data);
 
     // (Saved after the credits: from there the title screen begins the next playthrough, as 9S after ending A, and the
-    //   third after ending B.  Not at the place it says: that is the last access point's)
-    for ( const auto& [done, next] : { std::pair { "BackTitle_A", "00_00_B_RobotM_Pro_RobotBrother" }, std::pair { "BackTitle_B", "00_CD_Bunker_2B" } } )
+    //   third after ending B: with the hangar, 2B's room before it comes ahead of those credits already (the game's own
+    //     list, exe+969B96).  Not at the place it says: that is the last access point's.  After either of the last two the
+    //       game begins with the prologue again, exe+969C73, and a player goes to the top of the tower by Chapter Select.  Here
+    //         right behind the choice, as the one not seen yet: begun before it, A2 hangs in the air for good)
+    const char* other = data.find ("ending_D") != std::string::npos ? "335_CD_Tower_sele9S" : "335_CD_Tower_seleA2";
+
+    for ( const auto& [done, next] : { std::pair { "BackTitle_A",  "00_00_B_RobotM_Pro_RobotBrother" }, std::pair { "BackTitle_B", "00_10_CD_Bunker_Hangar_2B" },
+                                       std::pair { "BackTitle_CD", other } } )
       if (scene >= 0 && scene == SK_FAR_DebugTools_SceneNamed (done))
         scene = SK_FAR_DebugTools_SceneNamed (next);
 
@@ -14742,6 +17425,33 @@ namespace
     }
 
     return true;
+  }
+
+  // Is there a copy of every save the game has?  (Before the robot lets it delete them)
+  bool
+  SavesCopied (void)
+  {
+    std::error_code ec;
+    size_t          count = 0;
+
+    for ( std::filesystem::directory_iterator it (runner.saves, ec), end ; (! ec) && it != end ; it.increment (ec) )
+    {
+      std::error_code e2;
+
+      if (! it->is_regular_file (e2))
+        continue;
+
+      // (The game has saved since, so only that it is there and whole)
+      const auto size = std::filesystem::file_size (it->path (), e2);
+      const auto kept = std::filesystem::file_size (runner.copy / it->path ().filename (), e2);
+
+      if (e2 || kept != size || size == 0)
+        return false;
+
+      ++count;
+    }
+
+    return ! ec && count != 0;
   }
 
   // The player is the robot while it runs: what the game has saved meanwhile is not the user's
@@ -14779,6 +17489,22 @@ namespace
       }
     }
 
+    // And what isn't there any more: ending E deletes every save
+    for ( std::filesystem::directory_iterator it (runner.copy, ec), end ; (! ec) && it != end ; it.increment (ec) )
+    {
+      std::error_code   e2;
+      const std::string name = SK_WideCharToUTF8 (it->path ().filename ().wstring ());
+
+      if (! it->is_regular_file (e2) || name.ends_with (" (replaced)") || std::filesystem::exists (runner.saves / it->path ().filename (), e2))
+        continue;
+
+      std::filesystem::copy_file (it->path (), runner.saves / it->path ().filename (), e2);
+
+      auto& list = e2 ? failed : out;
+
+      list += std::format ("{}{} (was deleted)", list.empty () ? "" : ", ", name);
+    }
+
     if (out.empty () && failed.empty ())
       return "The saves are as they were";
 
@@ -14807,20 +17533,30 @@ namespace
   }
 
   // On a death the game sends what is left behind, the body with the player's name and a message, to the others
-  //   who play it, through Steam's leaderboards (cRankingWriteWork, exe+275b2f).  Not the robot's: from there on
-  //     as where Steam takes no call
+  //   who play it, through Steam's leaderboards (cRankingWriteWork, exe+275b2f), and after ending E a message to
+  //     them, some with a file that goes to the Steam Cloud and is shared from there (exe+275be0, the state at +1F4h).
+  //       Not the robot's: both count as done there, before Steam is asked
   bool
   HoldUploads (bool hold)
   {
+    static constexpr size_t length = 22;
+
     static bool     looked = false, held = false;
     static uint8_t* at     = nullptr;
+    static uint8_t  was  [length] = { };
 
     if (! std::exchange (looked, true))
     {
       at = SK_FAR_CodeScan { }.find ({ 0x41, 0xFF, 0x92, 0xF8, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xF0, 0x48, 0x85, 0xC0, 0x74 }, 1, true);
 
-      if (at != nullptr && ! (at [0x4D] == 0xE8 && at [0x52] == 0xC7 && at [0x53] == 0x83))
+      //   (mov [rbx+1F0h], 2 at +52h; mov rcx, rbx; call the file's part at +63h; cmp [rbx+1F4h], 6 at +83h)
+      if (at != nullptr && ! (at [0x4D] == 0xE8 && at [0x52] == 0xC7 && at [0x53] == 0x83 && *reinterpret_cast <uint32_t *> (at + 0x54) == 0x1F0 &&
+                              at [0x63] == 0x48 && at [0x64] == 0x8B && at [0x65] == 0xCB && at [0x66] == 0xE8 && at [0x83] == 0x83 && at [0x84] == 0xBB &&
+                              *reinterpret_cast <uint32_t *> (at + 0x85) == 0x1F4 && at [0x89] == 6))
         at = nullptr;
+
+      if (at != nullptr)
+        memcpy (was, at, length);
     }
 
     if (at == nullptr)
@@ -14829,13 +17565,15 @@ namespace
     if (hold == std::exchange (held, hold))
       return true;
 
-    if (DWORD old = 0 ; VirtualProtect (at, 2, PAGE_EXECUTE_READWRITE, &old))
+    if (DWORD old = 0 ; VirtualProtect (at, length, PAGE_EXECUTE_READWRITE, &old))
     {
-      const uint8_t bytes [2] = { hold ? static_cast <uint8_t> (0xEB) : static_cast <uint8_t> (0x41), hold ? static_cast <uint8_t> (0x4B) : static_cast <uint8_t> (0xFF) };
+      static constexpr uint8_t done [length] = { 0xC7, 0x83, 0xF0, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,   // mov [rbx+1F0h], 2: the entry is there
+                                                 0xC7, 0x83, 0xF4, 0x01, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,   // mov [rbx+1F4h], 6: and its file
+                                                 0xEB, 0x4D };                                                 // jmp to +63h
 
-      memcpy                (at, bytes, 2);
-      FlushInstructionCache (GetCurrentProcess (), at, 2);
-      VirtualProtect        (at, 2, old, &old);
+      memcpy                (at, hold ? done : was, length);
+      FlushInstructionCache (GetCurrentProcess (), at, length);
+      VirtualProtect        (at, length, old, &old);
       return true;
     }
 
@@ -15157,7 +17895,7 @@ namespace
     // On from its last save, as a player does who has got into a dead end: three times at most
     const auto from_save = [&](const char* which = "last")
     {
-      if (! runner.fair || ! runner.keeps || runner.scenes.size () >= 4)
+      if (! runner.fair || ! runner.keeps || runner.scenes.size () >= (LastBody () ? 12U : 4U))
         return false;
 
       std::string error;
@@ -15194,6 +17932,14 @@ namespace
       from_save ();
 
       return EndRun (true, "");
+    }
+
+    // (No other body to wake up in since the Bunker is gone: GAME OVER)
+    if (runner.dead_at != 0.0 && LastBody () && now - runner.dead_at > 14.0)
+    {
+      from_save ();
+
+      return EndRun (false, "died, and there is no other body any more: goes on from its last save");
     }
 
     // Dead: over.  (Not at a scene's first moments: the health is not there yet)  Once it has saved, the
@@ -15243,7 +17989,9 @@ namespace
           }
         }
 
-        else if (hp <= 0 && runner.dead_at == 0.0)
+        // (Nor with a player that is not set up yet: no level, no health at all, in the middle of the world.  After the fight
+        //   of the two giants the next scene begins like that, and the robot went back to its save, in Pascal's village)
+        else if (int most = 0; hp <= 0 && runner.dead_at == 0.0 && Peek (player + obj_hp + 4, most) && most > 0 && SK_FAR_DebugTools_PlayerLevel () > 0)
         {
           const auto        foe  = std::max_element (robot.enemies.begin (), robot.enemies.end (), [](const aim_s& a, const aim_s& b) { return a.most < b.most; });
           const std::string died = std::format ("died at {}, level {}{}", Text (robot.pos), SK_FAR_DebugTools_PlayerLevel (),
@@ -15291,7 +18039,11 @@ namespace
       Protect ();
 
       // (Nothing to press there: the robot was at "New Game" already, among the saves)
-      if (runner.unaided && (state.place == "START" || state.place == "SIGNIN"))
+      //   (The credits after the second of the endings C and D are called START too, phase F20h)
+      if (runner.finale && runner.last_part && state.phase == 0xF00)
+        return EndRun (true, "has played ending E, and is back at the title screen");
+
+      if (runner.unaided && (state.place == "START" || state.place == "SIGNIN") && state.phase != 0xF20)
       {
         from_save ();
         return EndRun (false, "is back at the title screen");
@@ -15306,6 +18058,24 @@ namespace
         from_save ();
 
         return EndRun (false, std::format ("ran into a joke ending ({})", state.place));
+      }
+    }
+
+    // Not into ending E unless told to (ending:e): it asks for a few words to other players and sends them, and offers to
+    //   delete every save.  What it sends is held back (HoldUploads), and the saves are copied: without a copy of each it stops
+    //     here too.  (Phase F20h: the credits after the second of the endings C and D, in which the two Pods ask)
+    if (state.phase == 0xF20 || state.phase == 0xF31 || state.place.starts_with ("350_CD_TrueEnd") || state.place.starts_with ("360_CD_TrueEnd") ||
+        state.place == "BackTitle_True" || state.place == "BackTitle_FIN")
+    {
+      if (! runner.finale)
+        return EndRun (true, std::format ("ending E begins ({}, phase {:x}): the robot does not play it", state.place, state.phase));
+
+      if (! std::exchange (runner.last_part, true))
+      {
+        if (! (HoldUploads (true) && SavesCopied ()))
+          return EndRun (false, "ending E begins, and either a save has no copy or what it sends can't be held back: stops here");
+
+        Say (std::format ("ending E begins ({}, phase {:x}): every save has a copy, and nothing is sent", state.place, state.phase));
       }
     }
 
@@ -15674,6 +18444,7 @@ SK_FAR_SceneRunner_EndFrame (void)
       run.from       = state.place;
       runner.place   = state.place;
       runner.passed  = 0;
+      runner.last_part = false;
       runner.control = 0.0;
       runner.trying  = 0.0;
       runner.moves   = state.moves;
@@ -15733,9 +18504,9 @@ SK_FAR_SceneRunner_Hacking (void)
   return Hacking ();
 }
 
-// For the robot in a digital world: the first thing in the way from one place to another
+// For the robot in a digital world: the first thing in the way from one place to another, and whether it is a wall no one sees
 bool
-SK_FAR_SceneRunner_Ray (const float from [3], const float to [3], float hit [3], float normal [3])
+SK_FAR_SceneRunner_Ray (const float from [3], const float to [3], float hit [3], float normal [3], bool* wall)
 {
   vec_s h, n;
 
@@ -15745,7 +18516,35 @@ SK_FAR_SceneRunner_Ray (const float from [3], const float to [3], float hit [3],
   hit    [0] = h.x; hit    [1] = h.y; hit    [2] = h.z;
   normal [0] = n.x; normal [1] = n.y; normal [2] = n.z;
 
+  if (wall != nullptr)
+    *wall = (ray_surface & 0xFF) == 3 || ray_surface == 0x1600007F;
+
   return true;
+}
+
+// ... whether a wall of its stage is between two places, whatever else stands there.  (The black cubes count as a wall no one sees)
+bool
+SK_FAR_SceneRunner_StageWall (const float from [3], const float to [3])
+{
+  if (RayFunction () == nullptr)
+    return false;
+
+  vec_s       at  = { from [0], from [1], from [2] }, h, n;
+  const vec_s b   = { to   [0], to   [1], to   [2] };
+  const float all = std::hypot (b.x - at.x, b.z - at.z), dx = (b.x - at.x) / std::max (all, 0.01f), dz = (b.z - at.z) / std::max (all, 0.01f);
+
+  for (int i = 0; i < 24 && Ray (at, b, &h, &n); ++i)
+  {
+    if (ray_surface == 0x1600007F)
+      return true;
+
+    at = { h.x + dx * 0.05f, at.y, h.z + dz * 0.05f };
+
+    if ((b.x - at.x) * dx + (b.z - at.z) * dz <= 0.0f)
+      break;
+  }
+
+  return false;
 }
 
 // ... the markers and the zones the story waits for
@@ -15902,6 +18701,7 @@ namespace
     runner.unaided = false;
     runner.dodges  = true;
     runner.fair    = false;
+    runner.finale  = false;
     runner.errands = 0;
     runner.keeps   = false;
     runner.bares   = runner.hard = 0;
@@ -16014,6 +18814,9 @@ namespace
         runner.errands = w.size () > 8 ? std::clamp (atoi (w.c_str () + 8), 0, 50) : 1;
 
       else if (w == "save")             runner.keeps   = true;
+
+      // ending:e (on into it, to the end: it deletes every save, and the runner puts them back)
+      else if (w == "ending:e")         runner.finale  = true;
 
       // from:last, from:1225_1256 (goes on from a save the robot made, by how its name begins), from:here
       else if (w.starts_with ("from:") && w.size () > 5)
