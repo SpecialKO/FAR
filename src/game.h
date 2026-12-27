@@ -309,6 +309,7 @@ D3D11_Draw_Override (
 
 // Keyboard & Mouse input fixes (input.cpp)
 void SK_FAR_Input_Init         (void);
+void SK_FAR_Input_Shutdown     (void); // Unloading: lets go of the mouse cursor
 bool SK_FAR_Input_ControlPanel (void);
 bool SK_FAR_Input_TweaksControlPanel (void); // Gameplay Tweaks, under Debug Tools
 bool SK_FAR_Input_CursorFixCheckbox (void); // One of the Game Bug Fixes (bug_fixes.cpp)

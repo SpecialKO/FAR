@@ -44,6 +44,7 @@ void            SK_FAR_HackPlayer_Shutdown    (void); // ... and this one (hack_
 void            SK_FAR_UITrace_Shutdown       (void); // The UI's own draws again (ui_trace.cpp)
 void            SK_FAR_EventTimeline_Shutdown (void); // Writes its events to a file, for the next copy of FAR too (event_timeline.cpp)
 void            SK_FAR_Movies_Shutdown (void); // Takes FAR's H.264 decoder out of CRI Mana (movies.cpp)
+void            SK_FAR_Input_Shutdown   (void); // Lets go of the mouse cursor (input.cpp)
 void            SK_FAR_Shadows_Shutdown (void); // The game's code stops calling FAR's (shadows.cpp)
 void            SK_FAR_GPUTime_Shutdown (void); // GPU timings put the context's method table back (draw_log.cpp)
 void            SK_FAR_HangWatch_Shutdown (void); // its queries and what it holds of the frame (hang_watch.cpp)
@@ -136,6 +137,7 @@ namespace
     SK_FAR_PodSpeaker_Shutdown ();
     SK_FAR_MemoryPools_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
+    SK_FAR_Input_Shutdown ();
 
     // The game's code goes back for the next copy of FAR (a reload); at exit there is no next copy
     if (reason != SK_UNLOAD_EXIT)

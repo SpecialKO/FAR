@@ -92,7 +92,7 @@ struct alignas (16) cave_data_s
   volatile uint8_t hack_live;      // Hacking: frames left since the ship's aim last ran (set by the ship, used by input)
   volatile uint8_t hack_ok;        // Hacking: hack_angle is the cursor's, use it
   volatile uint8_t hack_lock;      // Hacking: frames left to lock and hide the cursor (set by the ship, used by the lock)
-  uint8_t  pad2        [1];
+  volatile uint8_t aim_live;       // A ship or the Pod aims with the mouse (set by their aim, taken by UpdateCursorLock)
   float    hack_angle;             // Hacking: yaw from the ship to the cursor on the floor
   float    hack_one;               // Hacking: aim length handed to the game (1.0)
   uint8_t  pad3        [4];
@@ -231,6 +231,9 @@ patch_site_s site_partner { "Partner's talk action",     "BA 3E 00 00 00 EB 3C 4
 //   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
 //   appears in the top-left corner; these two movss store them.
 patch_site_s site_cursor  { "Menu cursor position",      "F3 0F 5D 05 ?? ?? ?? ?? 89 45 B7 F3 0F 11 05 ?? ?? ?? ?? 0F 57 C0 F3 0F 2A 45 BB F3 0F 5E C3 F3 41 0F 59 D8 F3 0F 5F C2 F3 0F 2C C3 F3 0F 5D 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ??", 0 };
+// The game's own lock (where it hides the cursor) keeps the cursor in the window too: once, when it
+//   locks, and it remembers that it did: lea rcx,[client area] | call ClipCursor | mov [clipped],1
+patch_site_s site_clip    { "Cursor clip",               "48 8D 4D EF FF 15 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 01 00 00 00 EB 16", 10 };
 // When the mouse locks (a menu closes), the cursor is moved to the window's center:
 //   GetWindowRect (screen coordinates) | center = right - w/2, bottom - h/2 | ClientToScreen | SetCursorPos
 //   The window's position is added twice, so the cursor lands outside the window (and is clamped
@@ -319,6 +322,7 @@ struct settings_s
   bool  hack_knob           = false;  // Hacking: ... as a knob (only movement around the ship), else by steering
   float hack_stick_radius   = 150.0f; // Mouse counts per radian of turn
   bool  pod_aim             = true;   // Pod in 2D views: aim at the mouse cursor
+  bool  lock_cursor         = true;   // Keep the cursor in the window while a ship or the Pod aims with it
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Ctrl"  };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -353,6 +357,7 @@ struct settings_s
     sk::ParameterBool*    hack_knob           = nullptr;
     sk::ParameterFloat*   hack_stick_radius   = nullptr;
     sk::ParameterBool*    pod_aim             = nullptr;
+    sk::ParameterBool*    lock_cursor         = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
 #if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -1016,6 +1021,7 @@ BuildHackAimStub (emitter_s& e, uint8_t* site, int32_t input_off)
 
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_live, 1); e.bytes ({ 0x02 }); // mov byte [live],2
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_lock, 1); e.bytes ({ 0x02 }); // mov byte [lock],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->aim_live, 1); e.bytes ({ 0x01 });  // mov byte [aim_live],1
   e.bytes ({ 0x48, 0x8D, 0x87 }); e.i32 (input_off);                           // lea rax,[rdi+input]
   e.bytes ({ 0x48, 0x89, 0x05 }); e.rip (&cave->hack_input);                  // mov [hack_input],rax
 
@@ -1049,6 +1055,7 @@ BuildShmupAimStub (emitter_s& e, uint8_t* site)
 
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_live, 1); e.bytes ({ 0x02 }); // mov byte [live],2
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->hack_lock, 1); e.bytes ({ 0x02 }); // mov byte [lock],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->aim_live, 1); e.bytes ({ 0x01 });  // mov byte [aim_live],1
   e.bytes ({ 0x48, 0x89, 0x1D }); e.rip (&cave->hack_input);                  // mov [hack_input],rbx
 
   e.cmp_byte0 (&cave->hack_aim); auto off  = e.jcc8 (cc_e);
@@ -1124,6 +1131,7 @@ BuildPodAimStub (emitter_s& e, uint8_t* site)
   auto other = e.jcc8 (cc_ne);
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_live, 1); e.bytes ({ 0x02 });   // mov byte [pod_live],2
   e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->pod_lock, 1); e.bytes ({ 0x02 });   // mov byte [pod_lock],2
+  e.bytes ({ 0xC6, 0x05 }); e.rip (&cave->aim_live, 1); e.bytes ({ 0x01 });  // mov byte [aim_live],1
   e.bytes ({ 0x48, 0x89, 0x1D }); e.rip (&cave->pod_obj);                     // mov [pod_obj],rbx
 
   e.cmp_byte0 (&cave->pod_aim); auto off  = e.jcc8 (cc_e);
@@ -2798,6 +2806,82 @@ UpdateCustomCursor (void)
   }
 }
 
+// Keeps the cursor in the window while a ship (hacking, the flight unit) or the Pod (2D views) aims
+//   with it.  The game only locks the cursor where it hides it, so here it could leave the window,
+//     and the next click went to whatever is next to it.
+//
+//  Let go in menus (the aim stops), in Special K's control panel and when the game is not in front.
+//    Special K hooks ClipCursor: it drops the lock itself when the window is no longer in front.
+struct
+{
+  bool      locked = false;
+  ULONGLONG aimed  = 0; // When something last aimed with the mouse
+
+  const volatile int32_t*
+            game   = nullptr; // The game's own lock is on (site_clip): the same area, set only once
+} cursor_lock;
+
+void
+UnlockCursor (void)
+{
+  if (cursor_lock.locked && (cursor_lock.game == nullptr || *cursor_lock.game == 0))
+    ClipCursor (nullptr);
+
+  cursor_lock.locked = false;
+}
+
+void
+UpdateCursorLock (void)
+{
+  if (cave == nullptr)
+    return;
+
+  const ULONGLONG now = GetTickCount64 ();
+
+  if (cave->aim_live != 0)
+  {
+    cave->aim_live    = 0;
+    cursor_lock.aimed = now;
+  }
+
+  RECT rect = { };
+  HWND hwnd = game_window.hWnd;
+
+  // (The Pod's aim pauses for a moment now and then)
+  if (! (settings.lock_cursor && cursor_lock.aimed != 0 && now - cursor_lock.aimed < 250 &&
+         SK_IsGameWindowActive () && (! SK_ImGui_Visible) && GetClientRect (hwnd, &rect) &&
+         rect.right > 0 && rect.bottom > 0))
+    return UnlockCursor ();
+
+  MapWindowPoints (hwnd, nullptr, reinterpret_cast <POINT *> (&rect), 2);
+
+  // (Windows cuts it to the desktop too: a window may be partly outside)
+  const RECT desktop = { GetSystemMetrics (SM_XVIRTUALSCREEN),
+                         GetSystemMetrics (SM_YVIRTUALSCREEN),
+                         GetSystemMetrics (SM_XVIRTUALSCREEN) + GetSystemMetrics (SM_CXVIRTUALSCREEN),
+                         GetSystemMetrics (SM_YVIRTUALSCREEN) + GetSystemMetrics (SM_CYVIRTUALSCREEN) },
+             client  = rect;
+
+  if (! IntersectRect (&rect, &client, &desktop))
+    return UnlockCursor ();
+
+  // Checked every frame: Special K takes the lock away each frame while the cursor is still outside
+  //   of the window, until the mouse moves and Windows brings the cursor in.  It also remembers the
+  //     last rectangle and skips the same one, even if another program took it away: hence the
+  //       release first.
+  RECT now_set = { };
+
+  if (cursor_lock.locked && GetClipCursor (&now_set) && EqualRect (&now_set, &rect))
+    return;
+
+  if (cursor_lock.locked)
+    ClipCursor (nullptr);
+
+  ClipCursor (&rect);
+
+  cursor_lock.locked = true;
+}
+
 // Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
 using InputUpdate_pfn = uint64_t (__fastcall *)(void*, void*, void*, void*);
       InputUpdate_pfn
@@ -2855,6 +2939,7 @@ InputUpdate_Detour (void* a, void* b, void* c, void* d)
   }
 
   UpdateCustomCursor ();
+  UpdateCursorLock   ();
 
   // One frame's worth of "debug menu key pressed", until the next input update
   if (cave != nullptr && has_debugmenu)
@@ -3793,6 +3878,7 @@ LoadSettings (void)
 #endif
   settings.ini.hack_stick_radius   = Float (L"HackingAimTurnCounts",    L"Hacking: Mouse Counts per Radian of Aim Turn", settings.hack_stick_radius);
   settings.ini.pod_aim             = Bool  (L"PodAimAtCursor",          L"Pod: Aim at the Mouse Cursor in 2D Views", settings.pod_aim);
+  settings.ini.lock_cursor         = Bool  (L"LockCursorWhileAiming",   L"Keep the Mouse Cursor in the Window While Aiming", settings.lock_cursor);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
@@ -4137,6 +4223,12 @@ InstallPatches (void)
     }
 
     has_cursor = true;
+  }
+
+  if (FindSite (site_clip))
+  {
+    cursor_lock.game =
+      reinterpret_cast <const volatile int32_t *> (DecodeRipTarget (site_clip.addr, 2, 10));
   }
 
   const bool found_lockpos = FindSite (site_lockpos);
@@ -4674,6 +4766,14 @@ InstallPatches (void)
 } // namespace
 
 
+void
+SK_FAR_Input_Shutdown (void)
+{
+  settings.lock_cursor = false; // (The game's updates go on until the hooks are gone)
+
+  UnlockCursor ();
+}
+
 bool
 SK_FAR_Input_MenuRepeatFixed (void)
 {
@@ -5053,6 +5153,20 @@ SK_FAR_Input_ControlPanel (void)
 
       ImGui::TreePop ();
     }
+
+    // The cursor while aiming with it
+    ImGui::BeginDisabled (! (has_hackaim || has_podaim));
+    if (ImGui::Checkbox ("Keep the Cursor in the Window While Aiming", &settings.lock_cursor))
+    {
+      changed = true;
+      settings.ini.lock_cursor->store (settings.lock_cursor);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ( "The mouse cursor cannot leave the game's window where it aims: while hacking, in the "
+                          "flight unit's mobile form, and in side-scrolling and top-down sections.\n\n"
+                          "Menus and Special K's control panel let go of it." );
+    Unavailable (has_hackaim || has_podaim);
 
     // The partner's prompt (the gamepad's button too)
     ImGui::BeginDisabled (! has_partner);
