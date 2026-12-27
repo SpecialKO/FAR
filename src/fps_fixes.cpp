@@ -7099,6 +7099,7 @@ InstallRateFixes (void)
       { "F3 0F 59 15 ?? ?? ?? ?? F3 0F 11 97 74 1A 00 00", 0, 1, ease_decay, 2 }, // exe+4CE52E Pl0000 +1A74 mulss 0.9
       { "F3 0F 5C 0D ?? ?? ?? ?? 0F 2F C8 F3 0F 11 8F 7C 1A 00 00", 0, 1, ease_add, 1 }, // exe+4D82C9 Pl0000 +1A7C subss 0.01
       { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4B 50", 0, 1, ease_share, 1 }, // exe+4E33DB Baa010 +50 mulss 0.1
+      { "F3 0F 59 0D ?? ?? ?? ?? F3 0F 58 4B 58", 0, 1, ease_share, 1 }, // exe+4E33F7 Baa010 +58 mulss 0.1
       { "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 87 84 6D 01 00", 0, 1, ease_add, 0 }, // exe+4FFD2B BehaviorScr +16D84 subss 0.002778
       { "F3 0F 59 05 ?? ?? ?? ?? F3 0F 11 81 E8 5B 01 00", 0, 1, ease_decay, 0 }, // exe+518735 Baa010 +15BE8 mulss 0.95
       { "F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 87 14 6B 01 00", 0, 1, ease_add, 0 }, // exe+526D3E cModel +16B14 addss 0.005
@@ -7919,6 +7920,12 @@ InstallRateFixes (void)
   //             was 92 % through after 14 s at 60 FPS, and stood still at 63 % at about 200).  A step
   //               against the wind that it would undo is only taken back: that step is this frame's own
   //                 already, so only the wind is scaled, in both places that use it.
+  //   * The search for more like it (2026-12-27, the game's code at 60, 120 and 240 FPS in an emulator):
+  //       values that a frame adds to, or keeps 0.9 of, with no frame time.  The player's steered slide
+  //         (exe+471D20) that builds up and dies away twice as fast at 120 FPS; the way back into the ring
+  //           round Em1100 and Em4000 in the flight unit; the machine knocked out of a stack, thrown twice
+  //             as far; enemies and Em5000 that start and stop walking too fast; a path camera's lead before
+  //               a runner; the hidden gauge +16A28 (of 600), which only a dodge asks for.
   //   * In the City Ruins fight with Eve (200_20), 9S hacks him (Pl0000 +16500, exe+42BC1E): the
   //       progress grows by 0.0001 per frame while 9S is in state B8, and by the share of health Eve
   //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
@@ -8220,6 +8227,7 @@ InstallRateFixes (void)
       { &rate_multitier,  rate_step,      13, "F3 0F 58 C6 F3 41 0F 11 86 88 00 00 00" }, // exe+602BCB Em0101 tier +88 up, addss 0.005
       { &rate_multitier,  rate_step,      10, "F3 0F 5C CE F3 41 0F 11 4E 44" }, // exe+602C8A Em0101 tier +44 down, subss 0.005
       { &rate_multitier,  rate_step,      10, "F3 0F 58 CE F3 41 0F 11 4E 44" }, // exe+602CE8 Em0101 tier +44 up, addss 0.005
+      { &rate_multitier,  rate_vec_add,    5, "E8 ?? ?? ?? ?? 0F 2F B4 2F 7C C4 02 00" }, // exe+69D750 Em0101 a machine knocked out of the stack: +40 += +2C3E0, for the 0.1 s of +2C47C
       { &rate_redgirls,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 4C 8D 44 24 ?? 48 8D 57 50 48 8D 4F 50 E8 ?? ?? ?? ?? EB" }, // exe+5C81A7 Em7000 drift, movss 0.05
       { &rate_redgirls,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 ?? 48 8D 4C 24 ?? E8 ?? ?? ?? ?? 4C 8D 44 24 ?? 48 8D 57 50 48 8D 4F 50 E8 ?? ?? ?? ?? BA 21 00 00 00" }, // exe+6A50F1 Em7000 drift, movss 0.05
       { &rate_engelsaim,  rate_step,      12, "F3 0F 5C C7 F3 0F 11 87 C0 C7 02 00" }, // exe+5F916C turret +2C7C0 down, subss 0.1
@@ -8350,6 +8358,20 @@ InstallRateFixes (void)
       { &rate_plsteps,    rate_vec_add,    5, "E8 ?? ?? ?? ?? F3 0F 10 06 0F 28 B4 24 A0 00 00 00" }, // exe+4B86C6 Pl0000 +15BE0 += (+1A74, +1A78)
       { &rate_plsteps,    rate_vec_add,    5, "E8 ?? ?? ?? ?? 4C 8D 86 80 06 01 00 48 8D 55 17 48 8D 4D F7" }, // exe+4E309F Pl0000 in a sandstorm: would the wind +16D70 take her back?
       { &rate_plsteps,    rate_vec_copy,   5, "E8 ?? ?? ?? ?? 85 FF 48 8B BC 24 D0 00 00 00 75" }, // exe+4E30D6 Pl0000 in a sandstorm: the wind's push in this frame
+      { &rate_plsteps,    rate_step,       9, "0F 28 DF F3 0F 11 44 24 20 0F 57 D2 0F 57 C9 E8 ?? ?? ?? ?? 4C 8D 44 24 40 48 8D 54 24 30" }, // exe+471DE2 Pl0000 steered along (+14D0): faster by the stick, movaps
+      { &rate_plsteps,    rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 99 D0 14 00 00" }, // exe+471E45 ... and slower without it, movss 0.9
+      { &rate_plsteps,    rate_keep,       8, "48 8D 9F 80 14 00 00 73 ?? F3 0F 10 15 ?? ?? ?? ?? 48 8B D3 48 8B CB", 2, 9 }, // exe+4B7247, 4B8BBA Pl0000 +1480 without the stick, movss 0.9
+      { &rate_plsteps,    rate_keep,       7, "41 0F 28 D4 49 8B D6 49 8B CE E8 ?? ?? ?? ?? F3 0F 10 87 D8 1A 00 00" }, // exe+4C4BB7 Pl0000 +1AD0 without the stick, movaps 0.9
+      { &rate_plsteps,    rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? F3 0F 10 87 C8 1A 00 00", 1, 0,
+          "F3 0F 10 15 ?? ?? ?? ?? 48 8B D7 48 8B CF E8 ?? ?? ?? ?? F3 0F 10 83 C8 1A 00 00" }, // exe+4CED2A Pl0000 +1AC0 without the stick, movss 0.9
+      { &rate_plsteps,    rate_keep,       7, "41 0F 28 D1 48 8B D3 48 8B CB E8 ?? ?? ?? ?? 48 8B CB" }, // exe+42F140 Pl0000 +109A0 back to 0, movaps 0.9
+      { &rate_plsteps,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8D 97 64 5B 01 00 48 8D 4C 24 30" }, // exe+4E2470 the flight unit, back into its ring round a boss, movss 0.05
+      { &rate_plsteps,    rate_step,       8, "F3 0F 10 97 5C 2B 01 00 48 8D 54 24 40 48 8D 4C 24 40 E8" }, // exe+4E241F ... the same for Em1100, by +12B5C (1 m)
+      { &rate_plsteps,    rate_step,       8, "F3 0F 59 0D ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? F3 44 0F 10 15" }, // exe+52A2E7 Pl0000 gauge +16A28 in states 8 and 9, mulss -5
+      { &rate_plsteps,    rate_step,       8, "F3 0F 59 3D ?? ?? ?? ?? 0F 28 CF 48 8B CB" }, // exe+52A3AD ... fills up again, mulss 0.05
+      { &rate_plsteps,    rate_step,       7, "41 0F 28 C8 48 8B CB E8 ?? ?? ?? ?? 48 8D 8B A0 0C 00 00" }, // exe+52A1F3 ... in the flight unit, movaps 1
+      { &rate_plsteps,    rate_step,       8, "F3 0F 10 0D ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? 48 8D 8B A0 0C 00 00" }, // exe+52A20F ... the same, movss 3
+      { &rate_plsteps,    rate_step,       8, "F3 0F 10 0D ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? F7 05" }, // exe+52A238 ... the same, movss 2
       { &rate_ensteps,    rate_step,       8, "F3 0F 10 83 74 2D 00 00 F3 0F 58 83 70 2D 00 00" }, // exe+41827C Baa020 speed +2D70 += +2D74 (60 frames)
       { &rate_ensteps,    rate_step,       8, "F3 0F 5C 83 74 2D 00 00 F3 0F 11 83 70 2D 00 00" }, // exe+41829B Baa020 speed +2D70 -= +2D74 (20 frames)
       { &rate_ensteps,    rate_step,       8, "F3 0F 10 93 70 2D 00 00 48 8D 54 24 40" }, // exe+46FCC7 Baa020 forward by +2D70
@@ -8376,6 +8398,11 @@ InstallRateFixes (void)
       { &rate_ensteps,    rate_before_1,   5, "F3 0F 58 4F 54 F3 0F 11 4F 54 E8 ?? ?? ?? ??" }, // exe+71571D Pl1001ComeOutStateNPC, the same
       { &rate_ensteps,    rate_vec_add,    5, "48 8D 8E F0 0D 00 00 E8 ?? ?? ?? ?? 4C 8D 86 F0 0D 00 00 48 8D 56 50 48 8D 4E 50 E8", 1, 27 }, // exe+6E4F6C BehaviorBullet, a missile that falls, +50 += +DF0 (its other states multiply by the frame time)
       { &rate_ensteps,    rate_share,      8, "F3 0F 10 1D ?? ?? ?? ?? 4C 8D 45 ?? 48 8D 56 50 48 8D 4D ?? E8 ?? ?? ?? ??" }, // exe+66F0AC a part of Em0101 (+2CDA0) turns toward its target, slerp 0.1
+      { &rate_ensteps,    rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 8F 00 76 02 00 48 8B D1" }, // exe+5422A4 every enemy, coming to a stop (+27600), movss 0.9
+      { &rate_ensteps,    rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 8E 00 76 02 00 48 8B D1" }, // exe+5434EF every enemy, the same, movss 0.9
+      { &rate_ensteps,    rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 97 00 76 02 00 48 8D 4D ??", 4 }, // exe+555C75, 556BC5 every enemy, 5C3FD8, 5C4E01 Em5000: +27600 = +27600 x 0.9 ...
+      { &rate_ensteps,    rate_share,      9, "41 0F 28 D1 48 8D 54 24 ?? 48 8D 4D 80 E8 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 48 8D 97 00 76 02 00", 3 }, // exe+555C63, 556BB3, 5C4DEF ... + 0.1 of the speed to reach, movaps
+      { &rate_ensteps,    rate_share,      8, "0F 28 D6 48 8D 54 24 60 48 8D 4D 80 E8 ?? ?? ?? ?? F3 0F 10 15 ?? ?? ?? ?? 48 8D 97 00 76 02 00" }, // exe+5C3FC7 ... the same, movaps 0.1
       { &rate_camsteps,   rate_share,      5, "F3 41 0F 59 C0 F3 0F 5C F0 0F 28 C1" }, // exe+7324C6 sway +8AEC back to the middle, mulss 0.1 (in a register)
       { &rate_camsteps,   rate_share,      5, "F3 41 0F 59 C0 F3 0F 5C C8 F3 0F 11 B7 EC 8A 00 00" }, // exe+7324D2 sway +8AF0 back to the middle, mulss 0.1 (in a register)
       { &rate_camsteps,   rate_share,      8, "F3 0F 59 05 ?? ?? ?? ?? F3 0F 5C C8 0F 28 C2 F3 0F 59 05 ?? ?? ?? ?? F3 0F 5C D0" }, // exe+73255B sway, mulss 0.01
@@ -8387,6 +8414,9 @@ InstallRateFixes (void)
       { &rate_camsteps,   rate_share,      8, "F3 0F 10 B7 18 02 00 00 FF C8 89 87 14 02 00 00" }, // exe+73E1A2 scripted camera, aim share +218
       { &rate_camsteps,   rate_share,      8, "F3 0F 10 97 38 02 00 00 EB ?? E8 ?? ?? ?? ??" }, // exe+73E269 scripted camera, aim share +238
       { &rate_camsteps,   rate_share,      8, "F3 0F 59 8B 10 08 00 00 F3 0F 58 C8" }, // exe+72AD84 side offset +808, mulss +810
+      { &rate_camsteps,   rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 97 B0 05 00 00" }, // exe+743FFC a path camera's lead before a runner, +5B0 = +5B0 x 0.98 ...
+      { &rate_camsteps,   rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 30 48 8D 8C 24 80 00 00 00" }, // exe+744015 ... + 0.02 of the lead to reach
+      { &rate_camsteps,   rate_keep,       8, "F3 0F 10 15 ?? ?? ?? ?? 39 AF C0 05 00 00" }, // exe+744084 ... and back to 0, movss 0.95
     };
 
     uint8_t* chase = BuildRateChase (e);
