@@ -1027,6 +1027,23 @@ BuildRateVecAdd (emitter_s& e, uint8_t* site)
   return stub;
 }
 
+// call vec4 copy ([rcx] = [rdx])  ->  [rcx] = [rdx] * step  (volatile registers are free)
+uint8_t*
+BuildRateVecCopy (emitter_s& e, uint8_t* site)
+{
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, sse_movss, 0, &rate->step);
+  e.bytes ({ 0x0F, 0xC6, 0xC0, 0x00 });                           // shufps xmm0,xmm0,0
+  e.bytes ({ 0x0F, 0x10, 0x0A });                                 // movups xmm1,[rdx]
+  e.bytes ({ 0x0F, 0x59, 0xC1 });                                 // mulps  xmm0,xmm1
+  e.bytes ({ 0x0F, 0x11, 0x01 });                                 // movups [rcx],xmm0
+  e.jmp   (site + 5);
+
+  return stub;
+}
+
 // CF = (random 0-65535 < step x 65536): passes with chance 'step'.  Uses only eax.
 void
 EmitRateGate (emitter_s& e)
@@ -2150,6 +2167,7 @@ enum rate_kind_e
 
   rate_reg_keep,  // subss xmmN,xmmK | ...: xmmK = xmmK ^ step first, as the code after uses it too
   rate_vec_add,   // BuildRateVecAdd
+  rate_vec_copy,  // BuildRateVecCopy
   rate_ease_call, // BuildRateEaseCall
   rate_before_0,  // BuildRateScaleThenAdd, xmm0
   rate_before_1,  //                        xmm1
@@ -7894,6 +7912,13 @@ InstallRateFixes (void)
   //               shares, a side offset).
   //       Left alone: the player's move up and down with the stick at exe+4a0700 (+10710, which
   //         nothing sets) and the red debug line of the curves (exe+3996e0).
+  //   * The Desert's sandstorms (HapSandStormAreaAction, exe+3A17D0) blow the player back: the deeper
+  //       in, the stronger the wind, up to 0.16 m, and exe+4E2F70 moves the player by all of it once
+  //         per frame.  That is 9.6 m/s at 60 FPS, which a sprint (8.9 m/s) and some dodges get through,
+  //           but 19 at 120 and 44 at 277 (side quest "Photographs", 2026-12-27: a sprint in the game
+  //             was 92 % through after 14 s at 60 FPS, and stood still at 63 % at about 200).  A step
+  //               against the wind that it would undo is only taken back: that step is this frame's own
+  //                 already, so only the wind is scaled, in both places that use it.
   //   * In the City Ruins fight with Eve (200_20), 9S hacks him (Pl0000 +16500, exe+42BC1E): the
   //       progress grows by 0.0001 per frame while 9S is in state B8, and by the share of health Eve
   //         loses.  At 1 the script hears ON_EVE_HACKING_COMPLETE and the story goes on, so above 60
@@ -8323,6 +8348,8 @@ InstallRateFixes (void)
       { &rate_plsteps,    rate_share,      8, "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 70 48 8D 4D A0 E8 ?? ?? ?? ?? 4C 8D 45 A0", 1, 0,
           "F3 0F 10 15 ?? ?? ?? ?? 48 8D 54 24 60 48 8D 4D C0 E8 ?? ?? ?? ?? 4C 8D 45 C0 48 8D 57 50 48 8D 4D 80" }, // exe+4C647F Pl0000 position, movss 0.1
       { &rate_plsteps,    rate_vec_add,    5, "E8 ?? ?? ?? ?? F3 0F 10 06 0F 28 B4 24 A0 00 00 00" }, // exe+4B86C6 Pl0000 +15BE0 += (+1A74, +1A78)
+      { &rate_plsteps,    rate_vec_add,    5, "E8 ?? ?? ?? ?? 4C 8D 86 80 06 01 00 48 8D 55 17 48 8D 4D F7" }, // exe+4E309F Pl0000 in a sandstorm: would the wind +16D70 take her back?
+      { &rate_plsteps,    rate_vec_copy,   5, "E8 ?? ?? ?? ?? 85 FF 48 8B BC 24 D0 00 00 00 75" }, // exe+4E30D6 Pl0000 in a sandstorm: the wind's push in this frame
       { &rate_ensteps,    rate_step,       8, "F3 0F 10 83 74 2D 00 00 F3 0F 58 83 70 2D 00 00" }, // exe+41827C Baa020 speed +2D70 += +2D74 (60 frames)
       { &rate_ensteps,    rate_step,       8, "F3 0F 5C 83 74 2D 00 00 F3 0F 11 83 70 2D 00 00" }, // exe+41829B Baa020 speed +2D70 -= +2D74 (20 frames)
       { &rate_ensteps,    rate_step,       8, "F3 0F 10 93 70 2D 00 00 48 8D 54 24 40" }, // exe+46FCC7 Baa020 forward by +2D70
@@ -8388,6 +8415,7 @@ InstallRateFixes (void)
         {
           case rate_reg_keep:  stub = BuildRateRegKeep      (e, chase, s, len);           break;
           case rate_vec_add:   stub = BuildRateVecAdd       (e, s);                       break;
+          case rate_vec_copy:  stub = BuildRateVecCopy      (e, s);                       break;
           case rate_ease_call: stub = BuildRateEaseCall     (e, chase, s);                break;
           case rate_before_0:  stub = BuildRateScaleThenAdd (e, s, len, 0);               break;
           case rate_before_1:  stub = BuildRateScaleThenAdd (e, s, len, 1);               break;
@@ -9684,7 +9712,7 @@ namespace
   const char*
   RateKindName (int kind)
   {
-    static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "ease call",
+    static const char* names [] = { "step", "share", "keep", "grow", "reg keep", "vector add", "vector copy", "ease call",
                                     "before (0)", "before (1)", "before (8)", "after (0)", "after (2)", "past zero", "reload", "reload", "reload", "reload",
                                     "share + step",
                                     "real step", "load + step", "tick", "tick (cmp)", "tick (lea)", "tick (ms)",
