@@ -9474,7 +9474,8 @@ SK_FAR_FPSFixes_StateTimingTick (void)
 
   __try
   {
-    if (SK_FAR_EntityRate_PlayerFlies (player))
+    // (Nor for Pascal, whom the player walks a short way near the end: an NPC, not made of these states)
+    if (*reinterpret_cast <uint32_t *> (player + 0x5B8) >= 0x11000 || SK_FAR_EntityRate_PlayerFlies (player))
     {
       StateTimingRelease ();
 

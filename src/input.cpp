@@ -479,6 +479,7 @@ std::atomic <uint32_t> hold_mask [6] = { };
 
 // The controlled player's input (player + 0xCA0) and when its update last ran (GetTickCount64)
 std::atomic <void *>   player_input      = nullptr;
+std::atomic <void *>   player_object     = nullptr; // Whose input it is
 std::atomic <uint64_t> player_input_tick = 0;
 std::atomic <bool>     player_input_seen = false; // The player input update ran since the last frame tick
 
@@ -1511,6 +1512,7 @@ using PlayerInputUpdate_pfn = int64_t (__fastcall *)(void* input, void* ctx, flo
       PlayerInputUpdate_Original = nullptr;
 
 constexpr ptrdiff_t PlayerFromInput  = 0xCA0;
+constexpr ptrdiff_t PlayerFromCtx    = 0xC0; // The input update's second parameter: the same for every player
 constexpr ptrdiff_t PlayerState      = 0x670;
 constexpr ptrdiff_t PlayerCharacter  = 0x5B8;
 constexpr uint32_t  State_Taunt      = 0x14;
@@ -1529,12 +1531,12 @@ UpdateKeyFlags (bool& taunt_held)
 }
 
 void
-TryTaunt (void* input)
+TryTaunt (void)
 {
   __try
   {
     auto* player =
-      static_cast <uint8_t *> (input) - PlayerFromInput;
+      static_cast <uint8_t *> (player_object.load ());
 
     const uint32_t character = *reinterpret_cast <uint32_t *> (player + PlayerCharacter);
     const uint32_t state     = *reinterpret_cast <uint32_t *> (player + PlayerState);
@@ -1919,6 +1921,10 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
 
   if (input != nullptr)
   {
+    // (Not from the input: that is at +CA0h in 2B, 9S and A2, but at +23DA0h in Pascal, whom the player walks into the
+    //   abandoned factory near the end of the third playthrough)
+    player_object     = ctx != nullptr ? static_cast <uint8_t *> (ctx)   - PlayerFromCtx
+                                       : static_cast <uint8_t *> (input) - PlayerFromInput;
     player_input      = input;
     player_input_tick = GetTickCount64 ();
     player_input_seen = true;
@@ -1931,7 +1937,7 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
   UpdatePodAim     (input);
 
   if (taunt_held && (! taunt_prev) && input != nullptr)
-    TryTaunt (input);
+    TryTaunt ();
 
   taunt_prev = taunt_held;
 
@@ -4692,9 +4698,7 @@ SK_FAR_Game_Player (void)
   if (GetTickCount64 () - player_input_tick.load () > 500)
     return nullptr;
 
-  void* input = player_input.load ();
-
-  return input != nullptr ? static_cast <uint8_t *> (input) - PlayerFromInput : nullptr;
+  return player_object.load ();
 }
 
 // The player had input updates, but none for half a second: the game took the control away
@@ -4829,9 +4833,7 @@ SK_FAR_Game_PlayerThisFrame (void)
   if (! player_input_seen.exchange (false))
     return nullptr;
 
-  void* input = player_input.load ();
-
-  return input != nullptr ? static_cast <uint8_t *> (input) - PlayerFromInput : nullptr;
+  return player_object.load ();
 }
 
 const SK_FAR_GameGlobals&
