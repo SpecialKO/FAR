@@ -323,6 +323,7 @@ struct settings_s
   float hack_stick_radius   = 150.0f; // Mouse counts per radian of turn
   bool  pod_aim             = true;   // Pod in 2D views: aim at the mouse cursor
   bool  lock_cursor         = true;   // Keep the cursor in the window while a ship or the Pod aims with it
+  bool  smooth_turns        = true;   // Keyboard: no stop or hard turn when the direction changes
 
   SK_Keybind dodge_key   { "NieR_DodgeKey",        L"Left Ctrl"  };
 #if 0 // Self-Destruct is the game's "B-Mode" key
@@ -358,6 +359,7 @@ struct settings_s
     sk::ParameterFloat*   hack_stick_radius   = nullptr;
     sk::ParameterBool*    pod_aim             = nullptr;
     sk::ParameterBool*    lock_cursor         = nullptr;
+    sk::ParameterBool*    smooth_turns        = nullptr;
     sk::ParameterStringW* dodge_key           = nullptr;
 #if 0 // Self-Destruct is the game's "B-Mode" key
     sk::ParameterStringW* suicide_key         = nullptr;
@@ -1973,6 +1975,255 @@ UpdatePodAim (void* input)
   }
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Direction changes on the keyboard
+//
+//  A gamepad's stick sweeps round to a new direction. Keys jump there, often with a moment in
+//    between where none is down, or two opposite ones are (they cancel out). The game stops the
+//      run on the first frame without a direction and starts it again: down to walking pace for
+//        0.2 s, and a sprint is over for good.
+//
+//  Its hard turn while sprinting (about half a second) is easier to set off, too: the stick has
+//    to snap over to the other side within 0.1 s, but on the keyboard pressing the opposite of a
+//      key let go less than 0.25 s ago is enough, even with W down all along (W + A to W + D).
+//
+//  While the player stands, walks, runs or sprints, the game gets other keys than those down:
+//    the last direction for up to 0.08 s after the last key was let go (not from standing), and
+//      only the newer one of two opposite keys. Of the keyboard's hard turns only those between
+//        forward and back stay, and only if the whole direction turns round, as with the stick (more
+//          than 120 degrees within 0.1 s): W to S, not A to D and not W + A to S + A.
+//////////////////////////////////////////////////////////////////////////////
+struct key_action_s
+{
+  uint32_t index;   // Bit in the key arrays
+  uint32_t pressed;
+  uint32_t held;
+  uint32_t unknown; // Zeroed with the taps
+  float    time;    // Left for the next tap
+  uint32_t taps;    // Two are a dodge
+  uint32_t window;
+};
+
+static_assert (sizeof (key_action_s) == 0x1C);
+
+constexpr ptrdiff_t Input_KeysOn  = 0x728;         // The keyboard moves this player
+constexpr ptrdiff_t Keys_Actions  = 0x300 + 0x0E8; // key_action_s *: forward, back, left, right, ...
+constexpr ptrdiff_t Keys_AutoRun  = 0x300 + 0x378;
+constexpr ptrdiff_t Keys_HardTurn = 0x300 + 0x384;
+
+constexpr uint32_t  State_Walk    = 1;
+constexpr uint32_t  State_Sprint  = 3;
+constexpr double    TurnKeyHold   = 0.08;
+constexpr double    TurnRoundTime = 0.1;  // The gamepad's (exe+524E20)
+
+struct
+{
+  uint32_t down        = 0;   // Direction keys down (bits: forward, back, left, right)
+  uint32_t order [4]   = { }; // When each was pressed
+  uint32_t presses     = 0;
+  uint32_t given       = 0;   // The last direction the game got
+  int64_t  given_at    = 0;
+  uint32_t wider       = 0;   // The one before some of its keys were let go: the keys of a diagonal
+  int64_t  narrowed_at = 0;   //   never come up in the same frame, and that is no new direction
+  int64_t  seen [16]   = { }; // When the game last got each direction (the bits as above)
+  uint32_t round       = 0;   // Turned round to this one: forward or back
+} turn_keys;
+
+// From one direction to the other: forward to back or the other way, and more than 120 degrees
+bool
+TurnKeys_IsRound (uint32_t from, uint32_t to)
+{
+  const auto axis = [](uint32_t keys, uint32_t plus, uint32_t minus)
+  {
+    return ((keys & plus)  != 0 ? 1 : 0) -
+           ((keys & minus) != 0 ? 1 : 0);
+  };
+
+  const int y0 = axis (from, 0x1, 0x2), x0 = axis (from, 0x8, 0x4),
+            y1 = axis (to,   0x1, 0x2), x1 = axis (to,   0x8, 0x4);
+
+  const float dot    = static_cast <float> (x0 * x1 + y0 * y1),
+              length = std::sqrt (static_cast <float> ((x0 * x0 + y0 * y0) * (x1 * x1 + y1 * y1)));
+
+  return y0 * y1 < 0 && dot < -0.5f * length;
+}
+
+// The keys to change for this update of the player's input; false: none
+bool
+TurnKeys_Choose (const uint8_t* player, const uint8_t* input, uint32_t& add, uint32_t& drop)
+{
+  static const double freq = [] {
+    LARGE_INTEGER ticks = { };
+    QueryPerformanceFrequency (&ticks);
+    return static_cast <double> (ticks.QuadPart); } ();
+
+  const auto hold  = static_cast <int64_t> (freq * TurnKeyHold),
+             round = static_cast <int64_t> (freq * TurnRoundTime);
+
+  const auto*    actions = *reinterpret_cast <key_action_s * const *> (input + Keys_Actions);
+  const uint32_t state   = *reinterpret_cast <const uint32_t *> (player + PlayerState);
+  const int64_t  now     = SK_QueryPerf ().QuadPart;
+
+  if (actions == nullptr)
+    return false;
+
+  uint32_t down = 0;
+
+  for (uint32_t i = 0; i < 4; ++i)
+  {
+    const uint32_t key = actions [i].index;
+
+    if (key < 192 && (keys_held [key / 32] & (0x80000000u >> (key % 32))) != 0)
+      down |= (1u << i);
+  }
+
+  for (uint32_t i = 0; i < 4; ++i)
+  {
+    if ((down & ~turn_keys.down) & (1u << i))
+      turn_keys.order [i] = ++turn_keys.presses;
+  }
+
+  turn_keys.down = down;
+
+  uint32_t give = down;
+
+  if ((down & 0x3) == 0x3) give &= ~(turn_keys.order [0] > turn_keys.order [1] ? 0x2u : 0x1u);
+  if ((down & 0xC) == 0xC) give &= ~(turn_keys.order [2] > turn_keys.order [3] ? 0x8u : 0x4u);
+
+  if (give != 0)
+  {
+    if (give != turn_keys.given)
+    {
+      turn_keys.wider       = (turn_keys.given & give) == give ? turn_keys.given : 0;
+      turn_keys.narrowed_at = now;
+    }
+
+    turn_keys.given    = give;
+    turn_keys.given_at = now;
+  }
+
+  else if (turn_keys.given != 0)
+  {
+    if (turn_keys.wider != 0 && now - turn_keys.narrowed_at < hold)
+      turn_keys.given = turn_keys.wider;
+
+    turn_keys.wider = 0;
+
+    if (now - turn_keys.given_at >= hold)
+      turn_keys.given = 0;
+
+    else if (state >= State_Walk && state <= State_Sprint &&
+             *reinterpret_cast <const uint32_t *> (input + Keys_AutoRun) == 0)
+      give = turn_keys.given;
+  }
+
+  if (give != 0)
+  {
+    for (uint32_t i = 1; i < 16; ++i)
+    {
+      if (turn_keys.seen [i] != 0 && now - turn_keys.seen [i] < round && TurnKeys_IsRound (i, give))
+        turn_keys.round = give & 0x3;
+    }
+
+    turn_keys.seen [give] = now;
+  }
+
+  // (The game keeps its hard turn for 0.25 s)
+  if ((give & turn_keys.round) == 0)
+    turn_keys.round = 0;
+
+  if (state > State_Sprint)
+    return false;
+
+  add  = give & ~down;
+  drop = down & ~give;
+
+  return (add | drop) != 0;
+}
+
+void
+TurnKeys_Set (const key_action_s* actions, uint32_t keys, bool held)
+{
+  for (uint32_t i = 0; i < 4; ++i)
+  {
+    if ((keys & (1u << i)) != 0 && actions [i].index < 192)
+      SetKeyBit (keys_held, actions [i].index, held);
+  }
+}
+
+// The input update of a player, with the keys of a smooth direction change
+int64_t
+TurnKeys_Update (uint8_t* input, void* ctx, float a, float b)
+{
+  uint32_t add  = 0;
+  uint32_t drop = 0;
+  bool     own  = false; // (The companion's input comes here too)
+
+  __try
+  {
+    auto* player = static_cast <uint8_t *> (ctx) - PlayerFromCtx;
+
+    own = input == player + PlayerFromInput && *reinterpret_cast <uint32_t *> (input + Input_KeysOn) != 0;
+
+    if (! (own && TurnKeys_Choose (player, input, add, drop)))
+      add = drop = 0;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+    add = drop = 0;
+    own = false;
+  }
+
+  auto* actions = (add | drop) != 0 ? *reinterpret_cast <key_action_s **> (input + Keys_Actions)
+                                    : nullptr;
+
+  if (actions != nullptr)
+  {
+    TurnKeys_Set (actions, add,  true);
+    TurnKeys_Set (actions, drop, false);
+  }
+
+  const int64_t ret =
+    PlayerInputUpdate_Original (input, ctx, a, b);
+
+  if (actions != nullptr)
+  {
+    TurnKeys_Set (actions, add,  false);
+    TurnKeys_Set (actions, drop, true);
+
+    // The game forgets a tap once its time is up and the key is let go: this one is
+    for (uint32_t i = 0; i < 4; ++i)
+    {
+      if ((add & (1u << i)) != 0 && actions [i].time <= 0.0f)
+      {
+        actions [i].unknown = 0;
+        actions [i].taps    = 0;
+      }
+    }
+  }
+
+  if (! own)
+    return ret;
+
+  __try
+  {
+    auto& hard_turn = *reinterpret_cast <uint32_t *> (input + Keys_HardTurn);
+
+    if (hard_turn == 0)
+      turn_keys.round = 0;
+
+    else if (turn_keys.round == 0)
+      hard_turn = 0;
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER)
+  {
+  }
+
+  return ret;
+}
+
 int64_t
 __fastcall
 PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
@@ -1984,7 +2235,9 @@ PlayerInputUpdate_Detour (void* input, void* ctx, float a, float b)
     UpdateKeyFlags (taunt_held);
 
   const int64_t ret =
-    PlayerInputUpdate_Original (input, ctx, a, b);
+    (settings.smooth_turns && input != nullptr && ctx != nullptr && keys_held != nullptr)
+      ? TurnKeys_Update            (static_cast <uint8_t *> (input), ctx, a, b)
+      : PlayerInputUpdate_Original (input, ctx, a, b);
 
   if (input != nullptr)
   {
@@ -3879,6 +4132,7 @@ LoadSettings (void)
   settings.ini.hack_stick_radius   = Float (L"HackingAimTurnCounts",    L"Hacking: Mouse Counts per Radian of Aim Turn", settings.hack_stick_radius);
   settings.ini.pod_aim             = Bool  (L"PodAimAtCursor",          L"Pod: Aim at the Mouse Cursor in 2D Views", settings.pod_aim);
   settings.ini.lock_cursor         = Bool  (L"LockCursorWhileAiming",   L"Keep the Mouse Cursor in the Window While Aiming", settings.lock_cursor);
+  settings.ini.smooth_turns        = Bool  (L"SmoothKeyboardTurns",     L"Smooth Direction Changes on the Keyboard", settings.smooth_turns);
   settings.ini.dodge_key           = Key   (L"DodgeKey",                settings.dodge_key);
 #if 0 // Self-Destruct is the game's "B-Mode" key
   settings.ini.suicide_key         = Key   (L"SelfDestructKey",         settings.suicide_key);
@@ -5153,6 +5407,25 @@ SK_FAR_Input_ControlPanel (void)
 
       ImGui::TreePop ();
     }
+
+    // Direction changes
+    ImGui::BeginDisabled (! has_input);
+    if (ImGui::Checkbox ("Smooth Direction Changes", &settings.smooth_turns))
+    {
+      changed = true;
+      settings.ini.smooth_turns->store (settings.smooth_turns);
+    }
+    ImGui::EndDisabled ();
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ( "Changing direction with the movement keys no longer stops 2B, 9S or A2 for a moment.\n\n"
+                          "The game stops a run as soon as no direction is held, even for the blink between "
+                          "letting go of one key and pressing the next, and turns every quick change between "
+                          "opposite keys while sprinting into a hard turn, even with forward held all along.\n\n"
+                          "Turning right round from forward to back, or back to forward, while sprinting stays a "
+                          "hard turn.\n\n"
+                          "Stopping on purpose takes 0.08 seconds longer. Of two opposite keys, the newer one "
+                          "counts. The gamepad is not affected." );
+    Unavailable (has_input);
 
     // The cursor while aiming with it
     ImGui::BeginDisabled (! (has_hackaim || has_podaim));
