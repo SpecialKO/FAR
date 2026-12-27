@@ -2760,11 +2760,13 @@ BuildRateUnscaled (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// addsd xmm0,[rip+c] | cvtpd2ps xmm1,xmm0 (8 bytes, xmm1 is free): an amount added in double precision
+// addsd / subsd xmm0,[rip+c] | cvtpd2ps xmm1,xmm0 (8 bytes, xmm1 is free): an amount added or taken
+//   away in double precision
 uint8_t*
 BuildRateStepDouble (emitter_s& e, uint8_t* site)
 {
-  if (memcmp (site, "\xF2\x0F\x58\x05", 4) != 0 || memcmp (site + 8, "\x66\x0F\x5A\xC8", 4) != 0)
+  if (memcmp (site, "\xF2\x0F", 2) != 0 || (site [2] != sse_addss && site [2] != sse_subss) || site [3] != 0x05 ||
+      memcmp (site + 8, "\x66\x0F\x5A\xC8", 4) != 0)
     return nullptr;
 
   uint8_t* stub = e.p;
@@ -2772,7 +2774,7 @@ BuildRateStepDouble (emitter_s& e, uint8_t* site)
   e.call  (rate_step_fn);
   SseRip  (e, 0x5A, 1, &rate->step);                              // cvtss2sd xmm1,[step]
   SseRip  (e, sse_mulss, 1, DecodeRipTarget (site, 4, 8), 0xF2);  // mulsd xmm1,[c]
-  e.bytes ({ 0xF2, 0x0F, 0x58, 0xC1 });                           // addsd xmm0,xmm1
+  e.bytes ({ 0xF2, 0x0F, site [2], 0xC1 });                       // addsd / subsd xmm0,xmm1
   e.jmp   (site + 8);
 
   return stub;
@@ -8606,6 +8608,7 @@ InstallRateFixes (void)
       { &rate_worldtimers,    rate_tick,       6, "FF 87 F0 09 00 00 81 BF F0 09 00 00 F0 00 00 00" }, // exe+454604 floor +9F0 240
       { &rate_worldtimers,    rate_tick,       6, "FF 81 F0 09 00 00 81 B9 F0 09 00 00 F0 00 00 00" }, // exe+4547AC floor +9F0 240
       { &rate_worldtimers,    rate_tick,       6, "FF 83 F0 09 00 00 8B 83 F0 09 00 00" }, // exe+473A3E fade +9F0 60
+      { &rate_worldtimers,    rate_step_double, 8, "F2 0F 5C 05 ?? ?? ?? ?? 66 0F 5A C8 41 0F 2F C9 F3 0F 11 8F 5C 0C 00 00" }, // exe+4677D4 the ridden boar's slide +C5C -1/1200
       { &rate_worldtimers,    rate_step,      12, "F3 0F 58 D7 F3 0F 11 93 5C 0C 00 00" }, // exe+5026F7 Baa000 +C5C +0.01
       { &rate_worldtimers,    rate_tick,       8, "FF C2 89 93 80 0B 00 00 83 FA 64" }, // exe+51E06D +B80 up to 100
       { &rate_worldtimers,    rate_tick,       6, "FF 83 E0 0A 00 00 83 BB E0 0A 00 00 41 7C ?? 8D 42 01" }, // exe+58ADE6 Tower barrier +AE0 65
@@ -8866,6 +8869,7 @@ InstallRateFixes (void)
           case rate_kept_time: stub = BuildRateKeptTime (e, s);                               break;
           case rate_turn_sound: stub = BuildRateTurnSound (e, s);                             break;
           case rate_unscaled:  stub = BuildRateUnscaled (e, s);                               break;
+          case rate_step_double: stub = BuildRateStepDouble (e, s);                           break;
           case rate_load_step:
             if (uint8_t* amount = BuildRateOperand (e, chase, s + 8, t.len - 8, rate_step))
             {
