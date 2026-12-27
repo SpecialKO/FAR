@@ -216,6 +216,12 @@ patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 7
 // Puts the selected weapon in the player's hand (not patched, only called for the Taunt key):
 //   (player, whether to, whether the attack's second weapon goes along, only while attacking)
 patch_site_s site_drawweapon { "Weapon to the hand",     "48 89 5C 24 18 57 48 83 EC 20 48 63 81 CC 07 01 00 41 8B F8 48 8B D9 83 F8 04 0F 84", 0 };
+// The same for a change of weapons: lets go of the selected weapon in an attack, and has the player carry
+//   the chosen weapon set instead of the one before it, both (player)
+patch_site_s site_dropweapon { "Weapon out of the hand", "40 53 48 83 EC 20 48 63 81 CC 07 01 00 48 8B D9 83 F8 04 0F 84", 0 };
+patch_site_s site_showset    { "Weapon set to carry",    "40 53 48 83 EC 20 48 63 81 DC 07 01 00 48 8B D9 39 81 D8 07 01 00 75 08 33 C0", 0 };
+// The object a handle stands for, nullptr if it is gone (const uint32_t* handle)
+patch_site_s site_object     { "Object of a handle",     "8B 11 85 D2 74 35 8B C2 C1 F8 08 0F B7 C8 3B 0D ?? ?? ?? ?? 73 25 48 C1 E1 04 48 03 0D", 0 };
 // Reset Camera's input getters check the middle mouse button before the action's
 //   keyboard binding and the gamepad:  if (mouse active) { if (middle) return 1; }
 patch_site_s site_mmb1    { "Middle mouse (pressed)",    "48 83 EC 28 83 B9 24 07 00 00 00 74 0D 48 8B 81 C0 01 00 00 83 78 3C 00 75 37", 11 };
@@ -1590,6 +1596,9 @@ constexpr ptrdiff_t PlayerCharacter  = 0x5B8;
 constexpr ptrdiff_t PlayerOnGround   = 0x14A4;
 constexpr ptrdiff_t PlayerMoveFlags  = 0x888; // What the animation says about its current frame
 constexpr uint32_t  Move_NoTaunt     = 0x4000000;
+constexpr ptrdiff_t PlayerWeapons    = 0x107B0; // Handles: set 1 (light, heavy), set 2 (light, heavy), a borrowed weapon
+constexpr ptrdiff_t PlayerWeapon     = 0x107CC; // ... which of them the last attack used
+constexpr ptrdiff_t PlayerWeaponSet  = 0x107D8; // The chosen set: 0, 1, or 2 for the borrowed weapon
 constexpr uint32_t  State_Attack     = 0x10;  // On the ground, all blows of a combo and the pose after them
 constexpr uint32_t  State_Taunt      = 0x14;
 constexpr size_t    VTable_SetState  = 0x90 / sizeof (void *);
@@ -1612,6 +1621,39 @@ struct
   ULONGLONG attack  = 0; // When A2 began to attack (0: she does not)
   bool      held    = false;
 } taunt;
+
+// The taunt goes by the weapon of the last attack.  After a change of weapons that is still the old one, so
+//   the light weapon of the chosen set takes its place, as in the attack that the game's own taunt needs.
+void
+SelectTauntWeapon (uint8_t* player, uint32_t state)
+{
+  if (site_dropweapon.addr == nullptr || site_showset.addr == nullptr || site_object.addr == nullptr)
+    return;
+
+  using Weapon_pfn = int64_t (__fastcall *)(void*);
+  using Object_pfn = void*   (__fastcall *)(const uint32_t*);
+
+  const auto* weapons = reinterpret_cast <uint32_t *> (player + PlayerWeapons);
+        auto& weapon  = *reinterpret_cast <uint32_t *> (player + PlayerWeapon);
+  const auto  set     = *reinterpret_cast <uint32_t *> (player + PlayerWeaponSet);
+  const auto  light   = (set == 1 || set == 2) ? set * 2 : 0;
+
+  // The last attack's weapon stays if it belongs to the set, unless it was the heavy one and is gone.  (A weapon
+  //   taken off in the menu leaves its handle behind.)
+  const bool  current =
+    weapon == light || (weapon == light + 1 && set != 2 &&
+      (state == State_Attack || reinterpret_cast <Object_pfn> (site_object.addr) (&weapons [weapon]) != nullptr));
+
+  if (! current)
+  {
+    if (state == State_Attack)
+      reinterpret_cast <Weapon_pfn> (site_dropweapon.addr) (player);
+
+    weapon = light;
+  }
+
+  reinterpret_cast <Weapon_pfn> (site_showset.addr) (player);
+}
 
 // The Taunt key starts A2's taunt from idle, from movement, and from an attack on the ground as the
 //   game does: there it takes a Light Attack held for 1/3 s, so no attack ends sooner than that.
@@ -1664,6 +1706,8 @@ UpdateTaunt (bool held)
       return;
 
     taunt.pressed = 0;
+
+    SelectTauntWeapon (player, state);
 
     using SetState_pfn = int64_t (__fastcall *)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
 
@@ -4517,6 +4561,9 @@ InstallPatches (void)
   const bool found_pod     = FindSite (site_pod1) && FindSite (site_pod2);
   const bool found_taunt   = FindSite (site_taunt);
                              FindSite (site_drawweapon);
+                             FindSite (site_dropweapon);
+                             FindSite (site_showset);
+                             FindSite (site_object);
   const bool found_mmb     = FindSite (site_mmb1) && FindSite (site_mmb2);
   const bool found_mmbrun  = FindSite (site_mmbrun);
   const bool found_cursor  = FindSite (site_cursor);
