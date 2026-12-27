@@ -8,7 +8,7 @@
 .DESCRIPTION
   Used by the release workflow (.github/workflows/release.yml) and for local tests.
 
-    -BuildDir  the build output (FAR64.dll, FAR64.pdb, plugin.json)
+    -BuildDir  the build output (FAR64.dll, FAR64.pdb, plugin.json, the button pictures)
     -OutDir    where FAR.skplugin and version.ini go
     -Version   shown to users, e.g. 2.0.0
     -Build     a number that grows with every release (the workflow's run number)
@@ -46,6 +46,9 @@ $null = New-Item -ItemType Directory $stage
 
 Copy-Item (Join-Path $BuildDir 'FAR64.dll'), (Join-Path $BuildDir 'FAR64.pdb') $stage
 
+# Spodi's button pictures, with their credits
+Copy-Item (Join-Path $Root 'buttons\*') $stage
+
 $json = Get-Content -Raw (Join-Path $Root 'plugin.json')
 $json = $json -replace '("load_stage":)', "`"version`":     `"$Version`",`n  `"build`":       $Build,`n  `$1"
 [IO.File]::WriteAllText((Join-Path $stage 'plugin.json'), $json)
@@ -61,7 +64,7 @@ if ($SevenZip) { $packArgs.SevenZip = $SevenZip }
 $WarningPreference = 'Stop'
 
 $package = Join-Path $OutDir 'FAR.skplugin'
-& $Tool Pack -Folder $stage -Out $package @packArgs
+& $Tool Pack -Folder $stage -Out $package -Include 'plugin.json', '*.dll', '*.pdb', '*.dds', '*.txt' @packArgs
 $sign = & $Tool Sign -File $package @keyArgs
 
 # The Special K version FAR was built against: Special K builds older than that do not get it

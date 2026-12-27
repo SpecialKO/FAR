@@ -724,6 +724,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_SmallJobs_EndFrame ();
   SK_FAR_BugFixes_EndFrame ();
   SK_FAR_PodSpeaker_EndFrame ();
+  SK_FAR_ButtonIcons_EndFrame ();
   SK_FAR_SunShadows_EndFrame ();
   SK_FAR_HDRUI_EndFrame ();
   SK_FAR_Subtitles_EndFrame ();
@@ -1446,6 +1447,10 @@ SK_FAR_CreateTexture2D (
 
   if (ppTexture2D == nullptr)
     return _D3D11Dev_CreateTexture2D_Original ( This, pDesc, pInitialData, nullptr );
+
+  // Button Icons: the prompts' icons, and the controller in the options menu (button_icons.cpp)
+  if (HRESULT hr; SK_FAR_ButtonIcons_CreateTexture (This, pDesc, pInitialData, ppTexture2D, &hr))
+    return hr;
 
   static UINT   resW      = far_bloom.width; // horizontal resolution, must be set at application start
   static double resFactor =
@@ -2998,6 +3003,7 @@ SK_FAR_InitPlugin (void)
     // The other Game Bug Fixes
     SK_FAR_BugFixes_Init ();
     SK_FAR_PodSpeaker_Init ();
+    SK_FAR_ButtonIcons_Init ();
 
     far_skip_logos =
         dynamic_cast <sk::ParameterBool *>
@@ -3986,6 +3992,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FixCommandLift",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixCommandLift));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FixLockOn",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixLockOn));
     SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.ButtonIcons",       SK_CreateVar (SK_IVariable::Int,     &__FAR_ButtonIcons));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",
                                                                      SK_CreateVar (SK_IVariable::Boolean, &__FAR_SubtitleBackgroundDialogue));
@@ -4420,6 +4427,7 @@ SK_FAR_PlugInCfg (void)
     changed |= SK_FAR_HDR_DrawSettings ();
     changed |= SK_FAR_Subtitles_DrawSettings ();
     changed |= SK_FAR_PodSpeaker_DrawSettings ();
+    changed |= SK_FAR_ButtonIcons_DrawSettings ();
 
     // FAR's movie folder, H.264 decoding and RTX Video (movies.cpp)
     extern bool SK_FAR_Movies_DrawSettings (void);

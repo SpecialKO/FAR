@@ -64,6 +64,7 @@ void            SK_FAR_SmallJobs_Shutdown   (void); // the entity levels' jobs b
 void            SK_FAR_SunShadows_Shutdown  (void); // the sun shadows' queue back to the game's (shadow_culling.cpp)
 void            SK_FAR_SteamCalls_Shutdown (void); // the game asks Steam itself again, FAR's thread stops (steam_calls.cpp)
 void            SK_FAR_PodSpeaker_Shutdown (void); // the controller's speaker put back, FAR's thread stops (pod_speaker.cpp)
+void            SK_FAR_ButtonIcons_Shutdown (bool exit); // the icons' textures wait for the next copy of FAR (button_icons.cpp)
 void            SK_FAR_MemoryPools_Shutdown (void); // the game's memory pools whole again (memory_pools.cpp)
 void            SK_FAR_DisplayList_Shutdown (void); // display changes no longer watched (game_fixes.cpp)
 extern HRESULT STDMETHODCALLTYPE
@@ -135,6 +136,7 @@ namespace
     SK_FAR_SunShadows_Shutdown ();
     SK_FAR_SteamCalls_Shutdown ();
     SK_FAR_PodSpeaker_Shutdown ();
+    SK_FAR_ButtonIcons_Shutdown (reason == SK_UNLOAD_EXIT);
     SK_FAR_MemoryPools_Shutdown ();
     SK_FAR_DisplayList_Shutdown ();
     SK_FAR_Input_Shutdown ();

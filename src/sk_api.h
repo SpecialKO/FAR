@@ -49,6 +49,7 @@ extern HMODULE             SK_PlugIn_Self;
 
 const wchar_t* SK_GetConfigPath   (void); // the game's Special K profile, ending in '\'
 const wchar_t* SK_GetHostPath     (void); // the game's folder
+const wchar_t* SK_GetPlugInPath   (void); // FAR's own folder (the DLL runs from a copy elsewhere), or empty
 std::wstring&  SK_GetDocumentsDir (void);
 
 LPWSTR SK_PathCombineW (LPWSTR pszDest, LPCWSTR pszDir, LPCWSTR pszFile);

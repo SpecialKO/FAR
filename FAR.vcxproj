@@ -58,11 +58,11 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
       <ModuleDefinitionFile>$(MSBuildThisFileDirectory)src\FAR.def</ModuleDefinitionFile>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;user32.lib;shell32.lib;shlwapi.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;dxguid.lib;user32.lib;gdi32.lib;shell32.lib;shlwapi.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <PostBuildEvent>
-      <Message>plugin.json next to FAR64.dll: the build folder is a Special K plug-in folder</Message>
-      <Command>copy /y "$(MSBuildThisFileDirectory)plugin.json" "$(OutDir)" &gt;nul</Command>
+      <Message>plugin.json and the button pictures next to FAR64.dll: the build folder is a Special K plug-in folder</Message>
+      <Command>copy /y "$(MSBuildThisFileDirectory)plugin.json" "$(OutDir)" &gt;nul &amp;&amp; copy /y "$(MSBuildThisFileDirectory)buttons\*" "$(OutDir)" &gt;nul</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -133,6 +133,9 @@
     <ClCompile Include="src\small_jobs.cpp" />
     <ClCompile Include="src\bug_fixes.cpp" />
     <ClCompile Include="src\pod_speaker.cpp" />
+    <ClCompile Include="src\controllers.cpp" />
+    <ClCompile Include="src\button_icons.cpp" />
+    <ClCompile Include="src\button_art.cpp" />
     <ClCompile Include="src\steam_calls.cpp" />
     <ClCompile Include="src\memory_pools.cpp" />
     <ClCompile Include="src\startup_error.cpp" />
@@ -147,6 +150,7 @@
     <ClInclude Include="src\game.h" />
     <ClInclude Include="src\patching.h" />
     <ClInclude Include="src\dxbc.h" />
+    <ClInclude Include="src\button_art.h" />
     <ClInclude Include="src\perf_overlay.h" />
     <ClInclude Include="src\perf_shaders.h" />
     <None Include="src\phases.inl" />
@@ -156,6 +160,9 @@
   <ItemGroup>
     <None Include="src\FAR.def" />
     <None Include="plugin.json" />
+    <None Include="buttons\PlayStationButtons.txt" />
+    <None Include="buttons\PlayStationController.dds" />
+    <None Include="buttons\PlayStationPrompts.dds" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

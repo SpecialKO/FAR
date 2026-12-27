@@ -48,3 +48,11 @@ General Public License, version 3 or later. Its source is this repository
 (https://github.com/SpecialKO/FAR) with Special K's
 (https://github.com/SpecialKO/SpecialK) at the commit external/SpecialK
 points to.
+
+
+The PlayStation button pictures
+-------------------------------
+
+PlayStationPrompts.dds and PlayStationController.dds (in the folder buttons,
+and next to FAR64.dll in a release) are by Spodi. They are files of their own,
+under neither of the licenses above: see buttons/PlayStationButtons.txt.

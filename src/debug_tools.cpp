@@ -13679,6 +13679,7 @@ constexpr const char* debug_help =
   "movie <name>|next|previous|stop|list|then menu/next/again|status / movie window [on|off] (plays any of the game's movies, from the title screen or the main menu: movie ev0240; list: their names; then: what follows) | "
   "subtitles [watch|stop|all] (Subtitle Background; watch: the texts the game's UI draws, and whose they are, until stop; all: the box behind every text, until said again) | "
   "podspeaker [watch|stop|test] (Pod on the Controller's Speaker: what it plays on, and the last sounds; watch: every voice and Pod sound the game starts, until stop; test: three beeps) | "
+  "buttonicons (Button Icons: the controller found, the icons' textures the game loaded, and what they show) | "
   "smalljobs [reset] (Small Jobs on One Thread: each entity pass and level's time on the game's threads and alone; reset: the counts) | "
   "sunshadows [check <frames>] (Faster Sun Shadows: the draws skipped in each cascade; check: does them after all and has the GPU count what they draw) | "
   "steam [reset|ask] (Ask Steam in the Background: FAR's asks, how long Steam took, the time FAR counts and the game's; ask: ask Steam again now) | "
@@ -14202,6 +14203,12 @@ public:
       else if (cmd == "podspeaker")
       {
         result = SK_FAR_PodSpeaker_Status (take ());
+      }
+
+      // buttonicons: Button Icons
+      else if (cmd == "buttonicons")
+      {
+        result = SK_FAR_ButtonIcons_Status ();
       }
 
       // mempool [touch|fail <n>]: Reserve Less Memory

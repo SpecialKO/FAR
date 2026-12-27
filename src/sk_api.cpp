@@ -275,6 +275,13 @@ SK_GetHostPath (void)
   return path.c_str ();
 }
 
+const wchar_t*
+SK_GetPlugInPath (void)
+{
+  static const std::wstring path = get_path (SK_PATH_PLUGIN);
+  return path.c_str ();
+}
+
 std::wstring&
 SK_GetDocumentsDir (void)
 {

@@ -841,23 +841,12 @@ namespace
   {
     std::erase_if (pads, [](const auto& pad) { return pad->gone; });
 
-    GUID hid = { };
-    HidD_GetHidGuid (&hid);
-
-    ULONG chars = 0;
-
-    if (CR_SUCCESS != CM_Get_Device_Interface_List_SizeW (&chars, &hid, nullptr, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) || chars == 0)
-      return;
-
-    std::vector <wchar_t> list (chars + 1, L'\0');
-
-    if (CR_SUCCESS != CM_Get_Device_Interface_ListW (&hid, nullptr, list.data (), chars, CM_GET_DEVICE_INTERFACE_LIST_PRESENT))
-      return;
-
     bool look = false;
 
-    for (const wchar_t* path = list.data () ; *path != L'\0' ; path += wcslen (path) + 1)
+    for (const auto& present : SK_FAR_Controllers_Paths ())
     {
+      const wchar_t* path = present.c_str ();
+
       for (size_t i = 0 ; i < std::size (models) ; ++i)
       {
         if (StrStrIW (path, models [i].path) == nullptr ||

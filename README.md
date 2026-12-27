@@ -19,8 +19,9 @@ Special K checkout, pass `-p:SpecialKDir=<path to it, ending in \>`.
 
 ## Installing it
 
-The build folder (`build\Release`) holds `FAR64.dll`, its PDB and `plugin.json`,
-which is all a Special K plug-in folder needs. Either:
+The build folder (`build\Release`) holds `FAR64.dll`, its PDB, `plugin.json` and the
+PlayStation button pictures (`PlayStation*`), which is all a Special K plug-in
+folder needs. Either:
 
 - copy those files to `PlugIns\FAR\` in NieR:Automata's Special K config folder
   (`Profiles\NieRAutomata™\` under Special K, or the game folder with a local
@@ -64,3 +65,8 @@ FAR's source code is licensed under the MIT License; Special K's code that it
 builds in is under the GNU General Public License, version 3 or later, and so is
 `FAR64.dll` as a whole. See [LICENSE](LICENSE) and
 [LICENSE.GPL-3.0](LICENSE.GPL-3.0).
+
+The PlayStation button pictures in `buttons` are by Spodi, from
+[DualShock4 (DS4 or PS4) Buttons](https://www.nexusmods.com/nierautomata/mods/174)
+on Nexus Mods, and are used under that page's own terms: see
+[PlayStationButtons.txt](buttons/PlayStationButtons.txt).

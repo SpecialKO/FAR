@@ -1,0 +1,17 @@
+PlayStationPrompts.dds and PlayStationController.dds are by Spodi:
+
+  DualShock4 (DS4 or PS4) Buttons, version 1.1.0
+  https://www.nexusmods.com/nierautomata/mods/174
+
+FAR shows them when a DualShock 4 or DualSense is connected, or always (its
+option "Button Icons"). They are the mod's own files, unchanged except for their
+names:
+
+  PlayStationPrompts.dds      E70C522F.dds
+  PlayStationController.dds   B4243B09.dds
+
+They are not under FAR's licenses. The mod's page allows using them in other
+work as long as Spodi is credited, but not in anything that is sold, and asks
+that Spodi be asked first before generative AI is used to change them, or
+before they become a fork of the mod (read on 2026-12-28; the page has the full
+terms).

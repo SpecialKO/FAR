@@ -919,6 +919,7 @@ extern bool                                   __FAR_SkipLogos;
 extern bool                                   __FAR_NoIdleMovie;
 extern bool                                   __FAR_AutoLoad;
 extern int                                    __FAR_TitleBackground;
+extern int                                    __FAR_ButtonIcons;            // 0: by the controller, 1: Xbox, 2: PlayStation (button_icons.cpp)
 extern int                                    __FAR_SubtitleBackground;     // percent, 0: none (subtitles.cpp)
 extern bool                                   __FAR_SubtitleBackgroundDialogue;
 extern bool                                   __FAR_PodSpeaker;             // pod_speaker.cpp
@@ -1182,6 +1183,22 @@ void        SK_FAR_PodSpeaker_Init         (void);
 void        SK_FAR_PodSpeaker_EndFrame     (void);
 bool        SK_FAR_PodSpeaker_DrawSettings (void);                    // the Sound section of the control panel
 std::string SK_FAR_PodSpeaker_Status       (const std::string& what); // FAR.Debug podspeaker [watch|stop|test]
+
+// controllers.cpp: which controllers are connected
+std::vector <std::wstring>
+            SK_FAR_Controllers_Paths         (void);                  // all input devices (HID) that are present
+int         SK_FAR_Controllers_PlayStation   (const char** name);     // 1: a DualShock 4 or DualSense, 0: none, -1: not known
+void        SK_FAR_Controllers_Watch         (bool on);               // each frame, render thread
+void        SK_FAR_Controllers_Shutdown      (void);
+
+// button_icons.cpp: Button Icons
+void        SK_FAR_ButtonIcons_Init          (void);
+bool        SK_FAR_ButtonIcons_CreateTexture ( ID3D11Device* pDev, const D3D11_TEXTURE2D_DESC* pDesc,
+                                               const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Texture2D** ppTexture2D,
+                                               HRESULT* pResult );  // true: one of the icons' textures, created here
+void        SK_FAR_ButtonIcons_EndFrame      (void);
+bool        SK_FAR_ButtonIcons_DrawSettings  (void);                  // the Controller section of the control panel
+std::string SK_FAR_ButtonIcons_Status        (void);                  // FAR.Debug buttonicons
 
 // shadow_culling.cpp: Faster Sun Shadows (2021+ code)
 bool        SK_FAR_SunShadows_Found     (void);
