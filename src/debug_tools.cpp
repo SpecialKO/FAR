@@ -10234,6 +10234,10 @@ DrawDebugFlags (void)
   ImGui::TextWrapped ( "The Debug Menu's FLAG TOOLS, without opening the Debug Menu: each box flips its flag as "
                        "FLAG TOOLS does (on the game thread, at the next frame), including the music switches." );
 
+  // (Each change sets a bit that the game's own test for saving asks.  The title screen clears it, and all flags with it)
+  ImGui::TextWrapped ( "Once a flag has been changed, the game can't save until you return to the title screen, "
+                       "which also turns all flags off." );
+
   if (! chapters.hooked)
     ImGui::TextColored (ImVec4 (1.0f, 0.6f, 0.3f, 1.0f), "The game's time step is not hooked: flags flip from this window instead.");
 
