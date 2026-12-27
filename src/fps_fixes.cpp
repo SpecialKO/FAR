@@ -2196,6 +2196,7 @@ enum rate_kind_e
   rate_stairs,    // BuildRateStairs
   rate_kept_time, // BuildRateKeptTime
   rate_unscaled,  // BuildRateUnscaled
+  rate_step_double, // BuildRateStepDouble
   rate_tick_far,  // BuildRateTickFar: an enemy's
   rate_turn_sound, // BuildRateTurnSound
   rate_real_share // rate_share by the UI's step: give the chase function that uses it (BuildRateChase, 'ui')
@@ -2754,6 +2755,24 @@ BuildRateUnscaled (emitter_s& e, uint8_t* site)
   e.bind8 (off);
   for (int i = 0; i < 8; i++)
     e.bytes ({ site [i] });
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// addsd xmm0,[rip+c] | cvtpd2ps xmm1,xmm0 (8 bytes, xmm1 is free): an amount added in double precision
+uint8_t*
+BuildRateStepDouble (emitter_s& e, uint8_t* site)
+{
+  if (memcmp (site, "\xF2\x0F\x58\x05", 4) != 0 || memcmp (site + 8, "\x66\x0F\x5A\xC8", 4) != 0)
+    return nullptr;
+
+  uint8_t* stub = e.p;
+
+  e.call  (rate_step_fn);
+  SseRip  (e, 0x5A, 1, &rate->step);                              // cvtss2sd xmm1,[step]
+  SseRip  (e, sse_mulss, 1, DecodeRipTarget (site, 4, 8), 0xF2);  // mulsd xmm1,[c]
+  e.bytes ({ 0xF2, 0x0F, 0x58, 0xC1 });                           // addsd xmm0,xmm1
   e.jmp   (site + 8);
 
   return stub;
@@ -8158,6 +8177,7 @@ InstallRateFixes (void)
       { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA 0F 2F 0D ?? ?? ?? ??" }, // exe+73E1D8 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
       { &rate_cameases,   rate_share,      5, "F3 41 0F 59 C9 F3 0F 58 CA F3 0F 11 8F 38 02 00 00" }, // exe+73E225 cCameraGame +238 (after a reset), mulss 0.1 (in a register)
       { &rate_cameases,   rate_step,       9, "F3 44 0F 10 05 ?? ?? ?? ?? F3 44 0F 10 3D ?? ?? ?? ?? F3 41 0F 58 F0" }, // exe+730077 mode 0 (and 9): xmm8 = 0.02, added to +39C (up to 0.1) and +3B4 (up to 1.0) every frame
+      { &rate_cameases,   rate_step_double, 8, "F2 0F 58 05 ?? ?? ?? ?? 66 0F 5A C8 41 0F 2F CB F3 0F 11 8F 9C 03 00 00" }, // exe+733424 mode Eh (flight unit): +39C up to 0.1, addsd 0.1 / 60
       { &rate_cameases,   rate_share_step, 12, "F3 0F 59 C3 F3 0F 58 05 ?? ?? ?? ?? F3 0F 5C C8 F3 0F 10 83 C4 03 00 00" }, // exe+73305E mode 1Eh pull-back: +3C0 -= +3C0 x 0.01 + 0.35
       { &rate_cameases,   rate_share_step, 12, "F3 0F 59 C3 F3 0F 58 05 ?? ?? ?? ?? F3 0F 11 8B C4 03 00 00" }, // exe+733091 mode 1Eh pull-back: +3D4 -= +3D4 x 0.01 + 0.05
       { &rate_cameases,   rate_share,      7, "0F 28 D6 48 8D 55 90 48 8D 4C 24 70 E8 ?? ?? ?? ?? 4C 8D 44 24 70 48 8D 97 10 06 00 00" }, // exe+7322A9 mode 3 +610, share +62C (+628 beyond 300)
@@ -8461,6 +8481,7 @@ InstallRateFixes (void)
             if (uint8_t* amount = BuildRateOperand (e, chase, s + 4, len - 4, rate_step))
               stub = BuildRateOperand (e, chase, s, 4, rate_share, amount);
             break;
+          case rate_step_double: stub = BuildRateStepDouble (e, s);                      break;
           default:             stub = BuildRateOperand      (e, chase, s, len, t.kind);   break;
         }
 
@@ -8682,7 +8703,6 @@ InstallRateFixes (void)
       { &rate_camtimers,      rate_real,       5, "F3 41 0F 5C C2 41 0F 2F C0" }, // exe+726079 +8404
       { &rate_camtimers,      rate_tick,       8, "FF C8 89 86 C8 85 00 00 E9" }, // exe+728607 +85C8 60
       { &rate_camtimers,      rate_grow,       8, "F3 0F 59 05 ?? ?? ?? ?? 0F 2F C7 F3 0F 11 87 9C 03 00 00" }, // exe+72EEAF +39C x 1.2
-      { &rate_camtimers,      rate_real,       5, "F3 41 0F 58 C8 F3 0F 58 C2" }, // exe+730225 +3B4 0.02
       { &rate_camtimers,      rate_real,       7, "F3 0F 58 C7 0F 2F C6 F3 0F 11 86 9C 03 00 00" }, // exe+731918 +39C
       { &rate_camtimers,      rate_real,       7, "F3 0F 58 C7 0F 2F C6 F3 0F 11 86 A0 03 00 00" }, // exe+731A97 +3A0
       { &rate_camtimers,      rate_real,       5, "F3 41 0F 58 C2 41 0F 2F C3" }, // exe+731D77 +39C
@@ -9746,7 +9766,7 @@ namespace
                                     "before (0)", "before (1)", "before (8)", "after (0)", "after (2)", "past zero", "reload", "reload", "reload", "reload",
                                     "share + step",
                                     "real step", "load + step", "tick", "tick (cmp)", "tick (lea)", "tick (ms)",
-                                    "moved (sq)", "moved", "per move", "stairs", "kept time", "unscaled", "tick (far)", "turn sound", "real share" };
+                                    "moved (sq)", "moved", "per move", "stairs", "kept time", "unscaled", "step (double)", "tick (far)", "turn sound", "real share" };
 
     static_assert (std::size (names) == rate_real_share + 1, "a name for each rate_kind_e, in its order");
 
