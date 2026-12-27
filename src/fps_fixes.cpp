@@ -8503,6 +8503,7 @@ InstallRateFixes (void)
       { &rate_plmoves,        rate_tick,       6, "FF 81 D0 0B 00 00 81 B9 70 06 00 00 C4 00 00 00" }, // exe+42FF77 frames in the air, held to the ground for the first 10 (exe+51D871)
       { &rate_plmoves,        rate_tick,       6, "FF 81 D0 0B 00 00 E8 ?? ?? ?? ?? 48 8D 8B C0 10 00 00" }, // exe+426DA1 the same for animals (exe+421ACF)
       { &rate_weapontimers,   rate_tick,       8, "FF C8 89 83 1C 18 00 00 85 C0" }, // exe+59639C Pod +181C 30
+      { &rate_weapontimers,   rate_tick,       7, "41 FF 8E A0 3D 00 00 48 8B BC 24" }, // exe+6FB539 the Pod's black box sonar, frames to the next beep +3DA0
       { &rate_weapontimers,   rate_step,       8, "F3 0F 5C 0D ?? ?? ?? ?? 48 8B CF" }, // exe+5F56F1 bullet +12D4
       { &rate_weapontimers,   rate_step,       7, "F3 0F 5C C6 0F 2F C7 F3 0F 11 83 6C 43 00 00" }, // exe+5F774C weapon +436C
       { &rate_weapontimers,   rate_step,       8, "F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 86 54 43 00 00" }, // exe+6741FC weapon +4354 -0.01
@@ -8585,6 +8586,8 @@ InstallRateFixes (void)
       { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 BC 00 00 00 73 ?? 89 BB BC 00 00 00" }, // exe+2F74AE +BC
       { &rate_scriptwaits,    rate_tick,       6, "FF 81 E0 00 00 00 83 B9 E0 00 00 00 1E" }, // exe+348840 BunkerAction +E0 30
       { &rate_scriptwaits,    rate_tick,       8, "FF C0 89 83 E0 00 00 00 83 F8 1E" }, // exe+348965 bunker action +E0
+      { &rate_scriptwaits,    rate_tick,       7, "FF 49 28 83 79 28 00 0F 8F ?? ?? ?? ?? F6 41 2C 01", 0, 3 }, // exe+35AA15 talks, 15 from the end of a line to the next +28
+      { &rate_scriptwaits,    rate_tick,       7, "FF 49 28 83 79 28 00 7F ?? BA 83 74 FE 31", 0, 3 }, // exe+35ABA9 and after one that was broken off +28
       { &rate_scriptwaits,    rate_real,       5, "F3 41 0F 5C C1 F3 0F 11 86 30 33 00 00" }, // exe+399E47 +3330 -0.1
       { &rate_scriptwaits,    rate_real,       5, "F3 41 0F 58 C1 F3 0F 11 86 30 33 00 00" }, // exe+399E8A +3330 +0.1
       { &rate_scriptwaits,    rate_real,       8, "F3 0F 5C 05 ?? ?? ?? ?? 0F 2F C1 F3 0F 11 83 BC 00 00 00 73 ?? 0F 57 C0" }, // exe+3A23F5 MessageWalkAction +BC
