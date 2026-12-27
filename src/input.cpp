@@ -67,7 +67,9 @@ namespace
 //////////////////////////////////////////////////////////////////////////////
 struct alignas (16) cave_data_s
 {
-  float    camera_prev [4];        // desired eye - desired look-at, last frame
+  void*    turn_fn;                // TurnWithMouse, called through by the camera's smoothing step
+  float    turn_yaw;               // How far the stick or the mouse turned the camera in this frame, round ...
+  float    turn_pitch;             // ... and up or down (radians; set by the turn, consumed by TurnWithMouse)
   uint32_t sign_mask   [4];        // 0x80000000 x4
   float    mouse_scale;            // 100 * sensitivity
   float    deadzone;               // 200 (the game's camera stick deadzone)
@@ -205,7 +207,9 @@ patch_site_s site_pausehack { "Pause menu in hacking",   "00 40 00 00 75 04 A8 0
 patch_site_s site_flagfind  { "Debug flag lookup",       "48 8D 05 ?? ?? ?? ?? 4C 8D 0D ?? ?? ?? ?? 4C 8D 3D ?? ?? ?? ?? 39 30 74 0D FF C1 48 83 C0 20 49 3B C1 7C", 0 };
 patch_site_s site_flagsync  { "Debug flag display",      "48 8D 05 ?? ?? ?? ?? 4C 8D 1D ?? ?? ?? ?? 0F 1F 80 00 00 00 00 8B 48 E0 48 63 50 DC", 0 };
 patch_site_s site_flagclear { "Debug flag reset",        "4C 8D 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 44 8B D3", 0 };
-patch_site_s site_camera  { "Camera smoothing",          "E8 ?? ?? ?? ?? 48 8D 97 60 01 00 00 4C 8D 87 10 01 00 00 48 8D 4D E7 E8", 0 };
+// The camera turn's new angles: movss [rbx+3F0h],xmm0 (up and down), and at +23h movss [rbx+3F4h],xmm0
+patch_site_s site_turned  { "Camera turn angles",        "F3 0F 11 83 F0 03 00 00 F3 0F 10 83 F4 03 00 00 44 39 A3 D8 05 00 00 74 06 F3 0F 58 C1 EB 04 F3 0F 5C C1 F3 0F 11 83 F4 03 00 00 E8", 0 };
+patch_site_s site_camera  { "Camera smoothing",          "F3 44 0F 10 87 10 02 00 00 48 8D 0D", 0 };
 patch_site_s site_pod1    { "Pod fire (held)",           "39 BB 24 07 00 00 74 13 48 8B 83 C0 01 00 00 0F 2F 70 2C", 6 };
 patch_site_s site_pod2    { "Pod fire (pressed)",        "39 BB 24 07 00 00 74 11 48 8B 83 C0 01 00 00 39 78 20",    6 };
 patch_site_s site_taunt   { "Hold-to-Taunt",             "0F 2F 87 B4 2A 01 00 73 30 8B 87 B8 05 00 00 2D 00 01 01 00 83 F8 01 77 20", 23 };
@@ -386,7 +390,6 @@ struct {
 } pod_aim;
 bool         fast_screens = true; // Set by game.cpp (FAR.FrameRate/FastLoadScreens)
 bool         initialized = false;
-bool         sse41       = false;
 
 // Set by the worker thread once the signatures are scanned and the patches installed
 std::atomic <bool> ready = false;
@@ -1457,49 +1460,105 @@ BuildTurnStub (emitter_s& e, uint8_t* site)
   return stub;
 }
 
-// Camera smoothing: after the game's eye smoothing step, applies only this frame's
-//   mouse rotation to the eye, keeping the smoothed distance (no chord cutting).
+// Camera turn, movss [rbx+n],xmm0: the stick's new angle (n = 3F0h up and down, 3F4h round).  Notes
+//   how far that is from the old one.  xmm2 is free.
+uint8_t*
+BuildTurnAmountStub (emitter_s& e, uint8_t* site, const float* amount)
+{
+  uint8_t* stub = e.p;
+
+  e.bytes ({ 0x0F, 0x28, 0xD0 });                                      // movaps xmm2,xmm0
+  e.bytes ({ 0xF3, 0x0F, 0x5C, 0x93, site [4], site [5], site [6], site [7] }); // subss xmm2,[rbx+n]
+  e.bytes ({ 0xF3, 0x0F, 0x11, 0x15 }); e.rip (amount);                // movss  [amount],xmm2
+  for (int i = 0; i < 8; ++i)
+    e.bytes ({ site [i] });                                            // movss  [rbx+n],xmm0
+  e.jmp   (site + 8);
+
+  return stub;
+}
+
+// The camera's eye and what it looks at follow the view the game wants with an ease.  Before that
+//   step, this turns the eye by what the mouse turned the camera in this frame, so that the mouse
+//     has no ease (and the eye does not cut the corner on fast flicks).  Only the mouse's part: the
+//       wanted view also changes by the camera's own moves (another view, a wall behind it, a
+//         lock-on), which keep their ease.
+void
+__fastcall
+TurnWithMouse (uint8_t* camera)
+{
+  static float last [3] = { };                                         // The wanted view, last frame
+
+  constexpr float pi = 3.14159265f;
+
+  const bool  moved = cave->mouse_moved != 0;
+  const float yaw   = cave->turn_yaw,
+              pitch = cave->turn_pitch;
+
+  cave->mouse_moved = 0;
+  cave->turn_yaw    = 0.0f;
+  cave->turn_pitch  = 0.0f;
+
+        auto* eye      = reinterpret_cast <float *>       (camera + 0x0F0);
+  const auto* at       = reinterpret_cast <const float *> (camera + 0x100);
+  const auto* want_eye = reinterpret_cast <const float *> (camera + 0x140);
+  const auto* want_at  = reinterpret_cast <const float *> (camera + 0x150);
+
+  const float view [3] = { want_eye [0] - want_at [0], want_eye [1] - want_at [1], want_eye [2] - want_at [2] },
+              was  [3] = { last [0], last [1], last [2] };
+
+  memcpy (last, view, sizeof (last));
+
+  if (! moved || (yaw == 0.0f && pitch == 0.0f))
+    return;
+
+  const auto Heading = [](const float* v) { return std::atan2 (v [0], v [2]); };
+  const auto Height  = [](const float* v) { return std::atan2 (v [1], std::hypot (v [0], v [2])); };
+
+  // Some views limit or bend the angle after the turn: no further than the wanted view went
+  const auto Made = [](float turn, float seen)
+  {
+    return std::clamp (seen, std::min (turn, 0.0f), std::max (turn, 0.0f));
+  };
+
+  // The heading's change is only known up to whole turns: the one next to the mouse's turn
+  const float seen  = Heading (view) - Heading (was),
+              round = Made (  yaw, yaw - std::remainder (yaw - seen, 2.0f * pi)),
+              up    = Made (-pitch, Height (view) - Height (was));
+
+  float x = eye [0] - at [0],
+        y = eye [1] - at [1],
+        z = eye [2] - at [2];
+
+  const float flat     = std::hypot (x, z),
+              new_flat = flat * std::cos (up) - y * std::sin (up);
+
+  if (flat > 0.001f && new_flat > 0.001f)                              // (not over the top)
+  {
+    y  = y * std::cos (up) + flat * std::sin (up);
+    x *= new_flat / flat;
+    z *= new_flat / flat;
+  }
+
+  eye [0] = at [0] + x * std::cos (round) + z * std::sin (round);
+  eye [1] = at [1] + y;
+  eye [2] = at [2] + z * std::cos (round) - x * std::sin (round);
+}
+
+// The start of the camera's smoothing step (movss xmm8,[rdi+210h], the share of the way per frame;
+//   a call follows, so the volatile registers are free): the mouse's turn first
 uint8_t*
 BuildCameraStub (emitter_s& e, uint8_t* site)
 {
   uint8_t* stub = e.p;
 
-  uint8_t* vec_add = DecodeRipTarget (site, 1, 5);
-
-  e.call  (vec_add);                                                   // original call
-
-  e.bytes ({ 0x0F, 0x10, 0x8F, 0x40, 0x01, 0x00, 0x00 });              // movups xmm1,[rdi+140h]
-  e.bytes ({ 0x0F, 0x10, 0x97, 0x50, 0x01, 0x00, 0x00 });              // movups xmm2,[rdi+150h]
-  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (D)
-  e.bytes ({ 0x0F, 0x28, 0x15 }); e.rip (&cave->camera_prev);          // movaps xmm2,[prev]
-  e.bytes ({ 0x0F, 0x29, 0x0D }); e.rip (&cave->camera_prev);          // movaps [prev],xmm1
-  e.bytes ({ 0x0F, 0x5C, 0xCA });                                      // subps  xmm1,xmm2  (delta)
-
   e.cmp_byte0 (&cave->camera_fix);
-  auto done0 = e.jcc32 (cc_e);
-  e.cmp_byte0 (&cave->mouse_moved);
-  e.clr_byte  (&cave->mouse_moved);                                    // (mov keeps flags)
-  auto done1 = e.jcc32 (cc_e);
-
-  e.bytes ({ 0x0F, 0x10, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups xmm0,[rdi+F0h]  (S)
-  e.bytes ({ 0x0F, 0x10, 0xA7, 0x00, 0x01, 0x00, 0x00 });              // movups xmm4,[rdi+100h] (T)
-  e.bytes ({ 0x0F, 0x28, 0xD0 });                                      // movaps xmm2,xmm0
-  e.bytes ({ 0x0F, 0x5C, 0xD4 });                                      // subps  xmm2,xmm4      (O)
-  e.bytes ({ 0x0F, 0x28, 0xDA });                                      // movaps xmm3,xmm2
-  e.bytes ({ 0x0F, 0x58, 0xD9 });                                      // addps  xmm3,xmm1      (O')
-  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xD2, 0x7F });                    // dpps   xmm2,xmm2,7Fh  |O|^2
-  e.bytes ({ 0x0F, 0x28, 0xEB });                                      // movaps xmm5,xmm3
-  e.bytes ({ 0x66, 0x0F, 0x3A, 0x40, 0xED, 0x7F });                    // dpps   xmm5,xmm5,7Fh  |O'|^2
-  e.bytes ({ 0x0F, 0x5E, 0xD5 });                                      // divps  xmm2,xmm5
-  e.bytes ({ 0x0F, 0x51, 0xD2 });                                      // sqrtps xmm2,xmm2
-  e.bytes ({ 0x0F, 0x59, 0xDA });                                      // mulps  xmm3,xmm2
-  e.bytes ({ 0x0F, 0x58, 0xDC });                                      // addps  xmm3,xmm4
-  e.bytes ({ 0x66, 0x0F, 0x3A, 0x0C, 0xC3, 0x07 });                    // blendps xmm0,xmm3,7 (keep w)
-  e.bytes ({ 0x0F, 0x11, 0x87, 0xF0, 0x00, 0x00, 0x00 });              // movups [rdi+F0h],xmm0
-
-  e.bind32 (done0);
-  e.bind32 (done1);
-  e.jmp    (site + 0x05);
+  auto off = e.jcc8 (cc_e);
+  e.bytes ({ 0x48, 0x8B, 0xCF });                                      // mov  rcx,rdi
+  e.bytes ({ 0xFF, 0x15 }); e.rip (&cave->turn_fn);                    // call [TurnWithMouse]
+  e.bind8 (off);
+  for (int i = 0; i < 9; ++i)
+    e.bytes ({ site [i] });                                            // movss xmm8,[rdi+210h]
+  e.jmp   (site + 9);
 
   return stub;
 }
@@ -3978,9 +4037,6 @@ SK_FAR_Input_Init (void)
   // Registers keys in FAR.ini, which game.cpp writes right after this returns
   LoadSettings ();
 
-  sse41 =
-    IsProcessorFeaturePresent (PF_SSE4_1_INSTRUCTIONS_AVAILABLE);
-
   // The scans and patches take about half a second. This is called from SK_InitCore, which
   //   only starts hooking DXGI after the plug-in is initialized, and the game does not wait:
   //   it made its swap chain before IDXGIFactory::CreateSwapChain was hooked, so none of the
@@ -4012,6 +4068,7 @@ InstallPatches (void)
   const bool found_turn    = FindSite (site_turn);
                              FindSite (site_frametime); // Optional: frame-rate independent mouse
                              FindSite (site_sens);      // Optional: mouse ignores the game's sensitivity
+  const bool found_turned  = FindSite (site_turned);
   const bool found_camera  = FindSite (site_camera);
   const bool found_repeat  = FindSite (site_kbrepeat) && FindSite (site_padrepeat);
   const bool found_debug   = FindSite (site_debugmenu);
@@ -4171,15 +4228,22 @@ InstallPatches (void)
       }
 #endif
 
-      if (found_mouse && found_turn && found_camera && sse41)
+      if (found_mouse && found_turn && found_turned && found_camera)
       {
         auto* mouse  = BuildMouseStub  (e, site_mouse.addr);
         auto* turn   = BuildTurnStub   (e, site_turn.addr);
+        auto* pitch  = BuildTurnAmountStub (e, site_turned.addr,        &cave->turn_pitch);
+        auto* yaw    = BuildTurnAmountStub (e, site_turned.addr + 0x23, &cave->turn_yaw);
+
+        cave->turn_fn = reinterpret_cast <void *> (&TurnWithMouse);
+
         auto* camera = BuildCameraStub (e, site_camera.addr);
 
         WriteJump (site_mouse.addr,  mouse,  8);
         WriteJump (site_turn.addr,   turn,  17);
-        WriteJump (site_camera.addr, camera, 5);
+        WriteJump (site_turned.addr,        pitch, 8);
+        WriteJump (site_turned.addr + 0x23, yaw,   8);
+        WriteJump (site_camera.addr, camera, 9);
 
         has_camera = true;
       }
@@ -4590,11 +4654,11 @@ InstallPatches (void)
 
   SK_LOGi0 ( L"Dodge: %d, Taunt Key: %d, "
              L"Hold-Taunt: %d, Pod Fire: %d, Middle Mouse Reset Camera: %d, Middle Mouse Auto-Run: %d, "
-             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d (SSE4.1: %d), Mouse 3/4/5 Bindable: %d, "
+             L"Centered Menu Cursor: %d, Cursor Lock Position: %d, Mouse Camera: %d, Mouse 3/4/5 Bindable: %d, "
              L"Pod Selection Order: %d (HUD Arrow: %d), Pod Program Keys: %d, Render Target Size Repair: %d, "
              L"Faster Loading Screens: %d, Partner's Prompt: %d",
                has_dodge, has_input, has_taunt, has_pod, has_mmb, has_mmbrun,
-               has_cursor, has_lockpos, has_camera, sse41, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize,
+               has_cursor, has_lockpos, has_camera, has_mouse, has_podorder, has_podarrow, has_podkeys, has_rtsize,
                has_fastscreens, has_partner );
 
   ApplySettings ();
@@ -4968,7 +5032,7 @@ SK_FAR_Input_ControlPanel (void)
     if (ImGui::IsItemHovered ())
       SK_FAR_SetTooltip ( "Removes the mouse camera's speed cap (negative acceleration), its deadzone, "
                           "and the camera diving in on fast flicks.\n\n"
-                          "Requires a CPU with SSE4.1." );
+                          "The camera's own moves keep their easing." );
     Unavailable (has_camera);
 
     if (settings.camera_fix && has_camera)
