@@ -906,6 +906,7 @@ extern bool                                   __FAR_FixBossStream;
 extern bool                                   __FAR_FixNotices;     // bug_fixes.cpp
 extern bool                                   __FAR_FixHangarLifts;
 extern bool                                   __FAR_FixCommandLift;
+extern bool                                   __FAR_FixLockOn;
 #if 0 // Count Play Time Past 99 Hours (game_fixes.cpp): turned off
 extern bool                                   __FAR_PlayTimePast99;         // the play time counts on past 99:59:59
 #endif

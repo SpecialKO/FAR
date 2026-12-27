@@ -3984,6 +3984,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.FixNotices",        SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixNotices));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FixHangarLifts",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixHangarLifts));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FixCommandLift",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixCommandLift));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.FixLockOn",         SK_CreateVar (SK_IVariable::Boolean, &__FAR_FixLockOn));
     SK_GetCommandProcessor ()->AddVariable ("FAR.HDRUIBrightness",   SK_CreateVar (SK_IVariable::Int,     &__FAR_HDRUIBrightness));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackground", SK_CreateVar (SK_IVariable::Int,    &__FAR_SubtitleBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitleBackgroundDialogue",

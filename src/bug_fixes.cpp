@@ -27,7 +27,7 @@
 //     not what the game meant to do.  Anything that only goes wrong at other frame rates is a frame-rate
 //       fix (fps_fixes.cpp), and anything that is a matter of taste a tweak (input.cpp).
 //
-//   Four of them are in this file, for the 2021+ code, addresses from Steam's 2026 build:
+//   Five of them are in this file, for the 2021+ code, addresses from Steam's 2026 build:
 //
 //   Notices shown twice.  Quest updates, items picked up and the like are lines of one list, each shown
 //     for 240 frames of 1/60 s (+C4h; +C0h: it has been on the screen).  A conversation hides the list, and
@@ -64,6 +64,13 @@
 //       rim as it arrived, stepping back, was such a turn, and it went back at once.  With FAR's code the
 //         answer, once yes, stays yes until the player steps off.
 //
+//   A lock-on without a target.  With the player locked on by a tap of the button, an enemy can become
+//     untargetable: A2 does as she leaps away.  The game then takes the lock-on's target away (exe+50DDB9,
+//       +1AE0h) but leaves the lock-on itself (+1AE4h; +16C80h: its state).  9S's hacking takes the nearest enemy
+//         only without a lock-on (exe+4FF425), so it found nobody, even right in front of the player, until the
+//           button was tapped again.  FAR's code clears all three, as the game does where a target dies or gets
+//             too far away (exe+51B727).
+//
 //   No start without a mouse.  As it starts, the game sets up a DirectInput device for the mouse (exe+277BC3).
 //     Windows refuses its data format, which asks for two buttons, while no mouse is connected, and the
 //       game took that for a failed start and left, without a word.  With FAR it goes on; it copes well with a
@@ -90,6 +97,7 @@
 bool __FAR_FixNotices     = true; // FAR.FixNotices
 bool __FAR_FixHangarLifts = true; // FAR.FixHangarLifts
 bool __FAR_FixCommandLift = true; // FAR.FixCommandLift
+bool __FAR_FixLockOn      = true; // FAR.FixLockOn
 bool __FAR_FixNoMouse     = true; // FAR.FixNoMouse
 
 namespace
@@ -130,6 +138,21 @@ namespace
 
   constexpr ptrdiff_t aboard_player = 13; // the E8 of each call
   constexpr ptrdiff_t aboard_inside = 49;
+
+  // The lock-on's target taken away, in two places: cmp dword [rax+10h], 0 (can it be targeted?) | jne |
+  //   mov rcx, rdi (the target) | call (clear) | ... | cmp dword [rax+...], 0 | je | mov rcx, rdi | call (clear) |
+  //     cmp dword [rbx+670h], 42h
+  patch_site_s site_lock { "Lock-on's target taken away",
+    "83 78 10 00 75 08 48 8B CF E8 ?? ?? ?? ?? 48 8B D7 48 8D 4C 24 30 E8 ?? ?? ?? ?? 48 8B D0 48 8D 4C 24 38 "
+    "E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 48 8B C8 E8 ?? ?? ?? ?? 48 85 C0 74 11 83 B8 ?? ?? ?? ?? 00 74 08 "
+    "48 8B CF E8 ?? ?? ?? ?? 83 BB 70 06 00 00 42", 0 };
+
+  constexpr ptrdiff_t lock_clear [] = { 9, 73 }; // the E8 of each call
+
+  // ... and the whole lock-on: lea rcx, [rdi+...] (the target) | mov [rdi+...], esi (is there one?) | call (clear) |
+  //   mov [rdi+...], esi (its state) | cmp [rdi+...], esi | je
+  patch_site_s site_unlock { "Lock-on ended",
+    "48 8D 8F ?? ?? ?? ?? 89 B7 ?? ?? ?? ?? E8 ?? ?? ?? ?? 89 B7 ?? ?? ?? ?? 39 B7 ?? ?? ?? ?? 0F 84", 0 };
 
   // The Bunker's ring: its matrix taken apart into angles.  mov r8d, 5 (their order) | lea rdx, (the matrix) |
   //   lea rcx, (the angles) | call.  As it turns under the player, to a room's place, and three more
@@ -226,6 +249,9 @@ namespace
   fix_s fix_notices { "Notices shown twice",            &__FAR_FixNotices     };
   fix_s fix_hangar  { "Camera stuck in the Bunker",     &__FAR_FixHangarLifts };
   fix_s fix_command { "Command Room lift riding twice", &__FAR_FixCommandLift };
+  fix_s fix_lock [] = {
+        { "Lock-on without a target",      &__FAR_FixLockOn      },
+        { nullptr,                         &__FAR_FixLockOn      } };
   fix_s fix_mouse   { "No start without a mouse",       &__FAR_FixNoMouse     };
 
   // The last ones come with fix_hangar's setting
@@ -235,6 +261,7 @@ namespace
   sk::ParameterBool* ini_notices = nullptr;
   sk::ParameterBool* ini_hangar  = nullptr;
   sk::ParameterBool* ini_command = nullptr;
+  sk::ParameterBool* ini_lock    = nullptr;
   sk::ParameterBool* ini_mouse   = nullptr;
 
   // The game's own, to set its mouse up again
@@ -370,6 +397,20 @@ namespace
     e.bytes ({ 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3 });                 // add rsp, 20h | pop rbx | ret
 
     return entry;
+  }
+
+  // rcx: the lock-on's target.  Only as it is taken away: the button may be down with no target yet
+  void
+  EmitLock (emitter_s& e, int32_t locked, int32_t state)
+  {
+    e.bytes ({ 0x33, 0xC0 });                                         // xor eax, eax
+    e.bytes ({ 0x39, 0x01 });                                         // cmp [rcx], eax
+    uint8_t* none = e.jcc8 (cc_e);
+    e.bytes ({ 0x89, 0x01 });                                         // mov [rcx], eax
+    e.bytes ({ 0x89, 0x81 }); e.i32 (locked);                         // mov [rcx+...], eax
+    e.bytes ({ 0x89, 0x81 }); e.i32 (state);                          // mov [rcx+...], eax
+    e.bind8 (none);
+    e.bytes ({ 0xC3 });                                               // ret
   }
 
   // The ring's angles.  rcx: where they go (x, y, z, 1), rdx: its matrix, the third row its axis
@@ -643,6 +684,7 @@ namespace
 
     const bool notices = FindSite (site_notices),
                aboard  = FindSite (site_aboard),
+               lock    = FindSite (site_lock) && FindSite (site_unlock),
                hangar  = aboard && FindSite (site_hangar) && FindSite (site_hangar_close) && FindSite (site_hangar_box);
 
     // The ring's: only with the lifts', which share their setting
@@ -652,11 +694,11 @@ namespace
     for (auto& site : site_angles) angles = angles && FindSite (site);
     for (auto& site : site_area)   watch  = watch  && FindSite (site);
 
-    if (! (notices || aboard))
+    if (! (notices || aboard || lock))
       return;
 
     uint8_t* block =
-      AllocNear (reinterpret_cast <uintptr_t> (notices ? site_notices.addr : site_aboard.addr), 4096);
+      AllocNear (reinterpret_cast <uintptr_t> (notices ? site_notices.addr : aboard ? site_aboard.addr : site_lock.addr), 4096);
 
     if (block == nullptr)
       return;
@@ -670,6 +712,23 @@ namespace
       EmitNotices     (e, site_notices.addr + notices_length);
       fix_notices.Set (site_notices.addr, 0xE9, entry, 8);
       Align           (e);
+    }
+
+    if (lock)
+    {
+      int32_t target, locked, state;
+
+      memcpy (&target, site_unlock.addr +  3, 4);
+      memcpy (&locked, site_unlock.addr +  9, 4);
+      memcpy (&state,  site_unlock.addr + 20, 4);
+
+      const uint8_t* entry = e.p;
+
+      EmitLock (e, locked - target, state - target);
+      Align    (e);
+
+      for (size_t i = 0; i < _countof (fix_lock); ++i)
+        fix_lock [i].Set (site_lock.addr + lock_clear [i], 0xE8, entry, 5);
     }
 
     if (aboard)
@@ -890,6 +949,7 @@ SK_FAR_BugFixes_Init (void)
   Load (ini_notices, __FAR_FixNotices,     L"Notices seen already are not shown again in full",              L"FixRepeatedNotices");
   Load (ini_hangar,  __FAR_FixHangarLifts, L"The Bunker's corridor keeps turning under the player",          L"FixBunkerCamera");
   Load (ini_command, __FAR_FixCommandLift, L"The Command Room's lift starts again after the player got off", L"FixCommandRoomLift");
+  Load (ini_lock,    __FAR_FixLockOn,      L"A lock-on ends when its target can't be targeted any more",      L"FixLockOnWithoutTarget");
   Load (ini_mouse,   __FAR_FixNoMouse,     L"The game starts without a mouse as well",                       L"FixStartWithoutMouse");
 
   Find ();
@@ -908,6 +968,7 @@ SK_FAR_BugFixes_EndFrame (void)
   Install (fix_command);
   Install (fix_mouse);
 
+  for (auto& fix : fix_lock)   Install (fix);
   for (auto& fix : fix_angles) Install (fix);
   for (auto& fix : fix_area)   Install (fix);
 
@@ -951,6 +1012,13 @@ SK_FAR_BugFixes_ControlPanel (void)
                "In the Bunker, the lift in the Command Room could go back right after it arrived, if your companion "
                "stepped off and on again.\n\n"
                "With the fix it starts again only once you have stepped off yourself." );
+
+  changed |=
+    Checkbox ( "Fix Hacking Finding No Target", __FAR_FixLockOn, ini_lock, fix_lock [0].at != nullptr,
+               "If you were locked on to an enemy who then leapt out of reach, as A2 does, the lock-on stayed on "
+               "without a target, and 9S could not hack anyone until you tapped the lock-on button again.\n\n"
+               "With the fix the lock-on ends, and hacking finds the nearest enemy as usual. Lock on again to "
+               "follow the same enemy." );
 
   changed |=
     Checkbox ( "Fix the Game Not Starting Without a Mouse", __FAR_FixNoMouse, ini_mouse, fix_mouse.at != nullptr,
