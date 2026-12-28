@@ -3663,6 +3663,7 @@ constexpr ptrdiff_t ScriptMgrNext     = 0x21A8,
                     TriggerCond       = 0x18,
                     TriggerOwner      = 0x38,    // Name (char*) at +28h
                     TriggerState      = 0x48,    // ... its state's, "ev1" (a hash at +20h)
+                    TriggerWhen       = 0x60,    // The story's states it counts in: names, count at +68h
                     TriggerFiber      = 0x190,   // Its handler's fiber, a script value: +0 pointer, +8 type
                     TriggerSenders    = 0x1A0;   // Optional list: data +8h, count +10h, 18h each
 
@@ -9674,6 +9675,24 @@ SK_FAR_FPSFixes_ScriptTriggers (SK_FAR_ScriptTrigger* out, size_t max)
           s.busy = s.depth > 0;
 
         strncpy_s (s.name, TriggerName (t), _TRUNCATE);
+
+        s.when [0] = '\0';
+
+        auto**       when  = *reinterpret_cast <uint8_t ***> (t + TriggerWhen);
+        const size_t whens = *reinterpret_cast <size_t    *> (t + TriggerWhen + 8);
+
+        for (size_t w = 0; when != nullptr && w < whens && w < 8; ++w)
+        {
+          const char* name = when [w] != nullptr ? *reinterpret_cast <const char **> (when [w] + 0x28) : nullptr;
+
+          if (name == nullptr || strnlen (name, 64) >= 64)
+            continue;
+
+          if (s.when [0] != '\0')
+            strncat_s (s.when, " ", _TRUNCATE);
+
+          strncat_s (s.when, name, _TRUNCATE);
+        }
       }
     }
   }

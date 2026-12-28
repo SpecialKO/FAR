@@ -384,6 +384,7 @@ struct SK_FAR_ScriptTrigger
   uint64_t  fiber    = 0;     // Handler fiber (kept after it returns)
   int       depth    = -1;    // Handler fiber's call depth (-1 = unknown)
   char      name [64] = { };  // Owner script
+  char      when [128] = { }; // The story's states it counts in, any of them, or with a "!" not in that ("q660/RUN_1 !q660_1/DONE")
 };
 
 // Called with each frame's signal read list as it rotates out (signal store locked)
@@ -520,8 +521,8 @@ bool        SK_FAR_RobotGear_Change   (std::string& say);                       
 std::string SK_FAR_RobotGear_Shop     (void);                                   // The shop that opened since ShopDone, or ""
 void        SK_FAR_RobotGear_ShopDone (void);
 void        SK_FAR_RobotGear_Body     (void);                                   // Beside the player's old body: what it has back
-void        SK_FAR_RobotGear_Transport (void);                                  // At an access point: to the first place on the list
-void        SK_FAR_RobotGear_Inbox    (void);                                   // At an access point: reads the newest mail
+void        SK_FAR_RobotGear_Transport (int skip);                              // At an access point: to the first place on the list after 'skip' ones
+void        SK_FAR_RobotGear_Inbox    (const std::string& mail = "scenarioMail", bool chapters = false, int nth = 0, int whose = 0); // At an access point: reads the newest mail
 void        SK_FAR_RobotGear_Trade    (const std::string& shop, std::string& say); // Buys there, and leaves
 bool        SK_FAR_RobotGear_Wants    (bool weapons, bool near_one);            // Whether to go to a trader (for a weapon, or recovery items)
 int         SK_FAR_RobotGear_Lacks    (int item);                                // How many of a material its weapons still lack for their next level
@@ -566,6 +567,7 @@ bool        SK_FAR_HackPlayer_World      (bool person, uint32_t& buttons, float&
 bool        SK_FAR_HackPlayer_Credits    (uint32_t& buttons, float& x, float& y, float& aim_x, float& aim_y);
 std::string SK_FAR_HackPlayer_WorldState (void);
 void        SK_FAR_HackPlayer_WorldLeft  (void);
+void        SK_FAR_HackPlayer_Visit      (const std::vector <float>& places);  // Where the ship is to fly in a game that begins at the first of them (x, z, ...)
 bool        SK_FAR_SceneRunner_Ray       (const float from [3], const float to [3], float hit [3], float normal [3], bool* wall = nullptr);
 bool        SK_FAR_SceneRunner_StageWall (const float from [3], const float to [3]);
 void        SK_FAR_SceneRunner_Zones     (void (*each) (const float pos [3], uint32_t id, void* user), void* user);
@@ -587,6 +589,7 @@ void        SK_FAR_DebugTools_Screenshot   (void);                              
 bool        SK_FAR_DebugTools_RobotSees    (float pos [3], float cam [3], float look [3]); // The player, the camera
 int         SK_FAR_DebugTools_PlayerLevel  (void);                            // The controlled player's level, 0: no player or not known
 int         SK_FAR_DebugTools_ItemCount    (int id);                          // How many of an item the player carries
+int         SK_FAR_DebugTools_PodProgram (int program = -1);                   // The one the player's first Pod carries (0: none), and gives it another
 const uint8_t* SK_FAR_DebugTools_LiveSave  (void);                            // What a save made now would hold (without a file's first 12 bytes), or nullptr
 void        SK_FAR_DebugTools_RaisePlayer  (int level);                       // ... raised to it on the next time step, as the game's level-up does
 void        SK_FAR_DebugTools_PutPlayer    (const float pos [3], float heading);
@@ -595,6 +598,7 @@ uint64_t    SK_FAR_DebugTools_TimeSteps    (void);                            //
 bool        SK_FAR_DebugTools_QueueSaveImage (const std::string& file, bool go_on = false); // A whole SlotData_#.dat into the live save image, before the next phase (go_on: the player goes on where it was saved)
 int         SK_FAR_DebugTools_SavedScene     (const std::string& file);       // ... and the scene it was saved in, -1: not known
 int         SK_FAR_DebugTools_SceneNamed     (const std::string& name);       // The scene of that name, -1: not known
+bool        SK_FAR_DebugTools_Chapter        (int index, int who, int& chapter, int& row, int& tab, std::string& label); // Where Chapter Select's screen has an entry
 void        SK_FAR_DebugTools_Click          (float x, float y);              // A click there in the menus (UI units); below 0: the real mouse again
 std::string SK_FAR_DebugTools_NewGameImage   (void);                          // ... as a new game has it; empty when the game's function was not found
 bool        SK_FAR_DebugTools_DebugRoomWith  (const std::string& file);       // ... and the Debug Room with it, on the next time step
@@ -604,6 +608,8 @@ std::string SK_FAR_DebugTools_Hack         (int game);                        //
 bool        SK_FAR_DebugTools_Invulnerable (bool on);                         // What it was
 bool        SK_FAR_DebugTools_SetToken     (const char* name);                // One of the story's marks
 int         SK_FAR_DebugTools_HasToken     (const char* name);                // ... 1: the game has it, 0: it does not, -1: can not be told
+std::vector <std::string>
+            SK_FAR_DebugTools_Tokens       (const char* begins);              // ... those whose names begin like that
 bool        SK_FAR_DebugTools_KeepHealth   (bool on);                         // Hit, but losing no health; what it was
 bool        SK_FAR_FPSFixes_TestOff        (const std::string& fix, bool off); // One fix off, to see if a test finds what it fixes
 void        SK_FAR_Input_HoldPartnerPrompt (bool off);                        // No prompt on 2B / 9S, whatever the setting says

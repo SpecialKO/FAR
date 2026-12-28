@@ -14740,6 +14740,25 @@ SK_FAR_DebugTools_ItemCount (int id)
   return FindSaveEditor () ? ItemCount (id) : 0;
 }
 
+int
+SK_FAR_DebugTools_PodProgram (int program)
+{
+  constexpr size_t first = 0x38734; // (exe+14949F8, asked at exe+529212)
+
+  uint8_t* const image = LiveSaveImage ();
+  int32_t        now   = 0;
+
+  if (image == nullptr)
+    return 0;
+
+  memcpy (&now, image + first, sizeof (now));
+
+  if (program >= 0 && program <= 24)
+    memcpy (image + first, &program, sizeof (program));
+
+  return now;
+}
+
 const uint8_t*
 SK_FAR_DebugTools_LiveSave (void)
 {
@@ -14942,6 +14961,35 @@ SK_FAR_DebugTools_Click (float x, float y)
     MenuClick ({ "left", std::to_string (x), std::to_string (y) });
 }
 
+// An entry of Chapter Select as its screen lists it: the chapter (from 1), how far down in it (from 0), where
+//   the character (0 2B, 1 9S, 2 A2) is in the list it then asks to choose from (-1: it does not ask), and the
+//     scene it starts.  False: no such entry, or not as that one
+bool
+SK_FAR_DebugTools_Chapter (int index, int who, int& chapter, int& row, int& tab, std::string& label)
+{
+  chapter_info_s info;
+
+  if (! ReadChapter (index, info))
+    return false;
+
+  const std::vector <int> list = ChapterCharacters (info);
+  const auto              it   = std::find (list.begin (), list.end (), who);
+
+  if (it == list.end ())
+    return false;
+
+  chapter = info.chapter;
+  row     = 0;
+  tab     = list.size () > 1 ? static_cast <int> (it - list.begin ()) : -1;
+  label   = info.label;
+
+  for (int i = 0; i < index; ++i)
+    if (chapter_info_s other; ReadChapter (i, other) && other.chapter == info.chapter)
+      ++row;
+
+  return true;
+}
+
 // The scene of that name, -1: not in the list
 int
 SK_FAR_DebugTools_SceneNamed (const std::string& name)
@@ -14978,6 +15026,60 @@ int
 SK_FAR_DebugTools_HasToken (const char* name)
 {
   return HasHapToken ({ name });
+}
+
+// The names of up to so many of the game's tokens that begin like that (the name is at token+28h)
+size_t
+ReadHapTokenNames (const char* begins, size_t length, char (*names) [96], size_t most)
+{
+  size_t n = 0;
+
+  __try
+  {
+    const auto*   store   = static_cast <const uint8_t *> (hap_tokens.store);
+    const auto*   entries = *reinterpret_cast <const uint8_t * const *> (store + 0x98);
+    const int64_t size    = *reinterpret_cast <const int64_t *>         (store + 0xA0);
+
+    for (int64_t i = 0; i < size && n < most; ++i)
+    {
+      const auto* token = *reinterpret_cast <const uint8_t * const *> (entries + i * 0x20 + 0x10);
+      const char* name  = token != nullptr ? *reinterpret_cast <const char * const *> (token + 0x28) : nullptr;
+
+      if (name == nullptr || strncmp (name, begins, length) != 0)
+        continue;
+
+      size_t c = 0;
+
+      for ( ; c + 1 < std::size (names [n]) && name [c] != '\0'; ++c)
+        names [n][c] = name [c];
+
+      names [n++][c] = '\0';
+    }
+  }
+
+  __except (EXCEPTION_EXECUTE_HANDLER) { }
+
+  return n;
+}
+
+std::vector <std::string>
+SK_FAR_DebugTools_Tokens (const char* begins)
+{
+  static char names [64][96];
+
+  std::vector <std::string> out;
+
+  if (! HapTokenListKnown ())
+    return out;
+
+  const size_t n = ReadHapTokenNames (begins, strlen (begins), names, std::size (names));
+
+  for (size_t i = 0; i < n; ++i)
+    out.emplace_back (names [i]);
+
+  std::sort (out.begin (), out.end ());
+
+  return out;
 }
 
 bool

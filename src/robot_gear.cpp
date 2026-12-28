@@ -739,9 +739,9 @@ SK_FAR_RobotGear_Body (void)
   hands.quick = true;
 }
 
-// At an access point: its button, Transport (below Quick Save), the first place on the list, and "Yes"
+// At an access point: its button, Transport (below Quick Save), the first place on the list after the ones to skip, and "Yes"
 void
-SK_FAR_RobotGear_Transport (void)
+SK_FAR_RobotGear_Transport (int skip)
 {
   if (hands.on)
     return;
@@ -749,24 +749,39 @@ SK_FAR_RobotGear_Transport (void)
   std::vector <key_s> keys = { { pad_b, 2.0f }, { 0, 0.0f, false, false, true }, { pad_down, 0.6f }, { pad_a, 2.0f }, { 0, 0.0f, false, true },
                                { pad_a, 1.2f }, { pad_left, 0.4f }, { pad_a, 1.5f } };
 
+  keys.insert (keys.end () - 3, static_cast <size_t> (skip), { pad_down, 0.6f });
+
   Begin (std::move (keys), [] { return std::string ("has asked for the transport"); });
 
   hands.quick = true;
 }
 
 // At an access point: its button, Inbox (the third), 2B's own if the game asks whose, and the newest mail
+//   (With Chapter Select below it: up twice, from Quick Save round the end.  Early in the story there is no Transport)
 void
-SK_FAR_RobotGear_Inbox (void)
+SK_FAR_RobotGear_Inbox (const std::string& mail, bool chapters, int nth, int whose)
 {
   if (hands.on)
     return;
 
-  std::vector <key_s> keys = { { pad_b, 2.0f }, { 0, 0.0f, false, false, true }, { pad_down, 0.6f }, { pad_down, 0.6f }, { pad_a, 2.0f },
-                               { pad_a, 1.5f }, { pad_a, 2.0f, false, true } };
+  const uint32_t      step = chapters ? pad_up : pad_down;
+  std::vector <key_s> keys = { { pad_b, 2.0f }, { 0, 0.0f, false, false, true }, { step, 0.6f }, { step, 0.6f }, { pad_a, 2.0f } };
 
-  Begin (std::move (keys), []
+  // (2B's, 9S's, A2's)
+  for ( int i = 0 ; i < whose ; ++i )
+    keys.push_back ({ pad_down, 0.4f });
+
+  keys.push_back ({ pad_a, 1.5f });
+
+  // (Newer ones above it, read or not)
+  for ( int i = 0 ; i < nth ; ++i )
+    keys.push_back ({ pad_down, 0.4f });
+
+  keys.push_back ({ pad_a, 2.0f, false, true });
+
+  Begin (std::move (keys), [=]
   {
-    return SK_FAR_DebugTools_HasToken ("scenarioMail/OPEN") == 1 ? std::string ("has read the story's mail") : std::string ("has not read the story's mail");
+    return std::format ("{} the mail \"{}\"", SK_FAR_DebugTools_HasToken ((mail + "/OPEN").c_str ()) == 1 ? "has read" : "has not read", mail);
   });
 
   hands.quick = true;

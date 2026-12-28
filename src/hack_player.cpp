@@ -173,6 +173,7 @@ namespace
     bool                  credits = false;                    // it plays ending E's credits, whose names are the enemies
     double                credits_at = -100.0;                // ... when last
     std::vector <vec_s>   path;
+    std::vector <vec_s>   visit;                              // places its next game is to be flown through first, from its start on
 
     struct near_s { double at; float bullet, body, block; uint32_t who; };
     std::deque <near_s>   close;                   // what was nearest in the last steps
@@ -326,9 +327,12 @@ namespace
     } lane;
 
     int                   arena = 0, shields = 0; // a game's stage: how many are there, and with a shield (Arena)
+    bool                  ring  = false;          // many cores, each in its room of cubes: one after the other ...
+    vec_s                 nest;                   // ... from the room in the middle: the core there does not shoot, and has its shield until the others are gone
     bool                  all   = false;          // the core has its shield as long as one of the cubes around it is left
 
     bool                  walled = false;        // walls of the stage's own stand on the floor (C5103h)
+    size_t                visited = 0;           // how many of the places to be flown through it was at
 
     std::deque <std::pair <double, vec_s>>
                           sent;                  // where it wanted to go in the last moments, and since when
@@ -776,6 +780,16 @@ namespace
     return play.flat && (t.id >> 16) != 4 && ! t.block ();
   }
 
+  // In the middle one of nine rooms: whether the core there is in the way of a shot
+  bool
+  NestInWay (const vec_s& from, const vec_s& to)
+  {
+    const vec_s d    = to - from, n = world.nest - from;
+    const float len2 = std::max (0.01f, d.x * d.x + d.z * d.z), at = std::clamp ((n.x * d.x + n.z * d.z) / len2, 0.0f, 1.0f);
+
+    return (n - d * at).length () < 0.9f;
+  }
+
   // The nearest enemy it can shoot at from where it is, or else the nearest; the core once it is alone
   const thing_s*
   Choose (bool& sees)
@@ -783,7 +797,13 @@ namespace
     const thing_s* best = nullptr;
     float          cost = 1e9f;
 
-    int others = 0;
+    int others = 0, outer = 0;
+
+    // (Nine rooms: the core in the middle has rings around it and the others the mark for a shield.  Shots do nothing to it, three
+    //   seconds of them, as long as one of the others is left)
+    if (world.on && world.ring)
+      for (const auto& [handle, t] : play.things)
+        outer += t.id == id_core && t.shield && t.hp > 0 && t.seen == play.steps;
 
     for (const auto& [handle, t] : play.things)
       others += ! (t.live || t.block () || t.id == id_core || t.id == 1 || t.id == id_bullet || t.seen != play.steps || Outside (t) || (world.on && (t.id >> 16) != 4));
@@ -800,21 +820,28 @@ namespace
       //     have it too, but no shield to be seen, and die by one shot.  It left them all alone, for five minutes)
       //   (And the core once it is alone, from further away: its shield is gone then, the mark is not, and the gates
       //     stay shut as long as it lives)
-      const bool alone = t.id == id_core && others == 0;
+      const bool ring  = t.id == id_core && world.on && world.ring;
+      const bool alone = t.id == id_core && (others == 0 || (ring && t.shield == (outer != 0)));
 
       if (world.on && (d > (alone ? 45.0f : 15.0f) || (t.shield && t.id == id_core && ! alone) || t.skip > play.now))
         continue;
 
-      const bool clear = Sees (play.pos, t.pos) && ! (world.on && (play.pos - t.blind).length () < 0.8f);
+      // (Through the walls: two shots for each cube.  It flew into the other rooms, and stood in the fire of four of them)
+      const bool clear = (ring && t.shield) || Sees (play.pos, t.pos) && ! (world.on && (play.pos - t.blind).length () < 0.8f);
 
       if (world.on && ! clear && d > (alone ? 45.0f : 9.0f))
         continue;
 
       if (! clear)                           d += 6.0f;
-      if (t.id == id_core && others > 0)     d += 50.0f;
-      if (t.shield)                          d += world.on ? 5.0f : 200.0f;
+      if (t.id == id_core && ! alone)        d += 50.0f;
+      if (t.id == id_cube && world.on && world.ring) d += 26.0f;
+      if (t.shield && ! ring)                d += world.on ? 5.0f : 200.0f;
       if (t.skip > play.now)                 d += 40.0f;
-      if (handle == play.target)             d -= 1.0f;
+      //   (One after the other: it went from one to the next every 1.3 s, and six of the eight had health left)
+      if (handle == play.target)             d -= ring ? 30.0f : 1.0f;
+      if (ring && t.shield && NestInWay (play.pos, t.pos)) d += 8.0f;
+      if (ring && ! Sees (play.pos, t.pos))                d += 2.0f;
+      if (ring && t.hp < 5)                                d -= 2.0f;
 
       // (Those there from the start keep the core's shield up, others come as long as it lasts)
       if (t.born < 1.0 && d < 50.0f && ! world.on) d -= 8.0f;
@@ -959,6 +986,13 @@ namespace
                   foes.push_back ({ t.pos, t.vel, 0.46f, 1.10f });
 
       // (In a digital world with red blocks they hit it at 0.6 to 0.66 m, as measured there)
+      // (Nine rooms: what is behind one of the walls stays there.  It got out of the way of all that nine machines shoot, into corners)
+      else if (t.live && world.on && world.ring && (t.pos - play.pos).length () > 1.6f && ! Sees (t.pos, play.pos))
+        continue;
+
+      // (And there is no clock there: well clear of the rest)
+      else if (t.live && world.on && world.ring) foes.push_back ({ t.pos, t.vel, 0.85f, 1.9f });
+
       else if (t.live) foes.push_back ({ t.pos, t.vel, world.on && world.walled ? 0.80f : 0.62f, world.on && world.walled ? 1.4f : 1.25f });
 
       // (A black cube that stands still is in the way, no more.  In Eve's memory the way to one led between two of them,
@@ -1028,7 +1062,7 @@ namespace
     const float late  = world.on || play.credits ? 0.0f : std::clamp (static_cast <float> (play.now - play.begun - 6.0) / 6.0f, 0.0f, 1.0f);
     //   (Among red ones from further off: it backed away from what came at it, into the row of them that had closed behind it)
     //   (Ending E's credits have no clock, and rings of bullets: from further off, and not at any price)
-    const float range = play.credits ? 5.0f : world.on && ! harmful.empty () ? 4.5f : 3.0f - late * 0.8f, pull = play.credits ? 0.25f : 0.8f + late * 1.2f;
+    const float range = play.credits ? 5.0f : world.on && (world.ring || ! harmful.empty ()) ? 4.5f : 3.0f - late * 0.8f, pull = play.credits || (world.on && world.ring) ? 0.25f : 0.8f + late * 1.2f;
 
     // (Closer to a wall than it keeps already: that near is all right then.  Between a white cube and an edge no step at all
     //   was, and it stood there for good)
@@ -1149,7 +1183,19 @@ namespace
 
         cost += std::abs (away - range) * pull;
 
-        if (! Sees (p, target->pos))
+        if (world.on && world.ring)
+        {
+          if (target->shield && NestInWay (p, target->pos))
+            cost += 3.0f;
+
+          // (Where a wall is open already.  Half its shots went into cubes beside the hole it had made)
+          else if (! Sees (p, target->pos))
+            cost += 1.5f;
+
+          cost += (std::max (0.0f, std::abs (p.x - world.nest.x) - 1.9f) + std::max (0.0f, std::abs (p.z - world.nest.z) - 1.9f)) * 20.0f;
+        }
+
+        else if (! Sees (p, target->pos))
           cost += 4.0f;
 
         // (Among red ones: where there is room.  It fought in the 1.1 m between the row that had closed behind it and the first of
@@ -1949,6 +1995,25 @@ namespace
     if (world.all && black != 0)
       return l.on = false;
 
+    // (Nine rooms with walls of cubes and a core in each, that shoots: what makes a fool of Pascal's friend in q250.  Taken for a
+    //   corridor to the furthest of them, the ship shot at the walls, and was hit three times in half a minute)
+    if (! l.on && cores.size () >= 7 && black < 100)
+    {
+      if (! std::exchange (world.ring, true))
+      {
+        for (const auto* c : cores)
+          if (! c->shield)
+            world.nest = c->pos;
+
+        SK_FAR_SceneRunner_Say (std::format ("digital world: {} cores in rooms of {} cubes: from the one at ({:.1f} {:.1f}) at the others, through the walls", cores.size (), black, world.nest.x, world.nest.z));
+      }
+
+      return l.on = false;
+    }
+
+    if (world.ring)
+      return l.on = false;
+
     if (core == nullptr || (! l.on && (black < (odd != 0 ? 100 : 12) || (core->pos - play.pos).length () < 8.0f)))
       return l.on = false;
 
@@ -2249,7 +2314,7 @@ namespace
 
     // (A book of the machines' library is none: its core takes nothing until the last of 180 to 280 cubes is gone.  With only
     //   43 square metres shot free yet it passed for one, and the ship fired at the core for a minute and a half)
-    if (cubes >= 40 || (world.all && cubes != 0))
+    if (cubes >= 40 || world.ring || (world.all && cubes != 0))
       return false;
 
     if (world.person || ! core || ! world.nodes.empty () || world.map.spots.empty ())
@@ -2285,6 +2350,51 @@ namespace
     return true;
   }
 
+  // A game with a mistake in it that is to be found: straight to where it is, and nothing shot on the way but what is
+  //   ahead.  (The machine in the Amusement Park makes three.  In the first a piece of the wall on the right is none,
+  //     in the second one is to get to the core while the small ones still live.  Won as any other, they change nothing)
+  bool
+  Visit (void)
+  {
+    if (play.visit.empty () || world.person || play.now - play.begun > 25.0)
+      return false;
+
+    if (world.visited == 0)
+    {
+      if ((play.visit.front () - play.pos).length () > 2.0f)
+        return false;
+
+      world.visited = 1;
+      SK_FAR_SceneRunner_Say (std::format ("digital world: flies to where the mistake in this game is, ({:.1f} {:.1f})", play.visit.back ().x, play.visit.back ().z));
+    }
+
+    while (world.visited + 1 < play.visit.size () && (play.visit [world.visited] - play.pos).length () < 0.35f)
+      world.visited++;
+
+    const vec_s d = play.visit [std::min (world.visited, play.visit.size () - 1)] - play.pos;
+    const float l = d.length ();
+
+    play.path.clear ();
+    play.dir = l > 0.05f ? d * (1.0f / l) : vec_s { };
+    play.aim = play.dir;
+
+    // (Something in its way there)
+    for (const auto& [handle, t] : play.things)
+    {
+      if (t.seen != play.steps || t.live || t.block () || (t.id >> 12) != 0x40)
+        continue;
+
+      const vec_s to = t.pos - play.pos;
+
+      if (const float ahead = to.x * play.dir.x + to.z * play.dir.z; ahead > 0.0f && ahead < 4.0f && std::abs (to.x * play.dir.z - to.z * play.dir.x) < 0.8f)
+        play.fire = true;
+    }
+
+    world.goal    = world_s::goal_e::look;
+    world.goal_id = 0;
+    return true;
+  }
+
   // What to press now, in a digital world
   void
   DecideWorld (void)
@@ -2293,7 +2403,7 @@ namespace
 
     play.fire = false;
 
-    if (Tunnel () || Arena ())
+    if (Visit () || Tunnel () || Arena ())
       return;
 
     if (world.map.spots.empty ())
@@ -2311,6 +2421,10 @@ namespace
       play.target_at  = play.now;
       world.planned   = 0.0;
       world.target_hp = target != nullptr ? target->hp : 0;
+
+      if (world.ring && target != nullptr)
+        SK_FAR_SceneRunner_Say (std::format ("digital world: {:.1f} s: from ({:.1f} {:.1f}) at {:x} at ({:.1f} {:.1f}), {} health, {}, {}", play.now - play.begun, play.pos.x, play.pos.z, target->id,
+                                             target->pos.x, target->pos.z, target->hp, target->shield ? "shielded" : "open", sees ? "seen" : "not seen"));
     }
 
     if (world.held != 0)
@@ -2388,18 +2502,21 @@ namespace
       at = Lead (*target);
 
       // (Nothing came of it from here: from somewhere else, twice)
-      if (play.now - play.target_at > 3.0)
+      if (play.now - play.target_at > (world.ring ? 8.0 : 3.0))
       {
         auto& t = play.things [target->handle];
 
-        if (t.hp >= world.target_hp && ! world.person && ++t.blinds < 3)
+        if (world.ring)
+          SK_FAR_SceneRunner_Say (std::format ("digital world: {:x} at ({:.1f} {:.1f}) has {} health after 8 s, {} before", t.id, t.pos.x, t.pos.z, t.hp, world.target_hp));
+
+        if (t.hp >= world.target_hp && ! world.person && ! world.ring && ++t.blinds < 3)
         {
           t.blind       = play.pos;
           world.planned = 0.0;
         }
 
         else
-          t.skip = play.now + 10.0;
+          t.skip = play.now + (world.ring ? 4.0 : 10.0);
 
         world.target_hp = t.hp;
         play.target_at  = play.now;
@@ -2501,7 +2618,7 @@ namespace
     //       (It faced past its enemy all the while, and hit it by firing all the while)
     if (const float dx = look [0] - cam [0], dy = look [1] - cam [1], dz = look [2] - cam [2],
                     flat = std::hypot (dx, dz) / std::max (std::hypot (dx, dy, dz), 1e-3f);
-        ! (world.on && world.person) && flat > 0.05f)
+        ! (world.on && world.person) && flat > 0.15f) // (Not from right above: 0.06, and the ship faced as the stick was pushed)
     {
       const auto tilt = [&](const vec_s& s, float& sx, float& sy)
       {
@@ -2516,6 +2633,19 @@ namespace
 
       tilt (go, x,     y);
       tilt (to, aim_x, aim_y);
+    }
+
+    if (static double said = 0.0; world.on && world.ring && play.now - said > 1.0 && a > 0.05f)
+    {
+      said = play.now;
+
+      float q [4] = { };
+      PeekBytes (play.ship + 0x60, q, sizeof (q));
+
+      const float faces = std::atan2 (2.0f * (q [0] * q [2] + q [3] * q [1]), 1.0f - 2.0f * (q [0] * q [0] + q [1] * q [1])) * 57.29578f;
+
+      SK_FAR_SceneRunner_Say (std::format ("digital world: wants to aim at {:.0f} degrees, the ship faces {:.0f}; stick ({:.2f} {:.2f}), camera ({:.2f} {:.2f} {:.2f}) to ({:.2f} {:.2f} {:.2f})",
+                                           std::atan2 (play.aim.x, play.aim.z) * 57.29578f, faces, aim_x, aim_y, cam [0], cam [1], cam [2], look [0], look [1], look [2]));
     }
 
     // The game's usual camera, close behind the player (a digital world looks down from high up, but not
@@ -2952,6 +3082,18 @@ SK_FAR_HackPlayer_WorldState (void)
     out += std::format ("({:.1f} {:.1f}) ", play.path [i].x, play.path [i].z);
 
   return out + "\n";
+}
+
+// Places the ship is to fly through in the next game that begins at the first of them (x, z, x, z ...)
+void
+SK_FAR_HackPlayer_Visit (const std::vector <float>& places)
+{
+  std::scoped_lock lock (play.lock);
+
+  play.visit.clear ();
+
+  for ( size_t i = 0 ; i + 1 < places.size () ; i += 2 )
+    play.visit.push_back ({ places [i], places [i + 1] });
 }
 
 // The scene is over, or no digital world any more: a line for the report
