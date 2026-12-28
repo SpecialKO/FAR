@@ -72,10 +72,11 @@
 //             too far away (exe+51B727).
 //
 //   No start without a mouse.  As it starts, the game sets up a DirectInput device for the mouse (exe+277BC3).
-//     Windows refuses its data format, which asks for two buttons, while no mouse is connected, and the
-//       game took that for a failed start and left, without a word.  With FAR it goes on; it copes well with a
-//         mouse it can't read.  It never gives that device its format again, so once a mouse is connected FAR
-//           does, or makes a new one, between two frames.  Changed as FAR starts, before the game's own start.
+//     Windows refuses its data format, which asks for two buttons, while no mouse is connected, or makes no
+//       device at all if it knows of no mouse, and the game took either for a failed start and left, without a
+//         word.  With FAR it goes on; it copes well with a mouse it can't read.  Without a device it gets a
+//           stand-in, which only ever fails to be read.  The game never sets its mouse up again, so once one is
+//             connected FAR does, between two frames.  Changed as FAR starts, before the game's own start.
 //
 //   FAR's code is in memory near the game's, never freed, and needs nothing from FAR's DLL.  The game's
 //     code changes between two frames, and is put back before a reload (SK_PlugIn_RevertCodePatches).
@@ -202,6 +203,7 @@ namespace
 
   constexpr ptrdiff_t mouse_device = 0x34,
                       mouse_guid   = 0x3E,
+                      mouse_none   = 0x4A, // the js, 6 bytes
                       mouse_format = 0x57,
                       mouse_failed = 0x66, // the js, 6 bytes
                       mouse_window = 0x77;
@@ -253,6 +255,7 @@ namespace
         { "Lock-on without a target",      &__FAR_FixLockOn      },
         { nullptr,                         &__FAR_FixLockOn      } };
   fix_s fix_mouse   { "No start without a mouse",       &__FAR_FixNoMouse     };
+  fix_s fix_nomouse { nullptr,                          &__FAR_FixNoMouse     };
 
   // The last ones come with fix_hangar's setting
   fix_s fix_angles [_countof (site_angles)];
@@ -806,6 +809,43 @@ namespace
     FlushInstructionCache (GetCurrentProcess (), block, 4096);
   }
 
+  // Where the game has asked for the mouse's device, the flags say whether it got one.  Without: a stand-in, an object with
+  //   IDirectInputDevice8A's 32 methods, which all fail.  Only what the start insists on (SetCooperativeLevel) and what ends
+  //     its use (Release) return 0
+  void
+  EmitNoMouse (emitter_s& e, const void* device, const uint8_t* back)
+  {
+    constexpr size_t methods   = 32,
+                     releases  =  2,
+                     cooperate = 13;
+
+    auto* object = reinterpret_cast <const void **> (e.p);
+    auto* table  = object + 2;
+
+    e.p = reinterpret_cast <uint8_t *> (table + methods);
+
+    const uint8_t* fails = e.p;
+    e.bytes ({ 0xB8 }); e.i32 (E_FAIL);                               // mov eax, E_FAIL
+    e.bytes ({ 0xC3 });                                               // ret
+    Align (e);
+
+    const uint8_t* works = e.p;
+    e.bytes ({ 0x33, 0xC0, 0xC3 });                                   // xor eax, eax | ret
+    Align (e);
+
+    object [0] = table;
+
+    for (size_t i = 0; i < methods; ++i)
+      table [i] = (i == releases || i == cooperate) ? works : fails;
+
+    fix_nomouse.Set (const_cast <uint8_t *> (back) - 6, 0xE9, e.p, 6);
+
+    e.jcc   (0x9, back);                                              // jns back
+    e.bytes ({ 0x48, 0x8D, 0x05 }); e.rip (object);                   // lea rax, [the stand-in]
+    e.bytes ({ 0x48, 0x89, 0x05 }); e.rip (device);                   // mov [the device], rax
+    e.jmp   (back);
+  }
+
   void
   FindMouse (void)
   {
@@ -827,10 +867,20 @@ namespace
 
     memcpy (fix_mouse.game, fix_mouse.at, 6);
     memset (fix_mouse.ours, 0x90,         6);
+
+    // ... or without a device
+    if (uint8_t* block = AllocNear (reinterpret_cast <uintptr_t> (at), 4096))
+    {
+      emitter_s e { block };
+
+      EmitNoMouse (e, mouse.device, at + mouse_none + 6);
+
+      FlushInstructionCache (GetCurrentProcess (), block, 4096);
+    }
   }
 
   // A mouse connected after the start: the game never gives its device the format again, and one made without a mouse
-  //   may not take it even then: a new one in that case
+  //   may not take it even then, nor does the stand-in: a new one in that case
   void
   MouseWatch (void)
   {
@@ -957,6 +1007,7 @@ SK_FAR_BugFixes_Init (void)
   // Before the game's own start
   FindMouse ();
   Install   (fix_mouse);
+  Install   (fix_nomouse);
 }
 
 // At the end of each frame, on the render thread: no update runs
@@ -967,6 +1018,7 @@ SK_FAR_BugFixes_EndFrame (void)
   Install (fix_hangar);
   Install (fix_command);
   Install (fix_mouse);
+  Install (fix_nomouse);
 
   for (auto& fix : fix_lock)   Install (fix);
   for (auto& fix : fix_angles) Install (fix);
