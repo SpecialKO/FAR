@@ -25,8 +25,9 @@
 // Which controllers are connected: is there a DualShock 4 or a DualSense?
 //
 //   For the button icons (button_icons.cpp), which go by it on their own.  The Pod's speaker
-//     (pod_speaker.cpp) looks through the same list of devices, but only wants controllers with a
-//       sound device; here any way to connect one counts: a USB cable, Bluetooth, Sony's wireless adaptor.
+//     (pod_speaker.cpp) goes by the same list of devices and the same notifications, but only wants
+//       controllers with a sound device; here any way to connect one counts: a USB cable, Bluetooth,
+//         Sony's wireless adaptor.
 //
 //   A controller on a cable or on Bluetooth is there when Windows lists its device.  Windows tells FAR
 //     when an input device comes or goes, and a thread of FAR's sleeps until then.
@@ -155,10 +156,10 @@ namespace
   // On a thread of Windows'
   DWORD
   CALLBACK
-  DeviceChanged (HCMNOTIFICATION, PVOID, CM_NOTIFY_ACTION action, PCM_NOTIFY_EVENT_DATA, DWORD)
+  DeviceChanged (HCMNOTIFICATION, PVOID event, CM_NOTIFY_ACTION action, PCM_NOTIFY_EVENT_DATA, DWORD)
   {
     if (action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL)
-      SetEvent (change);
+      SetEvent (static_cast <HANDLE> (event));
 
     return ERROR_SUCCESS;
   }
@@ -167,19 +168,8 @@ namespace
   WINAPI
   WatchThread (LPVOID)
   {
-    CM_NOTIFY_FILTER filter = { };
-
-    filter.cbSize     = sizeof (filter);
-    filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
-
-    HidD_GetHidGuid (&filter.u.DeviceInterface.ClassGuid);
-
-    // Before the first look, so nothing is missed in between
-    HCMNOTIFICATION notification = nullptr;
-    const CONFIGRET told         = CM_Register_Notification (&filter, nullptr, DeviceChanged, &notification);
-
-    if (told != CR_SUCCESS)
-      SK_LOGi0 (L"Windows does not tell when a controller comes or goes (error %lu): FAR looks every two seconds", told);
+    // Before the first look, so nothing is missed in between.  Without it, FAR looks every two seconds
+    void* notification = SK_FAR_Controllers_Subscribe (change);
 
     std::vector <std::wstring> paths;
     bool                       list = true,  // the devices have changed, or may have
@@ -203,18 +193,16 @@ namespace
 
       const HANDLE things [] = { stop, change };
       const DWORD  result    =
-        WaitForMultipleObjects (2, things, FALSE, soon ? 1000 : (ask || told != CR_SUCCESS) ? 2000 : INFINITE);
+        WaitForMultipleObjects (2, things, FALSE, soon ? 1000 : (ask || notification == nullptr) ? 2000 : INFINITE);
 
       if (result == WAIT_OBJECT_0 || result == WAIT_FAILED)
         break;
 
-      list = result == WAIT_OBJECT_0 + 1 || soon || told != CR_SUCCESS;
+      list = result == WAIT_OBJECT_0 + 1 || soon || notification == nullptr;
       soon = result == WAIT_OBJECT_0 + 1;
     }
 
-    // Waits for Windows' threads that are in DeviceChanged
-    if (told == CR_SUCCESS)
-      CM_Unregister_Notification (notification);
+    SK_FAR_Controllers_Unsubscribe (notification);
 
     found = unknown;
 
@@ -245,6 +233,38 @@ SK_FAR_Controllers_Paths (void)
     paths.emplace_back (path);
 
   return paths;
+}
+
+// The event is set each time an input device (HID) comes or goes.  Null: Windows refused
+void*
+SK_FAR_Controllers_Subscribe (HANDLE event)
+{
+  CM_NOTIFY_FILTER filter = { };
+
+  filter.cbSize     = sizeof (filter);
+  filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+
+  HidD_GetHidGuid (&filter.u.DeviceInterface.ClassGuid);
+
+  HCMNOTIFICATION notification = nullptr;
+  const CONFIGRET result       = CM_Register_Notification (&filter, event, DeviceChanged, &notification);
+
+  if (result != CR_SUCCESS)
+  {
+    SK_LOGi0 (L"Windows does not tell when a controller comes or goes (error %lu): FAR has to look by itself", result);
+
+    return nullptr;
+  }
+
+  return notification;
+}
+
+// Waits for Windows' threads that are in DeviceChanged: the event can be closed after this
+void
+SK_FAR_Controllers_Unsubscribe (void* subscription)
+{
+  if (subscription != nullptr)
+    CM_Unregister_Notification (static_cast <HCMNOTIFICATION> (subscription));
 }
 
 // 1: a DualShock 4 or a DualSense is connected (and its name), 0: none, -1: not known (yet)

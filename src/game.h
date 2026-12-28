@@ -1187,6 +1187,8 @@ std::string SK_FAR_PodSpeaker_Status       (const std::string& what); // FAR.Deb
 // controllers.cpp: which controllers are connected
 std::vector <std::wstring>
             SK_FAR_Controllers_Paths         (void);                  // all input devices (HID) that are present
+void*       SK_FAR_Controllers_Subscribe     (HANDLE event);          // set when one comes or goes; null: Windows refused
+void        SK_FAR_Controllers_Unsubscribe   (void* subscription);
 int         SK_FAR_Controllers_PlayStation   (const char** name);     // 1: a DualShock 4 or DualSense, 0: none, -1: not known
 void        SK_FAR_Controllers_Watch         (bool on);               // each frame, render thread
 void        SK_FAR_Controllers_Shutdown      (void);

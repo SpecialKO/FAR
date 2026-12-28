@@ -835,13 +835,14 @@ namespace
     }
   }
 
-  // The controllers that are here now; those FAR has already stay open
-  void
+  // The controllers that are here now; those FAR has already stay open.  False: one could not be opened
+  bool
   FindPads (IMMDeviceEnumerator* devices)
   {
     std::erase_if (pads, [](const auto& pad) { return pad->gone; });
 
-    bool look = false;
+    bool look = false,
+         all  = true;
 
     for (const auto& present : SK_FAR_Controllers_Paths ())
     {
@@ -865,14 +866,20 @@ namespace
           name [2] = L'.';
 
         if (! Container (path, pad->container))
+        {
+          all = false;
           continue;
+        }
 
         pad->event = CreateEventW (nullptr, TRUE, FALSE, nullptr);
         pad->file  = CreateFileW  ( name.c_str (), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                       OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr );
 
         if (pad->event == nullptr || pad->file == INVALID_HANDLE_VALUE)
+        {
+          all = false;
           continue;
+        }
 
         SK_LOGi0 (L"%hs found", models [i].name);
 
@@ -884,6 +891,8 @@ namespace
     // Its audio device can come a moment after the controller
     if (look || std::ranges::any_of (pads, [](const auto& pad) { return pad->endpoint.empty (); }))
       FindEndpoints (devices);
+
+    return all;
   }
 
   // The one to play on: the last one used, or the one that plays now, or the first
@@ -1217,7 +1226,16 @@ namespace
     {
       ComPtr <IMMDeviceEnumerator> devices;
       output_s                     output;
-      ULONGLONG                    next_look = 0, next_ask = 0, not_before = 0;
+
+      constexpr ULONGLONG never = ~0ULL;
+
+      ULONGLONG next_look = 0, last_look = 0, next_ask = 0, not_before = 0;
+      bool      again     = false, // a second look soon, in case Windows' list was behind
+                refused   = false; // a controller is here, but could not be opened
+
+      // Set when an input device comes or goes: only then is there something to look for
+      const HANDLE change       = CreateEventW (nullptr, FALSE, FALSE, nullptr);
+      void*        notification = SK_FAR_Controllers_Subscribe (change);
 
       CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS (&devices));
 
@@ -1250,8 +1268,10 @@ namespace
 
         if (now >= next_look && idle)
         {
-          next_look = now + 3000;
-          FindPads (devices.Get ());
+          last_look = now;
+          refused   = ! FindPads (devices.Get ());
+          next_look = again ? now + 1000 : never;
+          again     = false;
         }
 
         if (now >= next_ask)
@@ -1294,11 +1314,26 @@ namespace
         else if (output.pad == nullptr && now >= not_before)
           state = WhyNot ();
 
-        // The next buffer, a report, or the end
+        // Nobody tells when a controller that is here can be used after all: its audio device can come a
+        //   moment after it, and another program may have had it to itself
+        const bool lacking = refused || std::ranges::any_of (pads, [](const auto& pad)
+          { return pad->gone || (! pad->absent && pad->endpoint.empty ()); });
+
+        if (lacking || notification == nullptr)
+          next_look = std::min (next_look, last_look + 3000);
+
+        // Without a controller there is nothing to do until one comes
+        DWORD wait = 200;
+
+        if (pads.empty () && now >= not_before)
+          wait = next_look == never ? INFINITE : static_cast <DWORD> (next_look - std::min (next_look, now));
+
+        // The end, a controller, the next buffer, or a report
         HANDLE things [16];
         DWORD  count = 0;
 
         things [count++] = stop;
+        things [count++] = change;
 
         if (output.pad != nullptr)
           things [count++] = output.event;
@@ -1306,10 +1341,17 @@ namespace
         for (auto& pad : pads)
           if (pad->reading && count < std::size (things)) things [count++] = pad->event;
 
-        const DWORD result = WaitForMultipleObjects (count, things, FALSE, 200);
+        const DWORD result = WaitForMultipleObjects (count, things, FALSE, wait);
 
         if (result == WAIT_OBJECT_0 || result == WAIT_FAILED)
           break;
+
+        if (result == WAIT_OBJECT_0 + 1)
+        {
+          next_look = 0;
+          next_ask  = 0; // one that has gone does not answer
+          again     = true;
+        }
 
         for (auto& pad : pads)
           pad->Answer ();
@@ -1332,6 +1374,9 @@ namespace
       ready = false;
       output.Close ();
       pads.clear   ();
+
+      SK_FAR_Controllers_Unsubscribe (notification);
+      CloseHandle                    (change);
     }
 
     state = state_e::off;
