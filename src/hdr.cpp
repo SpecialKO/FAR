@@ -353,11 +353,7 @@ SK_FAR_Dispatch (
     if ( encode == -1 && ( state.game_cs [0].p == nullptr ||
                            state.game_cs [1].p == nullptr ) )
     {
-      uint32_t crc  = 0;
-      UINT     size = sizeof (crc);
-
-      if ( SUCCEEDED (pCS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) &&
-           size == sizeof (crc) )
+      if (const uint32_t crc = SK_FAR_ShaderCrc (pCS); crc != 0)
       {
         for ( int i = 0; i < 2; ++i )
         {

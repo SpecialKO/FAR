@@ -228,12 +228,10 @@ SK_FAR_HDRUI_Find (ID3D11PixelShader* pPS)
   if (it != state.shaders.end ())
     return it->second;
 
-  uint32_t crc  = 0;
-  UINT     size = sizeof (crc);
+  const uint32_t crc = SK_FAR_ShaderCrc (pPS);
 
   // Without a checksum (Special K notes it once the shader is made): looked at again the next time
-  if ( FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
-       size != sizeof (crc) || crc == 0 )
+  if (crc == 0)
   {
     static far_hdr_ui_s::shader_s unknown;
     return unknown;

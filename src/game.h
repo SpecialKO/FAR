@@ -1474,9 +1474,6 @@ SK_FAR_DrawWater (ID3D11DeviceContext *pDevCtx,
 uint32_t SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader>& pPS);
 bool     SK_FAR_GetTex2DDesc  (ID3D11Resource* pRes, D3D11_TEXTURE2D_DESC* pDesc);
 
-// The bytecode Special K kept of a shader as the game created it (empty: none, or not that CRC32C)
-std::vector <uint8_t> SK_FAR_GetShaderBytecode (ID3D11PixelShader* pPS, uint32_t crc);
-
 // game.cpp: the paused world behind the pause menu
 bool SK_FAR_MenuWorld_Skip       (ID3D11DeviceContext* pDevCtx, int kind, UINT count); // kind: 0 Draw, 1 DrawIndexed, 2 Dispatch
 void SK_FAR_MenuWorld_Invalidate (void);

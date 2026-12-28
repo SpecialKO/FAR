@@ -66,21 +66,6 @@ static UINT          far_drawlog_n      = 0;
 static UINT          far_drawlog_slot   = UINT_MAX; // a PS constant buffer to dump at full-screen draws
 static UINT          far_drawlog_floats = 0;
 
-template <class T>
-static uint32_t
-SK_FAR_ShaderCrc (T* pShader)
-{
-  uint32_t crc  = 0;
-  UINT     size = sizeof (crc);
-
-  if ( pShader == nullptr ||
-       FAILED (pShader->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
-       size != sizeof (crc) )
-    return 0;
-
-  return crc;
-}
-
 std::string
 SK_FAR_StopDrawLog (void)
 {

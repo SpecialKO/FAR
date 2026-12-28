@@ -240,9 +240,6 @@ patch_site_s site_partner { "Partner's talk action",     "BA 3E 00 00 00 EB 3C 4
 //   size, and restored when a menu unlocks it.  The saved fractions are 0, so the cursor
 //   appears in the top-left corner; these two movss store them.
 patch_site_s site_cursor  { "Menu cursor position",      "F3 0F 5D 05 ?? ?? ?? ?? 89 45 B7 F3 0F 11 05 ?? ?? ?? ?? 0F 57 C0 F3 0F 2A 45 BB F3 0F 5E C3 F3 41 0F 59 D8 F3 0F 5F C2 F3 0F 2C C3 F3 0F 5D 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ??", 0 };
-// The game's own lock (where it hides the cursor) keeps the cursor in the window too: once, when it
-//   locks, and it remembers that it did: lea rcx,[client area] | call ClipCursor | mov [clipped],1
-patch_site_s site_clip    { "Cursor clip",               "48 8D 4D EF FF 15 ?? ?? ?? ?? C7 05 ?? ?? ?? ?? 01 00 00 00 EB 16", 10 };
 // When the mouse locks (a menu closes), the cursor is moved to the window's center:
 //   GetWindowRect (screen coordinates) | center = right - w/2, bottom - h/2 | ClientToScreen | SetCursorPos
 //   The window's position is added twice, so the cursor lands outside the window (and is clamped
@@ -581,291 +578,6 @@ CanReadKeys (void)
 {
   return SK_FAR_DebugTools_ReplayActive () ||
     (SK_IsGameWindowActive () && (! SK_ImGui_WantKeyboardCapture ()));
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// FAR's key binding prompt
-//////////////////////////////////////////////////////////////////////////////
-
-// Special K's prompt takes Shift, Ctrl and Alt only as modifiers of another key, and no mouse
-//   buttons.  FAR reads its keys with IsKeyHeld (the key's state), so any key works: Left
-//     Shift on its own, or Mouse 3-5.  Mouse 1 and 2 stay with the control panel.
-
-namespace far_keybind
-{
-  const wchar_t*
-  MouseName (USHORT vKey)
-  {
-    switch (vKey)
-    {
-      case VK_MBUTTON:  return L"Mouse 3";
-      case VK_XBUTTON1: return L"Mouse 4";
-      case VK_XBUTTON2: return L"Mouse 5";
-      default:          return nullptr;
-    }
-  }
-
-  bool
-  IsModifier (int vKey)
-  {
-    switch (vKey)
-    {
-      case VK_LSHIFT:   case VK_RSHIFT:
-      case VK_LCONTROL: case VK_RCONTROL:
-      case VK_LMENU:    case VK_RMENU:
-        return true;
-      default:
-        return false;
-    }
-  }
-
-  // A modifier bound as the key is not also its own modifier (Left Shift, not Shift+Left Shift)
-  void
-  DropOwnModifier (SK_Keybind& kb)
-  {
-    if (kb.vKey == VK_LSHIFT   || kb.vKey == VK_RSHIFT)   kb.shift = FALSE;
-    if (kb.vKey == VK_LCONTROL || kb.vKey == VK_RCONTROL) kb.ctrl  = FALSE;
-    if (kb.vKey == VK_LMENU    || kb.vKey == VK_RMENU)    kb.alt   = FALSE;
-  }
-
-  void
-  MaskCode (SK_Keybind& kb)
-  {
-    kb.masked_code =
-      static_cast <UINT> ( (kb.vKey & 0xFF) | ((kb.ctrl  != 0) <<  9) |
-                                              ((kb.shift != 0) << 10) |
-                                              ((kb.alt   != 0) << 11) );
-  }
-}
-
-// Keys -> text (Special K names the keys, FAR the mouse buttons)
-void
-SK_FAR_Keybind_Update (SK_Keybind& kb)
-{
-  far_keybind::DropOwnModifier (kb);
-
-  if (const wchar_t* mouse = far_keybind::MouseName (kb.vKey))
-  {
-    std::wstring text;
-
-    if (kb.ctrl)  text += L"Ctrl+";
-    if (kb.alt)   text += L"Alt+";
-    if (kb.shift) text += L"Shift+";
-
-    kb.human_readable = text + mouse;
-
-    far_keybind::MaskCode (kb);
-
-    return;
-  }
-
-  kb.update ();
-}
-
-// Text -> keys
-void
-SK_FAR_Keybind_Parse (SK_Keybind& kb)
-{
-  USHORT mouse = 0;
-  bool   ctrl  = false,
-         shift = false,
-         alt   = false;
-
-  // "Ctrl+Mouse 4": Special K does not know the mouse buttons
-  std::wstring rest = kb.human_readable;
-
-  while (! rest.empty ())
-  {
-    const size_t plus = rest.find (L'+');
-
-    std::wstring word = rest.substr (0, plus);
-
-    rest = (plus == std::wstring::npos) ? L"" : rest.substr (plus + 1);
-
-    while (! word.empty () && iswspace (word.front ())) word.erase (word.begin ());
-    while (! word.empty () && iswspace (word.back  ())) word.pop_back ();
-
-         if (_wcsicmp (word.c_str (), L"Ctrl")    == 0) ctrl  = true;
-    else if (_wcsicmp (word.c_str (), L"Shift")   == 0) shift = true;
-    else if (_wcsicmp (word.c_str (), L"Alt")     == 0) alt   = true;
-    else if (_wcsicmp (word.c_str (), L"Mouse 3") == 0) mouse = VK_MBUTTON;
-    else if (_wcsicmp (word.c_str (), L"Mouse 4") == 0) mouse = VK_XBUTTON1;
-    else if (_wcsicmp (word.c_str (), L"Mouse 5") == 0) mouse = VK_XBUTTON2;
-  }
-
-  if (mouse != 0)
-  {
-    kb.vKey  = mouse;
-    kb.ctrl  = ctrl;
-    kb.shift = shift;
-    kb.alt   = alt;
-
-    far_keybind::MaskCode (kb);
-
-    return;
-  }
-
-  kb.parse ();
-
-  far_keybind::DropOwnModifier (kb);
-}
-
-// The prompt, a modal popup named after the binding (ImGui::OpenPopup (kb->bind_name) opens it).
-//   A key binds as it is pressed, with the modifiers held then; a modifier binds as it is
-//     released if no other key was pressed meanwhile (so Ctrl+Shift+F10 still works).  Escape
-//       clears the binding.  Returns true when the binding changed.
-bool
-SK_FAR_KeybindDialog (SK_Keybind* kb)
-{
-  static const char* open_for = nullptr; // The binding the prompt was opened for
-  static bool        down [256];         // Keys down last frame
-  static int         modifier = 0;       // A modifier pressed with no other key since
-
-  auto& io = ImGui::GetIO ();
-
-  const float font_size = ImGui::GetFont ()->FontSize * io.FontGlobalScale;
-
-  // Room for its text and the Cancel button without scrolling
-  ImGui::SetNextWindowSizeConstraints ( ImVec2 (font_size * 24.0f, font_size *  8.0f),
-                                        ImVec2 (font_size * 48.0f, font_size * 20.0f) );
-
-  if (! ImGui::BeginPopupModal (kb->bind_name, nullptr, ImGuiWindowFlags_AlwaysAutoResize |
-                                                        ImGuiWindowFlags_NoCollapse       |
-                                                        ImGuiWindowFlags_NoSavedSettings))
-  {
-    if (open_for == kb->bind_name)
-        open_for = nullptr;
-
-    return false;
-  }
-
-  // FAR's and Special K's own key handling stay out while the prompt is open
-  WriteULong64Release (&SK_FAR_KeybindPromptFrame, SK_GetFramesDrawn ());
-
-  io.WantCaptureKeyboard = true;
-
-  bool now [256] = { };
-
-  for ( int vk = 1 ; vk < 256 ; ++vk )
-    now [vk] = (SK_GetAsyncKeyState (vk) & 0x8000) != 0;
-
-  // Just opened: keys already down (the click that opened it) count once released
-  if (open_for != kb->bind_name)
-  {
-    open_for = kb->bind_name;
-    modifier = 0;
-
-    memcpy (down, now, sizeof (down));
-  }
-
-  SK_Keybind result  = *kb;
-  bool       bound   = false;
-  bool       cleared = false;
-
-  auto Bind = [&](int vk)
-  {
-    SK_Keybind candidate = *kb;
-
-    candidate.vKey  = static_cast <USHORT> (vk);
-    candidate.ctrl  = now [VK_CONTROL];
-    candidate.shift = now [VK_SHIFT];
-    candidate.alt   = now [VK_MENU];
-
-    SK_FAR_Keybind_Update (candidate);
-
-    // A key Special K has no name for (it could not be written to FAR.ini)
-    if (candidate.human_readable.empty () || candidate.human_readable == L"<Not Bound>")
-      return;
-
-    result = candidate;
-    bound  = true;
-  };
-
-  for ( int vk = VK_MBUTTON ; vk < 256 && (! bound) && (! cleared) ; ++vk )
-  {
-    // The generic modifiers duplicate their left and right keys
-    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU)
-      continue;
-
-    const bool pressed  =    now [vk]  && (! down [vk]);
-    const bool released = (! now [vk]) &&    down [vk];
-
-    if (vk == VK_ESCAPE)
-    {
-      cleared = pressed;
-      continue;
-    }
-
-    if (far_keybind::IsModifier (vk))
-    {
-      if (pressed)
-        modifier = vk;
-
-      else if (released && modifier == vk)
-        Bind (vk);
-    }
-
-    else if (pressed)
-    {
-      modifier = 0;
-
-      Bind (vk);
-    }
-  }
-
-  memcpy (down, now, sizeof (down));
-
-  if (cleared)
-  {
-    result.vKey  = 0;
-    result.ctrl  = FALSE;
-    result.shift = FALSE;
-    result.alt   = FALSE;
-
-    SK_FAR_Keybind_Update (result);
-
-    bound = true;
-  }
-
-  const bool changed = bound && result.human_readable != kb->human_readable;
-
-  if (bound)
-  {
-    if (changed)
-    {
-      kb->vKey           = result.vKey;
-      kb->ctrl           = result.ctrl;
-      kb->shift          = result.shift;
-      kb->alt            = result.alt;
-      kb->masked_code    = result.masked_code;
-      kb->human_readable = result.human_readable;
-    }
-
-    open_for = nullptr;
-
-    ImGui::CloseCurrentPopup ();
-  }
-
-  else
-  {
-    ImGui::TextUnformatted ("Press a key or a mouse button (Mouse 3 to 5).");
-    ImGui::TextDisabled    ("Shift, Ctrl and Alt bind on their own when released alone;");
-    ImGui::TextDisabled    ("held with another key, they become its modifiers.");
-    ImGui::Separator       ();
-    ImGui::Text            ("Bound to:  %s", SK_WideCharToUTF8 (kb->human_readable).c_str ());
-    ImGui::TextDisabled    ("Escape clears it.");
-
-    if (ImGui::Button ("Cancel"))
-    {
-      open_for = nullptr;
-
-      ImGui::CloseCurrentPopup ();
-    }
-  }
-
-  ImGui::EndPopup ();
-
-  return changed;
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -3162,29 +2874,13 @@ UpdateCustomCursor (void)
 //   with it.  The game only locks the cursor where it hides it, so here it could leave the window,
 //     and the next click went to whatever is next to it.
 //
-//  Let go in menus (the aim stops), in Special K's control panel and when the game is not in front.
-//    Special K hooks ClipCursor: it drops the lock itself when the window is no longer in front.
-struct
-{
-  bool      locked = false;
-  ULONGLONG aimed  = 0; // When something last aimed with the mouse
-
-  const volatile int32_t*
-            game   = nullptr; // The game's own lock is on (site_clip): the same area, set only once
-} cursor_lock;
-
-void
-UnlockCursor (void)
-{
-  if (cursor_lock.locked && (cursor_lock.game == nullptr || *cursor_lock.game == 0))
-    ClipCursor (nullptr);
-
-  cursor_lock.locked = false;
-}
-
+//  Let go in menus (the aim stops).  Special K keeps it there (plug-in API 1.2): it also lets go for its
+//    control panel and when the game is not in front, and then the game's own lock is back.
 void
 UpdateCursorLock (void)
 {
+  static ULONGLONG aimed = 0; // When something last aimed with the mouse
+
   if (cave == nullptr)
     return;
 
@@ -3192,46 +2888,12 @@ UpdateCursorLock (void)
 
   if (cave->aim_live != 0)
   {
-    cave->aim_live    = 0;
-    cursor_lock.aimed = now;
+    cave->aim_live = 0;
+    aimed          = now;
   }
 
-  RECT rect = { };
-  HWND hwnd = game_window.hWnd;
-
   // (The Pod's aim pauses for a moment now and then)
-  if (! (settings.lock_cursor && cursor_lock.aimed != 0 && now - cursor_lock.aimed < 250 &&
-         SK_IsGameWindowActive () && (! SK_ImGui_Visible) && GetClientRect (hwnd, &rect) &&
-         rect.right > 0 && rect.bottom > 0))
-    return UnlockCursor ();
-
-  MapWindowPoints (hwnd, nullptr, reinterpret_cast <POINT *> (&rect), 2);
-
-  // (Windows cuts it to the desktop too: a window may be partly outside)
-  const RECT desktop = { GetSystemMetrics (SM_XVIRTUALSCREEN),
-                         GetSystemMetrics (SM_YVIRTUALSCREEN),
-                         GetSystemMetrics (SM_XVIRTUALSCREEN) + GetSystemMetrics (SM_CXVIRTUALSCREEN),
-                         GetSystemMetrics (SM_YVIRTUALSCREEN) + GetSystemMetrics (SM_CYVIRTUALSCREEN) },
-             client  = rect;
-
-  if (! IntersectRect (&rect, &client, &desktop))
-    return UnlockCursor ();
-
-  // Checked every frame: Special K takes the lock away each frame while the cursor is still outside
-  //   of the window, until the mouse moves and Windows brings the cursor in.  It also remembers the
-  //     last rectangle and skips the same one, even if another program took it away: hence the
-  //       release first.
-  RECT now_set = { };
-
-  if (cursor_lock.locked && GetClipCursor (&now_set) && EqualRect (&now_set, &rect))
-    return;
-
-  if (cursor_lock.locked)
-    ClipCursor (nullptr);
-
-  ClipCursor (&rect);
-
-  cursor_lock.locked = true;
+  SK_PlugIn_ConfineCursor (settings.lock_cursor && aimed != 0 && now - aimed < 250);
 }
 
 // Mouse 4 and 5 into the key arrays, after the game's own per-frame input update
@@ -4158,12 +3820,12 @@ LoadSettings (void)
 
     if (! static_cast <sk::iParameter *> (p)->load ())
     {
-      SK_FAR_Keybind_Parse (binding);
+      binding.parse ();
       p->store (binding.human_readable);
     }
 
     binding.human_readable = p->get_value ();
-    SK_FAR_Keybind_Parse (binding);
+    binding.parse ();
 
     return p;
   };
@@ -4580,12 +4242,6 @@ InstallPatches (void)
     }
 
     has_cursor = true;
-  }
-
-  if (FindSite (site_clip))
-  {
-    cursor_lock.game =
-      reinterpret_cast <const volatile int32_t *> (DecodeRipTarget (site_clip.addr, 2, 10));
   }
 
   const bool found_lockpos = FindSite (site_lockpos);
@@ -5128,7 +4784,7 @@ SK_FAR_Input_Shutdown (void)
 {
   settings.lock_cursor = false; // (The game's updates go on until the hooks are gone)
 
-  UnlockCursor ();
+  SK_PlugIn_ConfineCursor (false);
 }
 
 bool
@@ -5396,7 +5052,7 @@ SK_FAR_Input_ControlPanel (void)
       ImGui::OpenPopup (        binding->bind_name);
 
     const bool changed =
-      SK_FAR_KeybindDialog (binding);
+      SK_ImGui_KeybindPrompt (binding);
 
     ImGui::PopID ();
 
@@ -5531,7 +5187,7 @@ SK_FAR_Input_ControlPanel (void)
     Unavailable (has_input);
 
     // The cursor while aiming with it
-    ImGui::BeginDisabled (! (has_hackaim || has_podaim));
+    ImGui::BeginDisabled (! ((has_hackaim || has_podaim) && SK_PlugIn_HasServices ()));
     if (ImGui::Checkbox ("Keep the Cursor in the Window While Aiming", &settings.lock_cursor))
     {
       changed = true;
@@ -5543,6 +5199,12 @@ SK_FAR_Input_ControlPanel (void)
                           "flight unit's mobile form, and in side-scrolling and top-down sections.\n\n"
                           "Menus and Special K's control panel let go of it." );
     Unavailable (has_hackaim || has_podaim);
+
+    if ((has_hackaim || has_podaim) && ! SK_PlugIn_HasServices ())
+    {
+      ImGui::SameLine     ();
+      ImGui::TextDisabled ("(needs a newer version of Special K)");
+    }
 
     // The partner's prompt (the gamepad's button too)
     ImGui::BeginDisabled (! has_partner);

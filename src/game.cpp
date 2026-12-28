@@ -3955,6 +3955,15 @@ SK_FAR_InitPlugin (void)
         SK_FAR_PodSpeaker_ControllersChanged  ();
       }));
 
+    // So have the displays (game_fixes.cpp)
+    extern void SK_FAR_DisplaysChanged (void);
+
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_DISPLAYS_CHANGED,
+      reinterpret_cast <void *> (&SK_FAR_DisplaysChanged));
+
+    dll_log->Log ( L"[   FAR    ] Special K's plug-in API %u.%u%ws", SK_PlugIn_API->major, SK_PlugIn_API->minor,
+                     SK_PlugIn_HasServices () ? L"" : L": some features need a newer Special K" );
+
 
     // Special K's DXGI hooks go in only after this returns, while the game makes its device and
     //   swap chain. When they came in later than that (FAR's init was ~50 ms longer with the
@@ -4074,6 +4083,20 @@ SK_FAR_PlugInCfg (void)
     ImGui::PushStyleColor (ImGuiCol_HeaderHovered, ImVec4 (0.90f, 0.45f, 0.45f, 0.80f));
     ImGui::PushStyleColor (ImGuiCol_HeaderActive,  ImVec4 (0.87f, 0.53f, 0.53f, 0.80f));
     ImGui::TreePush       ("");
+
+    if (! SK_PlugIn_HasServices ())
+    {
+      ImGui::TextDisabled ("Some of FAR's features need a newer version of Special K.");
+
+      if (ImGui::IsItemHovered ())
+        SK_FAR_SetTooltip ("With this version of Special K, FAR does not have:\n\n"
+                           "- Shift, Ctrl or Alt alone, and mouse buttons, as new key bindings (ones made earlier "
+                           "with a mouse button do nothing)\n"
+                           "- The game following displays that are connected, and HDR turned on or off, while it runs\n"
+                           "- Keep the Cursor in the Window While Aiming\n"
+                           "- PlayStation button icons by the controller, and the Pod on the controller's speaker\n\n"
+                           "The settings stay as they are, and all of it is back with an update of Special K.");
+    }
 
     changed |= SK_FAR_DrawPresets ();
 

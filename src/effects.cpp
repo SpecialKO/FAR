@@ -1675,15 +1675,7 @@ SK_FAR_GetBoundPSCrc (ID3D11DeviceContext* pDevCtx, SK_ComPtr <ID3D11PixelShader
 {
   pDevCtx->PSGetShader (&pPS.p, nullptr, nullptr);
 
-  uint32_t crc  = 0;
-  UINT     size = sizeof (crc);
-
-  if ( pPS.p == nullptr ||
-       FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
-       size != sizeof (crc) )
-    return 0;
-
-  return crc;
+  return SK_FAR_ShaderCrc (pPS.p);
 }
 
 static ID3D11PixelShader*
@@ -3169,94 +3161,11 @@ SK_FAR_DrawSunShafts ( ID3D11DeviceContext *pDevCtx,
 //     such a reset, cause unknown; this is one way to it). FAR draws them with a copy of the
 //       game's shader whose march always ends, made from the game's own bytecode as Special K
 //         kept it when the game created the shader; all else in it is the game's. FAR.SpotShaftGuard.
-//
-//  Special K's record of a shader it tracks (SK_D3D11_ShaderDesc, d3d11_core.h), up to its
-//    bytecode; the shader points to it with private data under this GUID
-static constexpr GUID SKID_D3D11KnownShaderDesc =
-  { 0xf9fb7abb, 0xd954, 0x49ba, { 0xb4, 0xf1, 0xb2, 0xd5, 0x02, 0x8b, 0xc7, 0xab } };
-
-struct far_sk_shader_desc_s {
-  int                 type;    // SK_D3D11_ShaderType (2: pixel)
-  uint32_t            crc32c;
-  IUnknown*           pShader;
-  std::string         name;
-  std::vector <BYTE>  bytecode;
-};
-
 struct far_spot_shafts_s {
   SK_ComPtr <ID3D11PixelShader> game_ps;  // the game's, once seen
   SK_ComPtr <ID3D11PixelShader> ps;
   SK_FAR_Attempts               attempts;
 } static far_spot_shafts;
-
-// The bytecode Special K kept of a shader, if its record is that shader's with a bytecode of
-//   that size (the record's layout is Special K's: one that differs, or cannot be read, gives
-//     nothing)
-static bool
-SK_FAR_ReadShaderBytecode ( uintptr_t desc, const void* pShader, uint32_t crc,
-                            uint8_t*  out,  size_t      size )
-{
-  __try
-  {
-    const auto* pDesc = reinterpret_cast <const far_sk_shader_desc_s *> (desc);
-
-    if ( pDesc->crc32c != crc || static_cast <const void *> (pDesc->pShader) != pShader ||
-         pDesc->bytecode.size () != size )
-      return false;
-
-    memcpy (out, pDesc->bytecode.data (), size);
-
-    return true;
-  }
-
-  __except (EXCEPTION_EXECUTE_HANDLER)
-  {
-    return false;
-  }
-}
-
-// Its size, of the same record
-static size_t
-SK_FAR_ReadShaderBytecodeSize (uintptr_t desc, const void* pShader, uint32_t crc)
-{
-  __try
-  {
-    const auto* pDesc = reinterpret_cast <const far_sk_shader_desc_s *> (desc);
-
-    return pDesc->crc32c == crc && static_cast <const void *> (pDesc->pShader) == pShader ? pDesc->bytecode.size ()
-                                                                                          : 0;
-  }
-
-  __except (EXCEPTION_EXECUTE_HANDLER)
-  {
-    return 0;
-  }
-}
-
-std::vector <uint8_t>
-SK_FAR_GetShaderBytecode (ID3D11PixelShader* pPS, uint32_t crc)
-{
-  uintptr_t desc = 0;
-  UINT      size = sizeof (desc);
-
-  if ( FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderDesc, &size, &desc)) ||
-       size != sizeof (desc) || desc == 0 )
-    return { };
-
-  const size_t length =
-    SK_FAR_ReadShaderBytecodeSize (desc, pPS, crc);
-
-  if (length < 32 || length > 1024 * 1024)
-    return { };
-
-  std::vector <uint8_t> code (length);
-
-  if ( (! SK_FAR_ReadShaderBytecode (desc, pPS, crc, code.data (), code.size ())) ||
-       SK_FAR_Crc32c (code.data (), code.size ()) != crc )
-    return { };
-
-  return code;
-}
 
 static ID3D11PixelShader*
 SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
@@ -3266,15 +3175,10 @@ SK_FAR_GetSpotShaftShader (ID3D11Device* pDev, ID3D11PixelShader* pGamePS)
   if (state.ps.p != nullptr || (! state.attempts.begin (SK_GetFramesDrawn ())))
     return state.ps.p;
 
-  uintptr_t desc = 0;
-  UINT      size = sizeof (desc);
+  std::vector <uint8_t> code =
+    SK_FAR_GetShaderBytecode (pGamePS, FAR_SPOT_SHAFT_PS_CRC);
 
-  std::vector <uint8_t> code (FAR_SPOT_SHAFT_PS_SIZE);
-
-  if ( FAILED (pGamePS->GetPrivateData (SKID_D3D11KnownShaderDesc, &size, &desc)) ||
-       size != sizeof (desc) || desc == 0 ||
-       (! SK_FAR_ReadShaderBytecode (desc, pGamePS, FAR_SPOT_SHAFT_PS_CRC, code.data (), code.size ())) ||
-       SK_FAR_Crc32c (code.data (), code.size ()) != FAR_SPOT_SHAFT_PS_CRC )
+  if (code.size () != FAR_SPOT_SHAFT_PS_SIZE)
   {
     SK_LOG0 ( ( L"Spot light shafts: no bytecode of the game's shader %08x from Special K; "
                 L"drawn as the game draws them", FAR_SPOT_SHAFT_PS_CRC ), L"FAR PlugIn" );

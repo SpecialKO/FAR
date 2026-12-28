@@ -94,17 +94,6 @@ namespace
   constexpr uint32_t shaft_crc      = 0x7deed2c5;
   constexpr uint32_t spot_shaft_crc = 0x70db2da2;
 
-  uint32_t
-  Crc (ID3D11DeviceChild* shader)
-  {
-    uint32_t crc  = 0;
-    UINT     size = sizeof (crc);
-
-    return ( shader != nullptr &&
-             SUCCEEDED (shader->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) &&
-             size == sizeof (crc) ) ? crc : 0;
-  }
-
   const char*
   Name (uint32_t crc)
   {
@@ -294,7 +283,7 @@ namespace
     for ( size_t i = from ; i < to && i < from + 24 ; ++i )
     {
       const auto&    d  = watch.draws [i];
-      const uint32_t vs = Crc (d.vs.p), ps = Crc (d.ps.p);
+      const uint32_t vs = SK_FAR_ShaderCrc (d.vs.p), ps = SK_FAR_ShaderCrc (d.ps.p);
 
       dll_log->Log ( L"[   FAR    ] Hang watch:   %zu %hs %u, vs %08x %hs, ps/cs %08x %hs", i, d.kind, d.count,
                        vs, Name (vs), ps, Name (ps) );
@@ -400,7 +389,7 @@ SK_FAR_HangWatch_Draw (ID3D11DeviceContext* pDevCtx, const char* kind, UINT coun
 
     if (count == 4)
     {
-      const uint32_t crc = Crc (draw.ps.p);
+      const uint32_t crc = SK_FAR_ShaderCrc (draw.ps.p);
 
       if (crc == shaft_crc || crc == spot_shaft_crc)
         CopyShaftBuffer (crc == spot_shaft_crc);

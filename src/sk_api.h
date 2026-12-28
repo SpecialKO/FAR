@@ -98,15 +98,14 @@ struct SK_PlugIn_Config
 
 inline SK_PlugIn_Config config;
 
-// Hiding HDR from the game (Special K's "Disable This Game's Native HDR" sets both).  Newer than
-//   the plug-in API FAR is built against, so by number: an older Special K refuses them
-//     (SK_PlugIn_HDRHideAvailable is false then).
-inline constexpr SK_CfgKey SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT = static_cast <SK_CfgKey> (9);
-inline constexpr SK_CfgKey SK_FAR_CFG_NVAPI_DISABLE_HDR     = static_cast <SK_CfgKey> (10);
+// Hiding HDR from the game (Special K's "Disable This Game's Native HDR" sets both).  An older
+//   Special K refuses them (SK_PlugIn_HDRHideAvailable is false then).
+inline constexpr SK_CfgKey SK_FAR_CFG_DXGI_HIDE_HDR_SUPPORT = SK_CFG_DXGI_HIDE_HDR_SUPPORT;
+inline constexpr SK_CfgKey SK_FAR_CFG_NVAPI_DISABLE_HDR     = SK_CFG_NVAPI_DISABLE_HDR;
 
-// The game's display, from Windows' display configuration (read-only; also newer than the SDK)
-inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_SUPPORTED = static_cast <SK_CfgKey> (11);
-inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_ENABLED   = static_cast <SK_CfgKey> (12);
+// The game's display, from Windows' display configuration (read-only)
+inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_SUPPORTED = SK_CFG_DISPLAY_HDR_SUPPORTED;
+inline constexpr SK_CfgKey SK_FAR_CFG_DISPLAY_HDR_ENABLED   = SK_CFG_DISPLAY_HDR_ENABLED;
 
 // Whether the game's display can show HDR, and whether HDR is on for it in Windows; false
 //   with a Special K that does not tell
@@ -190,9 +189,10 @@ struct SK_RenderBackend
 
 SK_RenderBackend& SK_GetCurrentRenderBackend (void);
 
-// The CRC32C Special K stores on every shader it tracks, as private data under this GUID
-static constexpr GUID SKID_D3D11KnownShaderCrc32c =
-  { 0x5c5298bb, 0xf9d,  0x5022, { 0xa1, 0x9d, 0xa2, 0xe6, 0x97, 0x92, 0xae, 0x14 } };
+// The CRC32C Special K names a shader by (0: none, or a shader it does not know), and the shader's
+//   bytecode as the game created it (empty: none kept)
+uint32_t              SK_FAR_ShaderCrc         (ID3D11DeviceChild* pShader);
+std::vector <uint8_t> SK_FAR_GetShaderBytecode (ID3D11DeviceChild* pShader, uint32_t crc);
 
 #define __SK_HDR_16BitSwap (SK_PlugIn_API->hdr_16bit_swap ())
 
@@ -375,6 +375,18 @@ inline SK_PlugIn_InputHook <SK_PLUGIN_CB_KEYBOARD_FILTER,    SK_PlugInCB_Keyboar
 inline SK_PlugIn_InputHook <SK_PLUGIN_CB_DI8_MOUSE_FILTER,   SK_PlugInCB_DI8MouseFilter_pfn>   SK_Input_DI8MouseFilter;
 inline SK_PlugIn_InputHook <SK_PLUGIN_CB_XINPUT_VIRTUAL_PAD, bool (SK_PLUGIN_CALL *)(XINPUT_STATE*)> SK_XInput_VirtualPad;
 
+// -- Special K's services from plug-in API 1.2 on --------------------------------
+//
+//  Shaders, the key binding prompt, displays and the cursor.  False with an older Special K: FAR finds
+//    shaders its own way then, the prompt is the plainer one, and the rest is not there.
+inline bool SK_PlugIn_HasServices (void) { return SK_PLUGIN_API_HAS (SK_PlugIn_API, confine_cursor); }
+
+// The display the game's window is on; false if Special K does not know (none on the game's graphics card)
+bool SK_PlugIn_GameDisplay   (SK_DisplayInfo& info);
+
+// The cursor stays in the game's picture until it is let go again (Special K does so too, when FAR unloads)
+void SK_PlugIn_ConfineCursor (bool confine);
+
 // -- Controllers and audio devices (plug-in API 1.1) ----------------------------
 
 // False with an older Special K: there are no controllers for FAR then
@@ -405,10 +417,9 @@ struct SK_Keybind
 };
 
 void    __stdcall SK_ImGui_KeybindDialog             (SK_Keybind* keybind);
+bool              SK_ImGui_KeybindPrompt             (SK_Keybind* keybind); // Shift alone and Mouse 3-5 too; true: changed
 bool              SK_ImGui_KeybindSelect             (SK_Keybind* keybind, const char* szLabel);
-ULONG64           SK_ImGui_GetLastKeybindEditorFrame (void); // Special K's or FAR's prompt (input.cpp)
-
-inline volatile ULONG64 SK_FAR_KeybindPromptFrame = 0; // The last frame FAR's key binding prompt was open
+ULONG64           SK_ImGui_GetLastKeybindEditorFrame (void);
 
 // -- ImGui extras ----------------------------------------------------------------
 

@@ -4498,11 +4498,7 @@ SK_FAR_Movies_DrawFrame ( ID3D11DeviceContext* pDevCtx, UINT IndexCount, UINT St
 
   else
   {
-    uint32_t crc  = 0;
-    UINT     size = sizeof (crc);
-
-    if (FAILED (pPS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) || size != sizeof (crc))
-      return false;
+    const uint32_t crc = SK_FAR_ShaderCrc (pPS.p);
 
     blend = (crc == FAR_MOVIE_BLEND_PS_CRC [0] || crc == FAR_MOVIE_BLEND_PS_CRC [1]);
     sdr   = (crc == FAR_MOVIE_PS_CRC       [1] || crc == FAR_MOVIE_BLEND_PS_CRC [1]);

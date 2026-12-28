@@ -1210,11 +1210,7 @@ SK_FAR_ReflectionCubes_Dispatch ( ID3D11DeviceContext* pDevCtx, ID3D11ComputeSha
 
   if (p.game_cs.p == nullptr)
   {
-    uint32_t crc  = 0;
-    UINT     size = sizeof (crc);
-
-    if ( FAILED (pCS->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) ||
-         size != sizeof (crc) || crc != picker_crc )
+    if (SK_FAR_ShaderCrc (pCS) != picker_crc)
       return false;
 
     p.game_cs = pCS;

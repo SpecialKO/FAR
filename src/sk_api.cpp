@@ -27,6 +27,8 @@
 #define SK_PLUGIN_NO_PATCH_JOURNAL
 #include <SpecialK/stdafx.h>
 
+#include "dxbc.h" // SK_FAR_Crc32c
+
 #include <cstdio>
 #include <mutex>
 
@@ -771,6 +773,131 @@ bool SK_ImGui_WantMouseCapture    (void) { return (imgui_wants () & SK_IMGUI_WAN
 bool SK_ImGui_WantKeyboardCapture (void) { return (imgui_wants () & SK_IMGUI_WANTS_KEYBOARD)     != 0; }
 bool SK_ImGui_ControlPanelOpen    (void) { return (imgui_wants () & SK_IMGUI_CONTROL_PANEL_OPEN) != 0; }
 
+// -- Displays and the cursor --------------------------------------------------------------
+
+bool
+SK_PlugIn_GameDisplay (SK_DisplayInfo& info)
+{
+  if (! SK_PlugIn_HasServices ())
+    return false;
+
+  SK_DisplayInfo displays [16];
+
+  const uint32_t count =
+    std::min (SK_PlugIn_API->get_displays (displays, 16, sizeof (SK_DisplayInfo)), 16u);
+
+  for (uint32_t i = 0; i < count; ++i)
+  {
+    if (displays [i].active != 0)
+    {
+      info = displays [i];
+      return true;
+    }
+  }
+
+  return false;
+}
+
+void
+SK_PlugIn_ConfineCursor (bool confine)
+{
+  if (SK_PlugIn_HasServices ())
+    SK_PlugIn_API->confine_cursor (SK_PlugIn_Self, confine);
+}
+
+// -- Shaders ------------------------------------------------------------------------------
+
+namespace
+{
+  // How Special K builds before plug-in API 1.2 keep these: the CRC32C as private data of the shader, and
+  //   a pointer to their record of it, up to its bytecode.  Only for those, which do not change any
+  //     more; this can go once plugin.json asks for 1.2 (min_minor)
+  constexpr GUID SKID_D3D11KnownShaderCrc32c =
+    { 0x5c5298bb, 0xf9d,  0x5022, { 0xa1, 0x9d, 0xa2, 0xe6, 0x97, 0x92, 0xae, 0x14 } };
+  constexpr GUID SKID_D3D11KnownShaderDesc =
+    { 0xf9fb7abb, 0xd954, 0x49ba, { 0xb4, 0xf1, 0xb2, 0xd5, 0x02, 0x8b, 0xc7, 0xab } };
+
+  struct old_shader_desc_s {
+    int                 type;
+    uint32_t            crc32c;
+    IUnknown*           pShader;
+    std::string         name;
+    std::vector <BYTE>  bytecode;
+  };
+
+  // The bytecode's size, and the bytecode if out is not null; 0 if this is not that shader's record
+  size_t
+  old_shader_bytecode (uintptr_t desc, const void* pShader, uint32_t crc, uint8_t* out, size_t size)
+  {
+    __try
+    {
+      const auto* pDesc = reinterpret_cast <const old_shader_desc_s *> (desc);
+
+      if (pDesc->crc32c != crc || static_cast <const void *> (pDesc->pShader) != pShader)
+        return 0;
+
+      if (out != nullptr && pDesc->bytecode.size () == size)
+        memcpy (out, pDesc->bytecode.data (), size);
+
+      return pDesc->bytecode.size ();
+    }
+
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+      return 0;
+    }
+  }
+}
+
+uint32_t
+SK_FAR_ShaderCrc (ID3D11DeviceChild* pShader)
+{
+  if (pShader == nullptr)
+    return 0;
+
+  if (SK_PlugIn_HasServices ())
+    return SK_PlugIn_API->d3d11_shader_crc32c (pShader);
+
+  uint32_t crc  = 0;
+  UINT     size = sizeof (crc);
+
+  return SUCCEEDED (pShader->GetPrivateData (SKID_D3D11KnownShaderCrc32c, &size, &crc)) &&
+         size == sizeof (crc) ? crc : 0;
+}
+
+std::vector <uint8_t>
+SK_FAR_GetShaderBytecode (ID3D11DeviceChild* pShader, uint32_t crc)
+{
+  if (pShader == nullptr || crc == 0)
+    return { };
+
+  const bool service = SK_PlugIn_HasServices ();
+  uintptr_t  desc    = 0;
+  UINT       size    = sizeof (desc);
+
+  if ( (! service) && ( FAILED (pShader->GetPrivateData (SKID_D3D11KnownShaderDesc, &size, &desc)) ||
+                        size != sizeof (desc) || desc == 0 ) )
+    return { };
+
+  const auto Read = [&](uint8_t* out, size_t length) -> size_t
+  {
+    return service ? SK_PlugIn_API->d3d11_shader_bytecode (pShader, out, static_cast <uint32_t> (length))
+                   : old_shader_bytecode                  (desc, pShader, crc, out, length);
+  };
+
+  const size_t length = Read (nullptr, 0);
+
+  if (length < 32 || length > 1024 * 1024)
+    return { };
+
+  std::vector <uint8_t> code (length);
+
+  if (Read (code.data (), length) != length || SK_FAR_Crc32c (code.data (), length) != crc)
+    return { };
+
+  return code;
+}
+
 // -- Controllers ----------------------------------------------------------------------
 
 std::vector <SK_ControllerInfo>
@@ -872,6 +999,23 @@ SK_ImGui_KeybindDialog (SK_Keybind* keybind)
     from_pod (*keybind, pod);
 }
 
+bool
+SK_ImGui_KeybindPrompt (SK_Keybind* keybind)
+{
+  if (keybind == nullptr || SK_PlugIn_API == nullptr)
+    return false;
+
+  SK_KeybindPOD pod = to_pod (*keybind);
+
+  const bool changed =
+    SK_PlugIn_HasServices () ? SK_PlugIn_API->keybind_prompt (&pod, SK_KEYBIND_MODIFIERS | SK_KEYBIND_MOUSE)
+                             : SK_PlugIn_API->keybind_dialog (&pod);
+  if (changed)
+    from_pod (*keybind, pod);
+
+  return changed;
+}
+
 // From Special K (control_panel/cfg_input.cpp), under the GNU General Public License, version 3 or later
 bool
 SK_ImGui_KeybindSelect (SK_Keybind* keybind, const char* szLabel)
@@ -893,10 +1037,7 @@ SK_ImGui_KeybindSelect (SK_Keybind* keybind, const char* szLabel)
 ULONG64
 SK_ImGui_GetLastKeybindEditorFrame (void)
 {
-  const ULONG64 far_prompt = ReadULong64Acquire (&SK_FAR_KeybindPromptFrame);
-  const ULONG64 sk_prompt  = SK_PLUGIN_READY ? SK_PlugIn_API->keybind_editor_frame () : 0;
-
-  return std::max (far_prompt, sk_prompt);
+  return SK_PLUGIN_READY ? SK_PlugIn_API->keybind_editor_frame () : 0;
 }
 
 // -- Screenshots ------------------------------------------------------------------------

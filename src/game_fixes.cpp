@@ -1570,18 +1570,15 @@ SK_FAR_FollowWindowMonitor (void)
 //            for a monitor connected, disconnected or given another mode while the game runs.
 //
 //  Windows sends WM_DISPLAYCHANGE to every top-level window when the desktop changes (a monitor
-//    connected, disconnected or given another mode, a Remote Desktop session ended). FAR watches
-//      the messages sent to the game's window (a hook on its thread, which sees them before any
-//        window procedure). Half a second after the last of them (a change sends several while
-//          the desktop settles), and once after FAR loads (a copy loaded later saw none of the
-//            earlier messages), it compares the monitors DXGI lists now (desktop rectangle and
-//              number of modes, in the game's order) with the game's list, and when they differ
-//                runs the game's own list builder again:
+//    connected, disconnected or given another mode, a Remote Desktop session ended). Special K tells
+//      FAR half a second after the last of them (a change sends several while the desktop settles;
+//        plug-in API 1.2, an older one does not). Then, and once after FAR loads (a copy loaded
+//          later was not told of earlier ones), FAR compares the monitors DXGI lists now (desktop
+//            rectangle and number of modes, in the game's order) with the game's list, and when they
+//              differ runs the game's own list builder again:
 //
 //    * on the render thread at the end of a frame, never while the options menu is open (it keeps
 //        its own copy of the display choice while open; the list is built once it closes)
-//    * only on messages Windows sends: those Special K posts to the window itself (after an HDR
-//        change, for one) do not reach a hook of this kind, and change no monitor
 //    * with a new factory at +50h while it runs, then the game's own again: the game's device
 //        and swap chain came from that one
 //    * the old list is left in memory, so nothing that still points into it can read freed memory
@@ -2107,31 +2104,20 @@ SK_FAR_RebuildDisplayList (uint8_t* pDisplayMgr)
   return true;
 }
 
-// The hook on the game window's thread: notes when Windows last sent the window WM_DISPLAYCHANGE
-static HHOOK                   far_display_hook        = nullptr;
-static HWND                    far_display_hook_window = nullptr;
-static std::atomic <ULONGLONG> far_display_changed     = 0;
+// What is compared after the displays have changed: the game's list of them (once after FAR loads, too),
+//   and whether the game's display shows HDR
+static bool far_display_compare = true;
+static bool far_display_told    = false; // ... for a change, not for FAR's load
+static bool far_hdr_compare     = false;
 
-static LRESULT CALLBACK
-SK_FAR_DisplayChangeHook (int code, WPARAM wParam, LPARAM lParam)
-{
-  if (code == HC_ACTION && reinterpret_cast <const CWPSTRUCT *> (lParam)->message == WM_DISPLAYCHANGE)
-    far_display_changed = GetTickCount64 ();
-
-  return CallNextHookEx (nullptr, code, wParam, lParam);
-}
-
-// Special K keeps the old copy of FAR loaded after a reload; the hook comes off anyway
+// On the render thread: Special K tells that they have (half a second after Windows last did, and
+//   when it finds one changed later)
 void
-SK_FAR_DisplayList_Shutdown (void)
+SK_FAR_DisplaysChanged (void)
 {
-  if (far_display_hook != nullptr)
-  {
-    UnhookWindowsHookEx (far_display_hook);
-
-    far_display_hook        = nullptr;
-    far_display_hook_window = nullptr;
-  }
+  far_display_compare = true;
+  far_display_told    = true;
+  far_hdr_compare     = true;
 }
 
 // The saved and requested resolution become the size the game runs at, if the display in use
@@ -2206,45 +2192,14 @@ SK_FAR_MatchSavedResolution (uint8_t* pDisplayMgr)
 void
 SK_FAR_RefreshDisplayList (void)
 {
-  static ULONGLONG handled = 0;     // the message last compared after
-  static bool      compare = true;  // once after FAR loads, then after each change
-  static bool      message = false; // the comparison is for a message (else for FAR's load)
-
   if (SK_FAR_BuildDisplayList == nullptr || ! (far_display_synced && far_display_layout))
     return;
 
-  // The hook, on the thread of the game's window (again if the game has another window now)
-  const HWND hWnd = game_window.hWnd;
-
-  if (hWnd != far_display_hook_window && IsWindow (hWnd))
-  {
-    SK_FAR_DisplayList_Shutdown ();
-
-    far_display_hook_window = hWnd;
-    far_display_hook        =
-      SetWindowsHookExW ( WH_CALLWNDPROC, SK_FAR_DisplayChangeHook, nullptr,
-                            GetWindowThreadProcessId (hWnd, nullptr) );
-
-    if (far_display_hook == nullptr)
-      dll_log->Log ( L"[FAR Window]  Display changes not watched (error %u); the display list is "
-                     L"compared once, after FAR loaded", GetLastError () );
-  }
-
-  const ULONGLONG now     = GetTickCount64 ();
-  const ULONGLONG changed = far_display_changed.load ();
-
-  if (changed != handled && now - changed >= 500)
-  {
-    handled = changed;
-    compare = true;
-    message = true;
-  }
-
   // While the options menu is open, it stays to be compared
-  if ((! compare) || now - far_options_menu_seen.load () < 1000)
+  if ((! far_display_compare) || GetTickCount64 () - far_options_menu_seen.load () < 1000)
     return;
 
-  compare = false;
+  far_display_compare = false;
 
   const uint8_t* pRenderer = *far_renderer_ptr;
 
@@ -2275,13 +2230,13 @@ SK_FAR_RefreshDisplayList (void)
   // No monitor at all (the game keeps its virtual one), or nothing changed for the game
   if (now_entries.empty () || now_entries == listed_entries)
   {
-    if (std::exchange (message, false))
+    if (std::exchange (far_display_told, false))
       dll_log->Log ( L"[FAR Window]  Displays changed; the game's list still matches them (%ws)",
                        SK_FAR_DescribeDisplays (now_entries).c_str () );
     return;
   }
 
-  message = false;
+  far_display_told = false;
 
   dll_log->Log ( L"[FAR Window]  Displays changed; the game's list is built again. It had: %ws",
                    SK_FAR_DescribeDisplays (listed_entries).c_str () );
@@ -3048,10 +3003,20 @@ SK_FAR_DisplayDescNow (const wchar_t* wszDevice, DXGI_OUTPUT_DESC1* pDesc)
   return false;
 }
 
-// Whether the display the game's window is on shows HDR now
+// Whether the display the game's window is on shows HDR now, as the game would see it (Special K can
+//   hide HDR from it): 1, 0, or -1 if it is not found
 static int
 SK_FAR_GameDisplayHDR (void)
 {
+  // (Special K goes by Windows' display configuration, and asks it again after a change)
+  if (SK_DisplayInfo display; SK_PlugIn_GameDisplay (display))
+  {
+    bool hidden = false;
+    SK_PlugIn_API->get_cfg (SK_CFG_DXGI_HIDE_HDR_SUPPORT, &hidden, sizeof (hidden));
+
+    return display.hdr_enabled != 0 && ! hidden ? 1 : 0;
+  }
+
   MONITORINFOEXW mi = { };
                  mi.cbSize = sizeof (mi);
 
@@ -3068,10 +3033,6 @@ SK_FAR_GameDisplayHDR (void)
 void
 SK_FAR_FollowGameHDR (void)
 {
-  static ULONGLONG handled = 0; // the display change being compared after
-  static ULONGLONG next    = 0; // when to compare next
-  static int       checks  = 4; // how many times it was
-
   auto& h = far_hdr_live;
 
   if (! h.ready)
@@ -3104,30 +3065,17 @@ SK_FAR_FollowGameHDR (void)
     SK_FAR_BuildGameHDR (hdr != 0);
   }
 
-  // HDR turned on or off in Windows (WM_DISPLAYCHANGE): the game asks again as it resizes. DXGI
-  //   can still report the old state just after the message, so the display is compared a few
-  //     times after each change: 0.5, 1.5, 3.5 and 7.5 s after it
-  const ULONGLONG now     = GetTickCount64 ();
-  const ULONGLONG changed = far_display_changed.load ();
-
-  if (changed != handled)
-  {
-    handled = changed;
-    checks  = 0;
-    next    = changed + 500;
-  }
-
-  if (checks >= 4 || now < next || far_display_mgr_ofs == 0)
+  // HDR turned on or off in Windows: the game asks again as it resizes
+  if ((! far_hdr_compare) || far_display_mgr_ofs == 0)
     return;
 
-  next = now + 1000ULL * (1ULL << checks);
-  ++checks;
+  far_hdr_compare = false;
 
   const int display_hdr = SK_FAR_GameDisplayHDR ();
 
-  dll_log->Log ( L"[FAR Window]  Displays changed: the game's display shows %ws, the game %ws (check %d)",
+  dll_log->Log ( L"[FAR Window]  Displays changed: the game's display shows %ws, the game %ws",
                    display_hdr == 1 ? L"HDR" : display_hdr == 0 ? L"SDR" : L"(not found)",
-                   hdr ? L"HDR" : L"SDR", checks );
+                   hdr ? L"HDR" : L"SDR" );
 
   if (display_hdr == -1 || display_hdr == hdr)
     return;
@@ -3137,8 +3085,6 @@ SK_FAR_FollowGameHDR (void)
 
   if (pDisplayMgr == nullptr)
     return;
-
-  checks = 4;
 
   // +20h: a resize is due (the game resizes to its requested size, +8h)
   dll_log->Log ( L"[FAR Window]  The game's display now shows %ws; the game resizes to switch",
@@ -3188,6 +3134,17 @@ SK_FAR_GameOutputDesc1 (IDXGIOutput6* pOutput, DXGI_OUTPUT_DESC1* pDesc, const u
 
     if (SK_FAR_DisplayDescNow (pDesc->DeviceName, &now))
       *pDesc = now;
+
+    // DXGI can still have the old state for some seconds after a change: what
+    //   SK_FAR_FollowGameHDR went by counts
+    if (SK_DisplayInfo display; SK_PlugIn_GameDisplay (display) && _wcsicmp (display.device, pDesc->DeviceName) == 0)
+    {
+      if (SK_FAR_GameDisplayHDR () == 1)
+        pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+
+      else if (pDesc->ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+        pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    }
   }
 
   if (SUCCEEDED (hr) && *far_swapchain_made != 0 && pSettings != nullptr)
