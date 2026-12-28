@@ -3948,6 +3948,13 @@ SK_FAR_InitPlugin (void)
         SK_FAR_HangWatch_PresentDone ();
       }));
 
+    // A controller has come or gone, or something about it has changed; an older Special K refuses this
+    SK_PlugIn_API->register_cb (SK_PlugIn_Self, SK_PLUGIN_CB_CONTROLLERS_CHANGED,
+      reinterpret_cast <void *> (+[](void) {
+        SK_FAR_ButtonIcons_ControllersChanged ();
+        SK_FAR_PodSpeaker_ControllersChanged  ();
+      }));
+
 
     // Special K's DXGI hooks go in only after this returns, while the game makes its device and
     //   swap chain. When they came in later than that (FAR's init was ~50 ms longer with the

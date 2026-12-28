@@ -47,12 +47,14 @@
 //       was decoded, then silences it.  So for the game the line still plays: subtitles, waits and what
 //         follows a line keep their timing, a pause pauses it, and a line cut short ends here too.
 //
-//   FAR plays it with a WASAPI stream of its own, on the audio device with the same container ID as the
-//     controller.  The right channel is the one that reaches the speaker on all three; the DualSense's
-//       channels 3 and 4 are its vibration motors, and stay silent.  A controller has to be told to use its
-//         speaker instead of its jack: an output report on a DualSense, feature report E0h on a DualShock 4.
+//   FAR plays it with a WASAPI stream of its own, on the controller's audio device.  The right channel is the
+//     one that reaches the speaker on all of them; the DualSense's channels 3 and 4 are its vibration motors,
+//       and stay silent.
 //
-//   The controller is opened as \\.\hid#..., which Special K does not take for one of the game's.
+//   The controllers are Special K's (plug-in API 1.1): it reads them, so it knows which one was used last and
+//     whether headphones are in its jack; it finds its audio device, has it use its speaker instead of its
+//       jack, and tells FAR when any of that changes.  An older Special K does not, and there is no Pod on the
+//         controller then.
 //
 //   Not here: the movies (their sound is one track), and controllers on plain Bluetooth, which have no
 //     audio device in Windows.  2021+ code only.
@@ -72,9 +74,6 @@
 #include "patching.h"
 
 #include <audioclient.h>
-#include <cfgmgr32.h>
-#include <endpointvolume.h>
-#include <hidsdi.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <wrl/client.h>
@@ -82,8 +81,6 @@
 #include <memory>
 #include <mutex>
 
-#pragma comment (lib, "cfgmgr32.lib")
-#pragma comment (lib, "hid.lib")
 #pragma comment (lib, "ole32.lib")
 
 bool __FAR_PodSpeaker       = false; // FAR.PodSpeaker
@@ -595,319 +592,20 @@ namespace
   }
 
   //
-  // The controllers
+  // The controllers: Special K's, which reads them and knows each one's audio device
   //
-  enum class model_e : uint8_t { dualsense, dualshock4, adaptor };
 
-  constexpr struct
+  // Can it play the Pod?
+  bool
+  Usable (const SK_ControllerInfo& pad)
   {
-    const wchar_t* path; // on USB; on Bluetooth it looks different, and there is no audio device
-    model_e        model;
-    DWORD          report; // the output report's length
-    const char*    name;
+    return pad.connection != SK_CONTROLLER_BLUETOOTH && pad.ready != 0 && pad.headphones == 0 && pad.audio_device [0] != L'\0';
   }
-  models [] = {
-    { L"vid_054c&pid_0ce6&mi_03", model_e::dualsense,  48, "DualSense" },
-    { L"vid_054c&pid_0df2&mi_03", model_e::dualsense,  64, "DualSense Edge" },
-    { L"vid_054c&pid_09cc&mi_03", model_e::dualshock4, 32, "DualShock 4" },
-    { L"vid_054c&pid_0ba0&mi_03", model_e::adaptor,    32, "DualShock 4 (wireless adaptor)" }
-  };
-
-  constexpr DEVPROPKEY key_container = { { 0x8c7ed206, 0x3f8a, 0x4827, { 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c } }, 2 };
-  constexpr DEVPROPKEY key_instance  = { { 0x78c34fc8, 0x104a, 0x4aca, { 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 } }, 256 };
-
-  struct pad_s
-  {
-    std::wstring path;
-    size_t       model = 0;                    // in models
-    GUID         container = { };
-    std::wstring endpoint;                     // its audio device
-    HANDLE       file  = INVALID_HANDLE_VALUE;
-    HANDLE       event = nullptr;              // a report has come
-    OVERLAPPED   io    = { };
-    bool         reading = false,
-                 gone    = false;
-    uint8_t      report [64] = { };
-    uint8_t      sticks [4]  = { };
-    uint8_t      buttons     [2] = { };
-
-    // From its last report
-    bool         seen       = false,
-                 absent     = false,           // the adaptor, without a controller
-                 headphones = false;
-    ULONGLONG    used       = 0;               // when a button or a stick last moved
-
-    pad_s  (void) = default;
-    pad_s  (const pad_s&) = delete;
-    pad_s& operator= (const pad_s&) = delete;
-
-    ~pad_s (void)
-    {
-      if (reading)
-      {
-        DWORD got = 0;
-
-        CancelIoEx          (file, &io);
-        GetOverlappedResult (file, &io, &got, TRUE);
-      }
-
-      if (file  != INVALID_HANDLE_VALUE) CloseHandle (file);
-      if (event != nullptr)              CloseHandle (event);
-    }
-
-    bool
-    Usable (void) const
-    {
-      return seen && (! gone) && (! absent) && (! headphones) && ! endpoint.empty ();
-    }
-
-    // Asks for its next report
-    void
-    Ask (void)
-    {
-      if (reading || gone)
-        return;
-
-      HidD_FlushQueue (file); // the newest one, not one from the last half second
-
-      io        = { };
-      io.hEvent = event;
-
-      reading = ReadFile (file, report, sizeof (report), nullptr, &io) || GetLastError () == ERROR_IO_PENDING;
-      gone    = ! reading;
-    }
-
-    void
-    Answer (void)
-    {
-      DWORD got = 0;
-
-      if (! reading)
-        return;
-
-      if (! GetOverlappedResult (file, &io, &got, FALSE))
-      {
-        if (GetLastError () == ERROR_IO_INCOMPLETE)
-          return;
-
-        reading = false;
-        gone    = true;
-
-        return;
-      }
-
-      reading = false;
-      ResetEvent (event);
-
-      if (got < 60 || report [0] != 0x01)
-        return;
-
-      const bool     dualsense = models [model].model == model_e::dualsense;
-      const uint8_t* pressed   = &report [dualsense ? 8 : 5];
-
-      bool moved = memcmp (buttons, pressed, sizeof (buttons)) != 0;
-
-      for (int i = 0 ; i < 4 ; ++i)
-        moved |= std::abs (report [1 + i] - sticks [i]) > 24;
-
-      if (moved)
-      {
-        // The first report only says how it lies there
-        used = seen ? GetTickCount64 () : used;
-
-        memcpy (buttons, pressed,     sizeof (buttons));
-        memcpy (sticks,  &report [1], sizeof (sticks));
-      }
-
-      headphones = dualsense ? (report [54] & 0x01) != 0 : (report [30] & 0x20) != 0;
-      absent     = models [model].model == model_e::adaptor && (report [31] & 0x04) != 0;
-      seen       = true;
-    }
-
-    bool
-    Write (std::vector <uint8_t>& out)
-    {
-      OVERLAPPED writing = { };
-      writing.hEvent     = CreateEventW (nullptr, TRUE, FALSE, nullptr);
-
-      DWORD done = 0;
-      bool  ok   = WriteFile (file, out.data (), static_cast <DWORD> (out.size ()), nullptr, &writing) ||
-                   GetLastError () == ERROR_IO_PENDING;
-
-      if (ok)
-      {
-        if (WaitForSingleObject (writing.hEvent, 200) != WAIT_OBJECT_0)
-          CancelIoEx (file, &writing);
-
-        ok = GetOverlappedResult (file, &writing, &done, TRUE);
-      }
-
-      CloseHandle (writing.hEvent);
-
-      return ok;
-    }
-
-    // What its audio device plays on: its speaker, or its jack again
-    bool
-    Route (bool speaker)
-    {
-      std::vector <uint8_t> out (models [model].report, uint8_t { 0 });
-
-      if (models [model].model == model_e::dualsense)
-      {
-        // It plays on its speaker by itself, and with path 0 only on the jack: nothing to put back
-        if (! speaker)
-          return true;
-
-        out [ 0] = 0x02;
-        out [ 1] = 0x80 | 0x20; // only these are set: audio control, speaker volume
-        out [ 2] = 0x80;        // ... and audio control 2
-        out [ 6] = 0x64;        // speaker volume: all of it
-        out [ 8] = 3 << 4;      // path 3: the right channel to the speaker
-        out [38] = 0x02;        // the speaker's preamplifier
-
-        return Write (out);
-      }
-
-      uint8_t    route [3] = { 0xE0, 0x00, static_cast <uint8_t> (speaker ? 3 : 0) };
-      const bool ok        = HidD_SetFeature (file, route, sizeof (route)) != FALSE;
-
-      if (! speaker)
-        return ok;
-
-      out [ 0] = 0x05;
-      out [ 1] = 0x80; // only this is set: speaker volume
-      out [22] = 0x4F;
-      out [23] = 0x85;
-
-      return Write (out) && ok;
-    }
-  };
-
-  // FAR's thread only
-  std::vector <std::unique_ptr <pad_s>> pads;
 
   bool
-  Container (const wchar_t* path, GUID& container)
+  Same (const SK_ControllerInfo& a, const SK_ControllerInfo& b)
   {
-    wchar_t     instance [MAX_DEVICE_ID_LEN] = { };
-    DEVINST     node = 0;
-    DEVPROPTYPE type = 0;
-    ULONG       size = sizeof (instance);
-
-    if (CR_SUCCESS != CM_Get_Device_Interface_PropertyW (path, &key_instance, &type, reinterpret_cast <BYTE *> (instance), &size, 0) ||
-        CR_SUCCESS != CM_Locate_DevNodeW                (&node, instance, CM_LOCATE_DEVNODE_NORMAL))
-      return false;
-
-    size = sizeof (container);
-
-    return CR_SUCCESS == CM_Get_DevNode_PropertyW (node, &key_container, &type, reinterpret_cast <BYTE *> (&container), &size, 0);
-  }
-
-  // Each controller's audio device: the one in the same container
-  void
-  FindEndpoints (IMMDeviceEnumerator* devices)
-  {
-    ComPtr <IMMDeviceCollection> endpoints;
-    UINT                         count = 0;
-
-    if (FAILED (devices->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE, &endpoints)) || FAILED (endpoints->GetCount (&count)))
-      return;
-
-    for (UINT i = 0 ; i < count ; ++i)
-    {
-      ComPtr <IMMDevice>      endpoint;
-      ComPtr <IPropertyStore> store;
-      LPWSTR                  id    = nullptr;
-      PROPVARIANT             value = { };
-
-      if (FAILED (endpoints->Item (i, &endpoint)) || FAILED (endpoint->OpenPropertyStore (STGM_READ, &store)) ||
-          FAILED (endpoint->GetId (&id)))
-        continue;
-
-      if (SUCCEEDED (store->GetValue (reinterpret_cast <const PROPERTYKEY &> (key_container), &value)) && value.vt == VT_CLSID)
-        for (auto& pad : pads)
-          if (IsEqualGUID (*value.puuid, pad->container))
-            pad->endpoint = id;
-
-      PropVariantClear (&value);
-      CoTaskMemFree    (id);
-    }
-  }
-
-  // The controllers that are here now; those FAR has already stay open.  False: one could not be opened
-  bool
-  FindPads (IMMDeviceEnumerator* devices)
-  {
-    std::erase_if (pads, [](const auto& pad) { return pad->gone; });
-
-    bool look = false,
-         all  = true;
-
-    for (const auto& present : SK_FAR_Controllers_Paths ())
-    {
-      const wchar_t* path = present.c_str ();
-
-      for (size_t i = 0 ; i < std::size (models) ; ++i)
-      {
-        if (StrStrIW (path, models [i].path) == nullptr ||
-            std::ranges::any_of (pads, [&](const auto& pad) { return _wcsicmp (pad->path.c_str (), path) == 0; }))
-          continue;
-
-        auto pad = std::make_unique <pad_s> ();
-
-        pad->path  = path;
-        pad->model = i;
-
-        // \\?\hid#... is a device Special K watches for the game; \\.\hid#... is the same one, unwatched
-        std::wstring name (path);
-
-        if (name.starts_with (L"\\\\?\\"))
-          name [2] = L'.';
-
-        if (! Container (path, pad->container))
-        {
-          all = false;
-          continue;
-        }
-
-        pad->event = CreateEventW (nullptr, TRUE, FALSE, nullptr);
-        pad->file  = CreateFileW  ( name.c_str (), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr );
-
-        if (pad->event == nullptr || pad->file == INVALID_HANDLE_VALUE)
-        {
-          all = false;
-          continue;
-        }
-
-        SK_LOGi0 (L"%hs found", models [i].name);
-
-        pads.push_back (std::move (pad));
-        look = true;
-      }
-    }
-
-    // Its audio device can come a moment after the controller
-    if (look || std::ranges::any_of (pads, [](const auto& pad) { return pad->endpoint.empty (); }))
-      FindEndpoints (devices);
-
-    return all;
-  }
-
-  // The one to play on: the last one used, or the one that plays now, or the first
-  pad_s*
-  BestPad (const pad_s* now)
-  {
-    pad_s* best = nullptr;
-
-    for (auto& pad : pads)
-    {
-      if (pad->Usable () && (best == nullptr || pad->used > best->used || (pad->used == best->used && pad.get () == now)))
-        best = pad.get ();
-    }
-
-    return best;
+    return a.id == b.id && wcscmp (a.audio_device, b.audio_device) == 0;
   }
 
   //
@@ -917,24 +615,23 @@ namespace
 
   struct output_s
   {
-    pad_s*                        pad = nullptr;
+    SK_ControllerInfo             pad = { };      // id and audio device; none while client is null
     ComPtr <IAudioClient>         client;
     ComPtr <IAudioRenderClient>   render;
-    ComPtr <IAudioEndpointVolume> volume;
     HANDLE                        event    = nullptr;
     UINT32                        frames   = 0;
     WORD                          channels = 0;
-    float                         before   = -1.0f; // the device's volume in Windows before FAR's, < 0: left alone
-    BOOL                          muted    = FALSE;
+    SK_AudioDevice                before   = { };   // the audio device as it was before FAR
+    bool                          own      = false; // its volume in Windows is FAR's now
     int                           percent  = -1;    // FAR's volume, as set
 
     HRESULT
-    Open (IMMDeviceEnumerator* devices, pad_s* to)
+    Open (IMMDeviceEnumerator* devices, const SK_ControllerInfo& to)
     {
-      ComPtr <IMMDevice> device, usual;
+      ComPtr <IMMDevice> device;
       WAVEFORMATEX*      mix = nullptr;
 
-      HRESULT hr = devices->GetDevice (to->endpoint.c_str (), &device);
+      HRESULT hr = devices->GetDevice (to.audio_device, &device);
 
       if (SUCCEEDED (hr)) hr = device->Activate     (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, &client);
       if (SUCCEEDED (hr)) hr = client->GetMixFormat (&mix);
@@ -977,22 +674,10 @@ namespace
       pad = to;
 
       // Its volume in Windows is FAR's while FAR uses it, unless everything else plays there too
-      LPWSTR id = nullptr;
+      own = SK_PlugIn_API->get_audio_device (to.audio_device, &before, sizeof (before)) && before.is_default == 0;
 
-      if (SUCCEEDED (devices->GetDefaultAudioEndpoint (eRender, eConsole, &usual)) && SUCCEEDED (usual->GetId (&id)) &&
-          to->endpoint != id && SUCCEEDED (device->Activate (__uuidof (IAudioEndpointVolume), CLSCTX_ALL, nullptr, &volume)))
-      {
-        if (FAILED (volume->GetMasterVolumeLevelScalar (&before)) || FAILED (volume->GetMute (&muted)))
-        {
-          before = -1.0f;
-          volume.Reset ();
-        }
-      }
-
-      CoTaskMemFree (id);
-
-      if (! pad->Route (true))
-        SK_LOGi0 (L"%hs: could not be told to use its speaker (error %u)", models [pad->model].name, GetLastError ());
+      if (! SK_PlugIn_API->controller_speaker (to.id, true))
+        SK_LOGi0 (L"%hs: could not be told to use its speaker", SK_PlugIn_ControllerName (to));
 
       Volume ();
 
@@ -1009,11 +694,8 @@ namespace
 
       percent = now;
 
-      if (volume != nullptr)
-      {
-        volume->SetMasterVolumeLevelScalar (static_cast <float> (percent) / 100.0f, nullptr);
-        volume->SetMute                    (FALSE,                                  nullptr);
-      }
+      if (own)
+        SK_PlugIn_API->set_audio_volume (pad.audio_device, static_cast <float> (percent) / 100.0f, false);
     }
 
     void
@@ -1023,19 +705,12 @@ namespace
         client->Stop ();
 
       // Back, unless somebody else changed it since
-      if (volume != nullptr && before >= 0.0f)
-      {
-        float now = 0.0f;
+      if (SK_AudioDevice now = { }; own && SK_PlugIn_API->get_audio_device (pad.audio_device, &now, sizeof (now)) &&
+                                      std::abs (now.volume - static_cast <float> (percent) / 100.0f) < 0.02f)
+        SK_PlugIn_API->set_audio_volume (pad.audio_device, before.volume, before.muted != 0);
 
-        if (SUCCEEDED (volume->GetMasterVolumeLevelScalar (&now)) && std::abs (now - static_cast <float> (percent) / 100.0f) < 0.02f)
-        {
-          volume->SetMasterVolumeLevelScalar (before, nullptr);
-          volume->SetMute                    (muted,  nullptr);
-        }
-      }
-
-      if (pad != nullptr && ! pad->gone)
-        pad->Route (false);
+      if (client != nullptr)
+        SK_PlugIn_API->controller_speaker (pad.id, false);
 
       if (event != nullptr)
         CloseHandle (event);
@@ -1065,7 +740,7 @@ namespace
       Mix (mixed);
 
       // Without a volume of its own in Windows, the samples'
-      const float gain = volume != nullptr ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
+      const float gain = own ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
 
       auto*      out   = reinterpret_cast <float *> (data);
       const WORD right = channels > 1 ? 1 : 0;
@@ -1195,24 +870,22 @@ namespace
   //
   HANDLE thread = nullptr;
   HANDLE stop   = nullptr;
+  HANDLE change = nullptr; // a controller has come, gone or changed
 
-  enum class state_e : int { off, no_pad, no_device, absent, headphones, failed, on };
+  enum class state_e : int { off, no_pad, no_device, headphones, failed, on, old_special_k };
 
-  std::atomic <state_e> state { state_e::off };
-  std::atomic <int>     using_model { 0 };
+  std::atomic <state_e>      state { state_e::off };
+  std::atomic <const char *> using_name { "" };
 
   // Why nothing plays: what the first controller lacks
   state_e
-  WhyNot (void)
+  WhyNot (const std::vector <SK_ControllerInfo>& pads)
   {
     for (const auto& pad : pads)
-      if (pad->seen && pad->headphones && ! pad->absent) return state_e::headphones;
+      if (pad.connection != SK_CONTROLLER_BLUETOOTH && pad.headphones != 0) return state_e::headphones;
 
     for (const auto& pad : pads)
-      if (pad->seen && ! pad->absent && pad->endpoint.empty ()) return state_e::no_device;
-
-    for (const auto& pad : pads)
-      if (pad->absent) return state_e::absent;
+      if (pad.connection != SK_CONTROLLER_BLUETOOTH && pad.ready != 0)      return state_e::no_device;
 
     return state_e::no_pad;
   }
@@ -1227,15 +900,8 @@ namespace
       ComPtr <IMMDeviceEnumerator> devices;
       output_s                     output;
 
-      constexpr ULONGLONG never = ~0ULL;
-
-      ULONGLONG next_look = 0, last_look = 0, next_ask = 0, not_before = 0;
-      bool      again     = false, // a second look soon, in case Windows' list was behind
-                refused   = false; // a controller is here, but could not be opened
-
-      // Set when an input device comes or goes: only then is there something to look for
-      const HANDLE change       = CreateEventW (nullptr, FALSE, FALSE, nullptr);
-      void*        notification = SK_FAR_Controllers_Subscribe (change);
+      ULONGLONG next_look  = 0,
+                not_before = 0; // after an audio device that could not be used
 
       CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS (&devices));
 
@@ -1255,128 +921,109 @@ namespace
             it.playing.store (0, std::memory_order_release);
         };
 
-        // Before a controller that has gone is dropped
-        if (output.pad != nullptr && ! output.pad->Usable ())
+        DWORD wait = INFINITE;
+
+        if (now >= next_look)
         {
-          SK_LOGi0 (L"%hs: no longer plays the Pod", models [output.pad->model].name);
-          Close ();
-        }
+          next_look = now + 400; // the last one used can change without a notice
 
-        // Both of these take a while: never in the middle of a line
-        const bool idle = output.pad == nullptr ||
-          std::ranges::all_of (streams, [](const auto& it) { return it.playing.load () == 0; });
+          const auto               pads = SK_PlugIn_GetControllers ();
+          const SK_ControllerInfo* best = nullptr;
+          const SK_ControllerInfo* here = nullptr;
 
-        if (now >= next_look && idle)
-        {
-          last_look = now;
-          refused   = ! FindPads (devices.Get ());
-          next_look = again ? now + 1000 : never;
-          again     = false;
-        }
-
-        if (now >= next_ask)
-        {
-          next_ask = now + 400;
-
-          for (auto& pad : pads)
-            pad->Ask ();
-        }
-
-        pad_s* best = BestPad (output.pad);
-
-        if (best != output.pad && best != nullptr && now >= not_before && idle)
-        {
-          Close ();
-
-          const HRESULT hr = output.Open (devices.Get (), best);
-
-          if (SUCCEEDED (hr))
+          for (const auto& pad : pads)
           {
-            using_model = static_cast <int> (best->model);
-            state       = state_e::on;
-            ready       = true;
+            if (! Usable (pad))
+              continue;
 
-            SK_LOGi0 (L"%hs: plays the Pod (%u channels)", models [best->model].name, output.channels);
+            if (output.client != nullptr && Same (pad, output.pad))
+              here = &pad;
+
+            // The last one used, or the one that plays now, or the first
+            if (best == nullptr || pad.last_active > best->last_active || (pad.last_active == best->last_active && here == &pad))
+              best = &pad;
           }
 
-          else
+          if (output.client != nullptr && here == nullptr)
           {
-            if (state != state_e::failed)
-              SK_LOGi0 (L"%hs: its audio device could not be opened (%x)", models [best->model].name, hr);
-
-            output.Close ();
-
-            state      = state_e::failed;
-            not_before = now + 5000;
+            SK_LOGi0 (L"%hs: no longer plays the Pod", SK_PlugIn_ControllerName (output.pad));
+            Close ();
           }
+
+          // This takes a while: never in the middle of a line
+          const bool idle = output.client == nullptr ||
+            std::ranges::all_of (streams, [](const auto& it) { return it.playing.load () == 0; });
+
+          if (best != nullptr && best != here && now >= not_before && idle)
+          {
+            Close ();
+
+            const HRESULT hr = output.Open (devices.Get (), *best);
+
+            if (SUCCEEDED (hr))
+            {
+              using_name = SK_PlugIn_ControllerName (*best);
+              state      = state_e::on;
+              ready      = true;
+
+              SK_LOGi0 (L"%hs: plays the Pod (%u channels)", SK_PlugIn_ControllerName (*best), output.channels);
+            }
+
+            else
+            {
+              if (state != state_e::failed)
+                SK_LOGi0 (L"%hs: its audio device could not be opened (%x)", SK_PlugIn_ControllerName (*best), hr);
+
+              output.Close ();
+
+              state      = state_e::failed;
+              not_before = now + 5000;
+            }
+          }
+
+          else if (output.client == nullptr && best == nullptr)
+            state = WhyNot (pads);
+
+          // Without a controller there is nothing to do until Special K tells
+          if (output.client == nullptr && best == nullptr)
+            next_look = ~0ULL;
         }
 
-        else if (output.pad == nullptr && now >= not_before)
-          state = WhyNot ();
+        if (next_look != ~0ULL)
+          wait = output.client != nullptr ? 200 : 400;
 
-        // Nobody tells when a controller that is here can be used after all: its audio device can come a
-        //   moment after it, and another program may have had it to itself
-        const bool lacking = refused || std::ranges::any_of (pads, [](const auto& pad)
-          { return pad->gone || (! pad->absent && pad->endpoint.empty ()); });
-
-        if (lacking || notification == nullptr)
-          next_look = std::min (next_look, last_look + 3000);
-
-        // Without a controller there is nothing to do until one comes
-        DWORD wait = 200;
-
-        if (pads.empty () && now >= not_before)
-          wait = next_look == never ? INFINITE : static_cast <DWORD> (next_look - std::min (next_look, now));
-
-        // The end, a controller, the next buffer, or a report
-        HANDLE things [16];
-        DWORD  count = 0;
-
-        things [count++] = stop;
-        things [count++] = change;
-
-        if (output.pad != nullptr)
-          things [count++] = output.event;
-
-        for (auto& pad : pads)
-          if (pad->reading && count < std::size (things)) things [count++] = pad->event;
-
-        const DWORD result = WaitForMultipleObjects (count, things, FALSE, wait);
+        // The end, a controller, or the next buffer
+        const HANDLE things [] = { stop, change, output.event };
+        const DWORD  result    = WaitForMultipleObjects (output.client != nullptr ? 3 : 2, things, FALSE, wait);
 
         if (result == WAIT_OBJECT_0 || result == WAIT_FAILED)
           break;
 
         if (result == WAIT_OBJECT_0 + 1)
         {
-          next_look = 0;
-          next_ask  = 0; // one that has gone does not answer
-          again     = true;
+          next_look  = 0;
+          not_before = 0;
         }
 
-        for (auto& pad : pads)
-          pad->Answer ();
-
-        if (output.pad != nullptr)
+        if (output.client != nullptr)
         {
           output.Volume ();
 
           if (FAILED (output.Play ()))
           {
-            SK_LOGi0 (L"%hs: its audio device is gone", models [output.pad->model].name);
+            SK_LOGi0 (L"%hs: its audio device is gone", SK_PlugIn_ControllerName (output.pad));
 
-            output.pad->endpoint.clear ();
             Close ();
-            next_look = 0;
+
+            // Special K notices it a moment later
+            next_look  = 0;
+            not_before = GetTickCount64 () + 1000;
           }
         }
       }
 
       ready = false;
       output.Close ();
-      pads.clear   ();
-
-      SK_FAR_Controllers_Unsubscribe (notification);
-      CloseHandle                    (change);
     }
 
     state = state_e::off;
@@ -1436,15 +1083,29 @@ SK_FAR_PodSpeaker_EndFrame (void)
     thread = nullptr;
   }
 
-  if (__FAR_PodSpeaker && Hook ())
+  if (__FAR_PodSpeaker && ! SK_PlugIn_HasControllers ())
+    state = state_e::old_special_k;
+
+  else if (__FAR_PodSpeaker && Hook ())
   {
     if (stop == nullptr)
       stop = CreateEventW (nullptr, TRUE, FALSE, nullptr);
+
+    if (change == nullptr)
+      change = CreateEventW (nullptr, FALSE, FALSE, nullptr);
 
     ResetEvent (stop);
 
     thread = SK_Thread_CreateEx (SpeakerThread, L"[FAR] Controller Speaker");
   }
+}
+
+// On the render thread: Special K tells that a controller has come, gone or changed
+void
+SK_FAR_PodSpeaker_ControllersChanged (void)
+{
+  if (change != nullptr)
+    SetEvent (change);
 }
 
 // Before a reload, and at the game's end: the game plays everything itself again, FAR's thread is gone
@@ -1493,12 +1154,12 @@ SK_FAR_PodSpeaker_DrawSettings (void)
 
     switch (state.load ())
     {
-      case state_e::on:         ImGui::TextDisabled ("Plays on: %s", models [using_model.load ()].name);                     break;
-      case state_e::absent:     ImGui::TextDisabled ("No controller is connected to the wireless adaptor");                 break;
-      case state_e::headphones: ImGui::TextDisabled ("Headphones are plugged into the controller");                         break;
-      case state_e::no_device:  ImGui::TextDisabled ("The controller's audio device is turned off or missing in Windows");  break;
-      case state_e::failed:     ImGui::TextDisabled ("The controller's audio device could not be opened");                  break;
-      default:                  ImGui::TextDisabled ("No DualSense or DualShock 4 found on USB");                           break;
+      case state_e::on:            ImGui::TextDisabled ("Plays on: %s", using_name.load ());                                  break;
+      case state_e::headphones:    ImGui::TextDisabled ("Headphones are plugged into the controller");                         break;
+      case state_e::no_device:     ImGui::TextDisabled ("The controller's audio device is turned off or missing in Windows");  break;
+      case state_e::failed:        ImGui::TextDisabled ("The controller's audio device could not be opened");                  break;
+      case state_e::old_special_k: ImGui::TextDisabled ("Needs a newer version of Special K");                                 break;
+      default:                     ImGui::TextDisabled ("No DualSense or DualShock 4 is connected with a cable or an adaptor"); break;
     }
 
     if (ImGui::SliderInt ("Volume", &__FAR_PodSpeakerVolume, 0, 100, "%d %%"))
@@ -1553,13 +1214,13 @@ SK_FAR_PodSpeaker_Status (const std::string& what)
   if (what == "test")
     test = ready.load ();
 
-  static constexpr const char* states [] = { "off", "no controller", "no audio device", "no controller on the adaptor",
-                                             "headphones", "the audio device could not be opened", "on" };
+  static constexpr const char* states [] = { "off", "no controller", "no audio device", "headphones",
+                                             "the audio device could not be opened", "on", "needs a newer Special K" };
 
   std::string result =
     std::format ( "Pod on the Controller's Speaker: {}{}{}, hooks {}, volume {} %{}",
                     states [static_cast <int> (state.load ())], state == state_e::on ? ", " : "",
-                      state == state_e::on ? models [using_model.load ()].name : "", hooked ? "on" : "off",
+                      state == state_e::on ? using_name.load () : "", hooked ? "on" : "off",
                         __FAR_PodSpeakerVolume, __FAR_PodSpeakerBoth ? ", on the normal speakers too" : "" );
 
   std::scoped_lock <std::mutex> guard (notes_lock);

@@ -771,6 +771,38 @@ bool SK_ImGui_WantMouseCapture    (void) { return (imgui_wants () & SK_IMGUI_WAN
 bool SK_ImGui_WantKeyboardCapture (void) { return (imgui_wants () & SK_IMGUI_WANTS_KEYBOARD)     != 0; }
 bool SK_ImGui_ControlPanelOpen    (void) { return (imgui_wants () & SK_IMGUI_CONTROL_PANEL_OPEN) != 0; }
 
+// -- Controllers ----------------------------------------------------------------------
+
+std::vector <SK_ControllerInfo>
+SK_PlugIn_GetControllers (void)
+{
+  std::vector <SK_ControllerInfo> list;
+
+  if (! SK_PlugIn_HasControllers ())
+    return list;
+
+  list.resize (16);
+  list.resize (
+    std::min <size_t> (list.size (),
+      SK_PlugIn_API->get_controllers (list.data (), static_cast <uint32_t> (list.size ()), sizeof (SK_ControllerInfo))));
+
+  return list;
+}
+
+const char*
+SK_PlugIn_ControllerName (const SK_ControllerInfo& info)
+{
+  switch (info.model)
+  {
+    case SK_CONTROLLER_DUALSENSE:      return "DualSense";
+    case SK_CONTROLLER_DUALSENSE_EDGE: return "DualSense Edge";
+    case SK_CONTROLLER_DUALSHOCK3:     return "DualShock 3";
+    case SK_CONTROLLER_DUALSHOCK4:     return info.connection == SK_CONTROLLER_ADAPTOR ? "DualShock 4 (wireless adaptor)"
+                                                                                       : "DualShock 4";
+    default:                           return "Controller";
+  }
+}
+
 // -- Keybinds ----------------------------------------------------------------------------
 
 namespace

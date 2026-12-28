@@ -375,6 +375,15 @@ inline SK_PlugIn_InputHook <SK_PLUGIN_CB_KEYBOARD_FILTER,    SK_PlugInCB_Keyboar
 inline SK_PlugIn_InputHook <SK_PLUGIN_CB_DI8_MOUSE_FILTER,   SK_PlugInCB_DI8MouseFilter_pfn>   SK_Input_DI8MouseFilter;
 inline SK_PlugIn_InputHook <SK_PLUGIN_CB_XINPUT_VIRTUAL_PAD, bool (SK_PLUGIN_CALL *)(XINPUT_STATE*)> SK_XInput_VirtualPad;
 
+// -- Controllers and audio devices (plug-in API 1.1) ----------------------------
+
+// False with an older Special K: there are no controllers for FAR then
+inline bool SK_PlugIn_HasControllers (void) { return SK_PLUGIN_API_HAS (SK_PlugIn_API, set_audio_volume); }
+
+std::vector <SK_ControllerInfo>
+            SK_PlugIn_GetControllers (void); // the PlayStation controllers that are connected
+const char* SK_PlugIn_ControllerName (const SK_ControllerInfo& info);
+
 // -- Keybinds ------------------------------------------------------------------
 
 struct SK_Keybind

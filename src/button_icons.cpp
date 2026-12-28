@@ -30,8 +30,8 @@
 //       menu, which comes and goes with that menu.  Both have no mips and come with their data, so FAR
 //         knows them by that data when the game creates them, whatever build it is.
 //
-//   On its own, FAR shows them while such a controller is connected (controllers.cpp); the option can
-//     also keep the one or the other.
+//   On its own, FAR shows them while such a controller is connected: Special K knows, and tells when that
+//     changes (an older one does not: Xbox icons then).  The option can also keep the one or the other.
 //
 //   With PlayStation icons, the game's texture is created with other pictures: those Spodi made for the
 //     2021+ versions, which are files next to FAR64.dll (see buttons/PlayStationButtons.txt), used as
@@ -60,6 +60,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -80,15 +81,34 @@ namespace
                 mode_xbox        = 1,
                 mode_playstation = 2;
 
-  // PlayStation icons? 1: yes, 0: no, -1: not known yet
-  int
+  bool                       look = true; // render thread: the controllers may have changed
+  std::atomic <const char *> connected;   // the DualShock 4 or DualSense: its name, or null
+
+  // The one used last, if there are more
+  const char*
+  Connected (void)
+  {
+    const SK_ControllerInfo* best = nullptr;
+    const auto               list = SK_PlugIn_GetControllers ();
+
+    for (const auto& it : list)
+    {
+      if (it.model != SK_CONTROLLER_DUALSHOCK3 && (best == nullptr || it.last_active > best->last_active))
+        best = &it;
+    }
+
+    return best != nullptr ? SK_PlugIn_ControllerName (*best) : nullptr;
+  }
+
+  // PlayStation icons?
+  bool
   Wanted (void)
   {
     switch (__FAR_ButtonIcons)
     {
-      case mode_xbox:        return 0;
-      case mode_playstation: return 1;
-      default:               return SK_FAR_Controllers_PlayStation (nullptr);
+      case mode_xbox:        return false;
+      case mode_playstation: return true;
+      default:               return connected.load () != nullptr;
     }
   }
 
@@ -336,7 +356,7 @@ SK_FAR_ButtonIcons_CreateTexture ( ID3D11Device*                 pDev,
   std::vector <uint8_t>  icons;
   D3D11_SUBRESOURCE_DATA data = *pInitialData;
 
-  if (Wanted () == 1)
+  if (Wanted ())
   {
     icons     = game;
     tag.icons = PlayStation (which, pDesc->Width, pDesc->Height, icons);
@@ -384,7 +404,13 @@ SK_FAR_ButtonIcons_CreateTexture ( ID3D11Device*                 pDev,
 void
 SK_FAR_ButtonIcons_EndFrame (void)
 {
-  SK_FAR_Controllers_Watch (__FAR_ButtonIcons != mode_xbox && __FAR_ButtonIcons != mode_playstation);
+  if (std::exchange (look, false))
+  {
+    const char* name = Connected ();
+
+    if (connected.exchange (name) != name)
+      SK_LOGi0 (L"%hs", name != nullptr ? std::format ("{} connected", name).c_str () : "No DualShock 4 or DualSense is connected");
+  }
 
   std::scoped_lock <std::mutex> guard (pictures.lock);
 
@@ -414,10 +440,9 @@ SK_FAR_ButtonIcons_EndFrame (void)
     pictures.taken = true;
   }
 
-  const int wanted = Wanted ();
+  const int wanted = Wanted () ? 1 : 0;
 
-  // Not known: what the last copy of FAR showed stays
-  if (wanted == -1 || wanted == pictures.shown)
+  if (wanted == pictures.shown)
     return;
 
   pictures.shown = wanted;
@@ -429,12 +454,17 @@ SK_FAR_ButtonIcons_EndFrame (void)
   }
 }
 
+// On the render thread: Special K tells that a controller has come, gone or changed
+void
+SK_FAR_ButtonIcons_ControllersChanged (void)
+{
+  look = true;
+}
+
 // Unloading: the next copy of FAR (a reload) finds the textures on the device
 void
 SK_FAR_ButtonIcons_Shutdown (bool exit)
 {
-  SK_FAR_Controllers_Shutdown ();
-
   std::scoped_lock <std::mutex> guard (pictures.lock);
 
   for (auto& slot : pictures.slots)
@@ -458,14 +488,14 @@ SK_FAR_ButtonIcons_Shutdown (bool exit)
 std::string
 SK_FAR_ButtonIcons_Status (void)
 {
-  const char* name  = nullptr;
-  const int   there = SK_FAR_Controllers_PlayStation (&name);
+  const char* name = connected.load ();
 
   std::string result =
     __FAR_ButtonIcons == mode_xbox        ? "Button Icons: Xbox"        :
     __FAR_ButtonIcons == mode_playstation ? "Button Icons: PlayStation" :
-      std::format ( "Button Icons: by the controller, {}", there == 1 ? name : there == 0 ? "no DualShock 4 or DualSense connected"
-                                                                                          : "not looked yet" );
+      std::format ( "Button Icons: by the controller, {}", name != nullptr               ? name :
+                                                           SK_PlugIn_HasControllers () ? "no DualShock 4 or DualSense connected"
+                                                                                       : "which needs a newer Special K" );
 
   std::scoped_lock <std::mutex> guard (pictures.lock);
 
@@ -524,9 +554,9 @@ SK_FAR_ButtonIcons_DrawSettings (void)
 
   if (mode == mode_controller)
   {
-    const char* name = nullptr;
-
-    if (SK_FAR_Controllers_PlayStation (&name) == 1)
+    if (! SK_PlugIn_HasControllers ())
+      ImGui::TextDisabled ("Needs a newer version of Special K");
+    else if (const char* name = connected.load (); name != nullptr)
       ImGui::TextDisabled ("Connected: %s", name);
     else
       ImGui::TextDisabled ("No DualShock 4 or DualSense is connected");

@@ -1189,15 +1189,7 @@ void        SK_FAR_PodSpeaker_Init         (void);
 void        SK_FAR_PodSpeaker_EndFrame     (void);
 bool        SK_FAR_PodSpeaker_DrawSettings (void);                    // the Sound section of the control panel
 std::string SK_FAR_PodSpeaker_Status       (const std::string& what); // FAR.Debug podspeaker [watch|stop|test]
-
-// controllers.cpp: which controllers are connected
-std::vector <std::wstring>
-            SK_FAR_Controllers_Paths         (void);                  // all input devices (HID) that are present
-void*       SK_FAR_Controllers_Subscribe     (HANDLE event);          // set when one comes or goes; null: Windows refused
-void        SK_FAR_Controllers_Unsubscribe   (void* subscription);
-int         SK_FAR_Controllers_PlayStation   (const char** name);     // 1: a DualShock 4 or DualSense, 0: none, -1: not known
-void        SK_FAR_Controllers_Watch         (bool on);               // each frame, render thread
-void        SK_FAR_Controllers_Shutdown      (void);
+void        SK_FAR_PodSpeaker_ControllersChanged (void);              // Special K's notice
 
 // button_icons.cpp: Button Icons
 void        SK_FAR_ButtonIcons_Init          (void);
@@ -1207,6 +1199,7 @@ bool        SK_FAR_ButtonIcons_CreateTexture ( ID3D11Device* pDev, const D3D11_T
 void        SK_FAR_ButtonIcons_EndFrame      (void);
 bool        SK_FAR_ButtonIcons_DrawSettings  (void);                  // the Controller section of the control panel
 std::string SK_FAR_ButtonIcons_Status        (void);                  // FAR.Debug buttonicons
+void        SK_FAR_ButtonIcons_ControllersChanged (void);             // Special K's notice
 
 // shadow_culling.cpp: Faster Sun Shadows (2021+ code)
 bool        SK_FAR_SunShadows_Found     (void);
