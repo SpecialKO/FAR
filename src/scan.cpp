@@ -23,7 +23,10 @@
 //
 // NieR:Automata - byte pattern scans of the game's code (part of the FAR plug-in)
 //
-//   Every scan FAR makes comes here. A pattern is looked for once in the whole of the game's
+//   Every scan FAR makes comes here. Special K does the search (plug-in API 1.3: its
+//     code_search.cpp, which was made from this file). The rest of this is for an older one:
+//
+//   A pattern is looked for once in the whole of the game's
 //     code (12.6 MB in the 2021 release, about 5 ms a pass) and all of its matches are kept,
 //       so a later search for the same pattern, from any address, costs nothing.
 //
@@ -678,6 +681,41 @@ Load (void)
   }
 }
 
+// Special K keeps the matches, also between starts (CodeSearch.txt in the game's profile)
+uint8_t*
+ScanWithSpecialK ( const uint8_t* bytes, const uint8_t* mask, size_t len,
+                   const uint8_t* after, uintptr_t align, bool code_only, bool keep_none )
+{
+  const SK_CodeSearch search =
+    { sizeof (SK_CodeSearch), (code_only ? 0 : SK_SEARCH_WHOLE_IMAGE) | (keep_none ? SK_SEARCH_KEEP_NONE : 0),
+      nullptr, bytes, mask, static_cast <uint32_t> (len) };
+
+  void*                few [32] = { };
+  std::vector <void *> many;
+  void**               found    = few;
+
+  uint32_t count =
+    SK_PlugIn_API->find_code (&search, few, static_cast <uint32_t> (std::size (few)));
+
+  if (count > std::size (few))
+  {
+    many.resize (count);
+    found = many.data ();
+    count = std::min (count, SK_PlugIn_API->find_code (&search, found, count));
+  }
+
+  // The first one from 'after', at the alignment
+  for ( uint32_t i = 0; i < count; ++i )
+  {
+    auto* p = static_cast <uint8_t *> (found [i]);
+
+    if (p >= after && reinterpret_cast <uintptr_t> (p) % align == 0)
+      return p;
+  }
+
+  return nullptr;
+}
+
 #ifdef FAR_SCAN_VERIFY
 volatile LONG verify_checks     = 0;
 volatile LONG verify_mismatches = 0;
@@ -693,11 +731,14 @@ SK_FAR_ScanCode ( const uint8_t* bytes, const uint8_t* mask, size_t len,
   if (bytes == nullptr || len == 0 || (mask != nullptr && mask [0] == 0))
     return nullptr;
 
-  const key_t    key  = MakeKey (bytes, mask, len, code_only);
-  const code_s&  code = Code ();
-
   if (align == 0)
       align = 1;
+
+  if (SK_PlugIn_HasCodeServices ())
+    return ScanWithSpecialK (bytes, mask, len, after, align, code_only, keep_none);
+
+  const key_t    key  = MakeKey (bytes, mask, len, code_only);
+  const code_s&  code = Code ();
 
   std::vector <uint32_t> rvas;
 
@@ -838,8 +879,8 @@ SK_FAR_ScanCode ( const uint8_t* bytes, const uint8_t* mask, size_t len,
 void
 SK_FAR_ScanCache_Save (const wchar_t* when)
 {
-  // A reloaded or late copy of FAR sees the game's code after FAR changed it
-  if (SK_FAR_Reloaded || SK_FAR_LateLoad)
+  // A reloaded or late copy of FAR sees the game's code after FAR changed it.  (Special K saves its own)
+  if (SK_FAR_Reloaded || SK_FAR_LateLoad || SK_PlugIn_HasCodeServices ())
     return;
 
   AcquireSRWLockExclusive (&cache.lock);

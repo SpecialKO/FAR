@@ -757,7 +757,27 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_FPSFixes_StateTimingTick ();
   SK_FAR_FPSFixes_UITick ();
 
-  if (far_osd_disclaimer->get_value ())
+  // The keys for the settings, at each start until the user has opened them
+  if (far_osd_disclaimer->get_value () && SK_PlugIn_HasCodeServices ())
+  {
+    static bool shown = false;
+
+    if (! std::exchange (shown, true))
+    {
+      SK_PlugIn_Notify ( SK_NOTIFY_INFO, "Keys", "FAR (Fix Automata Rendering)",
+                         "Ctrl + Shift + Backspace opens the settings (Select + Start on a gamepad).\n"
+                         "Ctrl + Shift + O turns the on-screen display off and on.", 20000 );
+    }
+
+    if (SK_ImGui_ControlPanelOpen ())
+    {
+      SK_PlugIn_Dismiss         ("Keys");
+      far_osd_disclaimer->store (false);
+      far_prefs->write          (far_prefs_file);
+    }
+  }
+
+  else if (far_osd_disclaimer->get_value ())
     SK_DrawExternalOSD ( "FAR", "  Press Ctrl + Shift + O         to toggle In-Game OSD\n"
                                 "  Press Ctrl + Shift + Backspace to access In-Game Config Menu\n"
                                 "    ( Select + Start on Gamepads )\n\n"
@@ -1383,17 +1403,20 @@ SK_FAR_PresentFirstFrame (IUnknown* pSwapChain, UINT SyncInterval, UINT Flags)
       {
         warned = true;
 
-        SK_MessageBox ( L"RivaTuner Statistics Server Detected\r\n\r\n\t"
-                        L"If FAR does not work correctly, this is probably why.",
-                          L"Incompatible Third-Party Software", MB_OK | MB_ICONWARNING );
+        if (! SK_PlugIn_Notify ( SK_NOTIFY_WARNING, "RTSS", "RivaTuner Statistics Server is running",
+                                 "If FAR does not work correctly, this is probably why.", 20000 ))
+          SK_MessageBox ( L"RivaTuner Statistics Server Detected\r\n\r\n\t"
+                          L"If FAR does not work correctly, this is probably why.",
+                            L"Incompatible Third-Party Software", MB_OK | MB_ICONWARNING );
 
         far_rtss_warned->store     (true);
         far_prefs->write           (far_prefs_file);
       }
     }
 
-    // Since people don't read guides, nag them to death... (once per game start)
-    if (far_osd_disclaimer->get_value () && ! SK_FAR_Reloaded)
+    // Since people don't read guides, nag them to death... (once per game start).  For the text in the
+    //   OSD only: a notification is also seen with the OSD off
+    if (far_osd_disclaimer->get_value () && ! SK_FAR_Reloaded && ! SK_PlugIn_HasCodeServices ())
     {
       SK_Thread_Create ( SK_FAR_OSD_Disclaimer );
     }

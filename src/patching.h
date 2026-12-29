@@ -219,6 +219,9 @@ FindSite (patch_site_s& site)
 void
 WriteCode (void* dst, const void* src, size_t len)
 {
+  if (SK_PlugIn_PatchCode (dst, src, len))
+    return;
+
   DWORD dwOld = 0;
 
   if (VirtualProtect (dst, len, PAGE_EXECUTE_READWRITE, &dwOld))

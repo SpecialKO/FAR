@@ -387,6 +387,20 @@ bool SK_PlugIn_GameDisplay   (SK_DisplayInfo& info);
 // The cursor stays in the game's picture until it is let go again (Special K does so too, when FAR unloads)
 void SK_PlugIn_ConfineCursor (bool confine);
 
+// -- Notifications, code search and patches (plug-in API 1.3) ----------------------
+//
+//  With an older Special K, FAR searches and undoes its patches itself (scan.cpp, sk_api.cpp); both
+//    can go once plugin.json asks for 1.3 (min_minor)
+inline bool SK_PlugIn_HasCodeServices (void) { return SK_PLUGIN_API_HAS (SK_PlugIn_API, restore_code); }
+
+// One of Special K's notifications, once in a run of the game; false with an older Special K
+bool SK_PlugIn_Notify  (SK_NotificationType type, const char* id, const char* title, const char* text, uint32_t ms);
+void SK_PlugIn_Dismiss (const char* id);
+
+// Writes over the game's code, in one atomic store where it can; false if this is not the game's
+//   code, or Special K is older
+bool SK_PlugIn_PatchCode (void* dst, const void* src, size_t len);
+
 // -- Controllers and audio devices (plug-in API 1.1) ----------------------------
 
 // False with an older Special K: there are no controllers for FAR then
@@ -481,7 +495,7 @@ inline SK_PlugIn_CBufferOverrides __SK_D3D11_PixelShader_CBuffer_Overrides;
 //    code VirtualProtect is this wrapper: the first time a range of the game executable's
 //      code is made writable, its bytes are saved, and SK_PlugIn_RevertCodePatches writes
 //        them all back (shutdown before a reload, so the next copy's scans find the game's
-//          own code).
+//          own code).  Special K does both, if it can (plug-in API 1.3).
 BOOL WINAPI SK_PlugIn_VirtualProtect (LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, PDWORD lpflOldProtect);
 size_t      SK_PlugIn_RevertCodePatches (void); // returns the number of ranges put back
 

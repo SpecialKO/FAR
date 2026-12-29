@@ -805,6 +805,29 @@ SK_PlugIn_ConfineCursor (bool confine)
     SK_PlugIn_API->confine_cursor (SK_PlugIn_Self, confine);
 }
 
+// -- Notifications ------------------------------------------------------------------------
+
+bool
+SK_PlugIn_Notify (SK_NotificationType type, const char* id, const char* title, const char* text, uint32_t ms)
+{
+  if (! SK_PlugIn_HasCodeServices ())
+    return false;
+
+  const SK_Notification notification =
+    { sizeof (SK_Notification), static_cast <uint32_t> (type), SK_NOTIFY_ONCE, ms, id, title, text };
+
+  SK_PlugIn_API->notify (SK_PlugIn_Self, &notification);
+
+  return true;
+}
+
+void
+SK_PlugIn_Dismiss (const char* id)
+{
+  if (SK_PlugIn_HasCodeServices ())
+    SK_PlugIn_API->dismiss_notification (SK_PlugIn_Self, id);
+}
+
 // -- Shaders ------------------------------------------------------------------------------
 
 namespace
@@ -1145,7 +1168,10 @@ SK_PlugIn_VirtualProtect (LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, P
 
   auto* addr = static_cast <uint8_t *> (lpAddress);
 
-  if (writable && dwSize != 0 && is_game_code (addr, dwSize))
+  if (writable && dwSize != 0 && is_game_code (addr, dwSize) && SK_PlugIn_HasCodeServices ())
+    SK_PlugIn_API->keep_code (SK_PlugIn_Self, addr, static_cast <uint32_t> (dwSize));
+
+  else if (writable && dwSize != 0 && is_game_code (addr, dwSize))
   {
     std::scoped_lock lock (patch_lock);
 
@@ -1171,9 +1197,19 @@ SK_PlugIn_VirtualProtect (LPVOID lpAddress, SIZE_T dwSize, DWORD flNewProtect, P
   return ::VirtualProtect (lpAddress, dwSize, flNewProtect, lpflOldProtect);
 }
 
+bool
+SK_PlugIn_PatchCode (void* dst, const void* src, size_t len)
+{
+  return SK_PlugIn_HasCodeServices () && len != 0 && is_game_code (static_cast <uint8_t *> (dst), len) &&
+         SK_PlugIn_API->patch_code (SK_PlugIn_Self, dst, src, static_cast <uint32_t> (len));
+}
+
 size_t
 SK_PlugIn_RevertCodePatches (void)
 {
+  if (SK_PlugIn_HasCodeServices ())
+    return SK_PlugIn_API->restore_code (SK_PlugIn_Self, nullptr, 0);
+
   std::scoped_lock lock (patch_lock);
 
   size_t count = 0;
