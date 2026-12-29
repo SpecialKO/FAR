@@ -37,8 +37,9 @@
 //   Special K's own D3D11 hooks.  A before listener calls FAR's detour, which does
 //     what it did before and calls the "original" itself; Special K then skips its
 //       own call.  The originals call the device or context again: Special K does not
-//         raise an event for a call made from inside that same event, so the call goes
-//           through Special K's usual path, as the detour's original did.
+//         raise the event for FAR again when the call is made from inside that same event,
+//           so the call goes through Special K's usual path, as the detour's original did.
+//             Plug-ins that come after FAR get the event for that call (since API 1.4).
 //
 //  FAR also calls the originals outside its events (its own draws); those calls do raise
 //    events, which FAR's listeners pass on untouched.

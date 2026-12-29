@@ -401,13 +401,13 @@ void SK_PlugIn_Dismiss (const char* id);
 //   code, or Special K is older
 bool SK_PlugIn_PatchCode (void* dst, const void* src, size_t len);
 
-// -- Controllers and audio devices (plug-in API 1.1) ----------------------------
+// -- Controllers (plug-in API 1.4) ----------------------------------------------
 
 // False with an older Special K: there are no controllers for FAR then
-inline bool SK_PlugIn_HasControllers (void) { return SK_PLUGIN_API_HAS (SK_PlugIn_API, set_audio_volume); }
+inline bool SK_PlugIn_HasControllers (void) { return SK_PlugIn_API != nullptr && SK_PlugIn_API->minor >= 4; }
 
 std::vector <SK_ControllerInfo>
-            SK_PlugIn_GetControllers (void); // the PlayStation controllers that are connected
+            SK_PlugIn_GetControllers (void); // those that are connected
 const char* SK_PlugIn_ControllerName (const SK_ControllerInfo& info);
 
 // -- Keybinds ------------------------------------------------------------------

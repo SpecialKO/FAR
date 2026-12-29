@@ -949,7 +949,14 @@ SK_PlugIn_ControllerName (const SK_ControllerInfo& info)
     case SK_CONTROLLER_DUALSHOCK3:     return "DualShock 3";
     case SK_CONTROLLER_DUALSHOCK4:     return info.connection == SK_CONTROLLER_ADAPTOR ? "DualShock 4 (wireless adaptor)"
                                                                                        : "DualShock 4";
-    default:                           return "Controller";
+  }
+
+  switch (info.family)
+  {
+    case SK_CONTROLLER_PLAYSTATION: return "PlayStation controller";
+    case SK_CONTROLLER_XBOX:        return "Xbox controller";
+    case SK_CONTROLLER_NINTENDO:    return "Nintendo controller";
+    default:                        return "Other controller";
   }
 }
 

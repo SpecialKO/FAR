@@ -30,7 +30,7 @@
 //       menu, which comes and goes with that menu.  Both have no mips and come with their data, so FAR
 //         knows them by that data when the game creates them, whatever build it is.
 //
-//   On its own, FAR shows them while such a controller is connected: Special K knows, and tells when that
+//   On its own, FAR goes by the controller that was used last: Special K knows, and tells when that
 //     changes (an older one does not: Xbox icons then).  The option can also keep the one or the other.
 //
 //   With PlayStation icons, the game's texture is created with other pictures: those Spodi made for the
@@ -77,27 +77,33 @@ namespace
 {
   sk::ParameterInt* ini_mode = nullptr;
 
-  constexpr int mode_controller  = 0, // by the controller that is connected
+  constexpr int mode_controller  = 0, // by the controller that was used last
                 mode_xbox        = 1,
                 mode_playstation = 2;
 
   bool                       look = true; // render thread: the controllers may have changed
-  std::atomic <const char *> connected;   // the DualShock 4 or DualSense: its name, or null
+  std::atomic <const char *> in_use;      // the controller used last: its name, or null without one
+  std::atomic <bool>         playstation; // it is a DualShock 4, a DualSense or one like them
 
-  // The one used last, if there are more
-  const char*
-  Connected (void)
+  // Which one is used now?  True if that is another one than before
+  bool
+  Look (void)
   {
-    const SK_ControllerInfo* best = nullptr;
-    const auto               list = SK_PlugIn_GetControllers ();
+    const char* name = nullptr;
+    bool        ps   = false;
 
-    for (const auto& it : list)
+    for (const auto& it : SK_PlugIn_GetControllers ())
     {
-      if (it.model != SK_CONTROLLER_DUALSHOCK3 && (best == nullptr || it.last_active > best->last_active))
-        best = &it;
+      if (it.active != 0)
+      {
+        name = SK_PlugIn_ControllerName (it);
+        ps   = it.family == SK_CONTROLLER_PLAYSTATION && it.model != SK_CONTROLLER_DUALSHOCK3;
+      }
     }
 
-    return best != nullptr ? SK_PlugIn_ControllerName (*best) : nullptr;
+    playstation = ps;
+
+    return in_use.exchange (name) != name;
   }
 
   // PlayStation icons?
@@ -108,7 +114,7 @@ namespace
     {
       case mode_xbox:        return false;
       case mode_playstation: return true;
-      default:               return connected.load () != nullptr;
+      default:               return playstation;
     }
   }
 
@@ -404,12 +410,11 @@ SK_FAR_ButtonIcons_CreateTexture ( ID3D11Device*                 pDev,
 void
 SK_FAR_ButtonIcons_EndFrame (void)
 {
-  if (std::exchange (look, false))
+  if (std::exchange (look, false) && Look ())
   {
-    const char* name = Connected ();
+    const char* name = in_use.load ();
 
-    if (connected.exchange (name) != name)
-      SK_LOGi0 (L"%hs", name != nullptr ? std::format ("{} connected", name).c_str () : "No DualShock 4 or DualSense is connected");
+    SK_LOGi0 (L"Controller in use: %hs", name != nullptr ? name : "none");
   }
 
   std::scoped_lock <std::mutex> guard (pictures.lock);
@@ -454,7 +459,7 @@ SK_FAR_ButtonIcons_EndFrame (void)
   }
 }
 
-// On the render thread: Special K tells that a controller has come, gone or changed
+// On the render thread: Special K tells that a controller has come, gone or changed, or another one is used
 void
 SK_FAR_ButtonIcons_ControllersChanged (void)
 {
@@ -488,13 +493,13 @@ SK_FAR_ButtonIcons_Shutdown (bool exit)
 std::string
 SK_FAR_ButtonIcons_Status (void)
 {
-  const char* name = connected.load ();
+  const char* name = in_use.load ();
 
   std::string result =
     __FAR_ButtonIcons == mode_xbox        ? "Button Icons: Xbox"        :
     __FAR_ButtonIcons == mode_playstation ? "Button Icons: PlayStation" :
       std::format ( "Button Icons: by the controller, {}", name != nullptr               ? name :
-                                                           SK_PlugIn_HasControllers () ? "no DualShock 4 or DualSense connected"
+                                                           SK_PlugIn_HasControllers () ? "none connected"
                                                                                        : "which needs a newer Special K" );
 
   std::scoped_lock <std::mutex> guard (pictures.lock);
@@ -547,8 +552,8 @@ SK_FAR_ButtonIcons_DrawSettings (void)
 
   if (ImGui::IsItemHovered ())
     SK_FAR_SetTooltip ( "The buttons the prompts and the options menu's controller show. By the Controller: PlayStation "
-                        "buttons while a DualShock 4 or DualSense is connected, by cable, Bluetooth or Sony's wireless "
-                        "adaptor, and Xbox buttons otherwise.\n\n"
+                        "buttons while the controller you used last is a DualShock 4 or DualSense, by cable, Bluetooth "
+                        "or Sony's wireless adaptor, and Xbox buttons otherwise.\n\n"
                         "This only changes the pictures, not which controllers work.\n\n"
                         "PlayStation pictures by Spodi (\"DualShock4 Buttons\" on Nexus Mods); FAR draws its own in the 2017 version." );
 
@@ -556,10 +561,10 @@ SK_FAR_ButtonIcons_DrawSettings (void)
   {
     if (! SK_PlugIn_HasControllers ())
       ImGui::TextDisabled ("Needs a newer version of Special K");
-    else if (const char* name = connected.load (); name != nullptr)
-      ImGui::TextDisabled ("Connected: %s", name);
+    else if (const char* name = in_use.load (); name != nullptr)
+      ImGui::TextDisabled ("In use: %s", name);
     else
-      ImGui::TextDisabled ("No DualShock 4 or DualSense is connected");
+      ImGui::TextDisabled ("No controller is connected");
   }
 
   ImGui::TreePop ();

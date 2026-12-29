@@ -51,8 +51,8 @@
 //     one that reaches the speaker on all of them; the DualSense's channels 3 and 4 are its vibration motors,
 //       and stay silent.
 //
-//   The controllers are Special K's (plug-in API 1.1): it reads them, so it knows which one was used last and
-//     whether headphones are in its jack; it finds its audio device, has it use its speaker instead of its
+//   The controllers are Special K's (plug-in API 1.4): it reads them, so it knows which one was used last and
+//     whether headphones are in its jack; it keeps its audio device, has it use its speaker instead of its
 //       jack, and tells FAR when any of that changes.  An older Special K does not, and there is no Pod on the
 //         controller then.
 //
@@ -74,6 +74,7 @@
 #include "patching.h"
 
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <wrl/client.h>
@@ -592,20 +593,15 @@ namespace
   }
 
   //
-  // The controllers: Special K's, which reads them and knows each one's audio device
+  // The controllers: Special K's, which reads them and keeps each one's audio device.  Others than
+  //   PlayStation controllers have none
   //
 
   // Can it play the Pod?
   bool
   Usable (const SK_ControllerInfo& pad)
   {
-    return pad.connection != SK_CONTROLLER_BLUETOOTH && pad.ready != 0 && pad.headphones == 0 && pad.audio_device [0] != L'\0';
-  }
-
-  bool
-  Same (const SK_ControllerInfo& a, const SK_ControllerInfo& b)
-  {
-    return a.id == b.id && wcscmp (a.audio_device, b.audio_device) == 0;
+    return pad.audio != 0 && pad.headphones == 0;
   }
 
   //
@@ -615,14 +611,15 @@ namespace
 
   struct output_s
   {
-    SK_ControllerInfo             pad = { };      // id and audio device; none while client is null
+    SK_ControllerInfo             pad = { };      // none while client is null
     ComPtr <IAudioClient>         client;
     ComPtr <IAudioRenderClient>   render;
     HANDLE                        event    = nullptr;
     UINT32                        frames   = 0;
     WORD                          channels = 0;
-    SK_AudioDevice                before   = { };   // the audio device as it was before FAR
-    bool                          own      = false; // its volume in Windows is FAR's now
+    ComPtr <IAudioEndpointVolume> volume;           // of the audio device, in Windows: FAR's now.  None if it is not
+    float                         before   = 0.0f;  // what it was
+    BOOL                          muted    = FALSE;
     int                           percent  = -1;    // FAR's volume, as set
 
     HRESULT
@@ -631,7 +628,9 @@ namespace
       ComPtr <IMMDevice> device;
       WAVEFORMATEX*      mix = nullptr;
 
-      HRESULT hr = devices->GetDevice (to.audio_device, &device);
+      device.Attach (SK_PlugIn_API->controller_audio_endpoint (to.id));
+
+      HRESULT hr = device != nullptr ? S_OK : HRESULT_FROM_WIN32 (ERROR_DEVICE_NOT_CONNECTED);
 
       if (SUCCEEDED (hr)) hr = device->Activate     (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, &client);
       if (SUCCEEDED (hr)) hr = client->GetMixFormat (&mix);
@@ -674,7 +673,10 @@ namespace
       pad = to;
 
       // Its volume in Windows is FAR's while FAR uses it, unless everything else plays there too
-      own = SK_PlugIn_API->get_audio_device (to.audio_device, &before, sizeof (before)) && before.is_default == 0;
+      if (! IsDefault (devices, device.Get ()) &&
+            ( FAILED (device->Activate (__uuidof (IAudioEndpointVolume), CLSCTX_ALL, nullptr, &volume)) ||
+              FAILED (volume->GetMasterVolumeLevelScalar (&before)) || FAILED (volume->GetMute (&muted)) ))
+        volume = nullptr;
 
       if (! SK_PlugIn_API->controller_speaker (to.id, true))
         SK_LOGi0 (L"%hs: could not be told to use its speaker", SK_PlugIn_ControllerName (to));
@@ -682,6 +684,22 @@ namespace
       Volume ();
 
       return client->Start ();
+    }
+
+    static bool
+    IsDefault (IMMDeviceEnumerator* devices, IMMDevice* device)
+    {
+      ComPtr <IMMDevice> usual;
+      wchar_t           *id = nullptr, *usual_id = nullptr;
+
+      const bool same =
+        SUCCEEDED (devices->GetDefaultAudioEndpoint (eRender, eConsole, &usual)) &&
+        SUCCEEDED (device->GetId (&id)) && SUCCEEDED (usual->GetId (&usual_id))  && wcscmp (id, usual_id) == 0;
+
+      CoTaskMemFree (id);
+      CoTaskMemFree (usual_id);
+
+      return same;
     }
 
     void
@@ -694,8 +712,11 @@ namespace
 
       percent = now;
 
-      if (own)
-        SK_PlugIn_API->set_audio_volume (pad.audio_device, static_cast <float> (percent) / 100.0f, false);
+      if (volume != nullptr)
+      {
+        volume->SetMasterVolumeLevelScalar (static_cast <float> (percent) / 100.0f, nullptr);
+        volume->SetMute                    (FALSE,                                  nullptr);
+      }
     }
 
     void
@@ -705,9 +726,12 @@ namespace
         client->Stop ();
 
       // Back, unless somebody else changed it since
-      if (SK_AudioDevice now = { }; own && SK_PlugIn_API->get_audio_device (pad.audio_device, &now, sizeof (now)) &&
-                                      std::abs (now.volume - static_cast <float> (percent) / 100.0f) < 0.02f)
-        SK_PlugIn_API->set_audio_volume (pad.audio_device, before.volume, before.muted != 0);
+      if (float now = 0.0f; volume != nullptr && SUCCEEDED (volume->GetMasterVolumeLevelScalar (&now)) &&
+                              std::abs (now - static_cast <float> (percent) / 100.0f) < 0.02f)
+      {
+        volume->SetMasterVolumeLevelScalar (before, nullptr);
+        volume->SetMute                    (muted,  nullptr);
+      }
 
       if (client != nullptr)
         SK_PlugIn_API->controller_speaker (pad.id, false);
@@ -740,7 +764,7 @@ namespace
       Mix (mixed);
 
       // Without a volume of its own in Windows, the samples'
-      const float gain = own ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
+      const float gain = volume != nullptr ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
 
       auto*      out   = reinterpret_cast <float *> (data);
       const WORD right = channels > 1 ? 1 : 0;
@@ -877,15 +901,18 @@ namespace
   std::atomic <state_e>      state { state_e::off };
   std::atomic <const char *> using_name { "" };
 
-  // Why nothing plays: what the first controller lacks
+  // Why nothing plays: what the first controller lacks.  (Of a controller that Special K only knows through
+  //   Steam Input, there is nothing to say)
   state_e
-  WhyNot (const std::vector <SK_ControllerInfo>& pads)
+  WhyNot (std::vector <SK_ControllerInfo> pads)
   {
+    std::erase_if (pads, [](const auto& it) { return it.family != SK_CONTROLLER_PLAYSTATION || it.steam_input != 0; });
+
     for (const auto& pad : pads)
       if (pad.connection != SK_CONTROLLER_BLUETOOTH && pad.headphones != 0) return state_e::headphones;
 
     for (const auto& pad : pads)
-      if (pad.connection != SK_CONTROLLER_BLUETOOTH && pad.ready != 0)      return state_e::no_device;
+      if (pad.connection != SK_CONTROLLER_BLUETOOTH)                        return state_e::no_device;
 
     return state_e::no_pad;
   }
@@ -936,7 +963,7 @@ namespace
             if (! Usable (pad))
               continue;
 
-            if (output.client != nullptr && Same (pad, output.pad))
+            if (output.client != nullptr && pad.id == output.pad.id)
               here = &pad;
 
             // The last one used, or the one that plays now, or the first
