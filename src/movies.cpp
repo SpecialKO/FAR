@@ -2836,6 +2836,13 @@ SupplyMovieMemory2017 (int scale)
   const uint64_t file_size = uint64_t (*reinterpret_cast <uint32_t *> (movie_file.site + 0x19)) * scale;
   const uint64_t vram_size = uint64_t (*reinterpret_cast <uint32_t *> (movie_vram.site + 0x19)) * scale;
 
+  // The game makes its heaps as it starts: before that, its function has no memory to make one from
+  if (*reinterpret_cast <void **> (file_root.heap) == nullptr)
+  {
+    SK_LOGi0 (L"Movie memory: FAR loaded before the game made its heaps, so 4K movies may not play (2017 code)");
+    return;
+  }
+
   void* far_file = nullptr;
   void* far_vram = nullptr;
   bool  made     = false;
@@ -2862,6 +2869,72 @@ SupplyMovieMemory2017 (int scale)
 
   SK_LOGi0 ( L"Movie memory: %dx from FAR (MOVIE FILE %llu MiB, MOVIE VRAM %llu MiB%hs; 2017 code)",
                scale, file_size >> 20, vram_size >> 20, made ? "" : ", kept from before a reload" );
+}
+
+// The game's getter for its movie heaps, by kind (0 the movies' files, 1 and 2 their textures)
+struct movie_getter_s
+{
+  uint8_t*       addr      = nullptr;
+  uint8_t        code [30] = { };      // the game's own
+
+  // Not made yet: FAR loaded before the game's own start-up (movie_getter_lock)
+  bool           waits     = false;
+  heap_root_pfn  create    = nullptr;
+  int            scale     = 1;
+  uint64_t       file_size = 0;
+  uint64_t       vram_size = 0;
+} movie_getter;
+
+SRWLOCK movie_getter_lock = SRWLOCK_INIT;
+
+// The getter hands out FAR's heaps, without a call into FAR:
+//
+//   lea eax,[rcx-1] | cmp eax,1 | ja file | mov rax,vram | ret | file: mov rax,file | ret
+//     (30 bytes, as the game's)
+void
+SetMovieGetter (void* far_file, void* far_vram)
+{
+  uint8_t code [30] = { 0x8D, 0x41, 0xFF, 0x83, 0xF8, 0x01, 0x77, 0x0B,
+                        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3,
+                        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3 };
+
+  memcpy (&code [10], &far_vram, 8);
+  memcpy (&code [21], &far_file, 8);
+
+  WriteCode (movie_getter.addr, code, sizeof (code));
+}
+
+// The getter until FAR's heaps are made: the game asks for the first time as it sets up its movies,
+//   long after it has made its own heaps
+void*
+MovieHeap_FirstAsked (int kind)
+{
+  AcquireSRWLockExclusive (&movie_getter_lock);
+
+  auto& g = movie_getter;
+
+  if (std::exchange (g.waits, false))
+  {
+    void* far_file = nullptr;
+    void* far_vram = nullptr;
+    bool  made     = false;
+
+    if (MakeFarHeaps (g.create, false, g.scale, g.file_size, g.vram_size, far_file, far_vram, made))
+    {
+      SetMovieGetter (far_file, far_vram);
+
+      SK_LOGi0 ( L"Movie memory: %dx from FAR (MOVIE FILE %llu MiB, MOVIE VRAM %llu MiB), made as the game asked for it",
+                   g.scale, g.file_size >> 20, g.vram_size >> 20 );
+    }
+
+    else
+      WriteCode (g.addr, g.code, sizeof (g.code));
+  }
+
+  ReleaseSRWLockExclusive (&movie_getter_lock);
+
+  // Either FAR's or the game's by now
+  return reinterpret_cast <void* (*)(int)> (g.addr) (kind);
 }
 
 int MemoryScaleFor (uint32_t max_pixels);
@@ -2927,6 +3000,36 @@ SupplyMovieMemory (uint32_t max_pixels)
   const uint64_t file_size = uint64_t (*movie_file) * scale;
   const uint64_t vram_size = uint64_t (*movie_vram) * scale;
 
+  movie_getter.addr = getter.addr;
+  memcpy (movie_getter.code, getter.addr, sizeof (movie_getter.code));
+
+  // Loaded with the game (a local Special K): FAR is here before any of the game's code has run.  Its
+  //   heap function then has no memory to make a heap from and crashes, so FAR's heaps wait until
+  //     the game asks for its own.  The game's file heap tells (the lea rcx before the call)
+  if (*reinterpret_cast <void **> (DecodeRipTarget (root_call - 7, 3, 7)) == nullptr)
+  {
+    AcquireSRWLockExclusive (&movie_getter_lock);
+
+    movie_getter.create    = CreateRoot;
+    movie_getter.scale     = scale;
+    movie_getter.file_size = file_size;
+    movie_getter.vram_size = vram_size;
+    movie_getter.waits     = true;
+
+    // mov rax,MovieHeap_FirstAsked | jmp rax
+    uint8_t ask [12] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0 };
+
+    void* const target = reinterpret_cast <void *> (&MovieHeap_FirstAsked);
+    memcpy (&ask [2], &target, 8);
+
+    WriteCode (getter.addr, ask, sizeof (ask));
+
+    ReleaseSRWLockExclusive (&movie_getter_lock);
+
+    SK_LOGi0 (L"Movie memory: %dx, made once the game asks for it (FAR loaded before the game's own start-up)", scale);
+    return;
+  }
+
   void* far_file = nullptr;
   void* far_vram = nullptr;
   bool  made     = false;
@@ -2934,16 +3037,7 @@ SupplyMovieMemory (uint32_t max_pixels)
   if (! MakeFarHeaps (CreateRoot, false, scale, file_size, vram_size, far_file, far_vram, made))
     return;
 
-  // The getter hands out FAR's heaps: lea eax,[rcx-1] | cmp eax,1 | ja file |
-  //   mov rax,vram | ret | file: mov rax,file | ret  (30 bytes, as the game's)
-  uint8_t code [30] = { 0x8D, 0x41, 0xFF, 0x83, 0xF8, 0x01, 0x77, 0x0B,
-                        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3,
-                        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3 };
-
-  memcpy (&code [10], &far_vram, 8);
-  memcpy (&code [21], &far_file, 8);
-
-  WriteCode (getter.addr, code, sizeof (code));
+  SetMovieGetter (far_file, far_vram);
 
   // Slots the game made already come from its own heaps: they stay as small until it restarts
   const bool slots_made =
@@ -3519,6 +3613,14 @@ void
 SK_FAR_Movies_Shutdown (void)
 {
   SK_FAR_Movies_ReleaseGameObjects ();
+
+  // The game never asked for its movie heaps: its own getter back
+  AcquireSRWLockExclusive (&movie_getter_lock);
+
+  if (std::exchange (movie_getter.waits, false))
+    WriteCode (movie_getter.addr, movie_getter.code, sizeof (movie_getter.code));
+
+  ReleaseSRWLockExclusive (&movie_getter_lock);
 
   if (cri_err_callback != nullptr && *cri_err_callback == &CriErrorCallback)
      *cri_err_callback = cri_err_previous;
