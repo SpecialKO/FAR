@@ -928,6 +928,7 @@ extern int                                    __FAR_TitleBackground;
 extern int                                    __FAR_ButtonIcons;            // 0: by the controller, 1: Xbox, 2: PlayStation (button_icons.cpp)
 extern int                                    __FAR_SubtitleBackground;     // percent, 0: none (subtitles.cpp)
 extern bool                                   __FAR_SubtitleBackgroundDialogue;
+extern bool                                   __FAR_SubtitlesOnTime;        // no wait before the subtitles of spoken lines
 extern bool                                   __FAR_PodSpeaker;             // pod_speaker.cpp
 extern int                                    __FAR_PodSpeakerVolume;       // percent
 extern bool                                   __FAR_PodSpeakerBoth;
@@ -977,6 +978,7 @@ extern sk::ParameterBool*                     far_no_idle_movie;
 extern sk::ParameterBool*                     far_auto_load;
 extern sk::ParameterInt*                      far_title_background;
 extern sk::ParameterInt*                      far_subtitle_background;
+extern sk::ParameterBool*                     far_subtitles_on_time;
 extern sk::ParameterBool*                     far_subtitle_bg_dialogue;
 extern sk::ParameterBool*                     far_rtss_warned;
 extern sk::ParameterBool*                     far_osd_disclaimer;

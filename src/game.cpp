@@ -144,6 +144,7 @@ sk::ParameterBool*    far_auto_load                 = nullptr;
 sk::ParameterInt*     far_title_background          = nullptr;
 sk::ParameterInt*     far_subtitle_background       = nullptr;   // __FAR_SubtitleBackground (subtitles.cpp)
 sk::ParameterBool*    far_subtitle_bg_dialogue      = nullptr;
+sk::ParameterBool*    far_subtitles_on_time         = nullptr;   // __FAR_SubtitlesOnTime (subtitles.cpp)
 sk::ParameterBool*    far_rtss_warned               = nullptr;
 sk::ParameterBool*    far_osd_disclaimer            = nullptr;
 sk::ParameterBool*    far_perf_overlay              = nullptr;
@@ -3416,6 +3417,22 @@ SK_FAR_InitPlugin (void)
     far_ao_fullres =
       dynamic_cast <sk::ParameterBool *>
         (far_factory->create_parameter <bool> (L"Full-Resolution Ambient Occlusion"));
+    far_subtitles_on_time =
+      dynamic_cast <sk::ParameterBool *>
+        (far_factory->create_parameter <bool> (L"Subtitles Appear as the Line Starts, Not Up to a Second Later"));
+
+    far_subtitles_on_time->register_to_ini ( far_prefs,
+                                               L"FAR.UI",
+                                                 L"SubtitlesOnTime" );
+
+    if (! static_cast <sk::iParameter *> (far_subtitles_on_time)->load ())
+    {
+      far_subtitles_on_time->store (true);
+    }
+
+    __FAR_SubtitlesOnTime = far_subtitles_on_time->get_value ();
+
+
 
     far_ao_fullres->register_to_ini ( far_prefs,
                                         L"FAR.Lighting",
@@ -4038,6 +4055,7 @@ SK_FAR_InitPlugin (void)
     SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeaker",        SK_CreateVar (SK_IVariable::Boolean, &__FAR_PodSpeaker));
     SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeakerVolume",  SK_CreateVar (SK_IVariable::Int,     &__FAR_PodSpeakerVolume));
     SK_GetCommandProcessor ()->AddVariable ("FAR.PodSpeakerBoth",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_PodSpeakerBoth));
+    SK_GetCommandProcessor ()->AddVariable ("FAR.SubtitlesOnTime",    SK_CreateVar (SK_IVariable::Boolean, &__FAR_SubtitlesOnTime));
     SK_GetCommandProcessor ()->AddVariable ("FAR.FarEnemyRate",      SK_CreateVar (SK_IVariable::Int,     &__FAR_FarEnemyRate));
     SK_GetCommandProcessor ()->AddVariable ("FAR.SteamInBackground", SK_CreateVar (SK_IVariable::Boolean, &__FAR_SteamInBackground));
     SK_GetCommandProcessor ()->AddVariable ("FAR.ReserveLessMemory", SK_CreateVar (SK_IVariable::Boolean, &__FAR_ReserveLessMemory));

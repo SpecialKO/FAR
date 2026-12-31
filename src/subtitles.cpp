@@ -47,6 +47,12 @@
 //   FAR.SubtitleBackground ([FAR.UI] SubtitleBackground): its opacity in percent, 0 = none.
 //   FAR.SubtitleBackgroundDialogue ([FAR.UI] SubtitleBackgroundDialogue): the conversations too.
 //
+//   FAR.SubtitlesOnTime ([FAR.UI] SubtitlesOnTime): the game holds the subtitle of a spoken line back, outside
+//     of the videos and the conversations' window: by a fifth of the line's length, 1 s at most (exe+8AD554
+//       in Steam's 2026 build).  With this, the text comes two frames after the voice starts.  A wait of
+//         nothing at all would be none to the game, and the text might not come, so a thousandth is left
+//           of it: the instruction before has that number in a register.
+//
 //   FAR.Debug subtitles [watch|stop|all]: the texts the game draws, and the objects they belong to;
 //     all: the box behind every text, until said again.
 //
@@ -70,6 +76,7 @@
 
 int  __FAR_SubtitleBackground         = 50;    // FAR.SubtitleBackground
 bool __FAR_SubtitleBackgroundDialogue = false; // FAR.SubtitleBackgroundDialogue
+bool __FAR_SubtitlesOnTime            = true;  // FAR.SubtitlesOnTime
 
 namespace
 {
@@ -507,6 +514,35 @@ namespace
     return true;
   }
 
+  // The wait before a spoken line's subtitle.  xmm6: the line's length; mulss xmm6, xmm12 (0.2), then to the window's
+  //   +2E0h, 1 at most.  In xmm10 is 0.001, which the length was multiplied by just before, to have it in seconds
+  constexpr const char* wait_pattern =
+    "8D 41 FF 83 F8 01 77 1F F3 41 0F 59 F4 F3 41 0F 11 B7 E0 02 00 00 41 0F 2F F0 72 0B 41 C7 87 E0 02 00 00 00 00 80 3F";
+
+  constexpr ptrdiff_t wait_operand  = 12;     // from the pattern's start: the byte that says which register
+  constexpr ptrdiff_t wait_seconds  = -0x12C; // ... to mulss xmm6, xmm10
+  constexpr uint8_t   wait_fifth    = 0xF4,
+                      wait_none     = 0xF2;
+
+  uint8_t*
+  FindWait (void)
+  {
+    static bool     searched = false;
+    static uint8_t* operand  = nullptr;
+
+    if (std::exchange (searched, true) || game_state.is2017 ())
+      return operand;
+
+    patch_site_s wait { "Wait before subtitles", wait_pattern, 0 };
+
+    static constexpr uint8_t seconds [] = { 0xF3, 0x41, 0x0F, 0x59, 0xF2 };
+
+    if (FindSite (wait) && memcmp (wait.addr + wait_seconds, seconds, sizeof (seconds)) == 0)
+      operand = wait.addr + wait_operand;
+
+    return operand;
+  }
+
   // Once there is something to do; Special K takes the hooks out when FAR unloads
   bool
   Hook (void)
@@ -550,6 +586,10 @@ SK_FAR_Subtitles_Found (void)
 void
 SK_FAR_Subtitles_EndFrame (void)
 {
+  // One byte, so no thread sees half of it.  Special K puts it back when FAR unloads
+  if (uint8_t* const wait = FindWait (); wait != nullptr)
+    WriteByte (wait, __FAR_SubtitlesOnTime ? wait_none : wait_fifth);
+
   const float percent = static_cast <float> (std::clamp (__FAR_SubtitleBackground, 0, 100));
 
   if ((percent > 0.0f || watch) && ! Hook ())
@@ -616,6 +656,21 @@ SK_FAR_Subtitles_DrawSettings (void)
   bool changed = false;
 
   ImGui::TreePush ("");
+
+  if (FindWait () != nullptr)
+  {
+    if (ImGui::Checkbox ("Subtitles on Time", &__FAR_SubtitlesOnTime))
+    {
+      changed = true;
+
+      far_subtitles_on_time->store (__FAR_SubtitlesOnTime);
+    }
+
+    if (ImGui::IsItemHovered ())
+      SK_FAR_SetTooltip ("Subtitles appear as soon as somebody starts to speak.\n\n"
+                         "The game shows them late on purpose: by a fifth of the spoken line's length, up to a second.\n\n"
+                         "Pre-rendered cutscenes keep the times they were made with.");
+  }
 
   if (ImGui::SliderInt ( "Subtitle Background", &__FAR_SubtitleBackground, 0, 100,
                            __FAR_SubtitleBackground == 0 ? "Off (Game Default)" : "%d %%" ))
