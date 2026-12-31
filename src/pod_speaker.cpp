@@ -56,6 +56,9 @@
 //       jack, and tells FAR when any of that changes.  An older Special K does not, and there is no Pod on the
 //         controller then.
 //
+//   How loud: the speaker's own volume in the controller (API 1.5; before that, FAR's samples).  Never the one
+//     Windows has for the audio device: it is the vibration's too, and stays changed if the game crashes.
+//
 //   Not here: the movies (their sound is one track), and controllers on plain Bluetooth, which have no
 //     audio device in Windows.  2021+ code only.
 //
@@ -74,7 +77,6 @@
 #include "patching.h"
 
 #include <audioclient.h>
-#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <wrl/client.h>
@@ -197,6 +199,23 @@ namespace
 
   static_assert (window_open == 0xCE518CAA && window_close == 0x63A5A86E);
 
+  // The engine turns a sound up or down after it was decoded, so FAR gets all of them as they are stored: the
+  //   window's sounds as loud as they can be.  Here is how much quieter than a voice they are in the game, from
+  //     the volumes in its sound banks (core.bnk, Init.bnk; the voices are within a few dB of each other)
+  float
+  Loudness (uint32_t event)
+  {
+    switch (event)
+    {
+      case window_open:
+      case window_close:                      return 0.24f; // -12.5 dB
+      case EventID ("core_pod_window_call"):  return 0.33f; //  -9.5 dB
+      case EventID ("core_pod_window_alart"): return 0.27f; // -11.5 dB
+      case EventID ("core_pod_window_radio"): return 0.17f; // -15.5 dB
+      default:                                return 1.0f;
+    }
+  }
+
   enum class sound_e : uint8_t { other, pod, window, voice, a2b, a9s, a2 };
 
   constexpr const char* sound_names [] = { "other", "Pod", "window", "voice", "2B", "9S", "A2" };
@@ -272,17 +291,23 @@ namespace
   }
 
   // The playing IDs whose sound FAR takes.  A line's sources ask for theirs with every buffer
-  std::atomic <uint32_t> chosen      [64];
+  struct chosen_s
+  {
+    std::atomic <uint32_t> playing  { 0 };
+    std::atomic <float>    loudness { 1.0f };
+  };
+
+  chosen_s               chosen      [64];
   std::atomic <uint32_t> chosen_next { 0 };
 
-  bool
-  IsChosen (uint32_t playing)
+  const chosen_s*
+  Chosen (uint32_t playing)
   {
     if (playing != 0)
       for (const auto& it : chosen)
-        if (it.load (std::memory_order_relaxed) == playing) return true;
+        if (it.playing.load (std::memory_order_acquire) == playing) return &it;
 
-    return false;
+    return nullptr;
   }
 
   // When the Pod's window opened, or last had a line, during a call; 0: no call
@@ -382,8 +407,12 @@ namespace
 
     const uint32_t playing = *reinterpret_cast <const uint32_t *> (context + context_playing);
 
-    if (! IsChosen (playing))
+    const chosen_s* taken = Chosen (playing);
+
+    if (taken == nullptr)
       return;
+
+    const float loudness = taken->loudness.load (std::memory_order_relaxed);
 
     const bool last  = buffer->result == ak_no_more_data;
     const bool sound = (buffer->result == ak_data_ready || last) && buffer->data != nullptr && buffer->frames != 0;
@@ -411,7 +440,7 @@ namespace
         for (uint32_t c = 0 ; c < channels ; ++c)
           sum += buffer->data [static_cast <size_t> (c) * buffer->max_frames + i];
 
-        sum /= static_cast <float> (channels);
+        sum *= loudness / static_cast <float> (channels);
 
         uint32_t bits;
         memcpy (&bits, &sum, 4);
@@ -514,7 +543,12 @@ namespace
     const bool ours = kind == sound_e::pod || kind == sound_e::window || (call && (kind == sound_e::voice || InWindow (kind)));
 
     if (ours && id != 0)
-      chosen [chosen_next++ % std::size (chosen)] = id;
+    {
+      auto& it = chosen [chosen_next++ % std::size (chosen)];
+
+      it.loudness.store (Loudness (event), std::memory_order_relaxed);
+      it.playing.store  (id,               std::memory_order_release);
+    }
 
     if (event == window_close)
       call_since = 0;
@@ -617,13 +651,11 @@ namespace
     HANDLE                        event    = nullptr;
     UINT32                        frames   = 0;
     WORD                          channels = 0;
-    ComPtr <IAudioEndpointVolume> volume;           // of the audio device, in Windows: FAR's now.  None if it is not
-    float                         before   = 0.0f;  // what it was
-    BOOL                          muted    = FALSE;
     int                           percent  = -1;    // FAR's volume, as set
+    float                         gain     = 1.0f;  // of the samples, if the speaker's own cannot be set
 
     HRESULT
-    Open (IMMDeviceEnumerator* devices, const SK_ControllerInfo& to)
+    Open (const SK_ControllerInfo& to)
     {
       ComPtr <IMMDevice> device;
       WAVEFORMATEX*      mix = nullptr;
@@ -672,12 +704,6 @@ namespace
 
       pad = to;
 
-      // Its volume in Windows is FAR's while FAR uses it, unless everything else plays there too
-      if (! IsDefault (devices, device.Get ()) &&
-            ( FAILED (device->Activate (__uuidof (IAudioEndpointVolume), CLSCTX_ALL, nullptr, &volume)) ||
-              FAILED (volume->GetMasterVolumeLevelScalar (&before)) || FAILED (volume->GetMute (&muted)) ))
-        volume = nullptr;
-
       if (! SK_PlugIn_API->controller_speaker (to.id, true))
         SK_LOGi0 (L"%hs: could not be told to use its speaker", SK_PlugIn_ControllerName (to));
 
@@ -686,22 +712,7 @@ namespace
       return client->Start ();
     }
 
-    static bool
-    IsDefault (IMMDeviceEnumerator* devices, IMMDevice* device)
-    {
-      ComPtr <IMMDevice> usual;
-      wchar_t           *id = nullptr, *usual_id = nullptr;
-
-      const bool same =
-        SUCCEEDED (devices->GetDefaultAudioEndpoint (eRender, eConsole, &usual)) &&
-        SUCCEEDED (device->GetId (&id)) && SUCCEEDED (usual->GetId (&usual_id))  && wcscmp (id, usual_id) == 0;
-
-      CoTaskMemFree (id);
-      CoTaskMemFree (usual_id);
-
-      return same;
-    }
-
+    // The speaker's own, in the controller: the one Windows has for the audio device is the vibration's too
     void
     Volume (void)
     {
@@ -712,11 +723,11 @@ namespace
 
       percent = now;
 
-      if (volume != nullptr)
-      {
-        volume->SetMasterVolumeLevelScalar (static_cast <float> (percent) / 100.0f, nullptr);
-        volume->SetMute                    (FALSE,                                  nullptr);
-      }
+      // Special K's plug-in API 1.5
+      const bool set = SK_PlugIn_API->minor >= 5 &&
+                       SK_PlugIn_API->controller_speaker_volume (pad.id, static_cast <uint32_t> (percent));
+
+      gain = set ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
     }
 
     void
@@ -724,14 +735,6 @@ namespace
     {
       if (client != nullptr)
         client->Stop ();
-
-      // Back, unless somebody else changed it since
-      if (float now = 0.0f; volume != nullptr && SUCCEEDED (volume->GetMasterVolumeLevelScalar (&now)) &&
-                              std::abs (now - static_cast <float> (percent) / 100.0f) < 0.02f)
-      {
-        volume->SetMasterVolumeLevelScalar (before, nullptr);
-        volume->SetMute                    (muted,  nullptr);
-      }
 
       if (client != nullptr)
         SK_PlugIn_API->controller_speaker (pad.id, false);
@@ -762,9 +765,6 @@ namespace
 
       mixed.assign (room, 0.0f);
       Mix (mixed);
-
-      // Without a volume of its own in Windows, the samples'
-      const float gain = volume != nullptr ? 1.0f : std::pow (static_cast <float> (percent) / 100.0f, 2.0f);
 
       auto*      out   = reinterpret_cast <float *> (data);
       const WORD right = channels > 1 ? 1 : 0;
@@ -917,6 +917,15 @@ namespace
     return state_e::no_pad;
   }
 
+  // Are headphones all that is in the way?  Asked by the control panel, for FAR's thread only runs while the option is on
+  bool
+  HeadphonesInTheWay (void)
+  {
+    const auto pads = SK_PlugIn_GetControllers ();
+
+    return std::ranges::none_of (pads, Usable) && WhyNot (pads) == state_e::headphones;
+  }
+
   DWORD
   WINAPI
   SpeakerThread (LPVOID)
@@ -924,18 +933,12 @@ namespace
     const HRESULT com = CoInitializeEx (nullptr, COINIT_MULTITHREADED);
 
     {
-      ComPtr <IMMDeviceEnumerator> devices;
-      output_s                     output;
+      output_s output;
 
       ULONGLONG next_look  = 0,
                 not_before = 0; // after an audio device that could not be used
 
-      CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS (&devices));
-
-      if (devices == nullptr)
-        WaitForSingleObject (stop, INFINITE);
-
-      while (devices != nullptr)
+      while (true)
       {
         const ULONGLONG now = GetTickCount64 ();
 
@@ -985,7 +988,7 @@ namespace
           {
             Close ();
 
-            const HRESULT hr = output.Open (devices.Get (), *best);
+            const HRESULT hr = output.Open (*best);
 
             if (SUCCEEDED (hr))
             {
@@ -1160,7 +1163,10 @@ SK_FAR_PodSpeaker_DrawSettings (void)
 
   bool changed = false;
 
-  ImGui::TreePush ("");
+  const bool headphones = HeadphonesInTheWay ();
+
+  ImGui::TreePush      ("");
+  ImGui::BeginDisabled (headphones);
 
   if (ImGui::Checkbox ("Pod on the Controller's Speaker", &__FAR_PodSpeaker))
   {
@@ -1168,21 +1174,30 @@ SK_FAR_PodSpeaker_DrawSettings (void)
     ini_on->store (__FAR_PodSpeaker);
   }
 
-  if (ImGui::IsItemHovered ())
+  ImGui::EndDisabled ();
+
+  if (ImGui::IsItemHovered (ImGuiHoveredFlags_AllowWhenDisabled))
     SK_FAR_SetTooltip ( "The Pod's voice, the sounds of its window and radio calls come out of the speaker in your DualSense "
                         "or DualShock 4: 6O, 21O and others, and 2B or 9S when they call from somewhere else.\n\n"
                         "The controller has to be connected with a USB cable, or with Sony's wireless adaptor. If none is, "
                         "or if headphones are plugged into it, you hear everything on your normal speakers.\n\n"
                         "Movies always play on your normal speakers." );
 
+  if (headphones)
+  {
+    ImGui::SameLine    ();
+    ImGui::TextColored (ImVec4 (1.0f, 0.8f, 0.3f, 1.0f), "Headphones are plugged into the controller");
+  }
+
   if (__FAR_PodSpeaker)
   {
-    ImGui::TreePush ("");
+    ImGui::TreePush      ("");
+    ImGui::BeginDisabled (headphones);
 
-    switch (state.load ())
+    if (! headphones) switch (state.load ())
     {
       case state_e::on:            ImGui::TextDisabled ("Plays on: %s", using_name.load ());                                  break;
-      case state_e::headphones:    ImGui::TextDisabled ("Headphones are plugged into the controller");                         break;
+      case state_e::headphones:                                                                                                break; // just unplugged
       case state_e::no_device:     ImGui::TextDisabled ("The controller's audio device is turned off or missing in Windows");  break;
       case state_e::failed:        ImGui::TextDisabled ("The controller's audio device could not be opened");                  break;
       case state_e::old_special_k: ImGui::TextDisabled ("Needs a newer version of Special K");                                 break;
@@ -1200,7 +1215,8 @@ SK_FAR_PodSpeaker_DrawSettings (void)
 
     if (ImGui::IsItemHovered ())
       SK_FAR_SetTooltip ( "How loud the controller's speaker is. The game's own volume settings do not change it.\n\n"
-                          "FAR sets the controller's volume in Windows to this while it plays there, and puts it back after." );
+                          "It does not change the controller's vibration. If the controller is what Windows plays "
+                          "everything on, this is the volume of all of it." );
 
     if (ImGui::Checkbox ("Also on the Normal Speakers", &__FAR_PodSpeakerBoth))
     {
@@ -1208,7 +1224,8 @@ SK_FAR_PodSpeaker_DrawSettings (void)
       ini_both->store (__FAR_PodSpeakerBoth);
     }
 
-    ImGui::TreePop ();
+    ImGui::EndDisabled ();
+    ImGui::TreePop     ();
   }
 
   ImGui::TreePop ();
