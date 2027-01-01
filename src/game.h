@@ -1186,6 +1186,13 @@ void        SK_FAR_BugFixes_Init         (void);
 void        SK_FAR_BugFixes_EndFrame     (void);
 bool        SK_FAR_BugFixes_ControlPanel (void);     // Game Bug Fixes, under Debug Tools
 
+// difficulty.cpp: Hard and Very Hard rebalanced, Iron Mode (2021+ code)
+void        SK_FAR_Difficulty_Init         (void);
+void        SK_FAR_Difficulty_EndFrame     (void);
+void        SK_FAR_Difficulty_DrawNote     (void);                    // Over the game: a healing item refused
+bool        SK_FAR_Difficulty_DrawSettings (void);                    // the Difficulty section of the control panel
+std::string SK_FAR_Difficulty_Debug        (const std::string& what, const std::string& value); // FAR.Debug difficulty
+
 // pod_speaker.cpp: Pod on the Controller's Speaker (2021+ code)
 void        SK_FAR_PodSpeaker_Init         (void);
 void        SK_FAR_PodSpeaker_EndFrame     (void);

@@ -724,6 +724,7 @@ SK_FAR_EndFrameEx (BOOL bWaitOnFail)
   SK_FAR_Scripts_EndFrame ();
   SK_FAR_SmallJobs_EndFrame ();
   SK_FAR_BugFixes_EndFrame ();
+  SK_FAR_Difficulty_EndFrame ();
   SK_FAR_PodSpeaker_EndFrame ();
   SK_FAR_ButtonIcons_EndFrame ();
   SK_FAR_SunShadows_EndFrame ();
@@ -2630,6 +2631,7 @@ SK_FAR_InitPlugin (void)
 
     SK_ImGuiShim_Sync         ();
     SK_FAR_DebugTools_DrawWindows (control_panel_open);
+    SK_FAR_Difficulty_DrawNote ();
     SK_FAR_Input_DrawCursor   (control_panel_open);
     SK_FAR_Culling_DrawMarker (control_panel_open);
     SK_FAR_DrawShadowCascadeOverlayImGui ();
@@ -3026,6 +3028,7 @@ SK_FAR_InitPlugin (void)
 
     // The other Game Bug Fixes
     SK_FAR_BugFixes_Init ();
+    SK_FAR_Difficulty_Init ();
     SK_FAR_PodSpeaker_Init ();
     SK_FAR_ButtonIcons_Init ();
 
@@ -4496,6 +4499,7 @@ SK_FAR_PlugInCfg (void)
     }
 
     changed |= SK_FAR_HDR_DrawSettings ();
+    changed |= SK_FAR_Difficulty_DrawSettings ();
     changed |= SK_FAR_Subtitles_DrawSettings ();
     changed |= SK_FAR_PodSpeaker_DrawSettings ();
     changed |= SK_FAR_ButtonIcons_DrawSettings ();

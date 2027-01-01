@@ -14149,6 +14149,14 @@ public:
         result = SK_FAR_Rays_Status ();
       }
 
+      // difficulty [0-3|rebalance|iron|lockon on|off|reset]: what the rebalance does (not saved)
+      else if (cmd == "difficulty")
+      {
+        const std::string what = take ();
+
+        result = SK_FAR_Difficulty_Debug (what, take ());
+      }
+
       // scripts: Faster Script Lookups' table, checked against the game's list
       else if (cmd == "scripts")
       {

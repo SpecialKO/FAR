@@ -132,6 +132,7 @@
     <ClCompile Include="src\script_lookup.cpp" />
     <ClCompile Include="src\small_jobs.cpp" />
     <ClCompile Include="src\bug_fixes.cpp" />
+    <ClCompile Include="src\difficulty.cpp" />
     <ClCompile Include="src\pod_speaker.cpp" />
     <ClCompile Include="src\button_icons.cpp" />
     <ClCompile Include="src\button_art.cpp" />
