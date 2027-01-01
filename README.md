@@ -101,6 +101,14 @@ with the `FAR_SIGNING_KEY` secret) with `tools\package.ps1`, writes the
   pre-releases; to test one, point an installed copy's `plugin.json` at the
   tag's own `version.ini`.
 
+## Credits
+
+- Merle, for playing through the whole game and reporting all sorts of odd issues throughout.
+- Spodi, for their DualShock 4 button mod.
+- emoose, for their LodMod mod.
+- Kaldaien, for developing the original FAR mod.
+- The original FAR contributors: DrDaxxy, Durante, Francesco149, Idk31, Smithfield, emoose, Lilium, and GitHub contributors.
+
 ## License
 
 FAR's source code is licensed under the MIT License; Special K's code that it
