@@ -34,8 +34,6 @@ NieR:Automata™.
 | Steam, July 2021 | Most of it |
 | Steam, 2017 | The basics: no 60 FPS cap, but without the speed corrections; high-resolution movies, button icons and a few graphics options |
 
-FAR leaves out what a version does not support.
-
 ## Installing
 
 1. Install a Special K with support for plug-ins. For now, that is
