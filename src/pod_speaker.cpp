@@ -59,7 +59,7 @@
 //   How loud: the speaker's own volume in the controller (API 1.5; before that, FAR's samples).  Never the one
 //     Windows has for the audio device: it is the vibration's too, and stays changed if the game crashes.
 //
-//   Not here: the movies (their sound is one track), and controllers on plain Bluetooth, which have no
+//   Not here: the two Pods' talk in ending E, where nobody else speaks, and controllers on plain Bluetooth, which have no
 //     audio device in Windows.  2021+ code only.
 //
 //   FAR.Debug podspeaker [watch|stop|test]: what it does now, and the last sounds it played; watch: every
@@ -75,6 +75,7 @@
 #endif
 
 #include "patching.h"
+#include "voice_split.h"
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -154,6 +155,8 @@ namespace
 
   constexpr ptrdiff_t source_context  = 0x18; // of a source
   constexpr ptrdiff_t context_playing = 0x30; // of its context: the playing ID
+  constexpr ptrdiff_t context_node    = 0x58; // ... the sound, as it is in its bank
+  constexpr ptrdiff_t node_media      = 0xB8; // of that: the number of its file
 
   struct scene_line_s
   {
@@ -290,21 +293,124 @@ namespace
                                               : sound_e::voice;
   }
 
+  //
+  // The pre-rendered cutscenes.  The videos have no sound; the game plays two events next to them, one with
+  //   everybody's voices (ev0010_vo), the other with the rest.  A voice track is 5.1, all of it in the centre.
+  //     Where the Pod speaks was measured from the tracks, at the quietest place before and after; who speaks is
+  //       in the names of the subtitles.  Where somebody cuts in (ev0120, ev1220), what each of
+  //         them says is taken apart for that moment.  The track's file tells which language it is
+  //
+  constexpr uint32_t voice_tracks [] = {
+    EventID ("ev0010_vo"), EventID ("ev0030_vo"), EventID ("ev0080_vo"), EventID ("ev0120_vo"),
+    EventID ("ev0320_vo"), EventID ("ev0322_vo"), EventID ("ev0475_vo"), EventID ("ev0835_vo"),
+    EventID ("ev0860_vo"), EventID ("ev0875_vo"), EventID ("ev0930_vo"), EventID ("ev1220_vo"),
+    EventID ("ev1240_vo"), EventID ("ev1241_vo"), EventID ("ev1250_vo")
+  };
+
+  struct pod_part_s  { float from = 0.0f, to = 0.0f; }; // seconds
+
+  // Where it and somebody else speak at once: taken apart (voice_split.h), each on their own speaker
+  struct mixed_part_s
+  {
+    float from = 0.0f, to = 0.0f;
+    float silent = 0.0f; // from here on the Pod is talked down: it goes, and is not heard on either
+    float within = 0.0f; // ... this fast.  Gone before the other one is loud: some of that would come along
+    float hiss   = 0.0f; // until here the other one only hisses (a long S), which is above all of the Pod's voice
+    float all    = 0.0f; // how much of everything stays with the Pod, to hide what the separation does to its voice
+    float lifted = 0.0f; // from here on the Pod is louder than recorded: a quiet last word, next to somebody loud
+    float lift   = 1.0f; // ... by this factor
+  };
+
+  struct pod_track_s
+  {
+    uint32_t     media;
+    pod_part_s   parts [3];
+    mixed_part_s mixed [2] = { };
+    float        pitch     = 0.0f; // the Pod's, if there are any
+  };
+
+  constexpr pod_track_s pod_tracks [] = {
+    { 1065374198u, { {   0.40f,   7.45f }, {  11.90f,  15.27f }, {  18.80f,  21.23f } } }, // ev0010, English
+    {  498686318u, { {   0.40f,   7.37f }, {  11.90f,  15.12f }, {  18.80f,  21.27f } } }, // ev0010, Japanese
+    {  436504846u, { {   4.70f,   6.90f } } }, // ev0030, English
+    {  743439158u, { {   4.70f,   7.03f } } }, // ev0030, Japanese
+    {  231815137u, { {   7.70f,  10.60f } } }, // ev0080, English
+    {    6250955u, { {   7.70f,  11.33f } } }, // ev0080, Japanese
+    {  998256660u, { {   9.70f,  13.72f }, {  41.56f,  52.68f } }, { {   9.46f,   9.72f }, {  13.70f,  14.62f, 14.02f, 0.02f, 14.03f, 0.0f, 13.87f, 1.6f } }, 83.04f }, // ev0120, English
+    {  564274511u, { {   8.49f,  13.69f }, {  41.46f,  52.72f } }, { {  13.67f,  14.60f, 13.69f, 0.08f } }, 83.04f }, // ev0120, Japanese
+    {  886208550u, { {   2.62f,   4.46f } } }, // ev0320, English
+    {  511245593u, { {   2.56f,   4.55f } } }, // ev0320, Japanese
+    {  330090692u, { {   2.62f,   4.46f } } }, // ev0322, English
+    {  810240999u, { {   2.56f,   4.55f } } }, // ev0322, Japanese
+    {  194841000u, { {   7.82f,  11.95f } } }, // ev0475, English
+    {  554191543u, { {   6.93f,  12.20f } } }, // ev0475, Japanese
+    {  847256781u, { {   4.97f,   7.69f } } }, // ev0835, English
+    {  228363596u, { {   4.95f,   7.30f } } }, // ev0835, Japanese
+    {   72351547u, { {  12.90f,  16.65f }, {  18.44f,  21.00f } } }, // ev0860, English
+    {  723927311u, { {  12.93f,  16.63f }, {  18.45f,  21.52f } } }, // ev0860, Japanese
+    {  769289910u, { {   1.50f,   8.50f } } }, // ev0875, English
+    { 1048753452u, { {   1.50f,   8.62f } } }, // ev0875, Japanese
+    {  488044171u, { {   9.73f,  10.51f } } }, // ev0930, English
+    {  191329637u, { {   9.64f,  10.50f } } }, // ev0930, Japanese
+    {  919780524u, { {  34.70f,  38.34f } }, { {  38.32f,  39.60f, 38.34f, 0.35f, 0.0f, 0.2f } }, 83.19f }, // ev1220, English
+    {  794746128u, { {  34.91f,  38.43f } }, { {  38.41f,  39.90f, 38.43f, 0.35f, 0.0f, 0.2f } }, 83.19f }, // ev1220, Japanese
+    {  709761491u, { {   6.60f,   8.81f } } }, // ev1240, English
+    {  488834439u, { {   6.69f,   9.11f } } }, // ev1240, Japanese
+    {  214368272u, { {   0.00f,   2.23f } } }, // ev1241, English
+    { 1039271200u, { {   0.00f,   2.09f } } }, // ev1241, Japanese
+    {  344172934u, { {  23.20f,  26.26f }, {  31.80f,  33.98f } } }, // ev1250, English
+    {  488544250u, { {  23.20f,  26.52f }, {  31.77f,  34.21f } } }, // ev1250, Japanese
+  };
+
+  const pod_track_s*
+  TrackOf (uint32_t media)
+  {
+    const auto it = std::ranges::find (pod_tracks, media, &pod_track_s::media);
+
+    return it != std::end (pod_tracks) ? &*it : nullptr;
+  }
+
+  // Inside one of these: 1, outside 0, on the way for 20 ms
+  template <typename part_s, size_t n>
+  float
+  Inside (const part_s (&parts) [n], double seconds)
+  {
+    for (const auto& part : parts)
+    {
+      if (part.to > part.from && seconds > part.from && seconds < part.to)
+        return static_cast <float> (std::min (1.0, std::min (seconds - part.from, part.to - seconds) / 0.02));
+    }
+
+    return 0.0f;
+  }
+
+  // A track with two voices at once somewhere comes out 64 ms later, all of it: taking them apart needs to hear that
+  //   far ahead.  The engine's thread only, one track at a time
+  struct
+  {
+    uint32_t      playing  = 0;
+    uint32_t      at       = 0;
+    voice_split_s voices;
+    float         late [8] [voice_split_s::window]; // the other channels
+  } splitter;
+
   // The playing IDs whose sound FAR takes.  A line's sources ask for theirs with every buffer
   struct chosen_s
   {
     std::atomic <uint32_t> playing  { 0 };
     std::atomic <float>    loudness { 1.0f };
+    std::atomic <bool>     cutscene { false };  // a voice track: only the Pod's parts of it
+    std::atomic <uint32_t> decoded  { 0 };      // ... how far it is, in samples, also while no controller is there
   };
 
   chosen_s               chosen      [64];
   std::atomic <uint32_t> chosen_next { 0 };
 
-  const chosen_s*
+  chosen_s*
   Chosen (uint32_t playing)
   {
     if (playing != 0)
-      for (const auto& it : chosen)
+      for (auto& it : chosen)
         if (it.playing.load (std::memory_order_acquire) == playing) return &it;
 
     return nullptr;
@@ -397,9 +503,6 @@ namespace
   void
   Tap (uint8_t* source, buffer_s* buffer)
   {
-    if (! ready.load (std::memory_order_acquire))
-      return;
-
     const uint8_t* context = *reinterpret_cast <uint8_t * const *> (source + source_context);
 
     if (context == nullptr)
@@ -407,9 +510,36 @@ namespace
 
     const uint32_t playing = *reinterpret_cast <const uint32_t *> (context + context_playing);
 
-    const chosen_s* taken = Chosen (playing);
+    chosen_s* taken = Chosen (playing);
 
     if (taken == nullptr)
+      return;
+
+    const bool     cutscene = taken->cutscene.load (std::memory_order_relaxed);
+    const uint32_t position =
+      cutscene && (buffer->result == ak_data_ready || buffer->result == ak_no_more_data) && buffer->data != nullptr
+        ? taken->decoded.fetch_add (buffer->frames, std::memory_order_relaxed) : 0;
+
+    const pod_track_s* track = nullptr;
+
+    if (cutscene)
+    {
+      const uint8_t* node  = *reinterpret_cast <uint8_t * const *> (context + context_node);
+      const uint32_t media = node != nullptr ? *reinterpret_cast <const uint32_t *> (node + node_media) : 0;
+
+      track = TrackOf (media);
+
+      if (position == 0 && watch.load (std::memory_order_relaxed))
+        SK_LOGi0 (L"A cutscene's voices: file %u, %hs", media, track != nullptr ? "with the Pod" : "not one FAR knows");
+
+      if (track == nullptr)
+        return;
+    }
+
+    const bool heard = ready.load (std::memory_order_acquire);
+
+    // (It stays late when a controller comes or goes in between)
+    if ((! heard) && (track == nullptr || track->pitch == 0.0f))
       return;
 
     const float loudness = taken->loudness.load (std::memory_order_relaxed);
@@ -422,12 +552,104 @@ namespace
     if (channels == 0 || channels > 8 || buffer->frames > buffer->max_frames || buffer->rate < 8000 || buffer->rate > 96000)
       return;
 
-    stream_s* stream = StreamOf (source, playing, buffer->rate);
+    stream_s* stream = heard ? StreamOf (source, playing, buffer->rate) : nullptr;
 
-    if (stream == nullptr)
+    if (stream == nullptr && (track == nullptr || track->pitch == 0.0f))
       return;
 
-    if (sound)
+    if (sound && track != nullptr)
+    {
+      const uint32_t written = stream != nullptr ? stream->written.load (std::memory_order_relaxed) : 0;
+      const uint32_t room    = stream != nullptr ? stream_s::size - (written - stream->read.load (std::memory_order_acquire)) : 0;
+      const uint32_t frames  = std::min <uint32_t> (buffer->frames, room);
+      const bool     keep    = stream == nullptr || both.load (std::memory_order_relaxed);
+      const uint32_t voice   = channels > 2 ? 2 : 0;
+      const bool     split   = track->pitch > 0.0f && buffer->rate == 48000;
+
+      if (split && std::exchange (splitter.playing, playing) != playing)
+      {
+        splitter.at = 0;
+        splitter.voices.Reset (track->pitch);
+        memset (splitter.late, 0, sizeof (splitter.late));
+      }
+
+      for (uint32_t i = 0 ; i < buffer->frames ; ++i)
+      {
+        float* const samples = buffer->data + i;
+        const size_t stride  = buffer->max_frames;
+
+        double seconds = static_cast <double> (position + i) / buffer->rate;
+        float  centre  = samples [voice * stride],
+               robot   = 0.0f;
+
+        if (split)
+        {
+          constexpr double late = static_cast <double> (voice_split_s::window) / 48000.0;
+
+          const bool mixed = std::ranges::any_of (track->mixed, [&](const auto& it)
+            { return it.to > it.from && seconds > it.from - late && seconds < it.to + late; });
+
+          const bool hiss  = std::ranges::any_of (track->mixed, [&](const auto& it)
+            { return seconds > it.from - late && seconds - late / 2.0 < it.hiss; });
+
+          splitter.voices.Step (centre, mixed, hiss, centre, robot);
+
+          for (uint32_t c = 0 ; c < channels ; ++c)
+            if (c != voice)
+              std::swap (samples [c * stride], splitter.late [c] [splitter.at]);
+
+          splitter.at = (splitter.at + 1) % voice_split_s::window;
+          seconds    -= late;
+
+          samples [voice * stride] = centre;
+        }
+
+        // The Pod alone; or what is the Pod's while others speak too
+        const float share = Inside (track->parts, seconds),
+                    mixed = Inside (track->mixed, seconds) * (1.0f - share);
+
+        float pod = robot * mixed;
+
+        // What the normal speakers have left
+        const float others = centre - centre * share - pod;
+
+        for (const auto& it : track->mixed)
+        {
+          if (! (it.to > it.from && seconds >= it.from && seconds < it.to))
+            continue;
+
+          pod += it.all * (centre - robot) * mixed;
+
+          if (it.lifted > 0.0f)
+            pod *= 1.0f + (it.lift - 1.0f) * static_cast <float> (std::clamp ((seconds - it.lifted) / 0.03, 0.0, 1.0));
+
+          if (it.silent > 0.0f)
+            pod *= static_cast <float> (std::clamp (1.0 - (seconds - it.silent) / it.within, 0.0, 1.0));
+        }
+
+        pod += centre * share;
+
+        if (i < frames)
+        {
+          stream->log.peak = std::max (stream->log.peak, std::abs (pod));
+          stream->ring [(written + i) % stream_s::size] = pod;
+        }
+
+        if (! keep)
+          for (uint32_t c = 0 ; c < channels ; ++c)
+            samples [c * stride] = c == voice ? others : samples [c * stride] * (1.0f - share);
+      }
+
+      if (stream != nullptr)
+      {
+        stream->log.samples += frames;
+        stream->log.lost    += buffer->frames - frames;
+
+        stream->written.store (written + frames, std::memory_order_release);
+      }
+    }
+
+    else if (sound)
     {
       const uint32_t written = stream->written.load (std::memory_order_relaxed);
       const uint32_t room    = stream_s::size - (written - stream->read.load (std::memory_order_acquire));
@@ -461,7 +683,7 @@ namespace
           memset (buffer->data + static_cast <size_t> (c) * buffer->max_frames, 0, buffer->frames * sizeof (float));
     }
 
-    if (last)
+    if (last && stream != nullptr)
       stream->done.store (true, std::memory_order_release);
   }
 
@@ -524,6 +746,19 @@ namespace
                 uint32_t externals, void* external, uint32_t playing )
   {
     const uint32_t  id   = Post_Original (event, object, flags, callback, cookie, externals, external, playing);
+
+    if (id != 0 && std::ranges::find (voice_tracks, event) != std::end (voice_tracks))
+    {
+      auto& it = chosen [chosen_next++ % std::size (chosen)];
+
+      it.loudness.store (1.0f, std::memory_order_relaxed);
+      it.cutscene.store (true, std::memory_order_relaxed);
+      it.decoded.store  (0,    std::memory_order_relaxed);
+      it.playing.store  (id,   std::memory_order_release);
+
+      return id;
+    }
+
     const sound_e   kind = KindOf (event);
 
     if (kind == sound_e::other)
@@ -547,6 +782,7 @@ namespace
       auto& it = chosen [chosen_next++ % std::size (chosen)];
 
       it.loudness.store (Loudness (event), std::memory_order_relaxed);
+      it.cutscene.store (false,            std::memory_order_relaxed);
       it.playing.store  (id,               std::memory_order_release);
     }
 
@@ -1181,7 +1417,8 @@ SK_FAR_PodSpeaker_DrawSettings (void)
                         "or DualShock 4: 6O, 21O and others, and 2B or 9S when they call from somewhere else.\n\n"
                         "The controller has to be connected with a USB cable, or with Sony's wireless adaptor. If none is, "
                         "or if headphones are plugged into it, you hear everything on your normal speakers.\n\n"
-                        "Movies always play on your normal speakers." );
+                        "In the pre-rendered cutscenes, only the Pod's voice does; the music, effects and everybody else "
+                        "stay on your normal speakers." );
 
   if (headphones)
   {

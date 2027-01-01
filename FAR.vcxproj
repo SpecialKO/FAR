@@ -149,6 +149,7 @@
     <ClInclude Include="src\sk_api.h" />
     <ClInclude Include="src\game.h" />
     <ClInclude Include="src\patching.h" />
+    <ClInclude Include="src\voice_split.h" />
     <ClInclude Include="src\dxbc.h" />
     <ClInclude Include="src\button_art.h" />
     <ClInclude Include="src\perf_overlay.h" />
