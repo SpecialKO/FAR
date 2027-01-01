@@ -1,12 +1,56 @@
 # FAR (Fix Automata Rendering)
 
-FAR is a Special K plug-in for NieR:Automata: resolution, lighting, shadow, HDR,
-frame-rate and input fixes, plus development tools.
+FAR is a [Special K](https://github.com/SpecialKO/SpecialK) plug-in for NieR:Automata.
+It unlocks the frame rate, improves the graphics and controls, and fixes bugs of the game.
 
-It is built as `FAR64.dll` and runs inside Special K through Special K's plug-in
-API (`sdk/include/SpecialK/plugin_api.h` in the Special K repository).
+## Features
 
-## Building
+- **Unlocked frame rate:** no 60 FPS cap, and everything still works as it does at 60 FPS.
+  FAR corrects over 800 places where the game counts frames, some of which could leave you
+  stuck.
+- **Performance:** higher frame rates, fewer stutters and faster loading screens.
+- **Graphics:** sharper, steadier shadows, volumetric lighting, bloom and ambient occlusion,
+  and more detail in the distance, with presets up to Ultra.
+- **HDR:** uncrops the native HDR of the game, allowing it to reach proper highlights.
+- **Movies:** H.264 and VP9 replacements up to 4K, HDR highlights, and NVIDIA RTX Video.
+- **Keyboard and mouse:** a direct mouse camera, better aiming, and keys of their own for
+  Dodge and more.
+- **Controllers:** PlayStation button icons, and optionally the Pod's voice from the speaker
+  of your DualSense or DualShock 4.
+- **Subtitles:** no longer out of sync, and with a background.
+- **Difficulty:** optional rebalanced Hard and Very Hard, and an Iron Mode.
+- **Bug fixes** for the original game, such as the Bunker's camera losing you.
+- **Tools:** a performance overlay, a movie player and debug tools.
+
+Most of it is on from the start. The settings are in Special K's control panel, under
+NieR:Automata™.
+
+## Supported versions of the game
+
+| Version | Support |
+|---|---|
+| Steam, current (2026) | Everything |
+| Microsoft Store, current (2026) | Nearly the same; most testing is done on Steam |
+| Steam, July 2021 | Most of it |
+| Steam, 2017 | The basics: no 60 FPS cap, but without the speed corrections; high-resolution movies, button icons and a few graphics options |
+
+FAR leaves out what a version does not support.
+
+## Installing
+
+1. Install a Special K with support for plug-ins. For now, that is
+   [Frosted K](https://github.com/Aemony/SpecialK/releases/latest), an unofficial build. Some
+   features need a recent one; the control panel says which are missing.
+2. Download `FAR.skplugin` from the [latest release](https://github.com/SpecialKO/FAR/releases/latest)
+   and put it into the game's folder, next to `NieRAutomata.exe`.
+3. Start the game, and agree when Special K asks whether to install FAR.
+
+`Ctrl + Shift + Backspace` opens the control panel, or `Select + Start` on a gamepad. Special K
+updates FAR by itself from then on.
+
+## For developers
+
+### Building
 
 ```
 git submodule update --init
@@ -17,7 +61,7 @@ msbuild FAR.sln -p:Configuration=Release -p:Platform=x64
 Special K's `ini.cpp` and `parameter.cpp` from it. To build against another
 Special K checkout, pass `-p:SpecialKDir=<path to it, ending in \>`.
 
-## Installing it
+### Installing a build
 
 The build folder (`build\Release`) holds `FAR64.dll`, its PDB, `plugin.json` and the
 PlayStation button pictures (`PlayStation*`), which is all a Special K plug-in
@@ -43,7 +87,7 @@ ReloadOnRebuild=true
 FAR then shows in Special K's control panel under Plug-Ins. It needs a Special K
 build with the plug-in manager and plug-in API 1.0 or newer.
 
-## Releases
+### Releases
 
 Pushing a version tag (`v0.10.4`, or `v0.10.4-test` for a pre-release) runs
 `.github/workflows/release.yml`: it builds FAR, packs `FAR.skplugin` (signed
