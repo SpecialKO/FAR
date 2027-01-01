@@ -1,6 +1,6 @@
-# FAR (Fix Automata Rendering)
+# FAR v2 (Fix Automata Rendering)
 
-FAR is a [Special K](https://github.com/SpecialKO/SpecialK) plug-in for NieR:Automata.
+FAR v2 is a [Special K](https://github.com/SpecialKO/SpecialK) plug-in for NieR:Automata.
 It unlocks the frame rate, improves the graphics and controls, and fixes bugs of the game.
 
 ## Features
