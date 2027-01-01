@@ -59,8 +59,8 @@
 //   How loud: the speaker's own volume in the controller (API 1.5; before that, FAR's samples).  Never the one
 //     Windows has for the audio device: it is the vibration's too, and stays changed if the game crashes.
 //
-//   Not here: the two Pods' talk in ending E, where nobody else speaks, and controllers on plain Bluetooth, which have no
-//     audio device in Windows.  2021+ code only.
+//   Not here: the Pods' talk among themselves (pods_only), and controllers on plain Bluetooth, which have
+//     no audio device in Windows.  2021+ code only.
 //
 //   FAR.Debug podspeaker [watch|stop|test]: what it does now, and the last sounds it played; watch: every
 //     voice and Pod sound the game starts, until stop; test: three beeps.
@@ -219,9 +219,9 @@ namespace
     }
   }
 
-  enum class sound_e : uint8_t { other, pod, window, voice, a2b, a9s, a2 };
+  enum class sound_e : uint8_t { other, pod, window, voice, a2b, a9s, a2, player };
 
-  constexpr const char* sound_names [] = { "other", "Pod", "window", "voice", "2B", "9S", "A2" };
+  constexpr const char* sound_names [] = { "other", "Pod", "window", "voice", "2B", "9S", "A2", "Pod, to the player" };
 
   // The two who are in the Pod's window (-1: nobody).  Set anew whenever it opens
   const volatile int32_t* callers = nullptr;
@@ -277,11 +277,37 @@ namespace
     return sound_e::other;
   }
 
+  // The Pods among themselves, by the start of a line's name: their own channel, which nobody in the world hears.
+  //   The controller is the voice they have in the world, so all of these stay on the normal speakers
+  constexpr std::string_view pods_only [] = {
+    "M1030_S0040_", "M1030_S0950_", // they meet, and agree to exchange data
+    "M3005_S1010_",                 // two weeks later, before the choice between A2 and 9S
+    "M3015_S0010_",                 // compressed conversation mode
+    "M3040_S1500_",                 // the state 9S is in
+    "M3050_S0010_",                 // ... and what to do about it
+    "M3060_S7000_",                 // all black boxes are offline
+    "M3060_S7500_", "M3060_S9000_"  // ending E
+  };
+
+  // ... but at the end of it they speak to whoever holds the controller, so that comes from both.  In between, from
+  //   0420 to 0440, is a word from one Pod to the other
+  bool
+  ToPlayer (std::string_view name)
+  {
+    return name.starts_with ("M3060_S9000_G") && (name.substr (13, 4) < "0420" || name.substr (13, 4) >= "0450");
+  }
+
   // Who speaks: a line's name is M, four digits, ..., _ and the speaker
   sound_e
   Speaker (std::string_view name)
   {
     if (name.size () < 8 || name [0] != 'M' || name [5] != '_' || ! isdigit (static_cast <uint8_t> (name [1])))
+      return sound_e::other;
+
+    if (ToPlayer (name))
+      return sound_e::player;
+
+    if (std::ranges::any_of (pods_only, [&](std::string_view scene) { return name.starts_with (scene); }))
       return sound_e::other;
 
     const std::string_view who = name.substr (name.rfind ('_') + 1);
@@ -399,6 +425,7 @@ namespace
   {
     std::atomic <uint32_t> playing  { 0 };
     std::atomic <float>    loudness { 1.0f };
+    std::atomic <bool>     both     { false };  // on the normal speakers too, whatever is set
     std::atomic <bool>     cutscene { false };  // a voice track: only the Pod's parts of it
     std::atomic <uint32_t> decoded  { 0 };      // ... how far it is, in samples, also while no controller is there
   };
@@ -678,7 +705,7 @@ namespace
 
       stream->written.store (written + frames, std::memory_order_release);
 
-      if (! both.load (std::memory_order_relaxed))
+      if (! (both.load (std::memory_order_relaxed) || taken->both.load (std::memory_order_relaxed)))
         for (uint32_t c = 0 ; c < channels ; ++c)
           memset (buffer->data + static_cast <size_t> (c) * buffer->max_frames, 0, buffer->frames * sizeof (float));
     }
@@ -772,16 +799,17 @@ namespace
     const ULONGLONG since = call_since.load ();
     const bool      call  = since != 0 && now - since < call_longest;
 
-    if (call && kind != sound_e::pod)
+    if (call && kind != sound_e::pod && kind != sound_e::player)
       call_since = now;
 
-    const bool ours = kind == sound_e::pod || kind == sound_e::window || (call && (kind == sound_e::voice || InWindow (kind)));
+    const bool ours = kind == sound_e::pod || kind == sound_e::player || kind == sound_e::window || (call && (kind == sound_e::voice || InWindow (kind)));
 
     if (ours && id != 0)
     {
       auto& it = chosen [chosen_next++ % std::size (chosen)];
 
       it.loudness.store (Loudness (event), std::memory_order_relaxed);
+      it.both.store     (kind == sound_e::player, std::memory_order_relaxed);
       it.cutscene.store (false,            std::memory_order_relaxed);
       it.playing.store  (id,               std::memory_order_release);
     }
@@ -1418,7 +1446,8 @@ SK_FAR_PodSpeaker_DrawSettings (void)
                         "The controller has to be connected with a USB cable, or with Sony's wireless adaptor. If none is, "
                         "or if headphones are plugged into it, you hear everything on your normal speakers.\n\n"
                         "In the pre-rendered cutscenes, only the Pod's voice does; the music, effects and everybody else "
-                        "stay on your normal speakers." );
+                        "stay on your normal speakers. So do the Pods when they talk among themselves, without 2B, 9S or A2. "
+                        "When a Pod speaks to you, the player, you hear it on both." );
 
   if (headphones)
   {
